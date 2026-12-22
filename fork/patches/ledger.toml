@@ -2051,7 +2051,7 @@ tests = [
 [[topic]]
 id = "T78"
 title = "serve: lookup drafting for the MTP round (drafts copied from the sequence's own text)"
-commits = []
+commits = ["f85f5ac5"]
 switch = "SUROGATE_FORK_SERVE_LOOKUP_DRAFT=1 (default unset: the MTP head's drafts, as upstream); tuning, read only when on: _MIN_MATCH (1..64, default 3), _LONG_MATCH (0 or above _MIN_MATCH, up to 64; default 8; 0 = one table), _TABLE_LOG2 (10..24, default 18), _LANES (1..1024, default 4; lowered so that all lanes' tables stay within 256 MiB), _TRACE=1 (counters on stderr every 256 rounds and at exit); malformed values fall back to the defaults; read once per process. Temperature 0: greedy tokens identical to the switch off (by construction: the target licenses only its own argmax; to be confirmed on the card, fork/docs/performance.md); temperature > 0: a different sample from the same distribution (exact speculative sampling of a draft that depends on the history only); speed and acceptance different, unmeasured"
 # launch_mtp_round fills each wide row's current_drafts and current_extents in the round's host ingress from the
 # head's previous proposal (SequenceState::mtp_drafts, mtp_draft_count). With the switch on and the program not a
@@ -2077,8 +2077,8 @@ switch = "SUROGATE_FORK_SERVE_LOOKUP_DRAFT=1 (default unset: the MTP head's draf
 # -0.1 to -0.5 % on plain continuation; all modelled, not measured. Compiled: the qwen3_5 variant TU (g++ 13 -O3)
 # and the llama, qwen3, qwen3_5_moe, gemma4_e, qwen4exp variant TUs (syntax), without a GPU.
 files = [
-    "csrc/src/serve/family/impl/runtime/program.h",        # shared with T67
-    "csrc/src/serve/family/impl/runtime/program_impl.h",   # shared with T67
+    "csrc/src/serve/family/impl/runtime/program.h",        # shared with T43, T67
+    "csrc/src/serve/family/impl/runtime/program_impl.h",   # shared with T43, T67
 ]
 fork_files = [
     "fork/native/include/surogate_fork/lookup_draft.h",
