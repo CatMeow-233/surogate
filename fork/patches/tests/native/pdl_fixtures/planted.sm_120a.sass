@@ -1,0 +1,474 @@
+
+Fatbin elf code:
+================
+arch = sm_120a
+code version = [1,8]
+host = linux
+compile_size = 64bit
+
+	code for sm_120a
+	.target	sm_120a
+
+		Function : _Z25pdl_bad_r3_branch_triggerPKfPfi
+	.headerflags	@"EF_CUDA_ACCELERATORS EF_CUDA_SM120 EF_CUDA_VIRTUAL_SM(EF_CUDA_SM120)"
+        /*0000*/                   LDC R1, c[0x0][0x37c] ;
+        /*0010*/                   S2R R0, SR_TID.X ;
+        /*0020*/                   S2UR UR4, SR_CTAID.X ;
+        /*0030*/                   LDCU UR5, c[0x0][0x390] ;
+        /*0040*/                   ACQBULK ;
+        /*0050*/                   LDC R7, c[0x0][0x360] ;
+        /*0060*/                   IMAD R7, R7, UR4, R0 ;
+        /*0070*/                   ISETP.GE.AND P0, PT, R7, UR5, PT ;
+        /*0080*/               @P0 EXIT ;
+        /*0090*/                   LDC.64 R2, c[0x0][0x380] ;
+        /*00a0*/                   LDCU.64 UR4, c[0x0][0x358] ;
+        /*00b0*/                   PREEXIT ;
+        /*00c0*/                   LDC.64 R4, c[0x0][0x388] ;
+        /*00d0*/                   IMAD.WIDE R2, R7, 0x4, R2 ;
+        /*00e0*/                   LDG.E R3, desc[UR4][R2.64] ;
+        /*00f0*/                   IMAD.WIDE R4, R7, 0x4, R4 ;
+        /*0100*/                   STG.E desc[UR4][R4.64], R3 ;
+        /*0110*/                   EXIT ;
+        /*0120*/                   BRA 0x120;
+		..........
+
+
+		Function : _Z21pdl_bad_r3_no_triggerPKfPfi
+	.headerflags	@"EF_CUDA_ACCELERATORS EF_CUDA_SM120 EF_CUDA_VIRTUAL_SM(EF_CUDA_SM120)"
+        /*0000*/                   LDC R1, c[0x0][0x37c] ;
+        /*0010*/                   S2R R0, SR_TID.X ;
+        /*0020*/                   S2UR UR4, SR_CTAID.X ;
+        /*0030*/                   LDCU UR5, c[0x0][0x390] ;
+        /*0040*/                   ACQBULK ;
+        /*0050*/                   LDC R7, c[0x0][0x360] ;
+        /*0060*/                   IMAD R7, R7, UR4, R0 ;
+        /*0070*/                   ISETP.GE.AND P0, PT, R7, UR5, PT ;
+        /*0080*/               @P0 EXIT ;
+        /*0090*/                   LDC.64 R2, c[0x0][0x380] ;
+        /*00a0*/                   LDCU.64 UR4, c[0x0][0x358] ;
+        /*00b0*/                   LDC.64 R4, c[0x0][0x388] ;
+        /*00c0*/                   IMAD.WIDE R2, R7, 0x4, R2 ;
+        /*00d0*/                   LDG.E R3, desc[UR4][R2.64] ;
+        /*00e0*/                   IMAD.WIDE R4, R7, 0x4, R4 ;
+        /*00f0*/                   STG.E desc[UR4][R4.64], R3 ;
+        /*0100*/                   EXIT ;
+        /*0110*/                   BRA 0x110;
+		..........
+
+
+		Function : _Z18pdl_bad_r2_no_waitPKfPfi
+	.headerflags	@"EF_CUDA_ACCELERATORS EF_CUDA_SM120 EF_CUDA_VIRTUAL_SM(EF_CUDA_SM120)"
+        /*0000*/                   LDC R1, c[0x0][0x37c] ;
+        /*0010*/                   S2R R0, SR_TID.X ;
+        /*0020*/                   S2UR UR4, SR_CTAID.X ;
+        /*0030*/                   LDCU UR5, c[0x0][0x390] ;
+        /*0040*/                   LDC R7, c[0x0][0x360] ;
+        /*0050*/                   PREEXIT ;
+        /*0060*/                   IMAD R7, R7, UR4, R0 ;
+        /*0070*/                   ISETP.GE.AND P0, PT, R7, UR5, PT ;
+        /*0080*/               @P0 EXIT ;
+        /*0090*/                   LDC.64 R2, c[0x0][0x380] ;
+        /*00a0*/                   LDCU.64 UR4, c[0x0][0x358] ;
+        /*00b0*/                   LDC.64 R4, c[0x0][0x388] ;
+        /*00c0*/                   IMAD.WIDE R2, R7, 0x4, R2 ;
+        /*00d0*/                   LDG.E R3, desc[UR4][R2.64] ;
+        /*00e0*/                   IMAD.WIDE R4, R7, 0x4, R4 ;
+        /*00f0*/                   STG.E desc[UR4][R4.64], R3 ;
+        /*0100*/                   EXIT ;
+        /*0110*/                   BRA 0x110;
+		..........
+
+
+		Function : _Z21pdl_bad_r2_early_exitPKfPfi
+	.headerflags	@"EF_CUDA_ACCELERATORS EF_CUDA_SM120 EF_CUDA_VIRTUAL_SM(EF_CUDA_SM120)"
+        /*0000*/                   LDC R1, c[0x0][0x37c] ;
+        /*0010*/                   S2R R0, SR_TID.X ;
+        /*0020*/                   S2UR UR4, SR_CTAID.X ;
+        /*0030*/                   LDCU UR5, c[0x0][0x390] ;
+        /*0040*/                   LDC R7, c[0x0][0x360] ;
+        /*0050*/                   IMAD R7, R7, UR4, R0 ;
+        /*0060*/                   ISETP.GE.AND P0, PT, R7, UR5, PT ;
+        /*0070*/               @P0 EXIT ;
+        /*0080*/                   ACQBULK ;
+        /*0090*/                   LDCU.64 UR4, c[0x0][0x358] ;
+        /*00a0*/                   NOP ;
+        /*00b0*/                   LDC.64 R2, c[0x0][0x380] ;
+        /*00c0*/                   PREEXIT ;
+        /*00d0*/                   LDC.64 R4, c[0x0][0x388] ;
+        /*00e0*/                   IMAD.WIDE R2, R7, 0x4, R2 ;
+        /*00f0*/                   LDG.E R2, desc[UR4][R2.64] ;
+        /*0100*/                   IMAD.WIDE R4, R7, 0x4, R4 ;
+        /*0110*/                   FADD R7, R2, R2 ;
+        /*0120*/                   STG.E desc[UR4][R4.64], R7 ;
+        /*0130*/                   EXIT ;
+        /*0140*/                   BRA 0x140;
+		..........
+
+
+		Function : _Z19pdl_bad_r1_cp_asyncPK6float4Pf
+	.headerflags	@"EF_CUDA_ACCELERATORS EF_CUDA_SM120 EF_CUDA_VIRTUAL_SM(EF_CUDA_SM120)"
+        /*0000*/                   LDC R1, c[0x0][0x37c] ;
+        /*0010*/                   S2R R7, SR_TID.X ;
+        /*0020*/                   S2UR UR5, SR_CgaCtaId ;
+        /*0030*/                   LDCU.64 UR6, c[0x0][0x358] ;
+        /*0040*/                   UMOV UR4, 0x400 ;
+        /*0050*/                   LDC.64 R2, c[0x0][0x380] ;
+        /*0060*/                   ULEA UR4, UR5, UR4, 0x18 ;
+        /*0070*/                   SHF.L.U32 R0, R7.reuse, 0x4, RZ ;
+        /*0080*/                   IMAD.WIDE.U32 R2, R7, 0x10, R2 ;
+        /*0090*/                   LOP3.LUT R0, R0, 0x7f0, RZ, 0xc0, !PT ;
+        /*00a0*/                   IADD R5, R0, UR4 ;
+        /*00b0*/              @!PT LDS RZ, [RZ] ;
+        /*00c0*/              @!PT LDS RZ, [RZ] ;
+        /*00d0*/              @!PT LDS RZ, [RZ] ;
+        /*00e0*/                   LDGSTS.E.BYPASS.128 [R5], desc[UR6][R2.64] ;
+        /*00f0*/                   LDGDEPBAR ;
+        /*0100*/                   DEPBAR.LE SB0, 0x0 ;
+        /*0110*/                   ACQBULK ;
+        /*0120*/                   PREEXIT ;
+        /*0130*/                   LDS R5, [R0+UR4] ;
+        /*0140*/                   LDC.64 R2, c[0x0][0x388] ;
+        /*0150*/                   IMAD.WIDE.U32 R2, R7, 0x4, R2 ;
+        /*0160*/                   STG.E desc[UR6][R2.64], R5 ;
+        /*0170*/                   EXIT ;
+        /*0180*/                   BRA 0x180;
+		..........
+
+
+		Function : _Z15pdl_bad_r1_loopPKfPfi
+	.headerflags	@"EF_CUDA_ACCELERATORS EF_CUDA_SM120 EF_CUDA_VIRTUAL_SM(EF_CUDA_SM120)"
+        /*0000*/                   LDC R1, c[0x0][0x37c] ;
+        /*0010*/                   S2R R11, SR_TID.X ;
+        /*0020*/                   LDCU UR6, c[0x0][0x390] ;
+        /*0030*/                   BSSY.RECONVERGENT B0, 0x140 ;
+        /*0040*/                   HFMA2 R7, -RZ, RZ, 0, 0 ;
+        /*0050*/                   LDCU.64 UR4, c[0x0][0x358] ;
+        /*0060*/                   ISETP.GE.AND P0, PT, R11, UR6, PT ;
+        /*0070*/               @P0 BRA 0x120 ;
+        /*0080*/                   LDC R0, c[0x0][0x360] ;
+        /*0090*/                   MOV R7, RZ ;
+        /*00a0*/                   MOV R9, R11 ;
+        /*00b0*/                   LDC.64 R4, c[0x0][0x380] ;
+        /*00c0*/                   IMAD.WIDE R2, R9, 0x4, R4 ;
+        /*00d0*/                   LDG.E R2, desc[UR4][R2.64] ;
+        /*00e0*/                   IADD R9, R0, R9 ;
+        /*00f0*/                   ISETP.GE.AND P0, PT, R9, UR6, PT ;
+        /*0100*/                   FADD R7, R2, R7 ;
+        /*0110*/              @!P0 BRA 0xc0 ;
+        /*0120*/                   NOP ;
+        /*0130*/                   BSYNC.RECONVERGENT B0 ;
+        /*0140*/                   ACQBULK ;
+        /*0150*/                   LDC.64 R2, c[0x0][0x388] ;
+        /*0160*/                   PREEXIT ;
+        /*0170*/                   IMAD.WIDE.U32 R2, R11, 0x4, R2 ;
+        /*0180*/                   STG.E desc[UR4][R2.64], R7 ;
+        /*0190*/                   EXIT ;
+        /*01a0*/                   BRA 0x1a0;
+		..........
+
+
+		Function : _Z22pdl_bad_r1_branch_waitPKfPf
+	.headerflags	@"EF_CUDA_ACCELERATORS EF_CUDA_SM120 EF_CUDA_VIRTUAL_SM(EF_CUDA_SM120)"
+        /*0000*/                   LDC R1, c[0x0][0x37c] ;
+        /*0010*/                   S2R R7, SR_TID.X ;
+        /*0020*/                   LDCU.64 UR4, c[0x0][0x358] ;
+        /*0030*/                   BSSY.RECONVERGENT B0, 0x90 ;
+        /*0040*/                   ISETP.NE.U32.AND P0, PT, R7, RZ, PT ;
+        /*0050*/               @P0 BRA 0x70 ;
+        /*0060*/                   ACQBULK ;
+        /*0070*/                   NOP ;
+        /*0080*/                   BSYNC.RECONVERGENT B0 ;
+        /*0090*/                   LDC.64 R2, c[0x0][0x380] ;
+        /*00a0*/                   PREEXIT ;
+        /*00b0*/                   LDC.64 R4, c[0x0][0x388] ;
+        /*00c0*/                   IMAD.WIDE.U32 R2, R7, 0x4, R2 ;
+        /*00d0*/                   LDG.E R3, desc[UR4][R2.64] ;
+        /*00e0*/                   IMAD.WIDE.U32 R4, R7, 0x4, R4 ;
+        /*00f0*/                   STG.E desc[UR4][R4.64], R3 ;
+        /*0100*/                   EXIT ;
+        /*0110*/                   BRA 0x110;
+		..........
+
+
+		Function : _Z17pdl_bad_r1_weightPKfS0_Pfi
+	.headerflags	@"EF_CUDA_ACCELERATORS EF_CUDA_SM120 EF_CUDA_VIRTUAL_SM(EF_CUDA_SM120)"
+        /*0000*/                   LDC R1, c[0x0][0x37c] ;
+        /*0010*/                   S2R R0, SR_TID.X ;
+        /*0020*/                   S2UR UR4, SR_CTAID.X ;
+        /*0030*/                   LDCU UR5, c[0x0][0x398] ;
+        /*0040*/                   BSSY.RECONVERGENT B0, 0x100 ;
+        /*0050*/                   LDC R7, c[0x0][0x360] ;
+        /*0060*/                   IMAD R7, R7, UR4, R0 ;
+        /*0070*/                   HFMA2 R0, -RZ, RZ, 0, 0 ;
+        /*0080*/                   ISETP.GE.AND P0, PT, R7, UR5, PT ;
+        /*0090*/                   LDCU.64 UR4, c[0x0][0x358] ;
+        /*00a0*/               @P0 BRA 0xe0 ;
+        /*00b0*/                   LDC.64 R2, c[0x0][0x380] ;
+        /*00c0*/                   IMAD.WIDE R2, R7, 0x4, R2 ;
+        /*00d0*/                   LDG.E.CONSTANT R0, desc[UR4][R2.64] ;
+        /*00e0*/                   NOP ;
+        /*00f0*/                   BSYNC.RECONVERGENT B0 ;
+        /*0100*/                   ACQBULK ;
+        /*0110*/                   PREEXIT ;
+        /*0120*/               @P0 EXIT ;
+        /*0130*/                   LDC.64 R2, c[0x0][0x388] ;
+        /*0140*/                   LDC.64 R4, c[0x0][0x390] ;
+        /*0150*/                   IMAD.WIDE R2, R7, 0x4, R2 ;
+        /*0160*/                   LDG.E R3, desc[UR4][R2.64] ;
+        /*0170*/                   IMAD.WIDE R4, R7, 0x4, R4 ;
+        /*0180*/                   FMUL R7, R3, R0 ;
+        /*0190*/                   STG.E desc[UR4][R4.64], R7 ;
+        /*01a0*/                   EXIT ;
+        /*01b0*/                   BRA 0x1b0;
+		..........
+
+
+		Function : _Z17pdl_bad_r1_atomicPi
+	.headerflags	@"EF_CUDA_ACCELERATORS EF_CUDA_SM120 EF_CUDA_VIRTUAL_SM(EF_CUDA_SM120)"
+        /*0000*/                   LDC R1, c[0x0][0x37c] ;
+        /*0010*/                   S2R R0, SR_LANEID ;
+        /*0020*/                   VOTEU.ANY UR6, UPT, PT ;
+        /*0030*/                   LDCU.64 UR4, c[0x0][0x358] ;
+        /*0040*/                   POPC R5, UR6 ;
+        /*0050*/                   LDC.64 R2, c[0x0][0x380] ;
+        /*0060*/                   UFLO.U32 UR7, UR6 ;
+        /*0070*/                   ISETP.EQ.U32.AND P0, PT, R0, UR7, PT ;
+        /*0080*/               @P0 REDG.E.ADD.STRONG.GPU desc[UR4][R2.64], R5 ;
+        /*0090*/                   ACQBULK ;
+        /*00a0*/                   PREEXIT ;
+        /*00b0*/                   EXIT ;
+        /*00c0*/                   BRA 0xc0;
+		..........
+
+
+		Function : _Z16pdl_bad_r1_storePfi
+	.headerflags	@"EF_CUDA_ACCELERATORS EF_CUDA_SM120 EF_CUDA_VIRTUAL_SM(EF_CUDA_SM120)"
+        /*0000*/                   LDC R1, c[0x0][0x37c] ;
+        /*0010*/                   S2R R0, SR_TID.X ;
+        /*0020*/                   S2UR UR4, SR_CTAID.X ;
+        /*0030*/                   LDCU UR6, c[0x0][0x388] ;
+        /*0040*/                   LDC R5, c[0x0][0x360] ;
+        /*0050*/                   LDC.64 R2, c[0x0][0x380] ;
+        /*0060*/                   IMAD R5, R5, UR4, R0 ;
+        /*0070*/                   LDCU.64 UR4, c[0x0][0x358] ;
+        /*0080*/                   ISETP.GE.AND P0, PT, R5.reuse, UR6, PT ;
+        /*0090*/                   IMAD.WIDE R2, R5, 0x4, R2 ;
+        /*00a0*/              @!P0 STG.E desc[UR4][R2.64], RZ ;
+        /*00b0*/                   ACQBULK ;
+        /*00c0*/                   PREEXIT ;
+        /*00d0*/               @P0 EXIT ;
+        /*00e0*/                   LDG.E R0, desc[UR4][R2.64] ;
+        /*00f0*/                   FADD R5, R0, 1 ;
+        /*0100*/                   STG.E desc[UR4][R2.64], R5 ;
+        /*0110*/                   EXIT ;
+        /*0120*/                   BRA 0x120;
+		..........
+
+
+		Function : _Z15pdl_bad_r1_loadPKfPfi
+	.headerflags	@"EF_CUDA_ACCELERATORS EF_CUDA_SM120 EF_CUDA_VIRTUAL_SM(EF_CUDA_SM120)"
+        /*0000*/                   LDC R1, c[0x0][0x37c] ;
+        /*0010*/                   S2R R0, SR_TID.X ;
+        /*0020*/                   S2UR UR4, SR_CTAID.X ;
+        /*0030*/                   LDCU UR5, c[0x0][0x390] ;
+        /*0040*/                   BSSY.RECONVERGENT B0, 0x110 ;
+        /*0050*/                   HFMA2 R7, -RZ, RZ, 0, 0 ;
+        /*0060*/                   LDC R5, c[0x0][0x360] ;
+        /*0070*/                   IMAD R5, R5, UR4, R0 ;
+        /*0080*/                   ISETP.GE.AND P0, PT, R5, UR5, PT ;
+        /*0090*/                   LDCU.64 UR4, c[0x0][0x358] ;
+        /*00a0*/               @P0 BRA 0xf0 ;
+        /*00b0*/                   LDC.64 R2, c[0x0][0x380] ;
+        /*00c0*/                   IMAD.WIDE R2, R5, 0x4, R2 ;
+        /*00d0*/                   LDG.E R2, desc[UR4][R2.64] ;
+        /*00e0*/                   FADD R7, R2, R2 ;
+        /*00f0*/                   NOP ;
+        /*0100*/                   BSYNC.RECONVERGENT B0 ;
+        /*0110*/                   ACQBULK ;
+        /*0120*/                   PREEXIT ;
+        /*0130*/               @P0 EXIT ;
+        /*0140*/                   LDC.64 R2, c[0x0][0x388] ;
+        /*0150*/                   IMAD.WIDE R2, R5, 0x4, R2 ;
+        /*0160*/                   STG.E desc[UR4][R2.64], R7 ;
+        /*0170*/                   EXIT ;
+        /*0180*/                   BRA 0x180;
+		..........
+
+
+		Function : _Z13pdl_ok_sharedPKfPf
+	.headerflags	@"EF_CUDA_ACCELERATORS EF_CUDA_SM120 EF_CUDA_VIRTUAL_SM(EF_CUDA_SM120)"
+        /*0000*/                   LDC R1, c[0x0][0x37c] ;
+        /*0010*/                   S2R R9, SR_TID.X ;
+        /*0020*/                   S2UR UR5, SR_CgaCtaId ;
+        /*0030*/                   UMOV UR4, 0x400 ;
+        /*0040*/                   LDCU.64 UR6, c[0x0][0x358] ;
+        /*0050*/                   ULEA UR4, UR5, UR4, 0x18 ;
+        /*0060*/                   SHF.L.U32 R4, R9, 0x2, RZ ;
+        /*0070*/                   I2FP.F32.U32 R0, R9 ;
+        /*0080*/                   LOP3.LUT R3, R4, 0xfc, RZ, 0xc0, !PT ;
+        /*0090*/                   STS [R3+UR4], R0 ;
+        /*00a0*/                   BAR.SYNC.DEFER_BLOCKING 0x0 ;
+        /*00b0*/                   ACQBULK ;
+        /*00c0*/                   LDC.64 R2, c[0x0][0x380] ;
+        /*00d0*/                   PREEXIT ;
+        /*00e0*/                   IMAD.WIDE.U32 R2, R9, 0x4, R2 ;
+        /*00f0*/                   LDG.E R2, desc[UR6][R2.64] ;
+        /*0100*/                   IADD R4, R4, 0x4 ;
+        /*0110*/                   LOP3.LUT R0, R4, 0xfc, RZ, 0xc0, !PT ;
+        /*0120*/                   LDC.64 R4, c[0x0][0x388] ;
+        /*0130*/                   LDS R7, [R0+UR4] ;
+        /*0140*/                   IMAD.WIDE.U32 R4, R9, 0x4, R4 ;
+        /*0150*/                   FADD R7, R2, R7 ;
+        /*0160*/                   STG.E desc[UR6][R4.64], R7 ;
+        /*0170*/                   EXIT ;
+        /*0180*/                   BRA 0x180;
+		..........
+
+
+		Function : _Z11pdl_ok_callPKfPfi
+	.headerflags	@"EF_CUDA_ACCELERATORS EF_CUDA_SM120 EF_CUDA_VIRTUAL_SM(EF_CUDA_SM120)"
+        /*0000*/                   LDC R1, c[0x0][0x37c] ;
+        /*0010*/                   ACQBULK ;
+        /*0020*/                   S2R R0, SR_TID.X ;
+        /*0030*/                   S2UR UR4, SR_CTAID.X ;
+        /*0040*/                   LDCU UR5, c[0x0][0x390] ;
+        /*0050*/                   LDC R3, c[0x0][0x360] ;
+        /*0060*/                   PREEXIT ;
+        /*0070*/                   IMAD R3, R3, UR4, R0 ;
+        /*0080*/                   ISETP.GE.AND P0, PT, R3, UR5, PT ;
+        /*0090*/               @P0 EXIT ;
+        /*00a0*/                   LDC.64 R4, c[0x0][0x380] ;
+        /*00b0*/                   LDCU.64 UR4, c[0x0][0x358] ;
+        /*00c0*/                   IMAD.WIDE R4, R3, 0x4, R4 ;
+        /*00d0*/                   LDG.E R0, desc[UR4][R4.64] ;
+        /*00e0*/                   BSSY.RECONVERGENT B0, 0x1c0 ;
+        /*00f0*/                   IADD R2, R0, 0x1800000 ;
+        /*0100*/                   LOP3.LUT R2, R2, 0x7f800000, RZ, 0xc0, !PT ;
+        /*0110*/                   ISETP.GT.U32.AND P0, PT, R2, 0x1ffffff, PT ;
+        /*0120*/               @P0 BRA 0x160 ;
+        /*0130*/                   MOV R9, 0x150 ;
+        /*0140*/                   CALL.REL.NOINC 0x200 ;
+        /*0150*/                   BRA 0x1a0 ;
+        /*0160*/                   MUFU.RCP R7, R0 ;
+        /*0170*/                   FFMA R2, R0, R7, -1 ;
+        /*0180*/                   FADD.FTZ R2, -R2, -RZ ;
+        /*0190*/                   FFMA R7, R7, R2, R7 ;
+        /*01a0*/                   NOP ;
+        /*01b0*/                   BSYNC.RECONVERGENT B0 ;
+        /*01c0*/                   LDC.64 R4, c[0x0][0x388] ;
+        /*01d0*/                   IMAD.WIDE R2, R3, 0x4, R4 ;
+        /*01e0*/                   STG.E desc[UR4][R2.64], R7 ;
+        /*01f0*/                   EXIT ;
+        /*0200*/                   IMAD.SHL.U32 R2, R0, 0x2, RZ ;
+        /*0210*/                   BSSY.RECONVERGENT B1, 0x530 ;
+        /*0220*/                   SHF.R.U32.HI R2, RZ, 0x18, R2 ;
+        /*0230*/                   ISETP.NE.U32.AND P0, PT, R2, RZ, PT ;
+        /*0240*/               @P0 BRA 0x2f0 ;
+        /*0250*/                   IMAD.SHL.U32 R2, R0, 0x2, RZ ;
+        /*0260*/                   ISETP.NE.AND P0, PT, R2, RZ, PT ;
+        /*0270*/               @P0 FFMA R5, R0, 1.84467440737095516160e+19, RZ ;
+        /*0280*/              @!P0 MUFU.RCP R4, R0 ;
+        /*0290*/               @P0 MUFU.RCP R2, R5 ;
+        /*02a0*/               @P0 FFMA R6, R5, R2, -1 ;
+        /*02b0*/               @P0 FADD.FTZ R7, -R6, -RZ ;
+        /*02c0*/               @P0 FFMA R2, R2, R7, R2 ;
+        /*02d0*/               @P0 FFMA R4, R2, 1.84467440737095516160e+19, RZ ;
+        /*02e0*/                   BRA 0x510 ;
+        /*02f0*/                   IADD R4, R2, -0xfd ;
+        /*0300*/                   ISETP.GT.U32.AND P0, PT, R4, 0x1, PT ;
+        /*0310*/               @P0 BRA 0x500 ;
+        /*0320*/                   LOP3.LUT R5, R0, 0x7fffff, RZ, 0xc0, !PT ;
+        /*0330*/                   HFMA2 R11, -RZ, RZ, 0, 1.78813934326171875e-07 ;
+        /*0340*/                   IADD R2, R2, -0xfc ;
+        /*0350*/                   LOP3.LUT R5, R5, 0x3f800000, RZ, 0xfc, !PT ;
+        /*0360*/                   SHF.L.U32 R10, R11, R4, RZ ;
+        /*0370*/                   MUFU.RCP R6, R5 ;
+        /*0380*/                   FFMA R7, R5, R6, -1 ;
+        /*0390*/                   FADD.FTZ R7, -R7, -RZ ;
+        /*03a0*/                   FFMA.RM R8, R6.reuse, R7.reuse, R6.reuse ;
+        /*03b0*/                   FFMA.RP R7, R6, R7, R6 ;
+        /*03c0*/                   FSETP.NEU.FTZ.AND P0, PT, R8.reuse, R7, PT ;
+        /*03d0*/                   LOP3.LUT R8, R8, 0x7fffff, RZ, 0xc0, !PT ;
+        /*03e0*/                   LOP3.LUT R7, R8, 0x800000, RZ, 0xfc, !PT ;
+        /*03f0*/                   SEL R6, RZ, 0xffffffff, !P0 ;
+        /*0400*/                   LOP3.LUT R5, R10, R7, RZ, 0xc0, !PT ;
+        /*0410*/                   IADD R6, -R6, RZ ;
+        /*0420*/                   SHF.R.U32.HI R5, RZ, R4, R5 ;
+        /*0430*/                   LOP3.LUT P1, RZ, R6, R4, R7.reuse, 0xf8, !PT ;
+        /*0440*/                   LOP3.LUT P0, RZ, R5.reuse, 0x1, RZ, 0xc0, !PT ;
+        /*0450*/                   LOP3.LUT P2, RZ, R5, 0x2, RZ, 0xc0, !PT ;
+        /*0460*/                   SHF.R.U32.HI R7, RZ, R2, R7 ;
+        /*0470*/                   PLOP3.LUT P0, PT, P0, P1, P2, 0xe0, 0x0 ;
+        /*0480*/                   LOP3.LUT P1, RZ, R0, 0x7fffff, RZ, 0xc0, !PT ;
+        /*0490*/                   SEL R4, RZ, 0x1, !P0 ;
+        /*04a0*/                   IADD R4, -R4, RZ ;
+        /*04b0*/                   ISETP.GE.AND P0, PT, R4, RZ, PT ;
+        /*04c0*/              @!P0 IADD R7, R7, 0x1 ;
+        /*04d0*/              @!P1 IMAD.SHL.U32 R7, R7, 0x2, RZ ;
+        /*04e0*/                   LOP3.LUT R4, R7, 0x80000000, R0, 0xf8, !PT ;
+        /*04f0*/                   BRA 0x510 ;
+        /*0500*/                   MUFU.RCP R4, R0 ;
+        /*0510*/                   NOP ;
+        /*0520*/                   BSYNC.RECONVERGENT B1 ;
+        /*0530*/                   MOV R7, R4 ;
+        /*0540*/                   MOV R4, R9 ;
+        /*0550*/                   HFMA2 R5, -RZ, RZ, 0, 0 ;
+        /*0560*/                   RET.REL.NODEC R4 0x0 ;
+        /*0570*/                   BRA 0x570;
+		..........
+
+
+		Function : _Z15pdl_ok_prefetchPKfS0_Pfi
+	.headerflags	@"EF_CUDA_ACCELERATORS EF_CUDA_SM120 EF_CUDA_VIRTUAL_SM(EF_CUDA_SM120)"
+        /*0000*/                   LDC R1, c[0x0][0x37c] ;
+        /*0010*/                   S2R R0, SR_TID.X ;
+        /*0020*/                   S2UR UR4, SR_CTAID.X ;
+        /*0030*/                   LDC R9, c[0x0][0x360] ;
+        /*0040*/                   LDC.64 R2, c[0x0][0x380] ;
+        /*0050*/                   IMAD R9, R9, UR4, R0 ;
+        /*0060*/                   IMAD.WIDE R2, R9, 0x4, R2 ;
+        /*0070*/                   CCTL.E.PF2 [R2] ;
+        /*0080*/                   ACQBULK ;
+        /*0090*/                   LDCU UR4, c[0x0][0x398] ;
+        /*00a0*/                   PREEXIT ;
+        /*00b0*/                   ISETP.GE.AND P0, PT, R9, UR4, PT ;
+        /*00c0*/               @P0 EXIT ;
+        /*00d0*/                   LDC.64 R4, c[0x0][0x388] ;
+        /*00e0*/                   LDCU.64 UR4, c[0x0][0x358] ;
+        /*00f0*/                   LDC.64 R6, c[0x0][0x390] ;
+        /*0100*/                   LDG.E.CONSTANT R3, desc[UR4][R2.64] ;
+        /*0110*/                   IMAD.WIDE R4, R9, 0x4, R4 ;
+        /*0120*/                   LDG.E R4, desc[UR4][R4.64] ;
+        /*0130*/                   IMAD.WIDE R6, R9, 0x4, R6 ;
+        /*0140*/                   FMUL R9, R4, R3 ;
+        /*0150*/                   STG.E desc[UR4][R6.64], R9 ;
+        /*0160*/                   EXIT ;
+        /*0170*/                   BRA 0x170;
+		..........
+
+
+		Function : _Z12pdl_ok_basicPKfPfi
+	.headerflags	@"EF_CUDA_ACCELERATORS EF_CUDA_SM120 EF_CUDA_VIRTUAL_SM(EF_CUDA_SM120)"
+        /*0000*/                   LDC R1, c[0x0][0x37c] ;
+        /*0010*/                   ACQBULK ;
+        /*0020*/                   S2R R0, SR_TID.X ;
+        /*0030*/                   S2UR UR4, SR_CTAID.X ;
+        /*0040*/                   LDCU UR5, c[0x0][0x390] ;
+        /*0050*/                   LDC R7, c[0x0][0x360] ;
+        /*0060*/                   PREEXIT ;
+        /*0070*/                   IMAD R7, R7, UR4, R0 ;
+        /*0080*/                   ISETP.GE.AND P0, PT, R7, UR5, PT ;
+        /*0090*/               @P0 EXIT ;
+        /*00a0*/                   LDC.64 R2, c[0x0][0x380] ;
+        /*00b0*/                   LDCU.64 UR4, c[0x0][0x358] ;
+        /*00c0*/                   LDC.64 R4, c[0x0][0x388] ;
+        /*00d0*/                   IMAD.WIDE R2, R7, 0x4, R2 ;
+        /*00e0*/                   LDG.E R2, desc[UR4][R2.64] ;
+        /*00f0*/                   IMAD.WIDE R4, R7, 0x4, R4 ;
+        /*0100*/                   FADD R7, R2, R2 ;
+        /*0110*/                   STG.E desc[UR4][R4.64], R7 ;
+        /*0120*/                   EXIT ;
+        /*0130*/                   BRA 0x130;
+		..........
+
+

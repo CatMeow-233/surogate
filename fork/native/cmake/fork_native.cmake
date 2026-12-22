@@ -138,6 +138,9 @@ function(_surogate_fork_attach_serve)
             "${SUROGATE_FORK_NATIVE_DIR}/serve/ggml_swiglu_columns.cu"
             # T82: one-column K-quant decode in blocks of several rows (T58's hook calls it).
             "${SUROGATE_FORK_NATIVE_DIR}/serve/ggml_decode_rows.cu"
+            # T89: the dependent-launch twins that rmsnorm.cu, ggml_q8_1.cu, ggml_linear.cu and
+            # ggml_swiglu.cu call (and ggml_decode_fusion.cu's switch).
+            "${SUROGATE_FORK_NATIVE_DIR}/serve/decode_pdl.cu"
         )
         # T46: the one-token NVFP4 GEMV that the linear_add, attn_input_proj and gdn_input_proj
         # plans call for generic shapes under SUROGATE_SERVE_NVFP4_GENERIC_GEMV_FUSED=1 (an
@@ -272,6 +275,50 @@ function(_surogate_fork_attach_serve)
     # upstream's executor test compiles that header outside sinfer_engine.
     if(TARGET sinfer_executor_failure_lock_test)
         target_include_directories(sinfer_executor_failure_lock_test PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/include")
+    endif()
+    # T89's GPU case: the decode chain, and the same chain through T62's and T63's call sites, with
+    # SUROGATE_FORK_SERVE_DECODE_PDL and T62+T63 at 0/0, 1/0, 0/1 and 1/1, eager and from replayed
+    # graphs, bit for bit, with the dependent launches of every kind counted (the test runs the four
+    # settings as children itself); and T62/T63's case again with the dependent launches on, which its
+    # children inherit (that one checks bits only: it does not read T89's launch counts).
+    if(TARGET sinfer_ops AND COMMAND sinfer_add_op_test)
+        sinfer_add_op_test(sinfer_fork_decode_pdl_test
+            SOURCES "${SUROGATE_FORK_NATIVE_DIR}/tests/test-fork-decode-pdl.cpp"
+            LIBRARIES sinfer_ops)
+        set_target_properties(sinfer_fork_decode_pdl_test PROPERTIES EXCLUDE_FROM_ALL ON)
+        target_include_directories(sinfer_fork_decode_pdl_test PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/include")
+        if(TARGET serve-tests)
+            add_dependencies(serve-tests sinfer_fork_decode_pdl_test)
+        endif()
+        if(TARGET sinfer_fork_ggml_decode_fusion_test)
+            add_test(NAME sinfer_fork_ggml_decode_fusion_pdl_test COMMAND sinfer_fork_ggml_decode_fusion_test)
+            set_tests_properties(sinfer_fork_ggml_decode_fusion_pdl_test PROPERTIES SKIP_RETURN_CODE 77
+                ENVIRONMENT "SUROGATE_FORK_SERVE_DECODE_PDL=1")
+        endif()
+    endif()
+    # T89's machine-code check, no GPU needed: fork/tools/pdl_sass_check.py on the objects of
+    # decode_pdl.cu and ggml_decode_fusion.cu that sinfer_ops archives (whole-archived into
+    # libsinfer.so unchanged, no device link), every cubin of sm_90 and above in them: the 20 twins
+    # and T62/T63's 14 Dependent instantiations, R1+R2+R3, exactly 34 per architecture.
+    if(TARGET sinfer_ops)
+        set(_t89_sm90 OFF)
+        foreach(_arch IN LISTS SUROGATE_SERVE_CUDA_ARCHS)
+            string(REGEX MATCH "^[0-9]+" _num "${_arch}")
+            if(_num AND _num GREATER_EQUAL 90)
+                set(_t89_sm90 ON)
+            endif()
+        endforeach()
+        find_program(SUROGATE_FORK_PYTHON3 NAMES python3)
+        find_program(SUROGATE_FORK_CUOBJDUMP NAMES cuobjdump HINTS "${CUDAToolkit_BIN_DIR}")
+        if(_t89_sm90 AND SUROGATE_FORK_PYTHON3 AND SUROGATE_FORK_CUOBJDUMP)
+            add_test(NAME sinfer_fork_decode_pdl_sass_test COMMAND "${SUROGATE_FORK_PYTHON3}" -I
+                "${SUROGATE_FORK_NATIVE_DIR}/../tools/pdl_sass_check.py"
+                --select "^_ZN13surogate_fork(10decode_pdl.*_twin|18ggml_decode_fusion.*Lb1EEEv)"
+                --min-arch 90 --expect-per-arch 34 --require-trigger
+                --cuobjdump "${SUROGATE_FORK_CUOBJDUMP}"
+                "$<FILTER:$<TARGET_OBJECTS:sinfer_ops>,INCLUDE,/decode_pdl\\.cu\\.o$>"
+                "$<FILTER:$<TARGET_OBJECTS:sinfer_ops>,INCLUDE,/ggml_decode_fusion\\.cu\\.o$>")
+        endif()
     endif()
 endfunction()
 cmake_language(DEFER DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" CALL _surogate_fork_attach_serve)

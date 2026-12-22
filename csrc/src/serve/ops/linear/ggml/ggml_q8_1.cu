@@ -2,6 +2,7 @@
 // authors. The block layouts and the vec-dot arithmetic are kept verbatim so that a GGUF's
 // K-quant tensors are served as the bytes the file holds; only the surrounding names change.
 #include "ops/linear/ggml/ggml_q8_1.h"
+#include "surogate_fork/decode_pdl.h" // fork T89
 
 #include "core/device.h"
 
@@ -77,6 +78,8 @@ void quantize_q8_1_planes_launch(const __nv_bfloat16* x, std::int32_t k, std::in
         tokens <= 0) {
         throw std::invalid_argument("q8_1 planes: k a multiple of 32, positive tokens");
     }
+    // fork T89: dependent launch at decode widths, SUROGATE_FORK_SERVE_DECODE_PDL (default off)
+    if (surogate_fork::decode_pdl::q8_planes(x, k, tokens, codes, ds, stream)) { return; }
     constexpr int kThreads = 256; // eight whole warps, so no warp straddles the k boundary
     const dim3 block(kThreads);
     // CUDA's grid.y is limited to 65535. Chunk columns without changing the

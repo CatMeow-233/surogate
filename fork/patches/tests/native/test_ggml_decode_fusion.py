@@ -82,7 +82,8 @@ UPSTREAM_DIGESTS = {
     "rmsnorm_cta_bf16x2_kernel": (SERVE / "ops/kernel/rmsnorm.cuh", r"void rmsnorm_cta_bf16x2_kernel\(", "c270d9200a8c9370"),
     "rmsnorm_d2048_bf16x2_kernel": (SERVE / "ops/kernel/rmsnorm.cuh", r"void rmsnorm_d2048_bf16x2_kernel\(", "dff5120429baf729"),
     "rmsnorm_cta_block": (SERVE / "ops/launcher/rmsnorm.cu", r"constexpr int rmsnorm_cta_block\(", "caa97ff77e380b0e"),
-    "launch_rmsnorm": (SERVE / "ops/launcher/rmsnorm.cu", r"void launch_rmsnorm\(const Tensor& x", "614535c7c4d4b06e"),
+    # With T89's dependent-launch hook in the d2048 branch; upstream's own text is 614535c7c4d4b06e.
+    "launch_rmsnorm": (SERVE / "ops/launcher/rmsnorm.cu", r"void launch_rmsnorm\(const Tensor& x", "a066ec5bc43bdf4e"),
     "rmsnorm_launch": (
         SERVE / "ops/launcher/rmsnorm.cu",
         r"void rmsnorm_launch\(const Tensor& x, const Tensor& weight, float eps, bool unit_offset,\s*const Tensor\* z, GatedRmsGate",
@@ -127,10 +128,16 @@ def balanced(text: str, start: int) -> str:
     raise AssertionError("unbalanced parentheses")
 
 
+def without_t89_hook(run_dense: str) -> str:
+    """run_dense without T89's dependent-launch hook, which sits between the row-kernel condition and its launch."""
+    return re.sub(r"// fork T89:[^\n]*\n\s*if \(surogate_fork::decode_pdl::dense_decode\(.*?\{ return; \}", "", run_dense,
+                  flags=re.S)
+
+
 def upstream_row_kernel_condition() -> str:
     """run_dense's condition for dense_decode_kernel<Codec>: the `if` that guards its launch."""
     run_dense = definition(GGML / "ggml_linear.cu", r"void run_dense\(")
-    head = run_dense[: run_dense.index("dense_decode_kernel<Codec><<<")]
+    head = without_t89_hook(run_dense)[: without_t89_hook(run_dense).index("dense_decode_kernel<Codec><<<")]
     start = head.rindex("if (") + 3
     condition = balanced(head, start)
     assert re.fullmatch(r"[()\s\w<=>|&]+", condition), condition
@@ -191,7 +198,7 @@ def test_row_kernel_condition_is_mirrored():
 
     The host check compares ranges::admits against the condition extracted here; this pins the rest: the launch
     that condition guards, the formats it covers, and that the fork's predicate and kernel are the header's."""
-    run_dense = definition(GGML / "ggml_linear.cu", r"void run_dense\(")
+    run_dense = without_t89_hook(definition(GGML / "ggml_linear.cu", r"void run_dense\("))
     condition = upstream_row_kernel_condition()
     after = run_dense[run_dense.index(f"if {condition} {{") :]
     assert after.index("dense_decode_kernel<Codec><<<dim3(rows, tokens), 32, 0, stream>>>") < after.index("return;")
@@ -425,15 +432,15 @@ def test_sass_float_ops_equal_upstream(tmp_path):
     no_q8 = _sass(nvcc, stripped, tmp_path / "fork_without_quantise.o")
     for codec, bit in (("Q4K", 1), ("Q5K", 2), ("Q6K", 4)):
         upstream = _counts(_one(ref, rf"dense_decode_kernelI.*Ggml{codec}Prefill"))
-        fused = _counts(_one(fork, rf"dense_decode_ranges_kernelILi{bit}E"))
+        fused = _counts(_one(fork, rf"dense_decode_ranges_kernelILi{bit}ELb0E"))
         assert fused == upstream, (codec, fused, upstream)
     for epilogue in ("0", "1"):
         for block, pairs in (("512", "8"), ("256", "6"), ("128", "6")):
             upstream = _counts(_one(ref, rf"rmsnorm_cta_bf16x2_kernelILNS0_11RmsEpilogueE{epilogue}ELi{block}ELi{pairs}E"))
-            fused = _counts(_one(no_q8, rf"rmsnorm_q8_cta_kernelILN6sinfer3ops11RmsEpilogueE{epilogue}ELi{block}ELi{pairs}E"))
+            fused = _counts(_one(no_q8, rf"rmsnorm_q8_cta_kernelILN6sinfer3ops11RmsEpilogueE{epilogue}ELi{block}ELi{pairs}ELb0E"))
             assert fused == upstream, (epilogue, block, fused, upstream)
     upstream = _counts(_one(ref, r"rmsnorm_d2048_bf16x2_kernel"))
-    fused = _counts(_one(no_q8, r"rmsnorm_q8_d2048_kernel"))
+    fused = _counts(_one(no_q8, r"rmsnorm_q8_d2048_kernelILN6sinfer3ops11RmsEpilogueE1ELb0E"))
     assert fused == upstream, (fused, upstream)
     for name, ops in fork.items():
         assert not any(op.startswith(("LDL", "STL")) for op in ops), f"{name} uses local memory"

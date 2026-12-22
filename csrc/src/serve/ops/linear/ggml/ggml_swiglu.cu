@@ -7,6 +7,7 @@
 #include "ops/linear/ggml/ggml_swiglu_k.cuh"
 #include "ops/linear/ggml/ggml_swiglu_block32.cuh"
 #include "surogate_fork/ggml_decode_fusion.h" // fork T63
+#include "surogate_fork/decode_pdl.h"         // fork T89
 
 #include <stdexcept>
 #include <algorithm>
@@ -183,6 +184,10 @@ void swiglu_decode_launch(GgmlType gate_type, const void* gate, GgmlType up_type
         const auto* u     = static_cast<const std::uint8_t*>(up);
         const auto scalar = [&] {
             constexpr int warps = k_quant(Gate) || k_quant(Up) ? 2 : 4;
+            // fork T89: dependent launch for K-quant pairs, SUROGATE_FORK_SERVE_DECODE_PDL (default off)
+            if (k_quant(Gate) && k_quant(Up) &&
+                surogate_fork::decode_pdl::swiglu_decode(Gate, g, Up, u, codes, ds, rows, k, tokens,
+                                                         out, stream)) { return; }
             swiglu_decode_kernel<Gate, Up, warps>
                 <<<dim3((rows + warps / 2 - 1) / (warps / 2), tokens), warps * 32, 0, stream>>>(
                     g, u, codes, ds, rows, k, tokens, out);

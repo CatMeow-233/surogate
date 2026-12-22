@@ -1,5 +1,6 @@
 // sinfer::ops - RMSNorm launcher: finite semantic dispatch over general row geometries.
 #include "ops/launcher/rmsnorm.h"
+#include "surogate_fork/decode_pdl.h" // fork T89
 
 #include "ops/kernel/rmsnorm.cuh"
 #include "core/device.h"
@@ -51,6 +52,13 @@ template <RmsEpilogue Epilogue, int Block>
 void launch_rmsnorm_cta(const __nv_bfloat16* x, const __nv_bfloat16* weight,
                         const __nv_bfloat16* z, __nv_bfloat16* out, std::int32_t d,
                         std::int64_t rows, float eps, cudaStream_t stream) {
+    // fork T89: dependent launch at decode widths, SUROGATE_FORK_SERVE_DECODE_PDL (default off)
+    if constexpr (Epilogue == RmsEpilogue::Plain || Epilogue == RmsEpilogue::Offset) {
+        if (surogate_fork::decode_pdl::rmsnorm_cta(
+                Epilogue == RmsEpilogue::Offset, Block, reinterpret_cast<const __nv_bfloat162*>(x),
+                reinterpret_cast<const __nv_bfloat162*>(weight), reinterpret_cast<__nv_bfloat162*>(out),
+                d, rows, eps, stream)) { return; }
+    }
     rmsnorm_cta_bf16x2_kernel<Epilogue, Block, kRmsCtaMaxPairs<Block>>
         <<<static_cast<unsigned int>(rows), Block, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat162*>(x),
@@ -123,6 +131,12 @@ void launch_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor* z, Tens
                (Epilogue == RmsEpilogue::Plain || Epilogue == RmsEpilogue::PlainAdd)) {
         // The 512-thread CTA is faster than 128/256-thread alternatives at every measured DFlash
         // extent and reaches the same-topology payload floor at the prefill endpoint.
+        // fork T89: dependent launch at decode widths, SUROGATE_FORK_SERVE_DECODE_PDL (default off)
+        if (Epilogue == RmsEpilogue::Plain &&
+            surogate_fork::decode_pdl::rmsnorm_d2048(reinterpret_cast<const __nv_bfloat162*>(x_bf16),
+                                                     reinterpret_cast<const __nv_bfloat162*>(w_bf16),
+                                                     reinterpret_cast<__nv_bfloat162*>(out_bf16), rows,
+                                                     eps, stream)) { return; }
         rmsnorm_d2048_bf16x2_kernel<Epilogue><<<static_cast<unsigned int>(rows), 512, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat162*>(x_bf16),
             reinterpret_cast<const __nv_bfloat162*>(w_bf16),

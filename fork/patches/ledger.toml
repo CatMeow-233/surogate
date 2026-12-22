@@ -2253,3 +2253,58 @@ tests = ["fork/patches/tests/native/test_mtp_packed_prefill.py", "fork/patches/t
 conflict_history = [
     "2026-12-22 three-way merge rehearsal (git merge-file, base the 2026-10-23 sync point, with and without the T86 hunks against the file 14 days (7076a14a) and 30 days (52349be1) back): readout_policy.h 0/0 at 14 days and absent at 30; concurrent_executor.h 0/0 at 14 days, 2 conflict blocks at 30 days with the hunks (0 without), because the packing branch was rewritten for DFlash candidate readouts in between; both absent 90 days back (f7980a9e). Upstream changed concurrent_executor.h 13/4 and readout_policy.h 1/0 times in the 30/14-day windows",
 ]
+
+[[topic]]
+id = "T89"
+title = "serve: programmatic dependent launch on the in-house GGUF decode chain"
+commits = []
+switch = "SUROGATE_FORK_SERVE_DECODE_PDL=1 (default off, read once per process; also off when SUROGATE_SERVE_NO_PDL is set or below sm_90); outputs bit-identical by construction, not yet confirmed on a GPU"
+# Roadmap serve plan P3-1. With the switch on, the decode norm (rmsnorm_cta_bf16x2_kernel Plain/Offset at blocks
+# 128/256/512, rmsnorm_d2048_bf16x2_kernel Plain), quantize_q8_1_planes_kernel, dense_decode_kernel<Q4_K|Q5_K|Q6_K>
+# (also the linear_add accumulate) and swiglu_decode_kernel<K-quant, K-quant, 2> run, for calls of 1..8 columns, as
+# fork twins launched through sinfer::pdl::launch_dependent: the upstream body unchanged behind
+# griddepcontrol.wait + launch_dependents as its first statement (fork/native/serve/decode_pdl.cu). T62's
+# dense_decode_ranges_kernel and T63's rmsnorm_q8 kernels get a Dependent instantiation launched the same way. Each
+# upstream file gets one include and one hook in front of the plain launch it replaces; the hook returns false (and
+# upstream launches) when the switch is off or the call is outside the twins' domain. Ordering: every dependent
+# kernel issues no global or generic memory instruction and cannot exit before its wait (R1, R2), so when its wait
+# returns everything before it in stream order has completed (induction over the chain; a plain predecessor started
+# after its own predecessor ended), which is a plain launch's starting state; the trigger orders no memory, so what a
+# producer writes after triggering is irrelevant to a waiting consumer, and a predecessor that never triggers
+# (cuBLASLt, CUTLASS, T46, T58, any unconverted kernel) only delays the schedule. A captured graph turns the same
+# stream edges into programmatic edges; graph launches and memcpy/host/event nodes stay full dependencies.
+# fork/tools/pdl_sass_check.py checks R1, R2 and the trigger (R3) on the sm_120a and sm_90a SASS of every dependent
+# kernel (pytest), and ctest's sinfer_fork_decode_pdl_sass_test on every sm_90+ cubin of the serve build's objects;
+# planted mistakes (fork/patches/tests/native/pdl_fixtures) show that it fails. Bits: SASS of the twins identical to
+# upstream's for 15 of 20 instantiations once ACQBULK/PREEXIT are removed (nvcc 13.5), PTX identical for all 20,
+# arithmetic opcode counts and registers identical for all; the plain instantiations and every kernel of the four
+# touched upstream TUs are SASS-identical to the merge base. Speed unmeasured: off until the owner has measured it.
+# Not a defect fix. GPU-unverified; the 5090 measurement is in fork/docs/performance.md ("GGUF 解码链的依赖启动").
+files = [
+    "csrc/src/serve/ops/launcher/rmsnorm.cu",
+    "csrc/src/serve/ops/linear/ggml/ggml_q8_1.cu",
+    "csrc/src/serve/ops/linear/ggml/ggml_linear.cu",   # shared with T58
+    "csrc/src/serve/ops/linear/ggml/ggml_swiglu.cu",   # shared with T58, T63
+]
+fork_files = [
+    "fork/native/cmake/fork_native.cmake",   # adds decode_pdl.cu to sinfer_ops, the GPU test and the SASS ctest (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T46, T58, T62, T63, T66–T68)
+    "fork/native/include/surogate_fork/decode_pdl.h",
+    "fork/native/include/surogate_fork/decode_pdl.cuh",
+    "fork/native/include/surogate_fork/decode_pdl_policy.h",   # host-checked
+    "fork/native/serve/decode_pdl.cu",
+    "fork/native/serve/ggml/ggml_decode_fusion.cu",   # T62/T63's kernels get their Dependent instantiation (shared with T62, T63)
+    "fork/native/tests/host/decode_pdl_check.cpp",
+    "fork/native/tests/test-fork-decode-pdl.cpp",
+    "fork/tools/pdl_sass_check.py",
+    "fork/patches/tests/native/test_decode_pdl.py",
+    "fork/patches/tests/native/pdl_fixtures/planted.cu",
+    "fork/patches/tests/native/pdl_fixtures/planted.sm_120a.sass",
+    "fork/patches/tests/native/test_ggml_decode_fusion.py",   # T62/T63's pins: run_dense without the T89 hook, launch_rmsnorm's digest, Dependent = false names (shared with T62, T63)
+]
+tests = [
+    "fork/patches/tests/native/test_decode_pdl.py",
+    "fork/native/tests/host/decode_pdl_check.cpp",
+    "fork/native/tests/test-fork-decode-pdl.cpp",   # sinfer_fork_decode_pdl_test (GPU), and sinfer_fork_ggml_decode_fusion_pdl_test
+    "fork/tools/pdl_sass_check.py",   # sinfer_fork_decode_pdl_sass_test (ctest, no GPU): the serve build's objects
+]
+conflict_history = []

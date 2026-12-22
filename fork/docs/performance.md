@@ -1879,3 +1879,115 @@ python3 -I fork/patches/bench/mtp_burst_ttft.py diff off8.jsonl on8.jsonl
 
 - T85 第 1 步：`KV capacity … graphs=<observed>/<allowance>` 中 observed 除以 lane 数就是每 lane 的字节；`allowance` 应为 lane × 82 MiB。第 2 步：`resolved=` 增加约 lane × (82 − N) MiB 换算的 token 数（27B FP8 KV 每 token 32 KiB），`graphs=` 的 observed 与第 1 步相同，引擎正常启动并服务；第 4 步 `diff` 退出码为 0。证伪：observed/lane 超过约 55 MiB（收益不到三分之一），或 N 按 1.5 倍设置仍被拒绝（说明图字节随上下文或批的组成变化，单一的每 lane 值不够）。若 observed/lane 大于 12 MiB，把 N 设成 12 再启动一次：应在图捕获后以 `CUDA Graph preparation consumed … SUROGATE_FORK_SERVE_MTP_GRAPH_MIB=12 booked 12 MiB a lane` 拒绝，这证实“太小时大声失败”。第 3 步应显示 `adapter banks … (counted)`，并能启动和服务一个带适配器的请求；同样的命令改用 `--max-model-len 2304` 时应显示 `(not counted)`，与不设开关相同（开关在那里不降低预留）。第 4 步只证明批的调度相同时输出相同；KV 成为瓶颈的负载下调度可能不同，不在这一步的范围内。
 - T86：开关关闭时 `packed_prefill_rounds_total` 不增加；打开时增加，`pack-trace: staged=… packable=…` 中 packable ≥ 2。证实：8 个同时到达时每次 burst 最大 TTFT 的 p50 比关闭时低 15% 以上（预期 35–45%），4 个时也更低；1 用户 decode tok/s 与 `accepted_per_position` 在 2% 以内不变。证伪：最大 TTFT 不降低，或接受率下降（说明零 lane 轮写入的草稿头 KV 有问题，按缺陷处理）。`diff` 报告的不同文本条数要记下（容差：接近平局处的 token 可能变化）；全部不同或输出明显错误按缺陷处理。`mtp_burst_ttft.py` 以退出码 2 结束时（有请求失败，例如 429 或超时）那次运行不算测量，失败的请求会列出，重跑之前先查明原因。
+
+## GGUF 解码链的依赖启动（ledger T89）
+
+开关 `SUROGATE_FORK_SERVE_DECODE_PDL=1`，默认关闭，每个进程读一次；设了 `SUROGATE_SERVE_NO_PDL` 或设备低于 sm_90 时也保持关闭（它要求上游的 `sinfer::pdl::pdl_supported()`）。路线图计划 P3-1。按构造与关闭时逐位相同，还没有在 GPU 上确认；速度没有测量，所以默认关闭。
+
+### 做了什么
+
+单路解码时 CUDA graph 里每个 kernel 节点都要等前一个 grid 全部结束、写回之后才开始启动。开关打开时，下面这些 kernel 改为以 programmatic dependent launch（`cudaLaunchAttributeProgrammaticStreamSerialization`，经上游的 `sinfer::pdl::launch_dependent`）启动，范围是 1–8 列（解码、MTP 验证、窄轮；prefill 不变）：
+
+| kernel | 上游启动处 | 范围 |
+|---|---|---|
+| `rmsnorm_cta_bf16x2_kernel` | `launch_rmsnorm_cta`（`ops/launcher/rmsnorm.cu`） | Plain 与 Offset，block 128/256/512 |
+| `rmsnorm_d2048_bf16x2_kernel` | `launch_rmsnorm` 的 d2048 分支 | Plain |
+| `quantize_q8_1_planes_kernel` | `quantize_q8_1_planes_launch`（`ggml_q8_1.cu`） | 全部 |
+| `dense_decode_kernel<Codec>` | `run_dense` 的行 kernel 分支（`ggml_linear.cu`），`linear` 与 `linear_add` 都经过它 | Q4_K、Q5_K、Q6_K |
+| `swiglu_decode_kernel<G, U, 2>` | `swiglu_decode_launch` 的 `scalar`（`ggml_swiglu.cu`） | gate 与 up 都是 K-quant |
+| T62 的 `dense_decode_ranges_kernel`、T63 的 `rmsnorm_q8_*` | `ggml_decode_fusion.cu` | 它们各自的开关打开时 |
+
+每个 twin（`fork/native/serve/decode_pdl.cu`）是上游 kernel 的主体原样复制，在第一条语句之前加上 `griddepcontrol.wait` 和 `griddepcontrol.launch_dependents`（`decode_pdl::enter<true>()`，`surogate_fork/decode_pdl.cuh`）。T62/T63 的 kernel 多一个 `Dependent` 模板参数，`false` 的实例与改动前的 SASS 逐条相同。没有做权重的 L2 预取：它会和前一个 kernel 的尾部抢带宽，要单独测量，留给以后。
+
+### 为什么不会读到旧数据
+
+规则（`fork/tools/pdl_sass_check.py` 检查：pytest 在 sm_120a 与 sm_90a 的 SASS 上查；serve 构建中 ctest 的 `sinfer_fork_decode_pdl_sass_test` 查实际构建出的 `decode_pdl.cu`、`ggml_decode_fusion.cu` 目标文件里 sm_90 及以上的每个 cubin，每个架构恰好 34 个依赖实例；sm_89 上 `griddepcontrol` 编译为空、开关也不会打开，不查）：
+
+- R1：等待（SASS `ACQBULK`）之前，任何路径上都没有全局或通用内存指令（只有常量区的参数加载 `LDC`/`LDCU` 与 `S2R`/`S2UR`）。L2 预取 `CCTL.*.PF*` 允许，`LDG.E.CONSTANT` 读只读权重也不允许，因为规则不知道前一个 kernel 写哪些缓冲。
+- R2：任何路径都不能在等待之前到达 `EXIT`。
+- R3（只关系速度）：每条到达 `EXIT` 的路径都经过触发（SASS `PREEXIT`）。
+
+等待在“它依赖的 kernel 全部完成且写入可见”之后返回。依赖启动依赖的是同一流中紧挨着它的前一个 kernel（graph 捕获后是同一条边，只是边的类型变为 programmatic）。归纳：twin 的等待返回时，前一个 kernel P 已完成；P 若是普通启动，它在自己的前一个完成之后才开始；P 若是 twin，它在自己的等待返回之后才能完成（R2）。所以等待返回时，流中它之前的全部工作都已完成，这正是普通启动开始时的状态；而 twin 只在此之后访问内存（R1），读后写、写后读的关系都与普通启动相同。触发不排序任何内存：后继要等的是完成，不是触发，所以生产者在触发之后写什么都无关紧要（twin 的触发紧跟等待，它的全部写入都在触发之后）。从不触发的前驱（cuBLASLt、CUTLASS、T46、T58、所有没转换的 kernel）只是让 twin 在它的 block 全部退出后才被调度，等待照样保证可见。memcpy、memset、host 与 event 节点之后的 twin 是普通边；twin 之后普通启动的 kernel 照常等 twin 完成；两次 graph launch 之间是完全的依赖。`test_decode_pdl.py` 用一个 happens-before 模型把这段论证跑了一遍：只含 R1/R2 kernel 的链没有竞争，违反 R1 或 R2 的植入都被发现（R2 的情形是：前一个依赖 kernel 不等待就先完成，后面 twin 的等待本身没错，却读到再前一个 kernel 的旧数据）。
+
+逐对的结论（消费者在等待前读什么、生产者在触发后写什么）：
+
+| 消费者（twin） | 常见的前驱 | 消费者等待前读 | 前驱触发后写 | 依据 |
+|---|---|---|---|---|
+| norm | 上一层 down 的 `dense_decode`（累加进残差 h）、`linear_add` 的其他格式、embedding、注意力 | 无（参数） | h | 等待在 h 写完之后返回 |
+| q8 量化 | norm twin、T63 norm、GDN 输出 | 无 | norm 输出 | 同上；平面暂存区的写后读由归纳保证（上一个读平面的投影已完成） |
+| `dense_decode`（q/k/v、o、down） | q8 twin、前一个 `dense_decode` twin、T62 的网格 | 无 | 前一个投影的输出，或残差 | 累加读写 h 也在等待之后 |
+| swiglu | q8 twin、T63 norm | 无 | 平面 | 同上 |
+| T62 网格 / T63 norm | q8 twin / down 或 o 的 twin | 无 | 平面 / 残差 | 同上 |
+| norm（GGUF K-quant MoE 层之后） | sparse_moe decode 的 D4（上游的依赖启动，前面是普通启动的 D1/D2 与依赖启动的 D3） | 无 | 残差 | 等待 = D4 已完成；D4 的每个 block 先等待，所以 D3、D2 也已完成，与普通启动开始时相同 |
+| q8 量化（o 投影，sm_90） | FA3 的 split combine（上游的依赖启动，前面是普通启动的 forward） | 无 | 注意力输出 | 等待 = combine 已完成；combine 的最后一个 block 总要等待（它重置的 tile 计数器指针总是设了），所以 forward 也已完成 |
+
+上游已有的 PDL 用户都是第一个 kernel 用普通启动、后面的 kernel 依赖它：`ops/gdn_input_proj/q4_q5`；`sparse_moe` 的 decode（D3、D4，按 `SINFER_GGML_FOR_EACH_TYPE` 为每种 GGUF 格式实例化，GGUF K-quant MoE 模型会走到）与 small_t（S2）；sm_90 上 FA3 的 split combine。`q4_q5` 的依赖 kernel 在等待之前读同一个激活（它的主 kernel 之前写好的数据），在结尾等待：它们在检查器下 R1 全部不通过（这是它们的设计），16 个 small-T 实例的 R2 也不通过（行越界的 block 在等待之前退出）。这不影响正确性：一个 grid 只要有一个 block 等待，它的完成就意味着主 kernel 已完成。twin 可以跟在其中两类后面（上表最后两行）：下一层的 norm twin 跟在 sparse_moe 的 D4 后面，o 投影的 q8 twin 跟在 combine 后面；按同一条理由，等待返回时它们之前的工作都已完成。`q4_q5` 后面是 GDN 递推（普通启动），没有 twin。
+
+### 与其他开关的组合
+
+- `SUROGATE_SERVE_NO_PDL=1`：本开关一起关闭。
+- T58（`SUROGATE_SERVE_GGML_DECODE_COLUMNS`）：T58 的钩子在前，接手的调用用 T58 的普通启动；T89 只在 T58 不接手时生效。输出都逐位相同。
+- T62、T63：两个开关打开时，融合 kernel 以各自的 `Dependent` 实例启动。
+- T46 与其他 NVFP4、W8、BF16、FP8 的 GEMV：没有转换，普通启动；这些模型上只有 norm twin 生效，前后都是不触发的 kernel，预计没有收益。
+- graph 捕获、链式 graph（每轮最多 8 次 graph launch）与 `cudaGraphExecUpdate`：开关每个进程固定，捕获的拓扑与边类型每次相同。
+
+没转换的：rope、注意力、GDN（路线图 R31）、采样器；T=2 的 `swiglu_k_dual_kernel`、mixed 与 tile 路线、`dense_i8_kernel`（T≥3 的大矩阵）、Q8_0/IQ4_NL/F16 的路线、T58 的列 kernel、Gated/Add/d128/warp 的 norm。它们保持普通启动，与相邻 twin 的边就是普通的串行边。
+
+### 每层的依赖边（按代码计数）
+
+单路解码（T=1），Llama/Qwen3 类的 GGUF K-quant 层，其他开关关闭：上游 15 个 kernel 中 12 个是 twin，两端都是 twin 的边 11 条（norm→量化→q→k→v，o 量化→o→post norm→量化→swiglu→down 量化→down→下一层 norm），另有注意力 reduce→o 量化 1 条（前驱不触发）。T62 与 T63 都打开时 11 个 kernel 中 8 个是依赖启动，两端都是的边 7 条。Qwen3.5 的 GDN 层只有 MLP 一段（post norm 到下一层 norm）。
+
+### 本机检查
+
+2026-12-22，4 vCPU 虚拟机，无 GPU，nvcc 13.5（sm_120a），GCC 13：
+
+- 编译：`decode_pdl.cu`、`ggml_decode_fusion.cu` 与改过的四个上游 TU（`rmsnorm.cu`、`ggml_q8_1.cu`、`ggml_swiglu.cu`、`ggml_linear.cu`）用 serve 归档的选项编译通过；GPU 测试 `test-fork-decode-pdl.cpp` 只做了语法检查，没有链接，也没有在 GPU 上运行。
+- 检查器：20 个 twin 与 T62/T63 的 14 个 `Dependent` 实例 R1、R2、R3 全部通过；`Dependent = false` 的实例里没有 `ACQBULK`/`PREEXIT`。植入错误的 15 个 kernel（`fork/patches/tests/native/pdl_fixtures/planted.cu`：等待前加载、存储、原子操作、读只读权重、cp.async、循环、只有一个线程等待、等待前退出、没有等待、没有触发、只在一个分支触发）中 11 个按名字预期失败，4 个正确的通过。
+- 与上游相同的证据：去掉 `ACQBULK`/`PREEXIT`、把代码地址换成指令序号后，20 个 twin 中 15 个的 SASS 与上游 kernel 逐条相同；其余 5 个（`swiglu_decode_twin` 的部分格式组合）只是寄存器分配与调度不同。20 个的 PTX 去掉两条 `griddepcontrol` 后都与上游相同，算术指令的计数相同，寄存器数相同（例如 `dense_decode` Q4_K/Q5_K/Q6_K 为 45/56/74），0 字节栈、无 spill。改过的四个上游 TU 中全部 627 个 kernel 与合并基点的 SASS 逐条相同，T62/T63 的 14 个普通实例也与改动前相同：开关关闭时设备代码没有变化，主机上每次启动多一次返回 false 的函数调用（graph 捕获之后没有）。
+- 构建出的机器码：`decode_pdl.cu` 与 `ggml_decode_fusion.cu` 按 serve 归档的选项（`--expt-extended-lambda`、`-Xcompiler=-fPIC`、`--compress-mode=size`）为 sm_89、sm_90a、sm_120a 编译并打成一个静态库，用 ctest `sinfer_fork_decode_pdl_sass_test` 的参数检查：sm_90 与 sm_120 各 34 个依赖实例，68 个全部通过 R1、R2、R3；不加 `--min-arch 90` 时 sm_89 的 34 个副本（`griddepcontrol` 在那里编译为空）按预期失败。H100 上运行的 sm_90a twin 因此也查过了。`test_decode_pdl.py` 每次都重做这项检查（`test_sass_checker_run_of_the_serve_build`）。GPU 测试新增的部分（T=4、T=8 的情形，经过 T62/T63 调用点的链，四种设置）只做了 g++ 13 与 clang 18 的语法检查。
+- pytest：`test_decode_pdl.py`（主机检查、启动模型、检查器、源码 pin，找到 nvcc 时的 SASS/PTX 比较）；`test_ggml_decode_fusion.py` 跟着改了三处 pin（`run_dense` 去掉 T89 的钩子后再取条件、`launch_rmsnorm` 的摘要、`Dependent = false` 的名字），`test_ggml_decode_columns.py` 不变。
+
+收益只是估计：每条边能藏住多少没有在 RTX 5090 上测过，也没有人单独测过一条边。0.45 us 这个数是从 PATCHES.md 的一对运行推出来的：H100 上 Qwen3-8B-FP8 单路，注意力 combine 带 PDL 221.1 tok/s、不带 220.3 tok/s，每次各一次运行，没有给出离散；(1/220.3 − 1/221.1) s ≈ 16.4 us/token，除以 36 层约 0.456 us，相差 0.36%，可能在运行间的波动之内。它是估计，不是测量。按这个数，1B 级的 16 层模型约 180 条边、约 0.08 ms/token，8B 级 32 层约 0.16 ms/token；与小模型约 1.1 ms/token（本卡上最好的小型 dense GGUF 约 864–912 tok/s）相比是几个百分点。计划给出的修正值是单路 +1% 到 +5%。两者都不是测量，以下面的测量为准。
+
+### RTX 5090 上的测量
+
+```bash
+make serve-test-build
+# 0. 机器码（不需要 GPU）：检查器查构建出的两个目标文件，应以 "68 functions checked, 0 failures"
+#    结束（默认架构 89;90a;120a 时 sm_90 与 sm_120 各 34 个；架构不同时是 34 × sm_90 及以上的架构数）。
+cd csrc/build-serve && ctest -R '^sinfer_fork_decode_pdl_sass_test$' --output-on-failure && cd -
+# 1. 正确性：两项都应打印 ok。第一项以子进程在 T89 与 T62+T63 的四种设置（0/0、1/0、0/1、1/1）下
+#    各跑两条链：解码链（10 种宽度与 token 数，1–4、8 列）和经过 T62/T63 调用点的同一条链
+#    （NormQ8Window、ggml_linear_projections、ggml_swiglu；3 种）。每个子进程对每种情形先即时执行，
+#    再捕获 graph，重放 16 次、每次都与即时执行的输出比较，然后连续重放 16 次、最后比较一次；
+#    父进程要求每个子进程的全部输出与 0/0 的逐位相同，并检查次数（stderr 每种设置打印一行）：
+#    T89 为 1 时五种 twin 都 > 0；T89 与 T62+T63 都为 1 时 k5（FusedRanges）、k6（FusedNormQ8）> 0，
+#    其他设置下为 0；T62+T63 为 1 时 ranges、norms > 0。第二项是 T62/T63 的用例在 T89 为 1 时再跑
+#    一次（只比较输出，不读 T89 的次数）。
+cd csrc/build-serve && ctest -R '^sinfer_fork_(decode_pdl|ggml_decode_fusion_pdl)_test$' --output-on-failure && cd -
+
+# 2. 端到端：同一张卡、同一构建，开关 0 与 1 各至少 3 次；再在 T62、T63 都打开时比较 0 与 1。
+#    记录 GPU 序号、PCIe 宽度、功率上限（400 W 与 575 W 各一组）与采样到的 SM 时钟。
+nvidia-smi --query-gpu=index,pci.bus_id,power.limit,clocks.sm --format=csv
+for p in 0 1; do
+  SUROGATE_SERVE_ROUND_TIMING=1 SUROGATE_FORK_SERVE_DECODE_PDL=$p \
+    surogate serve models/<model>.gguf --port 8000 --served-model-name bench --no-thinking \
+      --max-model-len 4096 --max-num-seqs 1 --no-prefix-reuse 2> serve_pdl$p.log &
+  # 等待服务就绪后：
+  python fork/patches/bench/ggml_decode_fusion_client.py run --model bench --seconds 90 --out pdl_$p.json
+  kill %1; wait
+done
+python fork/patches/bench/ggml_decode_fusion_client.py compare pdl_0.json pdl_1.json   # 应打印 IDENTICAL
+
+# 3. 节点间隙：解码中段录 10 秒，看相邻 twin 之间的间隙（开关 1 时后一个 kernel 可以在前一个结束前开始）。
+SUROGATE_FORK_SERVE_DECODE_PDL=$p nsys profile --cuda-graph-trace=node --delay 30 --duration 10 -o pdl_$p \
+  surogate serve models/<model>.gguf ...   # 同上，另开 client
+nsys stats -r cuda_gpu_trace pdl_$p.nsys-rep > trace_$p.csv
+```
+
+模型：TinyLlama-1.1B Q5_K_M、Llama-3.2-1B Q4_K_M（2048 宽的 Plain norm 走 d2048 twin）、Qwen3.5-0.8B Q4_K_M、Qwen3.5-9B Q5_K_M、27B UD-Q4_K_M；小模型受启动约束最强。`serve_pdl$p.log` 的读法与 T62/T63 一节相同：每 5 秒一行 `round-timing: ... decode <ms>ms/<rounds>`，丢掉前两行，ms 之和除以 rounds 之和是每个 token 的毫秒数。`trace_$p.csv` 中 twin 的名字含 `_twin`，T62/T63 的依赖实例名字含 `Lb1E`；比较每对相邻 twin 的“后一个开始 − 前一个结束”。`compute-sanitizer --tool racecheck` 只查共享内存的竞争，查不到这里的跨 kernel 竞争；这里的判据是逐位比较。
+
+判定：
+
+- 证实：第 0 步通过，第 1 步两项 ok，第 2 步 IDENTICAL，开关 1 的 ms/token 在 3 次运行的离散之外下降，第 3 步相邻 twin 的间隙缩小或为负。所有模型（包括一个 NVFP4 或 BF16 模型，那里只有 norm twin）都不变慢时，才考虑默认打开。
+- 否定：第 0 步失败（这个编译器把内存访问或退出放到了等待之前：不要打开开关，报告编译器版本与检查器的输出）；任何一次比较不同（停用并报告，这是缺陷）；或者 ms/token 没有下降、变慢。变慢时看第 3 步：等待中的 block 占住了 SM，或依赖 kernel 被提前调度后拖慢了前一个 kernel 的尾部。

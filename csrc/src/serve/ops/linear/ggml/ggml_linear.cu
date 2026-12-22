@@ -1,5 +1,6 @@
 #include "ops/linear/ggml/ggml_linear.h"
 #include "surogate_fork/ggml_decode_columns.h" // fork T58
+#include "surogate_fork/decode_pdl.h"           // fork T89
 
 #include "core/device.h"
 #include "ops/kernel/func_attribute.cuh"
@@ -134,6 +135,9 @@ void run_dense(GgmlType type, const void* blocks, std::int32_t rows, std::int32_
             // Re-reading the weight for every column pays off only for narrow
             // batches; larger projections reach that crossover sooner.
             if (tokens <= 2 || (tokens <= 4 && rows <= 4096)) {
+                // fork T89: dependent launch, SUROGATE_FORK_SERVE_DECODE_PDL (default off)
+                if (surogate_fork::decode_pdl::dense_decode(type, blocks, codes, ds, rows, k, tokens,
+                                                            out, beta != 0.0f, stream)) { return; }
                 dense_decode_kernel<Codec><<<dim3(rows, tokens), 32, 0, stream>>>(
                     static_cast<const typename Codec::Block*>(blocks), codes, ds, rows, k,
                     out, beta != 0.0f);

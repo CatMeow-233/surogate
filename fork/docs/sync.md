@@ -442,6 +442,13 @@ git log --oneline HEAD..MERGE_HEAD -- <文件>                # 上游改了什�
 - 解决：以上游为准，再把参数与调用放回。上游自己让 MTP 打包时删去 T86。`mtp_packed_prefill.h` 按执行器的读法读 `SUROGATE_SERVE_MTP_STAGE_TOGETHER`（只有 `0` 是关）：上游改名或改读法时一起改，`test_mtp_engine_stages_several_prompts` 与 `test_header_reads_staging_like_the_executor` pin 着两边。pin 检查零 lane 混合轮对 MTP prompt 的前提（空的 decode 集合不被拒绝、每段带草稿头的 KV 行与视图、decode 行的工作在 `rows > 0` 之下）：上游改动这些时 `test_zero_lane_mixed_round_takes_mtp_prompts` 失败，先确认零 lane 的 MTP 轮仍然对齐每段的草稿头，再更新 pin。
 - 测试：`fork/patches/tests/native/test_mtp_packed_prefill.py`；GPU 主机上开关打开时上游的 `sinfer_executor_failure_lock_test` 也应通过。
 
+### T89 GGUF 解码链的依赖启动（`SUROGATE_FORK_SERVE_DECODE_PDL=1`，默认关闭）
+
+- 文件：`csrc/src/serve/ops/launcher/rmsnorm.cu`（include 一行；`launch_rmsnorm_cta` 在 Plain/Offset 时先调用 `surogate_fork::decode_pdl::rmsnorm_cta`，`launch_rmsnorm` 的 d2048 分支在 Plain 时先调用 `rmsnorm_d2048`）、`ggml_q8_1.cu`（`quantize_q8_1_planes_launch` 在参数检查之后调用 `q8_planes`）、`ggml_linear.cu`（`run_dense` 的行 kernel 分支在 `dense_decode_kernel` 启动之前调用 `dense_decode`）、`ggml_swiglu.cu`（`swiglu_decode_launch` 的 `scalar` 在两个 K-quant 时调用 `swiglu_decode`）。每处返回 true 时跳过上游的那次启动。twin kernel 在 `fork/native/serve/decode_pdl.cu`，T62/T63 的 kernel 在 `ggml_decode_fusion.cu` 中多一个 `Dependent` 实例。原因与 5090 检查见 [performance.md](performance.md#gguf-解码链的依赖启动ledger-t89)。
+- 解决：以上游为准，再把四处放回，位置都在上游那次启动之前、它所在的分支之内。twin 复制了上游 `rmsnorm_cta_bf16x2_kernel`、`rmsnorm_d2048_bf16x2_kernel`、`quantize_q8_1_planes_kernel`、`dense_decode_kernel`、`swiglu_decode_kernel` 的主体：`test_decode_pdl.py` 对它们做摘要 pin，并检查 twin 去掉开头的 `enter<true>()` 后与上游主体逐字相同。pin 失败时把上游的新主体搬进 twin，再更新摘要。上游改动启动的网格或 block（`kRmsCtaMaxPairs`、`kThreads`、`warps`）时 `test_twin_launch_geometry_is_upstreams` 失败，twin 的启动跟着改。上游自己给这些 kernel 加 PDL 时，删去 T89。
+- 依赖启动的安全性不靠 pin，而靠 SASS：找到 nvcc 时 `test_decode_pdl.py` 用 `fork/tools/pdl_sass_check.py` 检查每个依赖实例（等待之前没有全局或通用内存指令、等待之前不能退出、每条路径都触发），sm_120a 与 sm_90a 都查；serve 构建里 ctest 的 `sinfer_fork_decode_pdl_sass_test` 用同一个检查器查 `sinfer_ops` 中 `decode_pdl.cu` 与 `ggml_decode_fusion.cu` 两个目标文件里 sm_90 及以上的每个 cubin（每个架构恰好 34 个依赖实例）。上游新增的 kernel 不会自动变成依赖启动；新加 twin 时也要加进这项检查，并改 34 这个数。
+- 测试：`fork/dev test patches`（`fork/patches/tests/native/test_decode_pdl.py`）；serve 构建之后在 `csrc/build-serve` 中运行 `ctest -R '^sinfer_fork_decode_pdl_sass_test$'`（不需要 GPU）；GPU 主机上 `make serve-test-build` 之后运行 `ctest -R '^sinfer_fork_(decode_pdl|ggml_decode_fusion_pdl)_test$'`。
+
 ### 移动过的上游笔记与删除的文件
 
 - 上游修改已移动的笔记：没有冲突，修改合入 `docs/upstream-notes/` 中的文件。

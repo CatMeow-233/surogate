@@ -1,7 +1,8 @@
 // Fewer launches on the GGUF K-quant decode path (ledger T62, T63); see
 // surogate_fork/ggml_decode_fusion.h for what each switch does and where it is taken.
 //
-// Both kernels here are upstream kernels with more work per launch, never other arithmetic:
+// Both kernels here are upstream kernels with more work per launch, never other arithmetic (each
+// also has a Dependent = true instantiation for T89's dependent launches, surogate_fork/decode_pdl.h):
 //
 //   dense_decode_ranges_kernel  dense_decode_kernel<Codec> (ops/linear/ggml/ggml_dense_decode.cuh)
 //                               over up to four row ranges, each with its own format: the row's
@@ -14,12 +15,15 @@
 // fork/patches/tests/native/test_ggml_decode_fusion.py pins the upstream bodies these copy and
 // the routing conditions they mirror.
 
+#include "surogate_fork/decode_pdl.cuh"
+#include "surogate_fork/decode_pdl.h"
 #include "surogate_fork/ggml_decode_fusion.h"
 #include "surogate_fork/ggml_decode_rows_policy.h" // T82
 #include "surogate_fork/ggml_q8_planes_arith.h"
 
 #include "core/device.h"
 #include "core/engine_context.h"
+#include "core/pdl.cuh"
 #include "ops/common/warp.cuh"
 #include "ops/kernel/rmsnorm.cuh"
 #include "ops/linear/ggml/ggml_dense_decode.cuh"
@@ -29,6 +33,7 @@
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace surogate_fork::ggml_decode_fusion {
@@ -105,10 +110,13 @@ __device__ __forceinline__ void range_pick_row(const ranges::Pick<const void*, _
 // Q6_K 74 on sm_120a), and a mixed launch takes the largest of its formats'.
 // `accumulate` is false on every call (the projections overwrite); it stays a runtime operand so
 // the store is the expression dense_decode_kernel evaluates.
-template <int Codecs>
+// `Dependent` (T89, SUROGATE_FORK_SERVE_DECODE_PDL): the instantiation launched as a programmatic
+// dependent, which waits for its predecessor before its first statement (decode_pdl.cuh).
+template <int Codecs, bool Dependent = false>
 __global__ __launch_bounds__(32) void dense_decode_ranges_kernel(
     const RangeArgs args, const std::int8_t* __restrict__ codes, const __half2* __restrict__ ds,
     int k, bool accumulate) {
+    surogate_fork::decode_pdl::enter<Dependent>();
     const int token = blockIdx.y;
     const auto p    = ranges::pick(args, static_cast<int>(blockIdx.x));
     range_pick_row<Codecs>(p, token, codes, ds, k, accumulate);
@@ -161,12 +169,13 @@ __device__ __forceinline__ void q8_store_pair(__nv_bfloat162 stored, bool valid,
 // rmsnorm_cta_bf16x2_kernel<Epilogue, Block, MaxPairsPerThread> (Plain and Offset only, so no z),
 // with the planes written beside `out`. The loads, the sum, the reduction and the BF16 store are
 // upstream's lines; lanes past the row hold zeros instead of uninitialised registers, because they
-// now join the quantise's shuffles.
-template <RmsEpilogue Epilogue, int Block, int MaxPairsPerThread>
+// now join the quantise's shuffles. `Dependent`: as dense_decode_ranges_kernel's (T89).
+template <RmsEpilogue Epilogue, int Block, int MaxPairsPerThread, bool Dependent = false>
 __launch_bounds__(Block) __global__
     void rmsnorm_q8_cta_kernel(const __nv_bfloat162* x, const __nv_bfloat162* weight,
                                __nv_bfloat162* out, std::int32_t d, std::int64_t rows, float eps,
                                std::int8_t* codes, __half2* ds) {
+    surogate_fork::decode_pdl::enter<Dependent>();
     static_assert(Block % sinfer::ops::kWarpSize == 0);
     static_assert(Epilogue == RmsEpilogue::Plain || Epilogue == RmsEpilogue::Offset);
     const std::int64_t row = static_cast<std::int64_t>(blockIdx.x);
@@ -220,12 +229,13 @@ __launch_bounds__(Block) __global__
     }
 }
 
-// rmsnorm_d2048_bf16x2_kernel<Plain> with the planes written beside `out`.
-template <RmsEpilogue Epilogue>
+// rmsnorm_d2048_bf16x2_kernel<Plain> with the planes written beside `out`. `Dependent`: T89.
+template <RmsEpilogue Epilogue, bool Dependent = false>
 __launch_bounds__(512) __global__
     void rmsnorm_q8_d2048_kernel(const __nv_bfloat162* x, const __nv_bfloat162* weight,
                                  __nv_bfloat162* out, std::int64_t rows, float eps,
                                  std::int8_t* codes, __half2* ds) {
+    surogate_fork::decode_pdl::enter<Dependent>();
     static_assert(Epilogue == RmsEpilogue::Plain);
     constexpr int kBlock       = 512;
     constexpr int kPairsPerRow = 1024;
@@ -319,6 +329,21 @@ void* planes_buffer(std::size_t bytes, cudaStream_t stream) {
 
 thread_local LaunchCounts counts;
 
+// T89: `kernel` (the Dependent = false instantiation) launched plainly, or `dependent` (the same
+// kernel with Dependent = true) as a programmatic dependent when SUROGATE_FORK_SERVE_DECODE_PDL is on.
+template <class... KernelArgs, class... CallArgs>
+void launch_maybe_dependent(surogate_fork::decode_pdl::Kind kind, dim3 grid, dim3 block,
+                            cudaStream_t stream, void (*kernel)(KernelArgs...),
+                            void (*dependent)(KernelArgs...), CallArgs&&... args) {
+    if (surogate_fork::decode_pdl::enabled()) {
+        CUDA_CHECK(sinfer::pdl::launch_dependent({grid, block, 0, stream}, dependent,
+                                                 std::forward<CallArgs>(args)...));
+        surogate_fork::decode_pdl::count(kind);
+    } else {
+        kernel<<<grid, block, 0, stream>>>(std::forward<CallArgs>(args)...);
+    }
+}
+
 bool aligned4(const void* p) noexcept {
     return (reinterpret_cast<std::uintptr_t>(p) & (alignof(__nv_bfloat162) - 1)) == 0;
 }
@@ -361,9 +386,12 @@ bool dense_decode_ranges_launch(const ProjectionRange* projections, int count, s
     const bool multi_row = ggml_decode_rows_takes(rows_policy, tokens, args.total);
     const auto launch = [&]<int Codecs>() {
         if (!multi_row) {
-            dense_decode_ranges_kernel<Codecs><<<grid, 32, 0, stream>>>(args, codes, ds, k, false);
+            launch_maybe_dependent(surogate_fork::decode_pdl::Kind::FusedRanges, grid, 32, stream,
+                                   dense_decode_ranges_kernel<Codecs>, dense_decode_ranges_kernel<Codecs, true>,
+                                   args, codes, ds, k, false);
             return;
         }
+        // T82's blocks of several rows launch plainly: T89 has no dependent form of them.
         const auto rows_launch = [&]<int Rows>() {
             const auto blocks = static_cast<unsigned>(ggml_decode_rows::grid_blocks(args.total, Rows));
             dense_decode_ranges_rows_kernel<Codecs, Rows>
@@ -436,20 +464,29 @@ bool rmsnorm_q8(const sinfer::Tensor& x, const sinfer::Tensor& weight, float eps
     const auto* wp = static_cast<const __nv_bfloat162*>(weight.data);
     auto* op       = static_cast<__nv_bfloat162*>(out.data);
     const auto grid = static_cast<unsigned>(tokens);
+    constexpr auto kNorm = surogate_fork::decode_pdl::Kind::FusedNormQ8;
+    const std::int64_t rows = tokens;
     if (plain_2048) {
-        rmsnorm_q8_d2048_kernel<RmsEpilogue::Plain><<<grid, 512, 0, stream>>>(xp, wp, op, tokens,
-                                                                               eps, codes, ds);
+        launch_maybe_dependent(kNorm, grid, 512, stream, rmsnorm_q8_d2048_kernel<RmsEpilogue::Plain>,
+                               rmsnorm_q8_d2048_kernel<RmsEpilogue::Plain, true>, xp, wp, op, rows,
+                               eps, codes, ds);
     } else {
         const auto launch = [&]<RmsEpilogue Epilogue>() {
             if (block == 128) {
-                rmsnorm_q8_cta_kernel<Epilogue, 128, rms_cta_max_pairs(128)>
-                    <<<grid, 128, 0, stream>>>(xp, wp, op, d, tokens, eps, codes, ds);
+                launch_maybe_dependent(kNorm, grid, 128, stream,
+                                       rmsnorm_q8_cta_kernel<Epilogue, 128, rms_cta_max_pairs(128)>,
+                                       rmsnorm_q8_cta_kernel<Epilogue, 128, rms_cta_max_pairs(128), true>,
+                                       xp, wp, op, d, rows, eps, codes, ds);
             } else if (block == 256) {
-                rmsnorm_q8_cta_kernel<Epilogue, 256, rms_cta_max_pairs(256)>
-                    <<<grid, 256, 0, stream>>>(xp, wp, op, d, tokens, eps, codes, ds);
+                launch_maybe_dependent(kNorm, grid, 256, stream,
+                                       rmsnorm_q8_cta_kernel<Epilogue, 256, rms_cta_max_pairs(256)>,
+                                       rmsnorm_q8_cta_kernel<Epilogue, 256, rms_cta_max_pairs(256), true>,
+                                       xp, wp, op, d, rows, eps, codes, ds);
             } else {
-                rmsnorm_q8_cta_kernel<Epilogue, 512, rms_cta_max_pairs(512)>
-                    <<<grid, 512, 0, stream>>>(xp, wp, op, d, tokens, eps, codes, ds);
+                launch_maybe_dependent(kNorm, grid, 512, stream,
+                                       rmsnorm_q8_cta_kernel<Epilogue, 512, rms_cta_max_pairs(512)>,
+                                       rmsnorm_q8_cta_kernel<Epilogue, 512, rms_cta_max_pairs(512), true>,
+                                       xp, wp, op, d, rows, eps, codes, ds);
             }
         };
         if (unit_offset) {
