@@ -2308,3 +2308,90 @@ tests = [
     "fork/tools/pdl_sass_check.py",   # sinfer_fork_decode_pdl_sass_test (ctest, no GPU): the serve build's objects
 ]
 conflict_history = []
+
+[[topic]]
+id = "T92"
+title = "cpu_training: non-block weights gathered once per content, non-block gradients copied to the host once per step"
+commits = []
+switch = "SUROGATE_FORK_CPU_NONBLOCK_REUSE=1 or unset (default: both parts; bit-identical by construction and each part only removes copies) | 0 (upstream: every gather converts, every micro-step copies every non-block gradient) | gather | grads (one part only); any other value throws std::invalid_argument naming the variable; read once per process"
+# train-native #12. Full-parameter cpu_training (resident_nonblock off): embedding and lm_head share one device staging
+# buffer and gather_non_block refuses its version skip for every cpu_training gather, so a micro-step converts the
+# embedding, the final norm, lm_head (forward fused loss), the final norm and lm_head again (backward group, or the
+# backward fused loss with lmhead_chunks > 1); a tied head (T10) repeats the embedding's master both times.
+# offload_non_block_grads copies every non-block gradient D2H on the main stream at the end of every micro-step's
+# backward, although the device copies accumulate and only the last copy reaches the CPU optimizer; a tied head's two
+# names copy the same buffer twice.
+# Gather part (dsl_weight_manager.{h,cpp}): surogate_fork::nonblock_reuse::StagingContents records per work buffer the
+# master (pointer, dtype, element count), the manager version and the event of the gather that wrote it;
+# gather_non_block skips the conversion when the buffer holds that master at the current version and makes the stream
+# wait on that event. Forgotten on invalidate() (version), get_master/synchronize_master of that master, iterate_tensors
+# (loads), reset_gathers, the arena release/restore/rebind; capturing streams, sharded masters and resident_nonblock
+# keep upstream's path. Upstream's own version skip for non-cpu_training offload rests on the same premise (work
+# buffers are read-only to compute). Untied: emb + lm_head once each per micro-step, final norm once per step; tied: the
+# shared buffer once per step.
+# Gradient part (dsl_grad_store.{h,cpp}, one GPU only): micro-steps before the last enqueue no non-block copy and call
+# HostGradOverwrites::before_copy (T13) so zero_rest() does not memset buffers the last copy covers in full; the last
+# micro-step copies as upstream, skipping a repeated (dst, src, bytes) pair; wait_all_offloads enqueues the copies if
+# the step ended without its last micro-step. The host gradients the CPU optimizer reads are the same bytes.
+# CPU proof: fork/patches/tests/native/test_cpu_nonblock_reuse.py compiles the header with the real T13 recorder and
+# replays micro-steps, evaluation, optimizer steps, loads, init, a capture and a step ending early (GA 1/2/4, tied and
+# untied, lmhead_chunks 1/4, T13 memset on/off): every read sees its master's current generation, host gradients equal
+# upstream's sequence byte for byte, T13 zeroes no more. Both TUs (host C++, no device code) compiled with the
+# surogate-common host compile command (g++ 13, -O3 -std=gnu++20 -fopenmp); GPU-unverified (fork/docs/performance.md "cpu_training 的非块权重与梯度（T92）").
+files = [
+    "csrc/src/runtime/dsl/dsl_weight_manager.h",
+    "csrc/src/runtime/dsl/dsl_weight_manager.cpp",
+    "csrc/src/runtime/dsl/dsl_grad_store.h",
+    "csrc/src/runtime/dsl/dsl_grad_store.cpp",
+]
+fork_files = [
+    "fork/native/include/surogate_fork/nonblock_reuse.h",
+    "fork/patches/tests/native/test_cpu_nonblock_reuse.py",
+]
+tests = ["fork/patches/tests/native/test_cpu_nonblock_reuse.py"]
+conflict_history = []
+
+[[topic]]
+id = "T93"
+title = "native SFT: recompute: auto picks recompute off when a disposable probe trainer leaves the margin free"
+commits = []
+switch = "recompute: auto in the SFT config (opt-in; true and false unchanged). SFTConfig reads auto as true (every config decision is the one for true); the native SFT trainer builds a probe with recompute=false, init_weights, SUROGATE_FORK_RECOMPUTE_AUTO_PROBE_STEPS (default 2) train_step_graphed steps on constant tokens, then keeps false when every GPU's mem_free >= SUROGATE_FORK_RECOMPUTE_AUTO_MARGIN_MIB (default max(2 GiB, 6% of the card)), else true; any probe failure and dispatch_pp, distillation, QLoRA/pre-quantized, offload_saved_tensors, offload_residual, sequence_chunks > 1, long_context, train_vision and fp8_hybrid LoRA with fp8_weight_cache auto (the FP8 weight cache is decided from free memory at the first step, so false could drop it) choose true without probing; the planner runs where SurogateTrainerWrapper is built (single-node surogate sft and the debug tools diff/gradients, which probe too); GRPO, DPO and the Ray multi-node path read auto as true. Results equal recompute: true's run at the same lmhead_chunks by upstream's RecomputeLevel contract (unverified)"
+# train-native #6 step 2. RecomputeLevel is binary; recompute: false skips the replay (27% of the MACs per token at
+# 0.6B, 31% at 8B, roadmap) and fits 4B on 32 GB. The roadmap's planner header estimating the saved bytes from the
+# compiled plan is not built: the arenas, the persistent save buffers, the FP8/FP4 caches, the graph pools and the
+# optimizer state are allocated in several places, some lazily at the first step, so the planner measures instead.
+# sft_config.py keeps one hunk (take_auto before upstream's recompute parse); trainer.py one hunk
+# (plan_recompute(config, logger) before "# Create trainer"). The probe is built with the run's options except
+# recompute (the options object is restored; MultiGPUPyTrainer copies it), deleted before the real trainer, and costs
+# one construction plus the probe steps; weights are imported once, by the real trainer. Per-layer recompute (the
+# roadmap's M-L part) is not done.
+files = [
+    "surogate/core/config/sft_config.py",
+    "surogate/train/trainer.py",
+]
+fork_files = [
+    "surogate/_fork/recompute_auto.py",
+    "fork/patches/tests/native/test_recompute_auto.py",
+]
+tests = ["fork/patches/tests/native/test_recompute_auto.py"]
+conflict_history = []
+
+[[topic]]
+id = "T94"
+title = "native co-located GRPO: opt-in rollout lanes sized from the memory left after the trainer"
+commits = []
+switch = "SUROGATE_FORK_COLOCATE_CONCURRENCY=auto (default unset: upstream's infer.max_num_seqs or min(16, orch.batch_size)); an explicit infer.max_num_seqs always wins; lanes = (min mem_free - reserve) // (context x KV bytes per token + 8 x vocab + 1 MiB), clamped to [upstream's lanes, min(orch.batch_size, orch.max_inflight_rollouts, SUROGATE_FORK_COLOCATE_MAX_SEQS=256)], reserve SUROGATE_FORK_COLOCATE_RESERVE_MIB or max(4 GiB, 12% of the card); kv_capacity = context x lanes; on the 'training' execution path (resident training model answers rollouts) the lanes are also bounded by the decode page pool, infer.decode_cache_bytes or free/4 when 0, divided by the context rounded up to 128-row pages x KV bytes per token, because a session past the pool fails its rollout with DecodeCapacityError; architectures without plain KV attention (linear-attention hybrids, MLA) keep upstream's lanes; read when the run starts; results differ (other rollout batching and order), hence off"
+# python-rl R6 first half. native_colocate.py keeps two hunks: fork_explicit_seqs = infer_config.max_num_seqs before
+# upstream's default, and resize_concurrency(..., execution=execution) right after GRPOTrainer(), before either server
+# reads `settings`; `execution` is shared_execution()'s choice, made before the trainer is built.
+# KV bytes per token = 2 x layers x KV heads x head dim x 2 (BF16; the co-located server gets no kv_cache_dtype).
+# The reserve covers the server's workspaces and graph pools and what the trainer allocates lazily at its first
+# training phase; it is a guess until the 5090 check. Not done: stopping surplus issue at the batch end (R6 second
+# half), FP8 KV (R17).
+files = ["surogate/grpo/native_colocate.py"]
+fork_files = [
+    "surogate/_fork/colocate_concurrency.py",
+    "fork/patches/tests/grpo/test_colocate_concurrency.py",
+]
+tests = ["fork/patches/tests/grpo/test_colocate_concurrency.py"]
+conflict_history = []

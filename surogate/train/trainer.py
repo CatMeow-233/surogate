@@ -500,6 +500,11 @@ class SurogateTrainerWrapper:
             tokens_per_step=self.total_batch_size,
         )
 
+        # Fork ledger T93: `recompute: auto` measures a disposable recompute-off trainer first.
+        from surogate._fork.recompute_auto import plan_recompute
+
+        plan_recompute(config, logger)
+
         # Create trainer
         self.start_step = 0
         if config.resume_from_checkpoint:

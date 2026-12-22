@@ -157,7 +157,8 @@ public:
     void reduce_layer_grads(int layer_idx, cudaStream_t stream, NCCLCommunicator& comm);
 
     /// Copy non-block grads (embedding/lm_head/norm) to CPU. Call once after backward.
-    void offload_non_block_grads(cudaStream_t stream);
+    /// fork ledger T92: on one GPU, micro-steps before the last enqueue nothing; `fork_last` copies as the last does.
+    void offload_non_block_grads(cudaStream_t stream, bool fork_last = false);
 
     /// Wait for all outstanding D2H copies to complete.
     void wait_all_offloads(cudaStream_t stream);
@@ -292,6 +293,8 @@ private:
     std::unordered_map<std::string, Tensor> mCpuGrads;
     // Which of them this step's D2H copies have written: only the others are zeroed (fork ledger T13).
     std::shared_ptr<surogate_fork::HostGradOverwrites> mHostOverwrites;
+    // offload_non_block_grads deferred this step's non-block copies and no last micro-step has made them (T92).
+    bool mForkNonBlockD2HPending = false;
 
     // Double-buffered GPU gradient pool
     static constexpr int kNumGradSlots = 2;

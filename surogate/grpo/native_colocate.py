@@ -176,6 +176,7 @@ def grpo_native_colocate(train_config, infer_config, orch_config):
     # replaced before train() and never exports step adapters.
     Path(orch_config.output_dir).mkdir(parents=True, exist_ok=True)
     context = infer_config.max_model_len or train_config.sequence_len
+    fork_explicit_seqs = infer_config.max_num_seqs  # fork ledger T94: an explicit value wins over auto sizing
     concurrency = infer_config.max_num_seqs or min(16, orch_config.batch_size or 16)
     # Written back so the config says what the server will actually run: the
     # pending bound is sized against it, and a divergence here silently mis-sizes it.
@@ -215,6 +216,11 @@ def grpo_native_colocate(train_config, infer_config, orch_config):
         bindings = write_shared_artifact(train_config.model_dir, artifact) if execution == "serve" else None
         try:
             trainer = GRPOTrainer(train_config, resume_checkpoint=checkpoints.trainer_resume)
+            # Fork ledger T94: SUROGATE_FORK_COLOCATE_CONCURRENCY=auto sizes the lanes from the memory left now.
+            from surogate._fork.colocate_concurrency import resize_concurrency
+
+            resize_concurrency(trainer.trainer, config, settings, infer_config, orch_config, fork_explicit_seqs, logger,
+                               execution=execution)
             if execution == "serve":
                 from surogate import _surogate_serve
                 weights = borrow_weights(trainer.trainer, bindings)

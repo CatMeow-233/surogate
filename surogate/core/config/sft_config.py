@@ -511,6 +511,10 @@ class SFTConfig(ModelConfig, TrainDatasetConfig):
 
         # Parse recompute setting (accepts bool or legacy string values)
         recompute_raw = cfg.get("recompute", self.recompute)
+        # Fork ledger T93: `recompute: auto` is read as true here; the native SFT trainer may turn it off.
+        from surogate._fork.recompute_auto import take_auto
+
+        recompute_raw = take_auto(self, recompute_raw)
         if isinstance(recompute_raw, bool):
             self.recompute = recompute_raw
         elif isinstance(recompute_raw, str):

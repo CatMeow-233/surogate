@@ -29,6 +29,9 @@
 | [GGUF 单列解码的多行 block](#gguf-单列解码的多行-blockledger-t82) | T82 |
 
 下文各节的 RTX 5090 检查都收进了 `fork/dev card` 的实验目录表（[card.md](card.md)）：一次会话按目录表跑正确性、速度与显存，写出结果页面与 `best.env`。
+| [cpu_training 的非块权重与梯度](#cpu_training-的非块权重与梯度ledger-t92) | T92 |
+| [recompute: auto](#recompute-autoledger-t93) | T93 |
+| [原生 co-located GRPO 的 rollout 并发](#原生-co-located-grpo-的-rollout-并发ledger-t94) | T94 |
 
 尚未实现的改进项、要先在 5090 上跑的零代码实验和研究中发现的缺陷见[性能路线图](perf-roadmap/README.md)（2026 年 10 月无 GPU 的效率研究，按收益排序，标出各项在本分支的状态）。
 
@@ -1991,3 +1994,56 @@ nsys stats -r cuda_gpu_trace pdl_$p.nsys-rep > trace_$p.csv
 
 - 证实：第 0 步通过，第 1 步两项 ok，第 2 步 IDENTICAL，开关 1 的 ms/token 在 3 次运行的离散之外下降，第 3 步相邻 twin 的间隙缩小或为负。所有模型（包括一个 NVFP4 或 BF16 模型，那里只有 norm twin）都不变慢时，才考虑默认打开。
 - 否定：第 0 步失败（这个编译器把内存访问或退出放到了等待之前：不要打开开关，报告编译器版本与检查器的输出）；任何一次比较不同（停用并报告，这是缺陷）；或者 ms/token 没有下降、变慢。变慢时看第 3 步：等待中的 block 占住了 SM，或依赖 kernel 被提前调度后拖慢了前一个 kernel 的尾部。
+
+## cpu_training 的非块权重与梯度（ledger T92）
+
+路线图 train-native #12。全参 `cpu_training`（不是 LoRA，`resident_nonblock` 关闭）中，embedding 与 lm_head 共用一块设备暂存缓冲（`embedding_lm_head_work_shared`），上游的 `gather_non_block` 在 `cpu_training` 下一律不按版本跳过。于是每个 micro-step 依次转换 embedding、final norm（前向前）、lm_head（前向的融合 loss）、final norm 和 lm_head（反向前的组，`lmhead_chunks` > 1 时由反向的融合 loss 取），第二次 lm_head 把同一个锁页 master 再转换进已经装着它的缓冲；tied head（T10）的 lm_head 就是 embedding 的 master，两次都在重复。反向结束时 `offload_non_block_grads` 在主 stream 上把每个非块梯度 D2H 到主机，而设备上的副本跨 micro-step 累加，只有最后一次拷贝到达 CPU 优化器；tied head 的两个名字还把同一块缓冲拷两次。
+
+`SUROGATE_FORK_CPU_NONBLOCK_REUSE`（每个进程读一次）：不设或 `1` 两部分都开（默认）；`0` 恢复上游；`gather`、`grads` 只开一部分；其他值抛出 `std::invalid_argument` 并写出变量名。
+
+- 转换部分（`dsl_weight_manager.{h,cpp}`）：`fork/native/include/surogate_fork/nonblock_reuse.h` 的 `StagingContents` 按设备缓冲记下写入它的 master（指针、dtype、元素数）、管理器版本和那次转换的事件。缓冲仍装着同一个 master、版本也相同时，`gather_non_block` 跳过转换，只让 stream 等那个事件。版本递增（每个优化器步的 `invalidate()`）、对该 master 的 `get_master`/`synchronize_master`、`iterate_tensors`（加载）、`reset_gathers`，以及 arena 的释放、恢复与重绑都会忘掉记录。正在捕获的 stream、分片的 master 和 `resident_nonblock`（LoRA）走上游路径。上游自己在非 `cpu_training` 的 offload 下按版本跳过，依赖的是同一个前提：计算只读工作缓冲。结果：不 tied 时 embedding 与 lm_head 每个 micro-step 各转换一次，final norm 每步一次；tied 时共用缓冲每个优化器步只转换一次。
+- 梯度部分（`dsl_grad_store.{h,cpp}`，只在单 GPU 上）：最后一个 micro-step 之前不排队任何非块拷贝，但照样对每块主机缓冲调用 T13 的 `before_copy()`，所以 `zero_rest()` 不会去 memset 最后一次拷贝会整块覆盖的缓冲；最后一个 micro-step 照上游拷贝，同一次调用中重复的（目标、源、字节数）只拷一次；一步没有走到最后一个 micro-step 就进入优化器时，`wait_all_offloads` 在同步之前补上这些拷贝。
+
+数值：两部分都逐位相同。转换部分跳过的是把同一份 master 再转换进已经装着它的缓冲；梯度部分让 CPU 优化器读到的主机梯度仍是最后一次反向之后的设备副本，字节相同。`fork/patches/tests/native/test_cpu_nonblock_reuse.py` 把头文件和 T13 的记录器编译成主机程序，在 GA 1/2/4、tied 与不 tied、`lmhead_chunks` 1/4、T13 的 memset 开与关下重放 micro-step、评估、优化器步、checkpoint 加载、`init_weights`、一次捕获和提前结束的一步。每次读取都检查缓冲装的是所读 master 的当前写入代（这个检查不依赖版本逻辑）；优化器读到的主机梯度与上游的序列逐字节比较；T13 清零的字节不比上游多。把版本比较、master 比较、`forget_master`、`forget_all`、延后时的 `before_copy()` 或 `wait_all_offloads` 中的补拷各去掉一处时，这些检查都会失败（变异检查在本机运行过，不在测试中）。`dsl_weight_manager.cpp`、`dsl_grad_store.cpp`、`dsl_model.cpp` 与 `compiled_ops_execute_backward.cpp` 用训练库的编译命令编译通过；GPU 上没有运行过。
+
+估计（未测量，按 PCIe 带宽假设计算）：Qwen3-8B 不 tied（V=151936，C=4096，BF16 工作副本与梯度）每个 micro-step 少一次 1.245 GB 的 lm_head H2D；除最后一个 micro-step 外，每个 micro-step 少 2.49 GB 的梯度 D2H。GA=4 时每步少 4.98 GB H2D 与 7.47 GB D2H，按假设的 50 GB/s 锁页带宽约 0.25 s/步，按 32 GB/s 约 0.39 s/步（路线图按每个 micro-step 117 ms 估计）。FP32 master 时 H2D 部分翻倍。Qwen3-4B（tied，C=2560，0.778 GB）每步的 H2D 从 GA×3 次降到 1 次，D2H 从 GA×2 次降到 1 次。这些拷贝都在主 stream 上，与计算串行，所以省下的时间预计会直接体现在步耗时上，但这一点没有测量。
+
+在 RTX 5090 上测量（C8 与上文“cpu_training 主机端步”相同：`examples/training/cpu-offload.yaml` 改为 `model: Qwen/Qwen3-8B`、`max_steps: 20`；C4T 是同样的配置换成 tied 的 `Qwen/Qwen3-4B`）：
+
+1. 逐位：同一构建上运行 `SUROGATE_FORK_CPU_NONBLOCK_REUSE=0 surogate sft C8` 与 `surogate sft C8`，再对 C4T 各运行一次。每步记录的 loss 与梯度范数应逐位相同（先用 `=0` 连跑两次，确认配置本身可复现）。再给两种设置都加 `eval_steps: 5`、`save_steps: 10`，跑到第 10 步后用 `resume_from_checkpoint: true` 续跑到第 20 步：第 11–20 步的 loss 也应逐位相同。任何一位不同都否定 T92，回退用 `=0`。
+2. 字节：`nsys profile -t cuda --cuda-memory-usage=true -o t92_off`（设 `=0`）与 `-o t92_on`，都用 `max_steps: 5`；`nsys stats -r cuda_gpu_mem_size_sum` 中，开启后每步 H2D 应少约 GA×1.245 GB（C8，外加 final norm），D2H 应少约 (GA−1)×2.49 GB；C4T 上 H2D 少 (3·GA−1)×0.778 GB，D2H 少 (2·GA−1)×0.778 GB。字节数没有按此减少，说明有路径没有走到 hook。
+3. 时间：C8 每种设置 3 次，取第 5–20 步 `step_seconds` 的中位数。开启后应更短；少于上面字节数按实测 PCIe 带宽折算的时间的一半时，用 nsys 看主 stream 上被省掉的拷贝是否原本就与别的工作重叠。分别用 `gather` 与 `grads` 各跑一次，记下两部分各自的贡献。
+4. 显存：开启前后 `log_gpu_util: 1` 记录的空闲显存应相同（两部分都不分配设备内存）。
+
+## recompute: auto（ledger T93）
+
+路线图 train-native #6 的第 2 步。上游的 recompute 只有开和关：`recompute: true`（默认）在反向中重放每个 block 的前向，`recompute: false` 保留激活；路线图按代码计算，重放约占每 token MAC 的 27%（0.6B）到 31%（8B），32 GB 上 4B 不重算也放得下。放不放得下取决于这次运行的其他占用，所以 T93 用测量代替估计。
+
+`recompute: auto` 只在构建 `SurogateTrainerWrapper` 的地方起作用：单机的 `surogate sft`，以及构建同一个包装器的调试工具（`surogate/debug/diff.py`、`surogate/debug/gradients.py`，它们同样会探测）。`SFTConfig` 把它读作 `true`，配置中所有依据 recompute 的决定（QLoRA、LoRA 的 `lmhead_chunks` 自动分块、saved-tensor offload、dispatch-PP）都按 `true` 做；GRPO、DPO 和设了 `distributed:` 的 Ray 多机路径不调用它，那里它就是 `true`，只打印配置里那一行 `read as recompute=true`。训练器在构建之前调用 `surogate/_fork/recompute_auto.py` 的 `plan_recompute`：用这次运行的选项（只把 recompute 改为 false）构建一个一次性的探测训练器，`init_weights()` 随机初始化（不导入权重），用常数 token 和这次运行的优化器跑 `SUROGATE_FORK_RECOMPUTE_AUTO_PROBE_STEPS`（默认 2）个完整训练步，让 arena、保存的激活、延迟建立的缓存、CUDA graph 和优化器状态都分配出来；读取每张卡的 `mem_free`，删除探测训练器；最小值不低于余量时选 false，否则选 true。余量是 `SUROGATE_FORK_RECOMPUTE_AUTO_MARGIN_MIB`，不设时为 max(2 GiB, 卡的 6%)，32 GB 卡上是 2 GiB；这是猜测，留给探测步看不到的增长（更多文档的 batch、评估、checkpoint 暂存、卡上的其他进程）。探测失败（OOM 或随机初始化、常数 batch 不适合的模型抛出的任何异常）一律选 true 并打印异常；dispatch-PP、蒸馏、QLoRA 或预量化权重、`offload_saved_tensors`、`offload_residual`、`sequence_chunks` > 1、`long_context`、`train_vision`，以及 `fp8_weight_cache: auto` 下 fp8-hybrid 的 LoRA 不探测，直接选 true。最后一项的原因：执行器在第一步按当时的空闲显存决定一次是否建立 FP8 权重缓存（副本大小 + max(2 GiB, 卡的 10%)），recompute=false 保存的激活可能让它关掉，而 true 会保留它，探测的空闲数字看不出哪种更快；把 `fp8_weight_cache` 显式设为 `on` 或 `off`（或设 `SUROGATE_ENABLE_FP8_WEIGHT_CACHE`）后两种设置下缓存相同，auto 照常探测。决定打印为一行 `[recompute: auto] recompute=…: …`，带上所用的数字和探测耗时。显式的 `true` 与 `false` 不经过它。
+
+数值：选 true 时就是 `recompute: true` 的运行。选 false 时是带着 `true` 的配置决定的 `recompute: false` 运行（LoRA 保留 LoRA+recompute 的 `lmhead_chunks` 分块），所以应与同一 `lmhead_chunks` 的 `recompute: true` 比较；上游运行时的约定（`runtime_options.h`）是两者梯度相同，这里没有验证。代价：多一次训练器构建和探测步，权重只由真正的训练器导入一次。没有做：路线图中按层决定的重算（M–L 的工作量）和按编译计划估计保存字节数的规划头文件。
+
+在 RTX 5090 上测量（D4：`Qwen/Qwen3-4B` LoRA，`recipe: bf16`，`sequence_len: 2048`，`per_device_train_batch_size: 2`，`gradient_accumulation_steps: 4`，`log_gpu_util: 1`，`max_steps: 100`）：
+
+1. 运行 `recompute: auto`，记下 `[recompute: auto]` 一行（决定、最小空闲、余量、探测耗时）和它用的 `lmhead_chunks`（启动日志中的 `Auto-setting lmhead_chunks=`）。再运行 `recompute: true` 与 `recompute: false`（后者显式设为同一个 `lmhead_chunks`）。
+2. 逐位：auto 选了 false 时，它的每步 loss 与显式 false 的那次应逐位相同（同一 `lmhead_chunks`；不同时先检查探测是否改动了随机数状态）；与 `recompute: true` 的比较检验的是上游的约定，结果记下即可。
+3. 速度：三种设置第 10–100 步 tok/s 的中位数，各 3 次。路线图的估计是 4B 上 false 比 true 快 1.15–1.3 倍（未测量）；auto 选 false 时应与显式 false 相同，并比 true 快。auto 选了 true 而显式 false 能跑完 100 步时，记下探测读到的空闲与 false 运行中 `log_gpu_util` 的最小空闲，用来校正余量。
+4. 安全：auto 选 false 时，100 步内不应 OOM，`log_gpu_util` 记录的最小空闲应大于 0；再用 `Qwen/Qwen3-8B` LoRA 运行一次 auto，按路线图估计应选 true（放不下），探测过程中的 OOM 应被捕获并选 true。
+5. 探测本身：`nvidia-smi --query-gpu=memory.used --format=csv -l 1` 记录启动过程，删除探测训练器之后、真正的训练器构建之前，已用显存应回到探测之前的水平；不回落说明析构没有释放全部内存，决定仍然有效，但真正的训练器少了这部分显存。
+6. FP8 权重缓存：D4 改 `recipe: fp8-hybrid`，`fp8_weight_cache` 不设（auto）时 auto 一行应写 `not probed: fp8_hybrid LoRA with fp8_weight_cache: auto`；再设 `fp8_weight_cache: on` 跑 auto、true 与 false，比较启动日志的 `[fp8 weight cache] device 0: ...` 一行与 tok/s。auto 选 false 时缓存应与 true 一样打开且 tok/s 不低于 true；`fp8_weight_cache: auto` 下显式 false 若关掉了缓存并比 true 慢，就证实这个排除是对的。
+
+## 原生 co-located GRPO 的 rollout 并发（ledger T94）
+
+路线图 python-rl R6 的前一半。`grpo_native_colocate` 的 rollout lane 数是 `infer.max_num_seqs`，不设时为 `min(16, orch.batch_size)`，KV 容量为 `context × lane 数`，与构建训练器之后卡上还剩多少显存无关。路线图的分析估计是 0.6B 上从 16 个 lane 到 64 个，rollout 阶段从 11.5 s 降到 7.8 s，周期快 13–20%（解析估计，未测量）。
+
+`SUROGATE_FORK_COLOCATE_CONCURRENCY=auto`（运行开始时读取；不设或其他值保持上游）：在 `GRPOTrainer()` 之后、服务构建之前，`surogate/_fork/colocate_concurrency.py` 取训练器报告的最小 `mem_free`，按 `(空闲 − 预留) // (context × 每 token KV 字节 + 8 × 词表 + 1 MiB)` 算 lane 数，夹在 `[上游的 lane 数, min(orch.batch_size, orch.max_inflight_rollouts, SUROGATE_FORK_COLOCATE_MAX_SEQS)]` 之间（上限默认 256），KV 容量随之为 `context × lane 数`。每 token KV 字节为 2 × 层数 × KV 头数 × head dim × 2（BF16；co-located 服务不接收 `kv_cache_dtype`），只对每层都是 full 或 sliding attention 的配置计算；线性注意力混合模型（Qwen3.5、Qwen3-Next）、MLA 和缺少这些键的配置保持上游的 lane 数。每个 lane 另计 8 × 词表 + 1 MiB（一行 FP32 logits 与概率加采样状态，是估计，不是从引擎读出的）。预留是 `SUROGATE_FORK_COLOCATE_RESERVE_MIB`，不设时为 max(4 GiB, 卡的 12%)：服务自己的工作区与 graph 池，以及训练器第一次训练阶段才分配的内存（优化器状态、保存的张量、缓存），后者在服务拿走 KV 之后才出现；这同样是猜测。两条执行路径（`shared_execution` 的选择，在训练器构建之前定下，传给 hook）的 KV 放法不同：`serve`（原生 SharedServer，Qwen3/Qwen3.5 标准 LoRA 目标）自己按 `kv_capacity` 分配 KV，只受上面的界；`training`（常驻训练模型回答 rollout，其他模型都走这条）的 KV 在训练器的 decode 页池里，预算是 `infer.decode_cache_bytes`，为 0 时是当时空闲的四分之一（`MultiGPUPyTrainer::set_decode_cache_budget`），拿不到页的会话以 `DecodeCapacityError` 失败、丢掉这个 rollout，所以这条路径的 lane 数还不超过 `预算 // (context 向上取整到 128 行的页 × 每 token KV 字节)`，同样不低于上游的 lane 数。例：Qwen3-0.6B、context 2048、空闲 24 GiB（假设值）时 `serve` 得 90 个 lane，`training` 得 27 个（页池 6 GiB）。显式的 `infer.max_num_seqs` 永远优先，auto 这时什么也不改并打印原因。决定打印为一行 `[colocate concurrency] <serve|training> path, N lanes, KV … tokens: …`。
+
+数值：lane 数改变哪些 rollout 一起运行以及完成的顺序，采样的 token、奖励和训练 batch 都与 16 个 lane 的运行不同（不是逐位相同；采样分布相同），所以默认关闭。与 T29（睡眠前释放保留的 KV，默认开启）一起使用：保留的前缀 KV 随 lane 数增长，T29 让它不在睡眠时备份。没有做：R6 的后一半（批末停止多余的发放）和 FP8 KV（R17）。
+
+在 RTX 5090 上测量（W-0.6B-GRPO：Qwen3-0.6B LoRA colocate，`max_tokens` 1536；`surogate grpo-colocate --train <train.yaml> --infer <infer.yaml> --orch <orch.yaml>`，每种设置 50 步）：
+
+1. 不设开关（16 个 lane）；设 `SUROGATE_FORK_COLOCATE_CONCURRENCY=auto`；再在 `infer.yaml` 中显式设 `max_num_seqs: 32` 与 `64` 各跑一次（显式值优先，日志应写明）。记下 auto 的那一行（lane 数、空闲、预留、每 lane 字节）。
+2. 每步读 `train/cycle_duration_ms` 与 `train/pack_duration_ms` 的中位数、rollout 墙钟、`<output_dir>/shared_weights.jsonl` 中的 `decode_rounds`、`cancelled_rollouts_count`。auto 的周期应短于 16 个 lane，并接近手动扫描中最好的一档；路线图估计周期快 13–20%，比 16 个 lane 慢就否定 T94 在这个负载上的价值。
+3. 显存：`log_gpu_util: 1` 的最小空闲与服务启动日志中的 KV 行；50 步内不应 OOM，也不应出现 wake 失败。训练阶段之后服务唤醒时最小空闲低于 1 GiB，说明预留不够，提高 `SUROGATE_FORK_COLOCATE_RESERVE_MIB` 再测，并把结果记进 T94 的 `conflict_history`。
+4. W-8B-GRPO（Qwen3-8B）再跑一次 auto：lane 数应少于 0.6B 的结果，同样不应 OOM。
+5. 训练路径：一个走 `training` 的稠密模型（例如 Llama-3.2-1B LoRA，或 Qwen3-0.6B 加一个非标准 LoRA 目标；启动日志有 `Shared-model rollouts use the resident training model.`），`orch.batch_size` ≥ 64、`max_tokens` 1536，不设开关与 auto 各 50 步。auto 那一行应写 `training path` 并给出页池能装的 lane 数；`cancelled_rollouts_count` 与 rollout 失败数不应比 16 个 lane 多，`shared_weights.jsonl` 的 `max_decode_batch` 应升到接近 auto 的 lane 数。有新增的失败就否定这个界，退回不设开关。

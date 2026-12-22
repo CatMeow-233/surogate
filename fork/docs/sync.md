@@ -449,6 +449,27 @@ git log --oneline HEAD..MERGE_HEAD -- <文件>                # 上游改了什�
 - 依赖启动的安全性不靠 pin，而靠 SASS：找到 nvcc 时 `test_decode_pdl.py` 用 `fork/tools/pdl_sass_check.py` 检查每个依赖实例（等待之前没有全局或通用内存指令、等待之前不能退出、每条路径都触发），sm_120a 与 sm_90a 都查；serve 构建里 ctest 的 `sinfer_fork_decode_pdl_sass_test` 用同一个检查器查 `sinfer_ops` 中 `decode_pdl.cu` 与 `ggml_decode_fusion.cu` 两个目标文件里 sm_90 及以上的每个 cubin（每个架构恰好 34 个依赖实例）。上游新增的 kernel 不会自动变成依赖启动；新加 twin 时也要加进这项检查，并改 34 这个数。
 - 测试：`fork/dev test patches`（`fork/patches/tests/native/test_decode_pdl.py`）；serve 构建之后在 `csrc/build-serve` 中运行 `ctest -R '^sinfer_fork_decode_pdl_sass_test$'`（不需要 GPU）；GPU 主机上 `make serve-test-build` 之后运行 `ctest -R '^sinfer_fork_(decode_pdl|ggml_decode_fusion_pdl)_test$'`。
 
+### T92 cpu_training 的非块权重与梯度（`SUROGATE_FORK_CPU_NONBLOCK_REUSE`，默认开启，`0` 恢复上游）
+
+- 文件：`csrc/src/runtime/dsl/dsl_weight_manager.h`（`surogate_fork::nonblock_reuse::StagingContents` 的前置声明与成员 `mForkStaging`）；`dsl_weight_manager.cpp`（include；`gather_non_block` 中紧跟 `const bool capturing` 的 `fork_track` 块与转换之后的 `record`；`get_master`、`synchronize_master` 的 `forget_master`；`reset_gathers`、`iterate_tensors`、`release_storage_for_persistent_arena`、`restore_released_storage`、`rebind_to_persistent_arena` 开头的 `forget_all`）；`dsl_grad_store.h`（`offload_non_block_grads` 的默认参数 `fork_last` 与成员 `mForkNonBlockD2HPending`）；`dsl_grad_store.cpp`（include；`offload_non_block_grads` 开头的延后与去重；`wait_all_offloads` 开头的补拷）。与 T10、T13、T14 共用 grad store 的文件，hook 互不相邻。原因与 5090 检查见 [performance.md](performance.md#cpu_training-的非块权重与梯度ledger-t92)。
+- 反向回放：还没有做（改动尚未提交）；提交后照“测量依据”的方法补上，记进 T92 的 `conflict_history`。
+- 解决：以上游为准，再把各处放回。前提由 `test_cpu_nonblock_reuse.py` 的 pin 检查：`cpu_training` 下 embedding 与 lm_head 共用暂存缓冲、上游不按版本跳过；一个 micro-step 的 gather 顺序（`causal_lm_execution_profile.cpp` 与 `fused_lm_head_loss.cpp` 的四处 `gather_lm_head`）；`cpu_training` 不用 CUDA graph；`offload_non_block_grads` 只在反向末尾调用，CPU 步在读梯度之前调用 `wait_all_offloads`。上游新增写 master 或工作缓冲的路径时，在那里调用 `forget_master`/`forget_all`；上游自己按内容跳过非块转换或只在最后一个 micro-step 拷梯度时，比较两种做法，再决定是否删去 T92。
+- 测试：`fork/patches/tests/native/test_cpu_nonblock_reuse.py`（`fork/dev test patches`，不需要 GPU）；GPU 上的逐位与字节检查见 performance.md。
+
+### T93 原生 SFT 的 `recompute: auto`（只在配置写 `auto` 时起作用）
+
+- 文件：`surogate/core/config/sft_config.py`，一处：`recompute_raw = cfg.get("recompute", ...)` 之后局部导入 `take_auto` 并调用；`surogate/train/trainer.py`，一处：`# Create trainer` 之前局部导入并调用 `plan_recompute(config, logger)`（与 T10、T50 共用这个文件，互不相邻）。代码在 `surogate/_fork/recompute_auto.py`，原因与 5090 检查见 [performance.md](performance.md#recompute-autoledger-t93)。
+- 反向回放：还没有做（改动尚未提交）；提交后补上，记进 T93 的 `conflict_history`。
+- 解决：以上游为准，再把两处放回；`take_auto` 必须在上游解析 `recompute` 之前，`plan_recompute` 必须在第一个 `SurogateTrainer(` 之前。探测依赖的接口由 pin 检查：`init_weights`、`train_step_graphed`、`RuntimeOptions.recompute` 的 setter、`GPUUtilInfo.mem_free`，以及训练器按值保存选项。上游给 `recompute` 增加取值或自己做了按显存决定的重算时，比较两种做法，再决定是否删去 T93。上游改了 FP8 权重缓存 `auto` 的决定方式（`fp8_weight_cache_enabled`、`fp8_weight_caches_fit`，由 `test_recompute_auto.py` pin 住）时，重新判断 `blockers()` 里 fp8-hybrid 那一项是否还需要。
+- 测试：`fork/patches/tests/native/test_recompute_auto.py`（`fork/dev test patches`，不需要 GPU）。
+
+### T94 原生 co-located GRPO 的 rollout 并发（`SUROGATE_FORK_COLOCATE_CONCURRENCY=auto`，默认关闭）
+
+- 文件：`surogate/grpo/native_colocate.py`，两处：上游算 `concurrency` 之前记下 `fork_explicit_seqs = infer_config.max_num_seqs`；`GRPOTrainer(...)` 之后、两种服务构建之前局部导入并调用 `resize_concurrency(..., execution=execution)`（`execution` 是训练器构建之前 `shared_execution()` 的选择）。代码在 `surogate/_fork/colocate_concurrency.py`，原因与 5090 检查见 [performance.md](performance.md#原生-co-located-grpo-的-rollout-并发ledger-t94)。
+- 反向回放：还没有做（改动尚未提交）；提交后补上，记进 T94 的 `conflict_history`。
+- 解决：以上游为准，再把两处放回；第二处必须在 `settings` 交给 `SharedServer` 或 `SharedModelServer` 之前。上游改了默认 lane 数、`kv_capacity` 的算法、训练路径 decode 页池的默认预算（`set_decode_cache_budget` 的 `available / 4`）或页大小 `DecodePageRows`，或给 co-located 服务传入 `kv_cache_dtype` 时，按新代码调整 `colocate_concurrency.py`（`test_colocate_concurrency.py` 的 pin 会失败）。上游自己按显存决定 lane 数时，比较两种做法，再决定是否删去 T94。
+- 测试：`fork/patches/tests/grpo/test_colocate_concurrency.py`（`fork/dev test patches`，不需要 GPU）。
+
 ### 移动过的上游笔记与删除的文件
 
 - 上游修改已移动的笔记：没有冲突，修改合入 `docs/upstream-notes/` 中的文件。

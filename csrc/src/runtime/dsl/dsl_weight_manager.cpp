@@ -28,6 +28,7 @@
 #include "utilities/dtype.h"
 #include "utilities/tensor.h"
 #include "utilities/utils.h"
+#include "surogate_fork/nonblock_reuse.h"
 
 #include <cuda_runtime.h>
 
@@ -768,6 +769,7 @@ Tensor& DslWeightManager::get_master(const std::string& name) {
     if (it == mWeights.end()) {
         throw std::runtime_error("DslWeightManager: missing parameter " + name);
     }
+    if (mForkStaging) mForkStaging->forget_master(it->second.master.Data);  // the caller may write it (fork ledger T92)
     return it->second.master;
 }
 
@@ -776,6 +778,7 @@ void DslWeightManager::synchronize_master(const std::string& name, cudaStream_t 
     if (it == mWeights.end()) return;
 
     auto& entry = it->second;
+    if (mForkStaging) mForkStaging->forget_master(entry.master.Data);  // fork ledger T92
     if (entry.work.Data && entry.work.Data != entry.master.Data) {
         // Copy work back to master (for offloaded weights after optimizer update)
         if (entry.master.DType == entry.work.DType) {
@@ -1030,6 +1033,7 @@ void DslWeightManager::after_graph_launch(cudaStream_t stream) {
 }
 
 void DslWeightManager::reset_gathers(cudaStream_t stream) {
+    if (mForkStaging) mForkStaging->forget_all();  // fork ledger T92
     if (!mStreamWeights && !mConfig.offload_master) {
         return;
     }
@@ -1106,6 +1110,24 @@ void DslWeightManager::gather_non_block(WeightGatherStatus& status,
     // was recorded outside this capture: a capturing stream may not wait on it (the
     // cudaErrorStreamCaptureIsolation in gather_lm_head); stream order covers the reuse.
     const bool capturing = stream_capturing(stream);
+    // Fork ledger T92 (surogate_fork/nonblock_reuse.h): under cpu_training the buffer may still hold this master
+    // from an earlier gather of this version (lm_head between the forward and the backward, a tied head after the
+    // embedding); then the conversion is skipped and the stream waits for that gather.
+    const bool fork_track = mConfig.cpu_training && !mConfig.resident_nonblock && !entry->master_sharded &&
+                            surogate_fork::nonblock_reuse::mode().gather;
+    if (fork_track) {
+        if (!mForkStaging) mForkStaging = std::make_shared<surogate_fork::nonblock_reuse::StagingContents>();
+        if (capturing) {
+            mForkStaging->forget_work(entry->work.Data);
+        } else if (const auto* held = mForkStaging->holding(entry->work.Data,
+                                                            entry->master.Data,
+                                                            static_cast<int>(entry->master.DType),
+                                                            static_cast<std::size_t>(entry->master.nelem()),
+                                                            mVersion)) {
+            CUDA_CHECK(cudaStreamWaitEvent(stream, static_cast<cudaEvent_t>(held->event), 0));
+            return;
+        }
+    }
     // Skip cache check when cpu_training with the SHARED staging buffer — it may
     // have been overwritten by lm_head. With resident_nonblock each tensor owns
     // its buffer, so a matching version means the content is already on device.
@@ -1140,6 +1162,14 @@ void DslWeightManager::gather_non_block(WeightGatherStatus& status,
 
     convert_to_work(entry->master, work, stream);
     CUDA_CHECK(cudaEventRecord(status.done_event, stream));
+    if (fork_track && !capturing) {
+        mForkStaging->record(work.Data,
+                             entry->master.Data,
+                             static_cast<int>(entry->master.DType),
+                             static_cast<std::size_t>(entry->master.nelem()),
+                             mVersion,
+                             status.done_event);
+    }
 }
 
 void DslWeightManager::gather_embeddings(NCCLCommunicator& comm, cudaStream_t stream) {
@@ -1219,6 +1249,7 @@ const std::vector<std::string>& DslWeightManager::block_param_names(int layer_id
 
 void DslWeightManager::iterate_tensors(const std::function<void(std::string, const TensorShard&)>& callback) {
     mContentsValid = true;  // the callback may write (load_safetensors)
+    if (mForkStaging) mForkStaging->forget_all();  // fork ledger T92
     for (const auto& name : mParamOrder) {
         auto it = mWeights.find(name);
         if (it == mWeights.end()) continue;
@@ -1303,6 +1334,7 @@ int DslWeightManager::prefetch_slot_count() const {
 }
 
 std::size_t DslWeightManager::release_storage_for_persistent_arena(std::size_t max_bytes) {
+    if (mForkStaging) mForkStaging->forget_all();  // fork ledger T92
     if (mContentsValid || !mArenaStorages.empty() || max_bytes == 0) return 0;
 
     // Lay the slab out before freeing anything, in the rebind's order. Tensors on one buffer (a
@@ -1357,6 +1389,7 @@ std::size_t DslWeightManager::release_storage_for_persistent_arena(std::size_t m
 }
 
 void DslWeightManager::restore_released_storage() {
+    if (mForkStaging) mForkStaging->forget_all();  // fork ledger T92
     if (mArenaStorages.empty()) return;
     std::vector<std::byte*> data;
     data.reserve(mArenaStorages.size());
@@ -1377,6 +1410,7 @@ void DslWeightManager::restore_released_storage() {
 
 std::size_t
 DslWeightManager::rebind_to_persistent_arena(std::byte* arena_base, std::size_t max_bytes, cudaStream_t stream) {
+    if (mForkStaging) mForkStaging->forget_all();  // the buffers move (fork ledger T92)
     if (arena_base == nullptr || max_bytes == 0) {
         restore_released_storage();
         return 0;

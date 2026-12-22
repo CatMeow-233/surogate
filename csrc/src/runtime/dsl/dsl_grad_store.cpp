@@ -27,6 +27,7 @@
 
 #include "surogate_fork/cpu_step_kernels.h"
 #include "surogate_fork/host_grad_overwrites.h"
+#include "surogate_fork/nonblock_reuse.h"
 #include "surogate_fork/omp_team.h"
 
 namespace dsl {
@@ -1050,8 +1051,17 @@ void DslGradStore::offload_layer_grads(int layer_idx, cudaStream_t compute_strea
     mActiveGradSlot = (mActiveGradSlot + 1) % kNumGradSlots;
 }
 
-void DslGradStore::offload_non_block_grads(cudaStream_t stream) {
+void DslGradStore::offload_non_block_grads(cudaStream_t stream, bool fork_last) {
     if (!mStreamGrads) return;
+
+    // Fork ledger T92 (surogate_fork/nonblock_reuse.h): the device gradients accumulate over the micro-steps and
+    // only the last copy reaches the optimizer. Earlier micro-steps only tell T13 that the copy will cover the
+    // buffer; a repeated (destination, source) pair, a tied head's second name, is copied once.
+    const auto& fork_mode = surogate_fork::nonblock_reuse::mode();
+    const bool fork_defer =
+        !fork_last && surogate_fork::nonblock_reuse::defer_grad_copies(fork_mode, mConfig.num_shards, mIsLastMicroStep);
+    mForkNonBlockD2HPending = fork_defer;
+    surogate_fork::nonblock_reuse::CopyDedupe fork_seen;
 
     for (const auto& name : mParamOrder) {
         if (is_block_grad(name)) continue;
@@ -1059,6 +1069,14 @@ void DslGradStore::offload_non_block_grads(cudaStream_t stream) {
         auto cpu_it = mCpuGrads.find(name);
         if (grad_it == mGrads.end() || cpu_it == mCpuGrads.end()) continue;
         if (!grad_it->second.Data) continue;
+
+        if (fork_defer) {
+            mHostOverwrites->before_copy(cpu_it->second.Data, grad_it->second.bytes());
+            continue;
+        }
+        if (fork_mode.grads && !fork_seen.first(cpu_it->second.Data, grad_it->second.Data, grad_it->second.bytes())) {
+            continue;
+        }
 
         if (mMicroStep == 0) {
             mHostOverwrites->before_copy(cpu_it->second.Data, grad_it->second.bytes());  // fork ledger T13
@@ -1116,6 +1134,8 @@ void DslGradStore::accumulate_staged_layer(void* tasks) {
 
 void DslGradStore::wait_all_offloads(cudaStream_t stream) {
     if (!mStreamGrads) return;
+    // Fork ledger T92: the step ended without its last micro-step; copy the non-block gradients now.
+    if (mForkNonBlockD2HPending) offload_non_block_grads(stream, /*fork_last=*/true);
 
     // Wait for all pending D2H copies
     for (auto ev : mPendingD2HEvents) {

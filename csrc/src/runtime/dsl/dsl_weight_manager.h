@@ -27,6 +27,9 @@ class NCCLCommunicator;
 namespace modules {
 struct ModularLoRAConfig;
 }  // namespace modules
+namespace surogate_fork::nonblock_reuse {
+class StagingContents;  // fork ledger T92 (fork/native/include/surogate_fork/nonblock_reuse.h)
+}  // namespace surogate_fork::nonblock_reuse
 
 namespace dsl {
 
@@ -372,6 +375,8 @@ private:
     std::vector<cudaEvent_t> mGatherEvents;
     std::vector<cudaEvent_t> mReleaseEvents;
     cudaEvent_t mNonBlockEvents[3] = {nullptr, nullptr, nullptr};  // emb, final_norm, lm_head
+    /// What each non-block work buffer holds (fork ledger T92); created by the first cpu_training gather.
+    std::shared_ptr<surogate_fork::nonblock_reuse::StagingContents> mForkStaging;
 };
 
 }  // namespace dsl
