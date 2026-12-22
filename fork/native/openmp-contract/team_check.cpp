@@ -9,7 +9,8 @@
 //      thread exits or once it has been idle for longer than its sharing window (twice its longest idle interval,
 //      at least the minimum window), so a rank thread still counts between two optimizer steps;
 //   4. ordered_block_sum gives the same bits for every team size, equal to the serial block order, and equal to
-//      the plain left-to-right sum up to one block;
+//      the plain left-to-right sum up to one block, with and without the interleaved block sums of
+//      SUROGATE_FORK_CPU_NORM_ILP=1 (ledger T39, every lane count from 1 to 8);
 //   5. the members of a serial group (a rank thread and the host functions it enqueues, ledger T14) do not count
 //      each other as sharers, and count once, together, for a caller outside the group; a grouped host function
 //      leaves one CPU of the group's share to the rank thread, which keeps running meanwhile.
@@ -293,8 +294,21 @@ double term(const std::vector<float>& d, std::size_t i) {
 
 void check_ordered_sum(const std::vector<int>& cpus) {
     const std::size_t block = fork_ordered_sum_block();
-    for (std::size_t n :
-         {std::size_t{0}, std::size_t{1}, std::size_t{9}, block - 1, block, block + 1, 3 * block, 37 * block + 5}) {
+    for (std::size_t n : {std::size_t{0},
+                          std::size_t{1},
+                          std::size_t{9},
+                          block - 1,
+                          block,
+                          block + 1,
+                          2 * block,
+                          3 * block,
+                          8 * block,
+                          9 * block + 3,
+                          17 * block,
+                          20 * block,
+                          21 * block + 1,
+                          37 * block + 5,
+                          70 * block + 1}) {
         const std::vector<float> d = wide_range(n);
         double reference = 0.0, plain = 0.0;
         for (std::size_t b = 0; b * block < n; ++b) {
@@ -315,6 +329,21 @@ void check_ordered_sum(const std::vector<int>& cpus) {
                              got,
                              reference);
                 ++failures;
+            }
+            // T39: the lane count is blocks / threads, clamped to 1..8, so threads 1-4 over these sizes reach
+            // every count.
+            for (const bool ilp : {false, true}) {
+                const double lanes = fork_ordered_sum_ilp(d.data(), n, threads, ilp);
+                if (lanes != reference) {
+                    std::fprintf(stderr,
+                                 "FAIL: ordered sum of %zu elements on %d threads with ilp=%d is %a, serial order %a\n",
+                                 n,
+                                 threads,
+                                 ilp ? 1 : 0,
+                                 lanes,
+                                 reference);
+                    ++failures;
+                }
             }
         }
         double pinned = 0.0, unpinned = 0.0;

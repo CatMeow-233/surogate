@@ -44,12 +44,21 @@
 // does not depend on pinning, on other ranks, on the threshold, or on whether the build has OpenMP. For
 // n <= kOrderedSumBlock it is the plain left-to-right sum of the upstream serial loop.
 //
+// With SUROGATE_FORK_CPU_NORM_ILP=1 (ledger T39) each team thread sums up to kOrderedSumLanes consecutive blocks at
+// once, one accumulator per block, interleaving their additions: a block's sum is still its elements added one by
+// one in index order into its own double, and the block sums are still added in block order, so the result has the
+// same bits as without the switch. Only the dependency chains change: one double addition per element and thread
+// waits for the previous one (latency bound, about 4 cycles per element), against up to kOrderedSumLanes chains in
+// flight. The number of lanes is chosen so that the team keeps at least as many lane groups as threads.
+//
 // Without OpenMP (upstream's build of surogate-common) every team is 1 and nothing is registered.
 #pragma once
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <string_view>
 #include <vector>
 
 #ifdef _OPENMP
@@ -71,6 +80,17 @@ namespace surogate_fork {
 inline constexpr std::size_t kOmpMinParallelElems = SUROGATE_FORK_OMP_MIN_PARALLEL_ELEMS;
 // Block of ordered_block_sum. It fixes the summation order: changing it changes the norm's last bits.
 inline constexpr std::size_t kOrderedSumBlock = 16384;
+// Blocks one thread sums at once under SUROGATE_FORK_CPU_NORM_ILP=1 (T39). It does not change the result.
+inline constexpr std::size_t kOrderedSumLanes = 8;
+
+// SUROGATE_FORK_CPU_NORM_ILP=1 (T39), read once per process: exactly "1" interleaves the block sums.
+inline bool ordered_sum_ilp_enabled() {
+    static const bool on = [] {
+        const char* value = std::getenv("SUROGATE_FORK_CPU_NORM_ILP");
+        return value != nullptr && std::string_view(value) == "1";
+    }();
+    return on;
+}
 // A caller that left its last region still counts as sharing its CPUs for kOmpSharerGapFactor times the longest
 // interval it has been idle between two regions, and for at least kOmpSharerWindowNs.
 inline constexpr std::int64_t kOmpSharerWindowNs = 1'000'000'000;
@@ -242,9 +262,27 @@ private:
 #endif
 };
 
-// Sum of term(i) for i in [0, n) in a fixed order (see the top of this file), on `threads` threads.
+namespace detail {
+
+// partial[b] = the index-order sum of block b, for the kLanes full blocks first..first+kLanes-1, their additions
+// interleaved (T39). Each lane is one block's own accumulator, so each partial[b] is that block's plain sum.
+template <std::size_t kLanes, class Term>
+inline void ordered_block_lanes(std::size_t first, const Term& term, double* partial) {
+    double sum[kLanes] = {};
+    const std::size_t base = first * kOrderedSumBlock;
+    for (std::size_t i = 0; i < kOrderedSumBlock; ++i)
+        for (std::size_t k = 0; k < kLanes; ++k)
+            sum[k] += term(base + k * kOrderedSumBlock + i);
+    for (std::size_t k = 0; k < kLanes; ++k)
+        partial[first + k] = sum[k];
+}
+
+}  // namespace detail
+
+// Sum of term(i) for i in [0, n) in a fixed order (see the top of this file), on `threads` threads; `ilp`
+// interleaves the block sums (T39) without changing the result.
 template <class Term>
-double ordered_block_sum(std::size_t n, const Term& term, int threads) {
+double ordered_block_sum(std::size_t n, const Term& term, int threads, bool ilp) {
     const std::size_t blocks = (n + kOrderedSumBlock - 1) / kOrderedSumBlock;
     const auto block_sum = [&](std::size_t b) {
         const std::size_t end = std::min(n, (b + 1) * kOrderedSumBlock);
@@ -254,6 +292,49 @@ double ordered_block_sum(std::size_t n, const Term& term, int threads) {
         return sum;
     };
     double total = 0.0;
+    if (blocks > 1 && ilp) {
+        // Lane groups of `lanes` full blocks, as many lanes as keep at least `threads` groups; the last block,
+        // which may be partial, and the full blocks a group does not cover are summed one at a time.
+        const std::size_t team = static_cast<std::size_t>(std::max(threads, 1));
+        const std::size_t lanes = std::clamp<std::size_t>(blocks / team, 1, kOrderedSumLanes);
+        const std::size_t full = n / kOrderedSumBlock;
+        const std::size_t groups = full / lanes;
+        std::vector<double> partial(blocks);
+        const auto group_sum = [&](std::size_t grp) {
+            const std::size_t first = grp * lanes;
+            switch (lanes) {
+                case 8: detail::ordered_block_lanes<8>(first, term, partial.data()); break;
+                case 7: detail::ordered_block_lanes<7>(first, term, partial.data()); break;
+                case 6: detail::ordered_block_lanes<6>(first, term, partial.data()); break;
+                case 5: detail::ordered_block_lanes<5>(first, term, partial.data()); break;
+                case 4: detail::ordered_block_lanes<4>(first, term, partial.data()); break;
+                case 3: detail::ordered_block_lanes<3>(first, term, partial.data()); break;
+                case 2: detail::ordered_block_lanes<2>(first, term, partial.data()); break;
+                default: partial[first] = block_sum(first); break;
+            }
+        };
+        static_assert(kOrderedSumLanes == 8, "group_sum dispatches lane counts 1..8");
+        const std::size_t rest = groups * lanes;
+        if (threads <= 1) {
+            for (std::size_t grp = 0; grp < groups; ++grp)
+                group_sum(grp);
+            for (std::size_t b = rest; b < blocks; ++b)
+                partial[b] = block_sum(b);
+        } else {
+#pragma omp parallel num_threads(threads)
+            {
+#pragma omp for schedule(static) nowait
+                for (std::size_t grp = 0; grp < groups; ++grp)
+                    group_sum(grp);
+#pragma omp for schedule(static)
+                for (std::size_t b = rest; b < blocks; ++b)
+                    partial[b] = block_sum(b);
+            }
+        }
+        for (const double sum : partial)
+            total += sum;
+        return total;
+    }
     if (threads <= 1 || blocks <= 1) {
         for (std::size_t b = 0; b < blocks; ++b)
             total += block_sum(b);
@@ -266,6 +347,11 @@ double ordered_block_sum(std::size_t n, const Term& term, int threads) {
     for (const double sum : partial)
         total += sum;
     return total;
+}
+
+template <class Term>
+double ordered_block_sum(std::size_t n, const Term& term, int threads) {
+    return ordered_block_sum(n, term, threads, ordered_sum_ilp_enabled());
 }
 
 template <class Term>

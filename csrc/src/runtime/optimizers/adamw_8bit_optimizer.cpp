@@ -767,6 +767,12 @@ void AdamW8BitOptimizer::step_cpu_streaming(dsl::DslModel& model,
             throw std::logic_error("AdamW8BitOptimizer::step_cpu_streaming: " + name +
                                    " no longer matches its CPU AdamW slot");
         }
+        // fork ledger T38: SUROGATE_FORK_CPU_ADAMW_8BIT=1 keeps the moments in flash_adamw_8bit's 8-bit codec.
+        if (mImpl->cpu_checkpoint.eight_bit()) {
+            mImpl->cpu_checkpoint
+                .step_8bit(slot, master, grad, learning_rate, beta_1, beta_2, t, epsilon, weight_decay, grad_scale);
+            continue;
+        }
 
         if (master.DType == ETensorDType::FP32 && grad.DType == ETensorDType::FP32) {
             cpu_adamw_step(master.get<float>(),

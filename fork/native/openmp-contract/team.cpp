@@ -81,6 +81,10 @@ double fork_ordered_sum(const float* d, std::size_t n, int threads) {
     return surogate_fork::ordered_block_sum(n, [d](std::size_t i) { return norm_term(d, i); }, threads);
 }
 
+double fork_ordered_sum_ilp(const float* d, std::size_t n, int threads, bool ilp) {
+    return surogate_fork::ordered_block_sum(n, [d](std::size_t i) { return norm_term(d, i); }, threads, ilp);
+}
+
 double fork_ordered_sum_auto(const float* d, std::size_t n) {
     return surogate_fork::ordered_block_sum(n, [d](std::size_t i) { return norm_term(d, i); });
 }

@@ -10,6 +10,10 @@
 // cudaMemcpy for a host tensor). Each check prints "ok <name>" or "FAIL <name>: <why>"; the exit status is the
 // number of failures.
 //
+// The checks named flash8_* cover format v2, the 8-bit state of fork ledger T38 (fork/native/src/cpu_adamw8bit.cpp is
+// linked too): its layout, a save and a resume bit for bit, the refusal of the other format in both directions, and
+// the step's dtype dispatch.
+//
 // What AdamW8BitOptimizer does with this module (layout at the first step or at a resume, the containers it
 // returns, begin_load/finish_load around the reads) is pinned in the Python test; the GPU behaviour is checked on
 // a 5090 (fork/docs/upstream-errata.md).
@@ -24,11 +28,13 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <unordered_set>
 #include <vector>
 
 #include <nlohmann/json.hpp>
 
+#include "surogate_fork/cpu_adamw8bit.h"
 #include "surogate_fork/cpu_adamw_checkpoint.h"
 #include "surogate_fork/pageable_host.h"
 #include "utilities/safetensors.h"
@@ -188,6 +194,32 @@ struct Saved {
         checkpoint.initialize(state, model.params(with_extra));
         fill(state.m, 1);
         fill(state.v, 2);
+        m_file = g_dir + "/" + tag + ".adam.m.safetensors";
+        v_file = g_dir + "/" + tag + ".adam.v.safetensors";
+        write_safetensors(m_file, *checkpoint.momentum());
+        write_safetensors(v_file, *checkpoint.variance());
+    }
+};
+
+//! A saved 8-bit run (T38): codes and scales filled with distinct patterns, written like Saved.
+struct Saved8 {
+    optimizers::CPUAdamWState state;
+    ck::CpuAdamWCheckpoint checkpoint;
+    std::string m_file, v_file;
+    Saved8(const Model& model, const std::string& tag) {
+        checkpoint.initialize(state, model.params(), ck::Codec::kFlash8);
+        std::uint32_t k = 1;
+        for (const auto& slot : checkpoint.slots()) {
+            const surogate_fork::Flash8State st = checkpoint.flash8_state(slot);
+            for (std::size_t i = 0; i < slot.n; ++i, ++k) {
+                st.m[i] = static_cast<std::int8_t>(static_cast<int>(k * 37 % 255) - 127);
+                st.v[i] = static_cast<std::uint8_t>(k * 91 % 256);
+            }
+            for (std::size_t g = 0; g < surogate_fork::flash8_groups(slot.n); ++g, ++k) {
+                st.ms[g] = static_cast<std::uint16_t>(0x1000 + k * 13);
+                st.vs[g] = static_cast<std::uint16_t>(0x2000 + k * 7);
+            }
+        }
         m_file = g_dir + "/" + tag + ".adam.m.safetensors";
         v_file = g_dir + "/" + tag + ".adam.v.safetensors";
         write_safetensors(m_file, *checkpoint.momentum());
@@ -478,6 +510,193 @@ int run_checks() {
         gpu_state.tensors.emplace("adamw8bit.state1",
                                   Tensor::from_pointer(state1.data(), -1, ETensorDType::BYTE, std::array<long, 1>{8}));
         ck::require_complete(empty_file, gpu_state);
+        return std::string();
+    });
+
+    check("flash8_initialize_allocates_the_8bit_state_and_no_fp32_moments", [&] {
+        optimizers::CPUAdamWState state;
+        ck::CpuAdamWCheckpoint checkpoint;
+        checkpoint.initialize(state, model.params(), ck::Codec::kFlash8);
+        const std::size_t total = 11 * 4 + 16 + 4;
+        const std::size_t groups = 2 + 1 + 1;  // ceil(44/32) + ceil(16/32) + ceil(4/32): groups restart per master
+        const auto& st = checkpoint.flash8_moments();
+        if (!checkpoint.eight_bit() || !state.initialized || state.total_params != total) {
+            return std::string("state not marked as laid out");
+        }
+        if (!state.m.empty() || !state.v.empty()) return std::string("FP32 moments allocated in 8-bit mode");
+        if (st.m.size() != total || st.v.size() != total || st.m_scales.size() != groups ||
+            st.v_scales.size() != groups) {
+            return std::string("8-bit state not sized to the layout");
+        }
+        const std::uint16_t init = surogate_fork::flash8_f32_to_f16(1e-7f);
+        for (std::size_t i = 0; i < total; ++i) {
+            if (st.m[i] != 0 || st.v[i] != 0) return std::string("codes not zero");
+        }
+        for (std::size_t g = 0; g < groups; ++g) {
+            if (st.m_scales[g] != init || st.v_scales[g] != init) return std::string("scales not FP16(1e-7)");
+        }
+        const auto& slots = checkpoint.slots();
+        if (slots[0].group_offset != 0 || slots[1].group_offset != 2 || slots[2].group_offset != 3) {
+            return std::string("group offsets do not restart at each master");
+        }
+        return std::string();
+    });
+
+    check("flash8_save_writes_codes_and_scales_per_master_and_format_2", [&] {
+        Saved8 saved(model, "flash8-layout");
+        for (const auto& [file, prefix, scales] :
+             {std::tuple{saved.m_file, std::string(ck::kMoment8Prefix), std::string(ck::kMoment8ScalesPrefix)},
+              std::tuple{saved.v_file, std::string(ck::kVariance8Prefix), std::string(ck::kVariance8ScalesPrefix)}}) {
+            const auto header = header_of(file);
+            const std::string code_dtype = prefix == ck::kMoment8Prefix ? "I8" : "U8";
+            const std::map<std::string, std::pair<std::string, std::vector<long>>> expected = {
+                {prefix + "embedding", {code_dtype, {11, 4}}},
+                {scales + "embedding", {"F16", {2}}},
+                {prefix + "blocks[0].q_weight", {code_dtype, {4, 4}}},
+                {scales + "blocks[0].q_weight", {"F16", {1}}},
+                {prefix + "blocks[0].ln1_weight", {code_dtype, {4}}},
+                {scales + "blocks[0].ln1_weight", {"F16", {1}}},
+                {ck::kFormatTensor, {"I32", {1}}}};
+            if (header.size() != expected.size()) return file + " has " + std::to_string(header.size()) + " entries";
+            for (const auto& [name, spec] : expected) {
+                if (!header.contains(name)) return file + " lacks " + name;
+                if (header[name]["dtype"] != spec.first) return name + " is " + header[name]["dtype"].dump();
+                if (header[name]["shape"].get<std::vector<long>>() != spec.second) return name + " has another shape";
+            }
+        }
+        // The tag holds 2.
+        optimizers::CPUAdamWState state;
+        ck::CpuAdamWCheckpoint checkpoint;
+        checkpoint.initialize(state, model.params(), ck::Codec::kFlash8);
+        checkpoint.begin_load();
+        load_safetensors(saved.m_file, *checkpoint.momentum(), false);
+        if (checkpoint.momentum()->format() != ck::kFormatVersion8) return std::string("the tag is not 2");
+        return std::string();
+    });
+
+    check("flash8_resume_round_trips_the_state_bit_for_bit", [&] {
+        Saved8 saved(model, "flash8-roundtrip");
+        optimizers::CPUAdamWState state;
+        ck::CpuAdamWCheckpoint checkpoint;
+        checkpoint.initialize(state, model.params(), ck::Codec::kFlash8);
+        resume(checkpoint, saved.m_file, saved.v_file);
+        const auto& a = checkpoint.flash8_moments();
+        const auto& b = saved.checkpoint.flash8_moments();
+        if (a.m != b.m || a.v != b.v) return std::string("codes differ");
+        if (a.m_scales != b.m_scales || a.v_scales != b.v_scales) return std::string("scales differ");
+        return std::string();
+    });
+
+    check("flash8_run_refuses_a_v1_checkpoint_even_when_opted_in", [&] {
+        Saved saved(model, "v1-for-flash8");
+        EnvGuard allow(ck::kAllowMissingStateEnv, "1");
+        optimizers::CPUAdamWState state;
+        ck::CpuAdamWCheckpoint checkpoint;
+        checkpoint.initialize(state, model.params(), ck::Codec::kFlash8);
+        const std::string error = thrown([&] { resume(checkpoint, saved.m_file, saved.v_file); });
+        for (const char* part : {"FP32 moments (format 1", "8-bit codes (format 2", "not converted"}) {
+            if (!contains(error, part)) return "message lacks '" + std::string(part) + "': " + error;
+        }
+        return std::string();
+    });
+
+    check("fp32_run_refuses_a_v2_checkpoint_even_when_opted_in", [&] {
+        Saved8 saved(model, "v2-for-fp32");
+        EnvGuard allow(ck::kAllowMissingStateEnv, "1");
+        optimizers::CPUAdamWState state;
+        ck::CpuAdamWCheckpoint checkpoint;
+        checkpoint.initialize(state, model.params(), ck::Codec::kFp32);
+        const std::string error = thrown([&] { resume(checkpoint, saved.m_file, saved.v_file); });
+        for (const char* part : {"8-bit codes (format 2", "SUROGATE_FORK_CPU_ADAMW_8BIT=1", "not converted"}) {
+            if (!contains(error, part)) return "message lacks '" + std::string(part) + "': " + error;
+        }
+        return std::string();
+    });
+
+    check("flash8_legacy_file_is_refused", [&] {
+        optimizers::CPUAdamWState state;
+        ck::CpuAdamWCheckpoint checkpoint;
+        checkpoint.initialize(state, model.params(), ck::Codec::kFlash8);
+        checkpoint.begin_load();
+        const std::string error = thrown([&] { ck::require_complete(empty_file, *checkpoint.momentum()); });
+        if (!contains(error, "holds no CPU AdamW state") || !contains(error, "lacks 7 of the 7")) {
+            return "not refused as stateless: " + error;
+        }
+        return std::string();
+    });
+
+    check("flash8_step_dispatches_by_dtype_to_the_fork_loop", [&] {
+        // One step of the BF16 master and an FP32 master through step_8bit against the fork loop
+        // (fork/native/src/cpu_adamw8bit.cpp) called directly; test_cpu_adamw8bit_device.py compares that loop with
+        // the GPU kernel.
+        std::vector<std::uint16_t> p16(44), g16(44);
+        std::vector<float> p32(16), g32(16);
+        for (std::size_t i = 0; i < 44; ++i) {
+            p16[i] = static_cast<std::uint16_t>(0x3c00 + i);  // BF16 values near 0.0078
+            g16[i] = static_cast<std::uint16_t>((i % 2 ? 0xbf80 : 0x3f80) + i);
+        }
+        for (std::size_t i = 0; i < 16; ++i) {
+            p32[i] = 0.01f * static_cast<float>(i);
+            g32[i] = (i % 3 ? -1.0f : 2.0f) * static_cast<float>(i + 1);
+        }
+        std::vector<float> wide(44);
+        Tensor emb = Tensor::from_pointer(reinterpret_cast<std::byte*>(p16.data()),
+                                          -1,
+                                          ETensorDType::BF16,
+                                          std::array<long, 2>{11, 4});
+        Tensor emb_grad = Tensor::from_pointer(reinterpret_cast<std::byte*>(g16.data()),
+                                               -1,
+                                               ETensorDType::BF16,
+                                               std::array<long, 2>{11, 4});
+        Tensor q = Tensor::from_pointer(reinterpret_cast<std::byte*>(p32.data()),
+                                        -1,
+                                        ETensorDType::FP32,
+                                        std::array<long, 2>{4, 4});
+        Tensor q_grad = Tensor::from_pointer(reinterpret_cast<std::byte*>(g32.data()),
+                                             -1,
+                                             ETensorDType::FP32,
+                                             std::array<long, 2>{4, 4});
+        const std::vector<ck::Param> params = {{"embedding", &emb}, {"blocks[0].q_weight", &q}};
+        optimizers::CPUAdamWState state;
+        ck::CpuAdamWCheckpoint checkpoint;
+        checkpoint.initialize(state, params, ck::Codec::kFlash8);
+        std::vector<std::uint16_t> p16_ref = p16;
+        std::vector<float> p32_ref = p32;
+        std::vector<std::int8_t> m(60);
+        std::vector<std::uint8_t> v(60);
+        std::vector<std::uint16_t> ms(3), vs(3);
+        surogate_fork::flash8_init({m.data(), v.data(), ms.data(), vs.data()}, 44);
+        surogate_fork::flash8_init({m.data() + 44, v.data() + 44, ms.data() + 2, vs.data() + 2}, 16);
+        const float bc1 = 1.0f - std::pow(0.9f, 1.0f), bc2 = 1.0f - std::pow(0.999f, 1.0f);
+        const surogate_fork::Flash8Step s{1e-3f, 0.9f, 0.999f, bc1, bc2, 1e-8f, 0.1f, 0.5f};
+        surogate_fork::flash8_step_bf16_param(p16_ref.data(),
+                                              g16.data(),
+                                              {m.data(), v.data(), ms.data(), vs.data()},
+                                              44,
+                                              s);
+        surogate_fork::flash8_step_f32(p32_ref.data(),
+                                       g32.data(),
+                                       {m.data() + 44, v.data() + 44, ms.data() + 2, vs.data() + 2},
+                                       16,
+                                       s);
+        checkpoint.step_8bit(checkpoint.slots()[0], emb, emb_grad, 1e-3f, 0.9f, 0.999f, 1, 1e-8f, 0.1f, 0.5f);
+        checkpoint.step_8bit(checkpoint.slots()[1], q, q_grad, 1e-3f, 0.9f, 0.999f, 1, 1e-8f, 0.1f, 0.5f);
+        if (p16 != p16_ref) return std::string("BF16 master differs from the fork loop's");
+        if (std::memcmp(p32.data(), p32_ref.data(), 16 * sizeof(float)) != 0) {
+            return std::string("FP32 master differs from the fork loop's");
+        }
+        const auto& st = checkpoint.flash8_moments();
+        if (st.m != m || st.v != v || st.m_scales != ms || st.v_scales != vs) return std::string("state differs");
+        if (p16 == std::vector<std::uint16_t>(p16.size(), 0) || p32[5] == 0.05f) return std::string("no update");
+        // An unsupported pair (BF16 master, FP32 gradient) is refused.
+        const Tensor fp32_grad = Tensor::from_pointer(reinterpret_cast<std::byte*>(wide.data()),
+                                                      -1,
+                                                      ETensorDType::FP32,
+                                                      std::array<long, 2>{11, 4});
+        const std::string error = thrown([&] {
+            checkpoint.step_8bit(checkpoint.slots()[0], emb, fp32_grad, 1e-3f, 0.9f, 0.999f, 1, 1e-8f, 0.1f, 0.5f);
+        });
+        if (!contains(error, "unsupported dtype combination")) return "mixed dtypes not refused: " + error;
         return std::string();
     });
 

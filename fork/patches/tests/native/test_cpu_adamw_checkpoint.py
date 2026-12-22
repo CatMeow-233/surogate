@@ -55,6 +55,14 @@ HOST_CHECK_NAMES = [
     "shape_and_dtype_changes_are_refused_by_the_reader",
     "save_opt_out_writes_no_moments_but_a_load_still_reads_them",
     "other_containers_are_not_checked",
+    # T38: format v2, the 8-bit state
+    "flash8_initialize_allocates_the_8bit_state_and_no_fp32_moments",
+    "flash8_save_writes_codes_and_scales_per_master_and_format_2",
+    "flash8_resume_round_trips_the_state_bit_for_bit",
+    "flash8_run_refuses_a_v1_checkpoint_even_when_opted_in",
+    "fp32_run_refuses_a_v2_checkpoint_even_when_opted_in",
+    "flash8_legacy_file_is_refused",
+    "flash8_step_dispatches_by_dtype_to_the_fork_loop",
 ]
 
 #: The production sources the host program links: the writer and reader, the reader's host-target read path
@@ -68,6 +76,7 @@ PRODUCTION_SOURCES = [
     UTILITIES / "dtype.cpp",
     UTILITIES / "utils.cpp",
     FORK_SOURCE,
+    FORK_NATIVE / "src/cpu_adamw8bit.cpp",  # T38: the 8-bit state the module lays out and steps
 ]
 
 

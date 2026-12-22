@@ -834,7 +834,7 @@ switch = "always on (defect fix): checkpoints hold the moments and a resume read
 # writer; the sources compile for sm_120a; the GPU behaviour is unverified (5090 check in the errata: resume from a
 # copy of an uninterrupted max_steps: 30 run's step-10 checkpoint, with a zero-moment resume as positive control).
 files = [
-    "csrc/src/runtime/optimizers/adamw_8bit_optimizer.cpp",   # shared with T10
+    "csrc/src/runtime/optimizers/adamw_8bit_optimizer.cpp",   # shared with T10, T38
     "csrc/src/runtime/training/checkpoint.cpp",
     "csrc/src/utilities/safetensors.cpp",
 ]
@@ -1817,3 +1817,82 @@ tests = ["fork/patches/tests/native/test_constraint_stage.py"]
 conflict_history = [
     "2026-12-22 replay of the worktree's program.h and program_impl.h onto upstream 90/30/14 days before the 2026-10-23 sync point (f7980a9e, 52349be1, 7076a14a): both files absent 90 days back; program.h 0/0, program_impl.h 1/1 (the mixed round's staging line beside the loop header upstream wrote as `!flash && row < lanes.size()` before 282f9901)",
 ]
+
+[[topic]]
+id = "T38"
+title = "cpu_training: opt-in 8-bit CPU AdamW state (flash_adamw_8bit's codec on the host)"
+commits = []   # not committed yet; the maintainer adds the hash
+switch = "SUROGATE_FORK_CPU_ADAMW_8BIT=1 (default off, read once per process): results differ from the FP32 moments (quantized state), so off until the owner has measured loss and step time on the 5090 host"
+# Upstream's step_cpu_streaming keeps FP32 m and v on the host (CPUAdamWState, 8 B/param: 65.5 GB at Qwen3-8B's
+# 8.19B parameters) even though the run selected adamw_8bit. With the switch, CpuAdamWCheckpoint (T21's module)
+# lays out the GPU path's flash_adamw_8bit state per master instead (int8 softsign codes of m, uint8 codes of
+# sqrt(v), one FP16 scale each per 32 elements counted from the master's first element: 2.125 B/param, 17.4 GB at
+# 8B, 48.1 GB less) and leaves the FP32 vectors empty; step_cpu_streaming hands each slot to step_8bit(), which
+# dispatches FP32/BF16 master and gradient to fork/native/src/cpu_adamw8bit.cpp. That file is the kernel's
+# expressions in its order (non-finite gradient elements reset their state, g = m = 0 skips the update, decay
+# after the Adam term) with the divisions by per-call and per-group constants turned into reciprocal
+# multiplications (three divisions per element left of nine), vectorized with target_clones and run on OmpTeam
+# teams, compiled with T14/T15's flags (-fno-math-errno -ffp-contract=off). Bits: the same for every team size and
+# ISA (cpu-adamw8bit-contract against a scalar reference compiled at -O1 -ffp-contract=off, once through the clones
+# and once per ISA built without clones, cpu-adamw8bit-contract-{baseline,avx2,x86-64-v4}, skipped where the CPU
+# lacks it; FP16 conversions against _Float16 at every rounding decision); within 2.3 float ulp of a float64
+# evaluation of the first step; against kFlashAdamW8bitKernel cut out of flash_adamw_8bit.cu and compiled as IEEE
+# host C++ (test_cpu_adamw8bit_device.py): the production build within bounds (codes within 1, scales within one
+# FP16 ulp, masters within 1e-4 of the update after one step, within 1% of the largest total update after 200
+# steps), and the same source built with SUROGATE_FORK_FLASH8_EXACT_DIVISION (the kernel's divisions; test builds
+# only) bit for bit, including 50 steps at lr 1e-2, weight decay 0.5 and group absmaxes below the 1e-12 floor, so
+# that a change of formula or order on either side fails (the GPU build uses --use_fast_math and __powf, so the
+# GPU's own bits are not reproduced). Checkpoints: format v2 (cpu_adamw8.m/m_scales/v/v_scales.<param>
+# and cpu_adamw.format = 2 in adam.m/adam.v); a v1 file under the switch, or a v2 file without it, is refused with a
+# message naming the switch whatever SUROGATE_FORK_CPU_ADAMW_ALLOW_MISSING_STATE says; no conversion. Measured on
+# the shared 4-vCPU VM (fork/docs/performance.md): host state and RSS growth 1.42 GB -> 0.378 GB for 178M
+# parameters; step time ranges there; and a noisy-quadratic toy where the codec tracks FP32 moments when the
+# gradient scale varies by up to one decade inside a 32-element group and diverges at four decades (the GPU codec
+# is the same). Not run on a GPU; the 5090 checks are in performance.md.
+files = ["csrc/src/runtime/optimizers/adamw_8bit_optimizer.cpp"]   # shared with T10, T21
+fork_files = [
+    "fork/native/cmake/cpu_step_kernels.cmake",   # compiles src/cpu_adamw8bit.cpp with the kernels' flags (shared with T14, T15)
+    "fork/native/include/surogate_fork/cpu_adamw8bit.h",
+    "fork/native/src/cpu_adamw8bit.cpp",
+    "fork/native/include/surogate_fork/cpu_adamw_checkpoint.h",   # format v2, Codec, step_8bit (shared with T21)
+    "fork/native/src/cpu_adamw_checkpoint.cpp",   # shared with T21
+    "fork/native/openmp-contract/CMakeLists.txt",   # builds cpu-adamw8bit-contract (shared with T5, T13-T15)
+    "fork/native/openmp-contract/cpu_adamw8bit_check.cpp",
+    "fork/native/tests/host/cpu_adamw_checkpoint.cpp",   # the flash8_* checks (shared with T21)
+    "fork/native/bench/cpu-optimizer/adam8bench.cpp",   # also measures T39
+    "fork/native/bench/cpu-optimizer/adam8.sh",
+    "fork/patches/tests/native/test_cpu_adamw8bit_device.py",
+    "fork/patches/tests/native/test_cpu_adamw_checkpoint.py",   # shared with T21
+]
+tests = [
+    "fork/native/openmp-contract/cpu_adamw8bit_check.cpp",
+    "fork/patches/tests/native/test_cpu_adamw8bit_device.py",
+    "fork/patches/tests/native/test_cpu_adamw_checkpoint.py",
+]
+conflict_history = [
+    "not replayed: the checkout this topic was written in has no upstream remote",
+]
+
+[[topic]]
+id = "T39"
+title = "cpu_training: opt-in interleaved block sums for the CPU gradient norm"
+commits = []   # not committed yet; the maintainer adds the hash
+switch = "SUROGATE_FORK_CPU_NORM_ILP=1 (default off, read once per process): the norm has the same bits; off until the owner has measured that it is not slower on the 5090 host"
+# T5's ordered_block_sum sums each 16384-element block in index order into one double, so a team thread waits for
+# one double addition per element. With the switch each thread sums up to 8 consecutive full blocks at once, one
+# accumulator per block (lanes = blocks / threads, clamped to 1..8, so the team keeps at least as many lane groups as
+# threads); every block's sum and the block order are unchanged, so the norm has the same bits
+# (training-openmp-team checks every lane count on 1-4 threads; adam8bench prints the norm's bits). No upstream
+# file changes: cpu_adamw.cpp's cpu_gradient_norm_squared reaches it through T5's call. Measured on the shared
+# 4-vCPU VM (fork/docs/performance.md): faster in paired runs at one thread, slower in most paired runs at 2 and 4
+# threads; not run on a GPU host.
+files = []
+fork_files = [
+    "fork/native/include/surogate_fork/omp_team.h",   # shared with T5, T14
+    "fork/native/openmp-contract/team.cpp",   # fork_ordered_sum_ilp (shared with T5, T14)
+    "fork/native/openmp-contract/team_api.h",   # shared with T5, T14
+    "fork/native/openmp-contract/team_check.cpp",   # shared with T5, T14
+    "fork/native/bench/cpu-optimizer/adam8bench.cpp",   # the norm rows (shared with T38)
+]
+tests = ["fork/native/openmp-contract/team_check.cpp"]
+conflict_history = []

@@ -8,10 +8,11 @@
 | [不能捕获的整步只预热一次](#不能捕获的整步只预热一次) | T20 |
 | [重计算回放的冗余工作](#重计算回放的冗余工作ledger-t30t31) | T30、T31 |
 | [CPU 优化器并行](#cpu-优化器并行) | T5 |
-| [cpu_training 主机端步](#cpu_training-主机端步) | T13、T14、T15 |
+| [cpu_training 主机端步](#cpu_training-主机端步) | T13、T14、T15、T39 |
 | [LoRA 融合输入梯度](#lora-融合输入梯度) | T2 |
 | [GRPO 周期计时](#grpo-周期计时) | T6 |
 | [cpu_training 的 AdamW 状态 checkpoint](#cpu_training-的-adamw-状态-checkpoint) | T21 |
+| [cpu_training 的 8-bit CPU AdamW 状态（T38）](#cpu_training-的-8-bit-cpu-adamw-状态t38) | T38 |
 | [GPT-OSS 预量化 LoRA 的专家输入梯度](#gpt-oss-预量化-lora-的专家输入梯度) | T25 |
 | [GRPO 训练路径 rollout 服务的主机开销](#grpo-训练路径-rollout-服务的主机开销) | T11、T12 |
 | [服务端 GQA 形状注册](#服务端-gqa-形状注册) | T16 |
@@ -211,8 +212,10 @@ team 因而不超过调用线程掩码中的 CPU 数；同一组 CPU 上的几�
 | 主机梯度加法向量化，并在 `OmpTeam` 的 team 上并行 | T14 | `SUROGATE_FORK_HOST_GRAD_ACCUM=1` | BF16 逐位相同；FP32 除 NaN 的 payload 外逐位相同 |
 | 块梯度的 D2H 与主机加法移到 grad store 自己的 stream | T14 | `SUROGATE_FORK_GRAD_D2H_STREAM=1` | 不改变数值，只改变排队的 stream |
 | CPU AdamW 向量化 | T15 | `SUROGATE_FORK_CPU_ADAMW_SIMD=1` | 基线 ISA 没有 FMA 的构建（上游的 x86-64 wheel）中除 NaN 的 payload 外逐位相同；基线 ISA 有 FMA 时开关被忽略（见“数值”） |
+| 梯度范数的块交错 | T39 | `SUROGATE_FORK_CPU_NORM_ILP=1` | 范数逐位相同（见[下文](#梯度范数的块交错t39)） |
+| CPU AdamW 的 8-bit 状态 | T38 | `SUROGATE_FORK_CPU_ADAMW_8BIT=1` | 与 FP32 矩不同（矩被量化），见[单独一节](#cpu_training-的-8-bit-cpu-adamw-状态t38) |
 
-T13 默认开启，`SUROGATE_FORK_HOST_GRAD_MEMSET=1` 恢复上游的做法；T14、T15 的开关默认关闭，关闭时行为与上游相同。四个开关都在进程中第一次用到时读取一次环境变量，只有值恰好为 `1` 时生效。
+T13 默认开启，`SUROGATE_FORK_HOST_GRAD_MEMSET=1` 恢复上游的做法；T14、T15、T38、T39 的开关默认关闭，关闭时行为与上游相同。这些开关都在进程中第一次用到时读取一次环境变量，只有值恰好为 `1` 时生效。
 
 ### 步开始的清零（T13）
 
@@ -302,6 +305,32 @@ CPU AdamW 一整步（T15，`SUROGATE_FORK_CPU_ADAMW_SIMD=1`），小模型的�
 - 换算到 Qwen3-8B（每层 1.93 亿个元素，GA=4）：本机上游的主机加法每层约 240–250 ms，T14 用 4 个线程约 29 ms；在 16 核、约 60 GB/s 的桌面主机上，6 B/元素的下限约 19 ms，低于每层约 26 ms 的反向，但只有在加法不再挡住权重预取（`SUROGATE_FORK_GRAD_D2H_STREAM=1`）时才能藏在反向之下。这些换算没有在 GPU 主机上测过。
 - AdamW 的换算：按上表 4 个线程的每元素耗时，BF16 master 的 8.19B 个参数约 3.0 s（上游约 45 s；本机内存放不下 8B 的状态，这只是换算）；桌面主机上 T15 受内存带宽限制（22 B/参数，180 GB，60–70 GB/s 时约 2.6–3 s）。
 
+### 梯度范数的块交错（T39）
+
+T5 的 `ordered_block_sum` 把每个 16384 个元素的块按下标顺序加进一个 double，块和再按块的顺序相加（见[数值](#数值)）。一个块内每个元素的加法都要等前一次加法的结果，每个 team 线程因此每个元素等一次 double 加法的延迟（约 4 个周期），与内存带宽无关。路线图把 8B 上的这一遍估计为 0.25–0.5 s（train-native #7，估计）。
+
+`SUROGATE_FORK_CPU_NORM_ILP=1` 时（`fork/native/include/surogate_fork/omp_team.h`，默认关闭），每个 team 线程同时计算至多 8 个相邻整块的和，每块一个累加器，交错执行它们的加法。每块仍按下标顺序加进自己的 double，块和仍按块的顺序相加，所以结果与不设开关时逐位相同；变的只是同时在途的依赖链数。lane 数取块数除以线程数，限制在 1–8 之间，使 lane 组不少于线程数；最后一个不完整的块和未凑满一组的整块逐块计算。`training-openmp-team`（`fork/dev test openmp`）在 1–4 个线程、lane 数 1–8 的每一种上检查开与不开的结果都等于串行的块顺序。没有改上游文件：`cpu_adamw.cpp` 的 `cpu_gradient_norm_squared` 经 T5 的调用用到它。
+
+默认关闭的原因：结果相同，但在本机上多线程时更慢（下文的成对测量）。lane 组比块粗，静态划分下一个 team 线程分到的整组更大，块数只比线程数多几块的张量上可能有线程分到的块更多，一个被抢占的线程拖住整个 team 的时间也更长。
+
+本机测量（4 vCPU KVM 虚拟机，Intel Xeon 2.1 GHz，有 AVX-512，与其他会话共用；测量期间 1 分钟负载在 8 到 90 之间变化，没有挑选空闲时段，所以只报告 3 轮的范围），`adam8bench norm`，小模型形状（L=8、h=896、im=4864、V=32000，1.78 亿个 BF16 梯度元素，下同）：
+
+| PIN | 不设开关 | `SUROGATE_FORK_CPU_NORM_ILP=1` |
+|---:|---:|---:|
+| 1 | 302–381 ms（1.70–2.14 ns/元素） | 161–315 ms（0.91–1.77 ns/元素） |
+| 2 | 944–1247 ms | 720–1528 ms |
+| 4 | 485–3098 ms | 1314–4865 ms |
+
+各行的范数位模式都相同（`4207e99609f0c709`）。上表三轮的范围在各 PIN 下都重叠，所以又做了成对测量：同一个 `adam8bench`，每轮按 PIN=1、2、4 依次先不设、再设开关运行 `adam8bench norm llama:8:896:4864:32000 <PIN> 5`，共 5 轮（同一主机，测量期间 1 分钟负载从 171 降到 11）：
+
+| PIN | 不设开关 | `SUROGATE_FORK_CPU_NORM_ILP=1` | 开关更快的轮数 |
+|---:|---:|---:|---:|
+| 1 | 297–523 ms | 207–349 ms | 5 / 5 |
+| 2 | 153–631 ms | 123–1128 ms | 3 / 5 |
+| 4 | 509–2040 ms | 1256–3128 ms | 0 / 5 |
+
+`adam8.sh` 的三轮中 PIN=4 的一行也是开关打开时更慢。结论（只对这台繁忙的 4 vCPU 虚拟机）：单线程时开关在每一对中都更快；2 个线程时结果不一致；4 个线程时每一对都更慢。所以开关保持关闭；5090 主机上的检查（[下文](#尚未在-gpu-上验证的部分)第 5 项）要求在主机实际的线程数下没有一个 PIN 更慢才考虑默认打开。复现：`fork/native/bench/cpu-optimizer/adam8.sh BUILD_DIR`（见 [8-bit 状态一节的复现](#t38-的复现)），成对测量是把它构建的 `adam8bench` 按上面的顺序交替运行。
+
 ### 尚未在 GPU 上验证的部分
 
 没有 GPU：GPU 上的行为由代码阅读确定；`dsl_grad_store.cpp`、`graph_executor.cpp`、`py_train.cpp`、`adamw_8bit_optimizer.cpp`、`cpu_adamw.cpp` 与 `cpu_step_kernels.cpp` 只按 sm_120a 构建的编译命令编译检查过。在 RTX 5090 主机上依次检查下列各项，配置都是 `examples/training/cpu-offload.yaml` 改为 `model: Qwen/Qwen3-8B`、`max_steps: 20`（下称 C8），用 `surogate sft C8` 运行：
@@ -310,9 +339,10 @@ CPU AdamW 一整步（T15，`SUROGATE_FORK_CPU_ADAMW_SIMD=1`），小模型的�
 2. T14 的加法：C8 分别不设与设置 `SUROGATE_FORK_HOST_GRAD_ACCUM=1`。两者每步的梯度范数与 loss 应逐位相同（主机梯度逐位相同）。训练时先用 `grep -H Cpus_allowed_list /proc/<pid>/task/*/status` 记下 rank 线程、回调线程和 team 线程的掩码（主机函数的 team 应是回调线程掩码中的 CPU 数减 1，`OMP_NUM_THREADS` 更小时取它）。再用 `nsys profile -t cuda,osrt -s cpu -o t14 surogate sft C8` 比较 micro-step 1–3 与 micro-step 0 的每层反向耗时（目标：不超过 1.3 倍）和回调线程上主机函数的时长，并看主机函数运行期间 rank 线程是否占着一个 CPU（CPU 采样，或训练时 `top -H -p <pid>`）。然后按 team 大小比较 micro-step 1–3 的每层反向耗时：默认（掩码减 1）、`OMP_NUM_THREADS` 设为掩码的一半，以及本项修正之前的 `ce939c53`（54954e9b 的父提交，主机函数得到整个掩码；C8 走到的代码中它与 HEAD 只差这条规则，以及不设时不起作用的 `SUROGATE_FORK_HOST_GRAD_MEMSET`，其余差别在服务端与 GRPO 的 Python 代码中）。这一项没有开关，所以要换构建。默认应不慢于另外两种；如果整个掩码更快（rank 线程这时并不占 CPU），把三组数字记在 ledger T14 的 `conflict_history` 中，再决定是否去掉这一个 CPU 的预留。
 3. T14 的 stream：再加 `SUROGATE_FORK_GRAD_D2H_STREAM=1`。nsys 中块梯度的 D2H 应出现在一条与权重预取的 H2D 不同的 stream 上，权重预取不再排在主机函数之后；梯度范数与 loss 与第 2 项逐位相同。先用 `deviceQuery` 记下 `asyncEngineCount`（为 2 时 D2H 与 H2D 可以同时进行）。有两张卡时加 `world_size: 2` 再跑一次，检查 NCCL 归约（`reduce_done`）之后的 D2H。
 4. T15：C8 改为 `max_steps: 5`、`save_steps: 5`，分别不设与设置 `SUROGATE_FORK_CPU_ADAMW_SIMD=1`。5090 主机是 x86-64：用 fork 的 x86-64 wheel，或不在 CXXFLAGS 中选 FMA 的本地构建；第二次的日志中不应出现 `SUROGATE_FORK_CPU_ADAMW_SIMD=1 is ignored`。两次的 loss 应逐位相同，checkpoint 中权重分片的 sha256 应相同；nsys 中最后一个反向 kernel 到下一步第一个前向 kernel 之间的空隙（CPU 优化器步）应缩短。
-5. `fork/dev test gpu` 照常通过（fork 的 C++ 用例不经过这些路径）。
+5. T39：C8 分别不设与设置 `SUROGATE_FORK_CPU_NORM_ILP=1`。每步的梯度范数与 loss 应逐位相同（范数的求和顺序不变）。用 `nsys profile -s cpu` 的 CPU 采样比较 `cpu_gradient_norm_squared` 的时长；再在这台主机上运行 `fork/native/bench/cpu-optimizer/adam8.sh csrc/build`，`PINS` 包含 rank 线程掩码中的 CPU 数，并按上文的成对方式交替运行 `adam8bench norm`。只有在每个 PIN 下开关都不更慢、C8 中范数的时长缩短时，才考虑默认打开；本机 4 个线程时它每次都更慢，那样的结果就保持关闭。
+6. `fork/dev test gpu` 照常通过（fork 的 C++ 用例不经过这些路径）。
 
-第 2–4 项的逐位比较同样以第 1 项确认的可复现性为前提：同一提交连跑两次结果就不同时，改为比较各步梯度范数的相对差（主机梯度相同，差异只来自 GPU 的不确定性）。结果记在 ledger 中 T13–T15 各自的 `conflict_history` 末尾。
+第 2–5 项的逐位比较同样以第 1 项确认的可复现性为前提：同一提交连跑两次结果就不同时，改为比较各步梯度范数的相对差（主机梯度相同，差异只来自 GPU 的不确定性）。结果记在 ledger 中 T13–T15 与 T39 各自的 `conflict_history` 末尾。
 
 ### 复现
 
@@ -426,7 +456,103 @@ GRPO 在现有训练指标之外，还记录获取和发布的耗时。trainer �
 3. 上游与不带 T21 的 fork 写出的 `cpu_training` checkpoint 没有矩（没有张量，或者是此后每次保存写下的无用 8-bit 状态），`adamw` 与 `normuon` 的 checkpoint 也没有优化器状态。以 `cpu_training` 恢复它们被拒绝，除非设 `SUROGATE_FORK_CPU_ADAMW_ALLOW_MISSING_STATE=1`。
 4. `cpu_adamw.format` 不是 1 时总是拒绝。
 5. 数据并行的各 rank 持有相同的矩，每个本地 rank 写、读自己的一份（N 个本地 rank 占 N 倍磁盘），与权重 shard 相同；shard 数由 `checkpoint.json` 的 `world` 检查。只有第一个节点写文件。
-6. 以后的格式（例如路线图 #9 的 8-bit CPU 状态）用新的名字或新的版本号，并转换（量化）或拒绝 v1 文件。如果它改用 `adamw8bit.*` 名字，必须与 `init_state` 的槽位布局一致（每个槽位按 32 对齐的 `state_offset`，int8 softsign 的 m，uint8 sqrt 的 v，每 32 个元素一个 FP16 scale），并保留同样的完整性检查：`require_complete` 只检查 T21 的容器。
+6. 以后的格式用新的名字或新的版本号，并转换或拒绝 v1 文件。如果改用 `adamw8bit.*` 名字，必须与 `init_state` 的槽位布局一致（每个槽位按 32 对齐的 `state_offset`，int8 softsign 的 m，uint8 sqrt 的 v，每 32 个元素一个 FP16 scale），并保留同样的完整性检查：`require_complete` 只检查 T21 的容器。路线图 #9 的 8-bit CPU 状态（T38）用的是格式 v2 与新的名字，拒绝 v1 文件，见[下一节](#cpu_training-的-8-bit-cpu-adamw-状态t38)；第 4 条因此改为：`cpu_adamw.format` 与本次运行的格式（不设 `SUROGATE_FORK_CPU_ADAMW_8BIT` 时为 1，设为 `1` 时为 2）不同时总是拒绝。
+
+## cpu_training 的 8-bit CPU AdamW 状态（T38）
+
+ledger T38，开关 `SUROGATE_FORK_CPU_ADAMW_8BIT=1`，默认关闭（路线图 train-native #9、python-rl R19）。
+
+`cpu_training` 的全参微调选了 `optimizer: adamw_8bit`，`step_cpu_streaming` 在主机上却仍用 FP32 的 m 与 v（`CPUAdamWState`，每个参数 8 字节，Qwen3-8B 的 8.19B 个参数共 65.5 GB）。开关打开时，T21 的 `CpuAdamWCheckpoint` 改为按 master 布置 GPU 路径 `flash_adamw_8bit` 的状态，FP32 的两个 vector 留空：
+
+| 每个 master（n 个元素） | 类型 | 内容 |
+|---|---|---|
+| m 的编码 | int8 [n] | m 除以所在 32 元素组的 absmax(\|m\|) 之后的 softsign 编码，在 [-127, 127] |
+| v 的编码 | uint8 [n] | sqrt(v) 除以组内 absmax(sqrt(v)) 之后的线性编码，在 [0, 255] |
+| 两组 scale | FP16，每组一个 | 两个 absmax（至少 1e-12，再舍入到 FP16） |
+
+组从每个 master 的第一个元素数起，与设备 kernel 相同。每个参数 2 + 4/32 = 2.125 字节。
+
+### 内存与流量
+
+- 主机内存（算术，不是测量）：8.19B 个参数时矩从 65.5 GB 降到 17.4 GB，少 48.1 GB（路线图的估计是约 49 GB）。主机上另有 BF16 master 与 BF16 梯度（各 2 字节/参数），这部分不变。
+- 每步的内存流量（算术）：BF16 master、BF16 梯度时每个元素读写 master 4 字节、读梯度 2 字节、读写编码与 scale 4.25 字节，共 10.25 字节，FP32 矩时是 22 字节；FP32 master 时分别是 14.25 与 26 字节。
+- checkpoint 的磁盘：每个 checkpoint、每个本地 rank 2.125 字节/参数（8B 约 17.4 GB，格式 v1 是 65.5 GB）。
+- 显存：不变（状态只在主机上；恢复时同样不分配设备上的 8-bit 状态）。
+
+本机测得的主机状态（`adam8bench`，小模型形状 1.78 亿个参数，状态分配并初始化前后的 VmRSS 之差，与负载无关，3 轮相同）：FP32 矩 1,424,088,064 字节，RSS 增加 1,390,764 kB；8-bit 状态 378,273,392 字节，RSS 增加 369,468 kB，少 73.4%。
+
+### 一步的算术
+
+逐元素与设备上的 `kFlashAdamW8bitKernel`（`csrc/src/runtime/optimizers/flash_adamw_8bit.cu`）相同：梯度乘以 `grad_scale`；梯度（缩放之前）不是有限数时，该元素的 g、m、v 都置 0；m、v 由解码值按 beta 更新；g 与 m 不全为 0 时 p -= lr·(m/bc1)/(sqrt(v/bc2)+eps)，再在 weight decay 大于 0 时乘以 1 − lr·wd；更新用未量化的新 m、v，之后用组内新的 absmax 重新编码。偏差校正 bc1、bc2 按 `cpu_adamw.cpp` 的方式计算（`std::pow` 的 float 版本）。
+
+与设备 kernel 的差别：kernel 中除以本次调用或本组内不变的值（127、255、bc1、bc2、两个组 absmax）的地方，fork 的循环改为乘以预先算好的倒数，每个元素剩 3 次除法（解码的反 softsign、Adam 更新、编码的 softsign），kernel 是 9 次。这些商可能与 IEEE 除法差最后一位，编码在舍入边界上可能差 1。GPU 构建本身也不是 IEEE：nvcc 用 `--use_fast_math`（近似除法与平方根、flush to zero）并融合乘加，kernel 用 `__powf` 算偏差校正。所以 CPU 与 GPU 的状态只在这些近似之内一致，从一边换到另一边不会逐位相同（也没有实现这种换用）。
+
+与上游 FP32 矩的 CPU 循环的差别，除了量化之外：weight decay 在 Adam 项之后乘（上游在之前，两者差 lr²·wd·更新量）；g 与 m 都为 0 的元素不衰减；梯度不是有限数的元素清零自己的状态（上游的循环会让 m、v 与 master 变成 NaN）。
+
+开关打开时 T15 的 `SUROGATE_FORK_CPU_ADAMW_SIMD` 对这条路径不起作用（8-bit 的循环本来就是向量化的）；GPU 训练、LoRA（`update_lora_adamw_8bit`）与 `AsyncStaleAdamW` 不经过它。
+
+### 数值检查
+
+- 逐位：`cpu-adamw8bit-contract`（`fork/dev test openmp`）把库中的循环（生产源码与它的编译选项，向量化的克隆，`OmpTeam` 的 team）与 `cpu_adamw8bit_check.cpp` 中按 `-O1 -ffp-contract=off` 编译的标量参照比较：FP32 master/FP32 梯度、FP32 master/BF16 梯度、BF16 master/BF16 梯度三种，n = 1、31、32、33、1000、65553、300000，1–4 个线程，梯度与 master 中有 NaN、无穷、±0、非规格化数和平方溢出的值，连续 4 步，编码、scale 与 master 全部逐位相同（FP32 master 的 NaN 只比较是否为 NaN）。同一程序检查 FP16 转换：全部 65536 个 FP16 值转 float 精确，float 转 FP16 在每个舍入决策点（相邻 FP16 值、它们的中点及两侧的 float，正负号）和 2^24 个分布在整个范围的位模式上与 `_Float16` 相同；第一步与 float64 的同一公式相比 master 在 2.3 个 float ulp 之内（ulp 按相减两项中较大的一项计），编码差 0。带克隆的库只运行本机 CPU 选中的克隆（有 AVX-512 时是 x86-64-v4），所以 x86-64 上另有 `cpu-adamw8bit-contract-baseline`、`-avx2`、`-x86-64-v4` 三项：同一程序链接按 `-march=x86-64`、`-march=x86-64 -mavx2`、`-march=x86-64-v4` 编译、不带克隆的库（与 `step.sh` 为 T15 分 ISA 构建的方式相同），CPU 没有该 ISA 时以 77 退出（跳过）。本机（有 AVX-512）三项都运行并通过。
+- 与设备 kernel：`test_cpu_adamw8bit_device.py`（`fork/dev test patches`）把上游的 `kFlashAdamW8bitKernel` 截取出来编译成主机 C++（一个 block 的 256 个 `std::thread`，`__syncthreads` 用 `std::barrier`，`-ffp-contract=off` 的 IEEE 运算），与 fork 的循环在同一状态与梯度上比较。本机的结果：
+
+| 情形 | master 与 kernel 不同的元素 | 最大差（相对该元素的更新量，至少按 lr 计） | 编码差 1 的个数 | scale 差超过 1 个 FP16 ulp | 解码后的矩之差（相对最大值） |
+|---|---:|---:|---:|---:|---:|
+| FP32，随机状态上一步，65541 个元素 | 5737 | 3.7e-5 | 20 / 131082 | 0 | m 0.10%，v 0.64% |
+| BF16，随机状态上一步，40000 个元素 | 0 | 0 | 11 / 80000 | 0 | m 0，v 0.09% |
+| FP32，从初始状态各自走 200 步，16391 个元素 | 3346 | 2.5e-3（按 lr 计） | 1 / 32782 | 0 | m 0，v 0.17%；master 之差为最大总更新量的 0.30% |
+| BF16，从初始状态各自走 200 步 | 2 | 8.5e-3（按 lr 计） | 1 / 32782 | 0 | m 0，v 0.13%；master 之差为最大总更新量的 0.19% |
+
+  上表中“v 0.64%”一类的差来自差 1 的编码（v 的一个编码步长是组 scale 的 1/255）。上表的界限挡不住公式或运算顺序的小改动：weight decay 在 Adam 项之前乘只差 lr·wd 量级，BF16 master 差一个 ulp 也在界限内。所以同一个测试还把 `cpu_adamw8bit.cpp` 按 `-DSUROGATE_FORK_FLASH8_EXACT_DIVISION` 编译（与 kernel 一样做除法，生产构建不定义它），在上表四种情形和两种 lr 1e-2、weight decay 0.5、组 absmax 从约 1e-4 降到 1e-12 以下的 50 步情形（FP32、BF16 master）上要求 master、编码与 scale 和 kernel 逐位相同。本机上六种情形都逐位相同（0 个元素、0 个编码、0 个 scale 不同）。在源码副本上植入的变异都使这一项失败：fork 循环中 `(1 − beta2)·g·g` 改为 `(1 − beta2)·(g·g)`、weight decay 移到 Adam 项之前、m 的 absmax 下限 1e-12 改为 1e-6，kernel 中同样的 `g·g` 改动与 v 的 absmax 下限改为 1e-6（模拟上游的改动）。weight decay 移位的变异只跑按界限比较的 8 项时全部通过。
+- checkpoint：`test_cpu_adamw_checkpoint.py` 中 `flash8_` 开头的 7 项主机检查（生产的写入器与读取器，需要 CUDA 头文件与 libcudart，没有时跳过）：布局（FP32 vector 为空，组在每个 master 处重新开始）、文件内容（名字、dtype、形状、格式 2）、保存后恢复逐位相同、两种格式互相拒绝（设了 `SUROGATE_FORK_CPU_ADAMW_ALLOW_MISSING_STATE=1` 也拒绝）、无状态的旧文件被拒绝、`step_8bit` 按 dtype 分派，结果与直接调用 fork 的循环（`flash8_step_*`）逐位相同（循环与设备 kernel 的比较见上一项）、BF16 master 配 FP32 梯度被拒绝。
+
+### 编码在玩具问题上的表现
+
+`adam8bench quality` 在一个带噪声的二次函数上从同一起点分别用 FP32 矩（`cpu_adamw_step_bf16`）和 8-bit 状态训练 1000 步：32768 个参数，曲率 a_i 在 1 附近按对数均匀分布，FP32 master，BF16 梯度，lr 1e-3，不加 weight decay（两者只差矩的存法）。表中是 8-bit 的 loss 除以 FP32 的 loss：
+
+| 曲率的跨度 | 第 100 步 | 第 300 步 | 第 1000 步 |
+|---|---:|---:|---:|
+| 每个元素一个，跨 1 个数量级 | 1.0016 | 1.0019 | 0.9931 |
+| 每个元素一个，跨 2 个数量级 | 1.0015 | 1.1623 | 1.2597 |
+| 每个元素一个，跨 4 个数量级 | 1.0017 | 1.9031 | 9.1478（发散） |
+| 每 32 个元素一个，跨 4 个数量级 | 1.0029 | 1.0026 | 0.9908 |
+
+这是编码本身的性质，GPU 路径的 kernel 也一样：v 是 sqrt(v) 相对组内最大值的线性编码，组内 sqrt(v) 比最大值小 k 倍的元素的编码约为 255/k。跨 2 个数量级（k 约 100）时编码只有 2–3，sqrt(v) 舍入到最近的编码，相对误差可到约 ±20%，v 约 ±40%，更新量随之偏差，损失变差；k 超过约 510 时编码舍入为 0，解码出的 v 为 0，下一步的 v 只剩 (1−beta2)·g²，m/sqrt(v) 偏大，更新过大，跨 4 个数量级的一行因此发散。组内量级接近时（最后一行）与 FP32 矩没有区别。这只是玩具，不说明真实模型的收敛；真实梯度在 32 个相邻元素中的量级分布没有在本机测过，要在 5090 上用下面的第 3 项检查。
+
+### 速度（本机，未在 GPU 主机上测）
+
+`adam8.sh`（`adam8bench`，小模型形状，每次运行先跑一步预热，再取 3 步的中位数，3 轮）。主机与上节相同，测量期间 1 分钟负载在 8 到 90 之间变化，表中是 3 轮的范围。
+
+| master | PIN | 上游（FP32 矩） | T15（FP32 矩） | T38（8-bit 状态） |
+|---|---:|---:|---:|---:|
+| BF16 | 1 | 3808–5097 ms（21.4–28.6 ns/元素） | 236–467 ms（1.32–2.63 ns） | 536–791 ms（3.01–4.45 ns） |
+| BF16 | 2 | 4297–5451 ms | 636–1053 ms | 1206–1488 ms |
+| BF16 | 4 | 6152–11040 ms | 665–3470 ms | 608–3122 ms |
+| FP32 | 1 | — | 235–333 ms（1.32–1.87 ns） | 646–686 ms（3.63–3.85 ns） |
+| FP32 | 2 | — | 430–900 ms | 1006–1697 ms |
+| FP32 | 4 | — | 520–3408 ms | 999–2968 ms |
+
+（FP32 master 一行的“上游”没有测：`adam8.sh` 只对 BF16 master 运行开关关闭的上游循环。）每种配置在各轮、各 PIN 下的哈希都相同。
+
+解读：
+
+- 只有 PIN=1 的行可比。那里 8-bit 状态的循环比 T15 慢（按最好的一次是 2.3 倍，FP32 master 2.7 倍），比上游的标量循环快 4.8–9.5 倍（两组范围的极值之比）：单线程时两者都受计算限制，8-bit 每个元素多两次除法和一次平方根，还有编码与解码。8-bit 循环在本机单线程约 3.0–4.5 ns/元素，按 10.25 字节/元素只用了 2.3–3.4 GB/s 的带宽，远低于本机 4 线程约 56 GB/s 的流式带宽（上一节的参照），所以本机上它受计算限制。
+- PIN=2、4 的行被其他会话的负载支配（同一配置相差到 5 倍），不能用来比较。
+- 换算到 5090 主机（估计，不是测量）：路线图假设 AdamW 受内存带宽限制，22 → 10.25 字节/元素在 60–70 GB/s 时把 8B 的一遍从约 2.6–3.0 s 降到约 1.2–1.4 s。这需要主机的核足够让 8-bit 循环也达到带宽上限：按本机单线程最好的 3.0 ns/元素（约 6.3 个 2.1 GHz 周期）按频率换算，5 GHz 的核约要 8 个才能达到 65 GB/s；核更少或更慢时，8-bit 状态省内存但不一定省时间。要在 5090 主机上实测（下面第 2 项）。
+
+### 在 RTX 5090 主机上检查
+
+配置 C8 与上文相同（`examples/training/cpu-offload.yaml` 改为 `model: Qwen/Qwen3-8B`、`max_steps: 20`，`optimizer: adamw_8bit`），用 `surogate sft C8` 运行。
+
+1. 内存：一次不设、一次设 `SUROGATE_FORK_CPU_ADAMW_8BIT=1`，各运行到第 3 步，用 `grep VmHWM /proc/<pid>/status` 记下主机峰值内存。成立的标准：设开关的一次少至少 45 GB（算术值 48.1 GB）。不到 40 GB 说明还有别处分配 FP32 矩，查 `CPUAdamWState` 的使用者。
+2. 速度：同上两次，比较第 5–20 步的 `step_seconds` 中位数，并用 `nsys profile -t cuda,osrt -s cpu` 看最后一个反向 kernel 到下一步第一个前向 kernel 之间的空隙（CPU 优化器步）。不设开关的一次也设 `SUROGATE_FORK_CPU_ADAMW_SIMD=1`（T15），这样比较的是两种 SIMD 循环。先在主机上运行 `fork/native/bench/cpu-optimizer/adam8.sh csrc/build`（见下文复现），记下 `PINS` 设为 rank 线程掩码中 CPU 数时两种状态的 ns/元素。空隙缩短即证实速度收益；空隙变长说明这台主机上 8-bit 循环受计算限制，只用它省内存。
+3. 质量：两种状态各训练 1000 步（同一数据顺序与种子；T15 开着），比较每步 loss。成立的标准：最后 200 步的平均 loss 之差不超过不设开关时连跑两次的差的 2 倍，且没有发散。发散或明显变差时不要打开这个开关，并把结果记在 ledger T38 的 `conflict_history` 中（上面的玩具说明组内梯度量级差过大时编码会失效）。
+4. checkpoint：设开关，`max_steps: 30`、`save_steps: 10`，从第 10 步的 checkpoint 的副本恢复，与不中断的运行比较第 11–30 步的 loss（应逐位相同，恢复不改变状态；前提与上文 T13–T15 的检查相同：同一配置连跑两次可复现）；`adam.m` 文件约为 `adam.v` 的大小，每个都约 8.7 GB（8B，每个参数 1 + 1/16 字节）。再不设开关从这个 checkpoint 恢复，应以提到 `SUROGATE_FORK_CPU_ADAMW_8BIT=1` 的消息拒绝。
+5. `fork/dev test gpu` 照常通过（GPU 用例不经过这条路径）。
+
+### T38 的复现
+
+`adam8.sh` 与 `step.sh` 一样读取构建目录中的 `compile_commands.json`（`make configure`，再 `cmake -S csrc -B csrc/build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON`），然后 `fork/native/bench/cpu-optimizer/adam8.sh csrc/build`。它用 `cpu_adamw.cpp`、`cpu_step_kernels.cpp` 与 `cpu_adamw8bit.cpp` 各自的编译命令编译这三个文件，链接进 `adam8bench.cpp`，按 `ROUNDS` 轮运行上面的 AdamW 与范数各行（`PINS`、`SHAPE`、`REPS` 可改），最后运行玩具问题（`QUALITY=0` 跳过）。本机没有完整的 CMake 配置（缺 cuDNN、cuBLAS 库与 NCCL），上面的数字用的是按 `csrc/CMakeLists.txt` 中 `surogate-common` 的编译选项重建的命令（GCC 13，`-O3 -fopenmp`，两个 fork 源文件另加 `-fno-math-errno -ffp-contract=off`）。
 
 ## GPT-OSS 预量化 LoRA 的专家输入梯度
 

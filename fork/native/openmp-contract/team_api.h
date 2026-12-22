@@ -23,6 +23,8 @@ bool fork_omp_dynamic();
 RegionReport fork_omp_region(std::size_t n);
 double fork_ordered_sum(const float* d, std::size_t n, int threads);
 double fork_ordered_sum_auto(const float* d, std::size_t n);
+// ordered_block_sum with the interleaved block sums of SUROGATE_FORK_CPU_NORM_ILP=1 (ledger T39) on or off.
+double fork_ordered_sum_ilp(const float* d, std::size_t n, int threads, bool ilp);
 // Synthetic callers for the sharing rule: slot `id` stands for one thread, `now_ns` is its clock, `group` its
 // serial group (nullptr: none), `reserved` the CPUs it leaves to another member of its group (1 for a grouped host
 // function, as OmpTeam(n, OmpHostFunction{group}) passes).
