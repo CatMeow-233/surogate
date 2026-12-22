@@ -65,6 +65,21 @@ candidates = [["csrc/build-serve/serve_bench/sinfer_causal_softmax_attention_ben
 candidates = [["fork/native/bench/ggml-columns/run.sh"]]
 [tool.exp_train]
 candidates = [["fork/dev", "exp-train"]]
+# GNU time 打印子进程的主机内存峰值；没有它时用同样格式的 Python 包装（getrusage 的 ru_maxrss，最大的一个子进程）。
+[tool.hostmem]
+candidates = [["/usr/bin/time", "-v"], ["python3", "-I", "-c", "import resource, subprocess, sys; code = subprocess.call(sys.argv[1:]); print('\\tMaximum resident set size (kbytes): %d' % resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss, file=sys.stderr); sys.exit(code)"]]
+[tool.check_pytest]
+candidates = [[".venv/bin/python", "-m", "pytest", "-p", "no:cacheprovider"], ["python3", "-m", "pytest", "-p", "no:cacheprovider"]]
+[tool.integration_tests]
+candidates = [["csrc/build/integration-tests"]]
+[tool.adam8_run]
+candidates = [["fork/native/bench/cpu-optimizer/adam8.sh"]]
+[tool.constraint_fill_run]
+candidates = [["fork/native/bench/constraint-fill/run.sh"]]
+[tool.sampling_client]
+candidates = [[".venv/bin/python", "fork/patches/bench/serve_sampling_http.py"], ["python3", "fork/patches/bench/serve_sampling_http.py"]]
+[tool.lookup_client]
+candidates = [[".venv/bin/python", "-I", "fork/patches/bench/serve_lookup_draft.py"], ["python3", "-I", "fork/patches/bench/serve_lookup_draft.py"]]
 
 # -- 输入：模型、配置、数据。hub 模型默认可用；其余由 --inputs 文件或 CARD_INPUT_<ID> 给出，缺少就跳过 ---
 [input.qwen3-0_6b]
@@ -229,6 +244,54 @@ kind = "config"
 desc = "W-0.6B-GRPO 的 infer.yaml，max_num_seqs: 64"
 local = true
 
+# T42、T43：服务端采样与语法掩码
+[input.llama3-8b-fp8]
+kind = "artifact"
+desc = "Llama-3-8B FP8 的 .sinfer 或目录（T42：Llama 的默认采样 top_p < 1、top_k 未设）"
+local = true
+[input.llama32-1b]
+kind = "artifact"
+desc = "Llama-3.2-1B 的 .sinfer 或目录（T42）"
+local = true
+[input.q8b-tokenizer]
+kind = "data"
+desc = "Qwen3-8B 的 tokenizer.json（T43 的主机掩码基准 constraint-fill/run.sh）"
+local = true
+
+# T74、T75：THOR 的工具推理 GRPO（fork/docs/thor-grpo.md 第 4 节的配置，由所有者准备）
+[input.qwen2-math-7b]
+kind = "artifact"
+desc = "Qwen2.5-Math-7B（或 THOR 检查点）的本地目录（T74 的 GPU 测试设 QWEN2_MODEL_PATH）"
+local = true
+[input.thor-root]
+kind = "data"
+desc = "THOR 的检出目录 thor_edit_exp（T75 的 THOR_ROOT）"
+local = true
+[input.thor-smoke-train]
+kind = "config"
+desc = "thor-grpo.md 第 4 节的 train.yaml，max_steps: 2（第 6 节第 2 项）"
+local = true
+[input.thor-train5]
+kind = "config"
+desc = "同一个 train.yaml，max_steps: 5（第 6 节第 8 项）"
+local = true
+[input.thor-train20]
+kind = "config"
+desc = "同一个 train.yaml，max_steps: 20（第 6 节第 5 项）"
+local = true
+[input.thor-infer]
+kind = "config"
+desc = "thor-grpo.md 第 4 节的 infer.yaml"
+local = true
+[input.thor-orch]
+kind = "config"
+desc = "thor-grpo.md 第 4 节的 orch.yaml，batch_size: 32、rollouts_per_example: 16（第 6 节第 2 项）"
+local = true
+[input.thor-orch-pastcut]
+kind = "config"
+desc = "thor-orch 的副本，环境参数 generate_past_cut: true（第 6 节第 8 项）"
+local = true
+
 # -- 负载 -----------------------------------------------------------------------------------
 
 # 原生 SFT：复制一个示例 YAML，改顶层键（与 benchmarks/benchmark_sft.sh 相同的做法），
@@ -251,6 +314,11 @@ wall_s = { reader = "run", field = "wall_s", better = "lower", kind = "speed", u
 peak_mib = { reader = "gpu", field = "peak_mib", better = "lower", kind = "memory", unit = "MiB", label = "显存峰值（nvidia-smi）", min_noise = 0.003 }
 saved_mib = { reader = "regex", source = "log", pattern = 'preallocate_exit.*?bytes=(\d+)', agg = "last", scale = 9.5367431640625e-07, better = "lower", kind = "memory", unit = "MiB", label = "saved-trace 持久缓冲", min_noise = 0.0 }
 sm_mhz = { reader = "gpu", field = "sm_mhz_median", better = "none", kind = "info", unit = "MHz", label = "SM 时钟中位数" }
+# 训练质量的读数（T38、T70、T71）：训练器 JSON 日志中每步的 loss 取最后 200 步的中位数（500 步与 1000 步的运行各一个），
+# 以及最后一次评估的 loss。只给人看：质量类的实验都是 class = "different"，不进入 best.env。
+loss_last200_of500 = { reader = "regex", file = "train-log.json", pattern = '"log": "step".*?"loss": ([-\d.eE+]+)', agg = "median", skip = 300, better = "lower", kind = "quality", label = "训练 loss 中位数（第 301–500 步）" }
+loss_last200_of1000 = { reader = "regex", file = "train-log.json", pattern = '"log": "step".*?"loss": ([-\d.eE+]+)', agg = "median", skip = 800, better = "lower", kind = "quality", label = "训练 loss 中位数（第 801–1000 步）" }
+eval_loss_last = { reader = "regex", file = "train-log.json", pattern = '"log": "eval".*?"loss": ([-\d.eE+]+)', agg = "last", better = "lower", kind = "quality", label = "最后一次评估的 loss" }
 [workload.sft.series]
 loss = { reader = "train_log", field = "loss" }
 norm = { reader = "train_log", field = "norm" }
@@ -286,6 +354,7 @@ warmup_runs = 0
 est_s = 1800
 [workload.grpo.metrics]
 cycle_s = { reader = "regex", source = "log", pattern = 'step=\d+ cycle=([\d.]+)s', agg = "median", skip = 2, better = "lower", kind = "speed", unit = "s", label = "周期中位数（第 3 步起）" }
+cycle_first_s = { reader = "regex", source = "log", pattern = 'step=\d+ cycle=([\d.]+)s', agg = "first", better = "lower", kind = "speed", unit = "s", label = "第 1 步的周期（含预热）" }
 pack_s = { reader = "regex", source = "log", pattern = 'step=\d+ cycle=[\d.]+s publish=[\d.]+s pack=([\d.]+)s', agg = "median", skip = 2, better = "lower", kind = "speed", unit = "s", label = "pack（等 rollout）中位数" }
 publish_s = { reader = "regex", source = "log", pattern = 'step=\d+ cycle=[\d.]+s publish=([\d.]+)s', agg = "median", skip = 2, better = "lower", kind = "speed", unit = "s", label = "publish 中位数" }
 wall_s = { reader = "run", field = "wall_s", better = "lower", kind = "speed", unit = "s", label = "墙钟" }
@@ -411,8 +480,8 @@ small_down_us = { reader = "regex", pattern = 'BENCH op=linear_add n=2048 k=6144
 kind = "command"
 domain = "serve"
 desc = "fork/native/bench/ggml-columns/run.sh（T58 列数扩展，同一进程内比较各变体）"
-cmd = ["{tool.ggml_columns_run}", "{root}/csrc/build-serve", "--repeat", "31"]
-env = { OUT = "{work}/ggml-columns" }
+# run.sh 只从环境变量 OUT 取输出目录；负载的 env 不做占位符替换，所以经 env(1) 在命令行上给出，让表写进运行目录。
+cmd = ["env", "OUT={work}/ggml-columns", "{tool.ggml_columns_run}", "{root}/csrc/build-serve", "--repeat", "31"]
 compare = false
 est_s = 900
 [workload.ggml-columns.metrics]
@@ -451,7 +520,264 @@ est_s = 300
 h2d_gbs = { reader = "regex", pattern = 'host_to_device_memcpy_ce[\s\S]*?SUM host_to_device_memcpy_ce\s+([\d.]+)', better = "none", kind = "info", unit = "GB/s", label = "H2D（CE）" }
 d2h_gbs = { reader = "regex", pattern = 'device_to_host_memcpy_ce[\s\S]*?SUM device_to_host_memcpy_ce\s+([\d.]+)', better = "none", kind = "info", unit = "GB/s", label = "D2H（CE）" }
 
-# -- 实验：零代码的门槛（plan P0-1 到 P0-5） ---------------------------------------------------
+# 原生 SFT 加主机内存峰值（T38）：同一个训练命令在 GNU time -v（或同格式的 Python 包装，见 tool.hostmem）下
+# 运行，从 stderr 读最大 RSS。cpu_training 的 CPU AdamW 状态在主机上，nvidia-smi 看不到它。
+[workload.sft-hostmem]
+kind = "command"
+domain = "train"
+desc = "surogate sft，在 /usr/bin/time -v 下运行（主机内存峰值）"
+cmd = ["{tool.hostmem}", "{tool.surogate}", "sft", "{work}/config.yaml"]
+config = { from = "{root}/{base_yaml}", to = "config.yaml", set = { model = "{model}", output_dir = "{work}/out", log_file = "{work}/train-log.json", max_steps = "{steps}", save_steps = "{save_steps}" } }
+vars = { base_yaml = "examples/training/cpu-offload.yaml", steps = "20", save_steps = "1000000" }
+compare = false
+warmup_runs = 0
+est_s = 900
+[workload.sft-hostmem.metrics]
+host_peak_mib = { reader = "regex", source = "stderr", pattern = 'Maximum resident set size \(kbytes\): (\d+)', agg = "last", scale = 0.0009765625, better = "lower", kind = "memory", unit = "MiB", label = "主机内存峰值（最大 RSS）", min_noise = 0.003 }
+tok_s = { reader = "train_log", field = "tok_s", skip = 5, better = "higher", kind = "speed", unit = "tok/s", label = "训练吞吐（第 6 步起）" }
+step_ms = { reader = "train_log", field = "step_ms", skip = 5, better = "lower", kind = "speed", unit = "ms", label = "步时间中位数（第 6 步起）" }
+wall_s = { reader = "run", field = "wall_s", better = "lower", kind = "speed", unit = "s", label = "整个运行的墙钟" }
+peak_mib = { reader = "gpu", field = "peak_mib", better = "lower", kind = "memory", unit = "MiB", label = "显存峰值（nvidia-smi）", min_noise = 0.003 }
+[workload.sft-hostmem.series]
+loss = { reader = "train_log", field = "loss" }
+norm = { reader = "train_log", field = "norm" }
+
+# 离线蒸馏（T71）：先 surogate distill-capture 写 teacher 的 top-K sidecar（进运行目录的 out/），再 surogate sft。
+# top_k 在 YAML 的 distillation 段里（不是顶层键），由 sed 按 vars.topk 改写运行目录中的副本。
+[workload.sft-kd]
+kind = "command"
+domain = "train"
+desc = "surogate distill-capture 再 surogate sft（examples/distillation/qwen3-kd.yaml，top_k 由 vars.topk 给出）"
+cmd = ["sh", "-c", 'cfg=$1; k=$2; shift 2; sed -i "s/^  top_k: .*/  top_k: $k/" "$cfg" && "$@" distill-capture "$cfg" && "$@" sft "$cfg"', "sh", "{work}/config.yaml", "{topk}", "{tool.surogate}"]
+config = { from = "{root}/{base_yaml}", to = "config.yaml", set = { model = "{model}", output_dir = "{work}/out", log_file = "{work}/train-log.json", max_steps = "{steps}", save_steps = "{save_steps}" } }
+vars = { base_yaml = "examples/distillation/qwen3-kd.yaml", steps = "50", save_steps = "1000000", topk = "64" }
+compare = false
+warmup_runs = 0
+est_s = 900
+[workload.sft-kd.metrics]
+tok_s = { reader = "train_log", field = "tok_s", skip = 5, better = "higher", kind = "speed", unit = "tok/s", label = "训练吞吐（第 6 步起）" }
+step_ms = { reader = "train_log", field = "step_ms", skip = 5, better = "lower", kind = "speed", unit = "ms", label = "步时间中位数（第 6 步起）" }
+peak_mib = { reader = "gpu", field = "peak_mib", better = "lower", kind = "memory", unit = "MiB", label = "显存峰值（nvidia-smi）", min_noise = 0.003 }
+eval_loss_last = { reader = "regex", file = "train-log.json", pattern = '"log": "eval".*?"loss": ([-\d.eE+]+)', agg = "last", better = "lower", kind = "quality", label = "最后一次评估的 loss（只有 CE，两侧可比）" }
+loss_last200_of500 = { reader = "regex", file = "train-log.json", pattern = '"log": "step".*?"loss": ([-\d.eE+]+)', agg = "median", skip = 300, better = "none", kind = "info", label = "训练 loss 中位数（第 301–500 步；尾桶行的 KD 项不同，两侧不可比）" }
+[workload.sft-kd.series]
+loss = { reader = "train_log", field = "loss" }
+eval_loss = { reader = "train_log", field = "eval_loss" }
+
+# 只跑正确性检查（GPU pytest 文件等）：这一次运行是空操作，结论在“检查”里。
+[workload.checks-only]
+kind = "command"
+domain = "train"
+desc = "只跑检查；记录的这一次运行是空操作"
+cmd = ["{tool.python}", "-I", "-c", "pass"]
+compare = false
+warmup_runs = 0
+est_s = 5
+[workload.checks-only.metrics]
+wall_s = { reader = "run", field = "wall_s", better = "none", kind = "info", unit = "s", label = "墙钟（空操作）" }
+
+# 随机采样的服务负载（T42）：fork 的闭环客户端 serve_sampling_http.py（上游的 serve_http_bench 只做贪心）。
+[workload.serve-sampling]
+kind = "serve"
+domain = "serve"
+desc = "surogate serve + serve_sampling_http.py（温度、top_p、top_k 由 vars 给出）"
+server = ["{tool.surogate}", "serve", "{model}", "--host", "127.0.0.1", "--port", "{port}", "--served-model-name", "bench", "--no-prefix-reuse", "--max-num-seqs", "{lanes}", "--max-model-len", "{max_len}", "--request-log-jsonl", "{work}/requests.jsonl", "{args}"]
+ready = "http://127.0.0.1:{port}/health"
+client = [["{tool.sampling_client}", "--url", "http://127.0.0.1:{port}", "--model", "bench", "--label", "{label}", "--concurrency", "{users}", "--temperature", "{temperature}", "--top-p", "{top_p}", "--top-k", "{top_k}", "--max-tokens", "{max_tokens}", "--warmup", "{warmup_s}", "--seconds", "{window_s}"]]
+compare = false
+vars = { lanes = "32", max_len = "4096", users = "8", temperature = "0.6", top_p = "0.9", top_k = "0", max_tokens = "256", warmup_s = "10", window_s = "60" }
+warmup_runs = 0
+est_s = 300
+[workload.serve-sampling.metrics]
+output_tok_s = { reader = "json", source = "client", key = "output_tok_s", better = "higher", kind = "speed", unit = "tok/s", label = "输出 tok/s（窗口内）" }
+tpot_p50_ms = { reader = "json", source = "client", key = "tpot_p50_ms", better = "lower", kind = "speed", unit = "ms", label = "TPOT p50" }
+tpot_p99_ms = { reader = "json", source = "client", key = "tpot_p99_ms", better = "lower", kind = "speed", unit = "ms", label = "TPOT p99" }
+ttft_p50_ms = { reader = "json", source = "client", key = "ttft_p50_ms", better = "lower", kind = "speed", unit = "ms", label = "TTFT p50" }
+requests_failed = { reader = "json", source = "client", key = "requests_failed", better = "lower", kind = "quality", label = "失败的请求数", min_noise = 0.0 }
+acceptance = { reader = "jsonl", file = "{work}/requests.jsonl", where = { event = "request_done" }, num = "speculative.accepted_tokens", den = "speculative.drafted_tokens", agg = "ratio_of_sums", better = "higher", kind = "quality", unit = "", label = "草稿接受率（accepted/drafted）" }
+peak_mib = { reader = "gpu", field = "peak_mib", better = "lower", kind = "memory", unit = "MiB", label = "显存峰值", min_noise = 0.003 }
+sm_mhz = { reader = "gpu", field = "sm_mhz_median", better = "none", kind = "info", unit = "MHz", label = "SM 时钟中位数" }
+
+# 受约束的生成（T43）：同一个客户端带 --json-schema（fork/card/data/t43-record-schema.json，对应客户端固定的
+# “城市记录”提示）。生成在文档完整时结束，请求长度不一，比较 TPOT。
+[workload.serve-constrained]
+kind = "serve"
+domain = "serve"
+desc = "surogate serve + serve_sampling_http.py --json-schema"
+server = ["{tool.surogate}", "serve", "{model}", "--host", "127.0.0.1", "--port", "{port}", "--served-model-name", "bench", "--no-prefix-reuse", "--max-num-seqs", "{lanes}", "--max-model-len", "{max_len}", "{args}"]
+ready = "http://127.0.0.1:{port}/health"
+client = [["{tool.sampling_client}", "--url", "http://127.0.0.1:{port}", "--model", "bench", "--label", "{label}", "--concurrency", "{users}", "--temperature", "0.6", "--top-p", "0.95", "--top-k", "20", "--json-schema", "{root}/{schema}", "--max-tokens", "512", "--warmup", "10", "--seconds", "60"]]
+compare = false
+vars = { lanes = "64", max_len = "4096", users = "32", schema = "fork/card/data/t43-record-schema.json" }
+warmup_runs = 0
+est_s = 300
+[workload.serve-constrained.metrics]
+tpot_p50_ms = { reader = "json", source = "client", key = "tpot_p50_ms", better = "lower", kind = "speed", unit = "ms", label = "TPOT p50" }
+tpot_p99_ms = { reader = "json", source = "client", key = "tpot_p99_ms", better = "lower", kind = "speed", unit = "ms", label = "TPOT p99" }
+output_tok_s = { reader = "json", source = "client", key = "output_tok_s", better = "higher", kind = "speed", unit = "tok/s", label = "输出 tok/s（窗口内）" }
+requests_failed = { reader = "json", source = "client", key = "requests_failed", better = "lower", kind = "quality", label = "失败的请求数", min_noise = 0.0 }
+peak_mib = { reader = "gpu", field = "peak_mib", better = "lower", kind = "memory", unit = "MiB", label = "显存峰值", min_noise = 0.003 }
+
+# MTP 轮的查找草稿（T78）：一个用户，fork 的 serve_lookup_draft.py 发复制为主的请求（rewrite、extract）与对照
+# （prose），每类报告首 token 之后的 decode tok/s；输出用 serve_greedy_diff.py diff 比较（温度 0 时应逐字相同）。
+# _TRACE=1 只在开关打开时被读，让 B 侧的 server.log 有 “lookup draft (ledger T78)” 的计数行。
+[workload.serve-lookup]
+kind = "serve"
+domain = "serve"
+desc = "surogate serve --spec mtp + serve_lookup_draft.py"
+server = ["{tool.surogate}", "serve", "{model}", "--host", "127.0.0.1", "--port", "{port}", "--served-model-name", "bench", "--no-prefix-reuse", "--max-num-seqs", "{lanes}", "--max-model-len", "{max_len}", "--spec", "mtp", "--draft-tokens", "{d}", "--request-log-jsonl", "{work}/requests.jsonl", "{args}"]
+ready = "http://127.0.0.1:{port}/health"
+env = { SUROGATE_FORK_SERVE_LOOKUP_DRAFT_TRACE = "1" }
+client = [["{tool.lookup_client}", "run", "--url", "http://127.0.0.1:{port}", "--model", "bench", "--out", "{work}/lookup.jsonl", "--concurrency", "{users}", "--max-tokens", "{max_tokens}", "--temperature", "{temperature}", "--per-kind", "{per_kind}"]]
+capture = [["{tool.lookup_client}", "run", "--url", "http://127.0.0.1:{port}", "--model", "bench", "--out", "{work}/lookup.jsonl", "--concurrency", "{users}", "--max-tokens", "{max_tokens}", "--temperature", "{temperature}", "--per-kind", "{per_kind}"]]
+compare = { kind = "command", cmd = ["{tool.greedy_diff}", "diff", "{a}/lookup.jsonl", "{b}/lookup.jsonl"] }
+vars = { lanes = "1", users = "1", max_len = "16384", d = "1", max_tokens = "2048", temperature = "0", per_kind = "4" }
+warmup_runs = 0
+est_s = 300
+[workload.serve-lookup.metrics]
+rewrite_tok_s = { reader = "regex", source = "client", pattern = '^rewrite: \d+ requests, \d+ decode tokens, ([\d.]+) tok/s', better = "higher", kind = "speed", unit = "tok/s", label = "rewrite 类 decode tok/s（首 token 之后）" }
+extract_tok_s = { reader = "regex", source = "client", pattern = '^extract: \d+ requests, \d+ decode tokens, ([\d.]+) tok/s', better = "higher", kind = "speed", unit = "tok/s", label = "extract 类 decode tok/s" }
+prose_tok_s = { reader = "regex", source = "client", pattern = '^prose: \d+ requests, \d+ decode tokens, ([\d.]+) tok/s', better = "higher", kind = "speed", unit = "tok/s", label = "prose 类（无可复制）decode tok/s" }
+acceptance = { reader = "jsonl", file = "{work}/requests.jsonl", where = { event = "request_done" }, num = "speculative.accepted_tokens", den = "speculative.drafted_tokens", agg = "ratio_of_sums", better = "higher", kind = "info", unit = "", label = "草稿接受率（accepted/drafted）" }
+lookup_right = { reader = "regex", source = "server", pattern = 'lookup draft \(ledger T78\) .*?lookup right (\d+)', agg = "last", better = "none", kind = "info", label = "两种草稿不同处查找对的次数（B 侧）" }
+head_right = { reader = "regex", source = "server", pattern = 'lookup draft \(ledger T78\) .*?head right (\d+)', agg = "last", better = "none", kind = "info", label = "两种草稿不同处 head 对的次数（B 侧）" }
+index_builds = { reader = "regex", source = "server", pattern = 'lookup draft \(ledger T78\) .*?index builds (\d+)', agg = "last", better = "none", kind = "info", label = "建索引次数（B 侧）" }
+no_slot = { reader = "regex", source = "server", pattern = 'lookup draft \(ledger T78\) .*?no slot (\d+)', agg = "last", better = "none", kind = "info", label = "没有槽位的 lane 轮数（B 侧）" }
+peak_mib = { reader = "gpu", field = "peak_mib", better = "lower", kind = "memory", unit = "MiB", label = "显存峰值", min_noise = 0.003 }
+sm_mhz = { reader = "gpu", field = "sm_mhz_median", better = "none", kind = "info", unit = "MHz", label = "SM 时钟中位数" }
+
+# T82 的 kernel 表：fork/native/bench/ggml-columns/run.sh 只测一列的上游、dense 与 T82 的五种几何（同一进程）。
+[workload.ggml-columns-rows]
+kind = "command"
+domain = "serve"
+desc = "fork/native/bench/ggml-columns/run.sh --variants upstream,dense,rows2,rows4,rows8,rows4w48,rows8w48（T82）"
+cmd = ["env", "OUT={work}/ggml-columns", "{tool.ggml_columns_run}", "{root}/csrc/build-serve", "--repeat", "31", "--tokens", "1,2,3,4", "--variants", "upstream,dense,rows2,rows4,rows8,rows4w48,rows8w48"]
+compare = false
+est_s = 900
+[workload.ggml-columns-rows.metrics]
+rows = { reader = "regex", source = "stderr", pattern = 'wrote (\S+columns\.csv)', agg = "count", better = "none", kind = "info", label = "写出的表" }
+
+# T38、T39 的主机基准：fork/native/bench/cpu-optimizer/adam8.sh 用训练构建（csrc/build 的 compile_commands.json）
+# 的编译命令编出 adam8bench，同一进程内交替测 FP32 矩（上游、T15）、8-bit 状态（T38）与范数的两种求和（T39）。
+[workload.adam8-bench]
+kind = "command"
+domain = "train"
+desc = "fork/native/bench/cpu-optimizer/adam8.sh csrc/build（主机，不用显卡）"
+cmd = ["{tool.adam8_run}", "{root}/csrc/build", "{work}/adam8"]
+compare = false
+est_s = 600
+[workload.adam8-bench.metrics]
+t15_bf16_pin1_ns = { reader = "regex", pattern = 'mode=fp32-bf16 simd=1 shape=\S+ pin=1 .*?ns_per_elem=([\d.]+)', agg = "median", better = "lower", kind = "info", unit = "ns/元素", label = "T15 FP32 矩，BF16 master，PIN=1（各轮中位数）" }
+t38_bf16_pin1_ns = { reader = "regex", pattern = 'mode=8bit-bf16 simd=\d shape=\S+ pin=1 .*?ns_per_elem=([\d.]+)', agg = "median", better = "lower", kind = "info", unit = "ns/元素", label = "T38 8-bit 状态，BF16 master，PIN=1" }
+norm_pin1_ms = { reader = "regex", pattern = 'mode=norm ilp=0 shape=\S+ pin=1 .*?ms=([\d.]+)', agg = "median", better = "lower", kind = "info", unit = "ms", label = "范数，不设 T39，PIN=1" }
+norm_ilp_pin1_ms = { reader = "regex", pattern = 'mode=norm ilp=1 shape=\S+ pin=1 .*?ms=([\d.]+)', agg = "median", better = "lower", kind = "info", unit = "ms", label = "范数，T39，PIN=1" }
+quality_lines = { reader = "regex", pattern = '^quality mode=quality n=\d+ step=1000 ', agg = "count", better = "none", kind = "info", label = "玩具问题第 1000 步的行数（应为 4）" }
+
+# T43 的主机掩码时间：fork/native/bench/constraint-fill/run.sh（引擎自己的语法代码，不用显卡）。
+[workload.constraint-fill]
+kind = "command"
+domain = "serve"
+desc = "fork/native/bench/constraint-fill/run.sh csrc/build-serve <Qwen3-8B tokenizer.json>"
+cmd = ["{tool.constraint_fill_run}", "{root}/csrc/build-serve", "{input.q8b-tokenizer}", "{work}/constraint-fill"]
+compare = false
+est_s = 1200
+[workload.constraint-fill.metrics]
+valid_rows = { reader = "regex", pattern = 'rows=\d+ null_control=[\d.]+ verdict=VALID', agg = "count", better = "none", kind = "info", label = "VALID 的（语法，行数）行" }
+noisy_rows = { reader = "regex", pattern = 'rows=\d+ null_control=[\d.]+ verdict=NOISY', agg = "count", better = "none", kind = "info", label = "NOISY 的行（不说明任何事）" }
+pool4_rows64 = { reader = "regex", pattern = 'rows=64 arm=pool threads=4 .*?fraction_of_serial=([\d.]+)', agg = "max", better = "lower", kind = "info", label = "64 行、4 线程：线程池对串行的比值（两种语法中较大的；只在两行都 VALID 时有意义）" }
+masks_identical = { reader = "regex", pattern = '^MASKS identical$', agg = "count", better = "none", kind = "info", label = "MASKS identical（应为 1）" }
+
+# -- 第一次会话（优先级 1，约 14 小时的估计）------------------------------------------------------
+# 同一优先级内按本文件的顺序运行（先全部正确性检查，再速度与显存），所以这里的顺序就是回答问题的顺序：一张卡上
+# 预期收益最大的问题先回答。(1) 27B、1 个用户、1–3 个草稿：GGUF（unsloth/Qwen3.8-27B-GGUF UD-Q4_K_M）上的 T58
+# 多列验证、T78 查找草稿与两者一起，NVFP4（nvfp4-all）上的 T78（1、2 个草稿）；(2) 128 lane 的服务显存（P0-1、
+# T68）；(3) 训练（Z8 的带宽记录、T20）。时长都是 est_s 的估计；fork/docs/card.md 的“第一次会话”一节列出这些条目。
+
+[[experiment]]
+id = "T58-d{d}-m{mode}"
+topic = "T58"
+title = "GGUF K-quant 多列解码：27B UD-Q4_K_M、1 用户、MTP（lean kernel）"
+source = "fork/docs/performance.md#gguf-k-quant-多列解码ledger-t58"
+workload = "serve-board"
+model = "q38-27b-udq4km"
+class = "identical"
+matrix = { d = [1, 2, 3], mode = [1] }
+id_format = "T58-d{d}-m{mode}"
+vars = { lanes = "1", users = "1", greedy_conc = "1" }
+args = ["--spec", "mtp", "--draft-tokens", "{d}"]
+b = { env = { SUROGATE_SERVE_GGML_DECODE_COLUMNS = "{mode}" } }
+primary = "decode_tok_s"
+reads = ["decode_tok_s", "acceptance", "latency_p50_ms", "peak_mib"]
+expect = [{ metric = "decode_tok_s", verdict = "better" }]
+refute = [{ metric = "decode_tok_s", verdict = "worse" }]
+pass = "greedy 输出逐字相同；开关时 --draft-tokens 1 高于 83.3 tok/s（BENCHMARKS.md）；2、3 个草稿超过 1 个说明验证宽度是之前变慢的原因。接受率两侧应相同。"
+reads_text = "与 --spec none 的 greedy 比较另跑 P0-3 的对应格；9B Q5_K_M 的 MTP 1 行（221.9 tok/s）做同样的对照。plain kernel（mode 2）在优先级 3。"
+priority = 1
+est_s = 300
+
+[[experiment]]
+id = "T78-gguf-d{d}"
+topic = "T78"
+title = "MTP 轮的查找草稿：27B UD-Q4_K_M、1 用户、复制为主的请求"
+source = "fork/docs/performance.md#mtp-轮的查找草稿ledger-t78"
+workload = "serve-lookup"
+model = "q38-27b-udq4km"
+class = "identical"
+matrix = { d = [1, 2, 3] }
+id_format = "T78-gguf-d{d}"
+b = { env = { SUROGATE_FORK_SERVE_LOOKUP_DRAFT = "1" } }
+b_expect = ['lookup draft \(ledger T78\): on']
+primary = "rewrite_tok_s"
+reads = ["rewrite_tok_s", "extract_tok_s", "prose_tok_s", "acceptance", "lookup_right", "head_right", "peak_mib"]
+expect = [{ metric = "rewrite_tok_s", verdict = "better" }, { metric = "extract_tok_s", verdict = "better" }]
+refute = [{ metric = "prose_tok_s", verdict = "worse" }, { metric = "rewrite_tok_s", verdict = "worse" }]
+pass = "温度 0：serve_greedy_diff diff 打印 0 differ（输出逐字相同，否则是缺陷）；rewrite 与 extract 的 decode tok/s 在噪声之外高于关闭时，B 侧的 lookup right 明显多于 head right；prose 在噪声之内。"
+refute_text = "rewrite/extract 与关闭时相差在噪声之内，或 head right 与 lookup right 相当（head 本来就会复制）；prose 明显变慢说明 host 端的索引与选择进入了关键路径。"
+reads_text = "某个草稿数（2 或 3）开着查找时是否超过关闭时最好的草稿数：比较 T78-gguf-d1/d2/d3 三行的 B 与 A。server.log 最后一行 lookup draft (ledger T78) final 的其余计数：人工。"
+priority = 1
+est_s = 300
+
+[[experiment]]
+id = "T78-T58-d{d}"
+topic = "T78"
+title = "查找草稿与 T58 多列验证一起：27B UD-Q4_K_M、1 用户、2 与 3 个草稿"
+source = "fork/docs/performance.md#mtp-轮的查找草稿ledger-t78"
+workload = "serve-lookup"
+model = "q38-27b-udq4km"
+class = "identical"
+matrix = { d = [2, 3] }
+id_format = "T78-T58-d{d}"
+b = { env = { SUROGATE_FORK_SERVE_LOOKUP_DRAFT = "1", SUROGATE_SERVE_GGML_DECODE_COLUMNS = "1" } }
+b_expect = ['lookup draft \(ledger T78\): on']
+primary = "rewrite_tok_s"
+reads = ["rewrite_tok_s", "extract_tok_s", "prose_tok_s", "acceptance", "lookup_right", "head_right", "peak_mib"]
+expect = [{ metric = "rewrite_tok_s", verdict = "better" }]
+refute = [{ metric = "prose_tok_s", verdict = "worse" }, { metric = "rewrite_tok_s", verdict = "worse" }]
+pass = "输出逐字相同；T58 降低多列验证的成本，2、3 个草稿更便宜，查找的收益在这里应最大（performance.md 的估计）。与 T78-gguf-d2/d3（只有查找）和 T58-d2-m1/d3-m1（只有多列，另一个客户端）对照：组合不比单项好时只打开单项。"
+combines = "T78-gguf-d2,T78-gguf-d3,T58-d2-m1,T58-d3-m1"
+priority = 1
+est_s = 300
+
+[[experiment]]
+id = "T78-nvfp4-d{d}"
+topic = "T78"
+title = "MTP 轮的查找草稿：27B nvfp4-all、1 用户、复制为主的请求"
+source = "fork/docs/performance.md#mtp-轮的查找草稿ledger-t78"
+workload = "serve-lookup"
+model = "s27b-nvfp4"
+class = "identical"
+matrix = { d = [1, 2] }
+id_format = "T78-nvfp4-d{d}"
+b = { env = { SUROGATE_FORK_SERVE_LOOKUP_DRAFT = "1" } }
+b_expect = ['lookup draft \(ledger T78\): on']
+primary = "rewrite_tok_s"
+reads = ["rewrite_tok_s", "extract_tok_s", "prose_tok_s", "acceptance", "lookup_right", "head_right", "peak_mib"]
+expect = [{ metric = "rewrite_tok_s", verdict = "better" }, { metric = "extract_tok_s", verdict = "better" }]
+refute = [{ metric = "prose_tok_s", verdict = "worse" }, { metric = "rewrite_tok_s", verdict = "worse" }]
+pass = "同 T78-gguf：温度 0 输出逐字相同；rewrite 与 extract 更快，prose 不变；lookup right 明显多于 head right。"
+refute_text = "rewrite/extract 在噪声之内或更慢；prose 变慢。"
+priority = 1
+est_s = 240
 
 [[experiment]]
 id = "P0-1-l{lanes}"
@@ -461,7 +787,7 @@ source = "fork/docs/performance.md#对话-checkpoint-按使用计费t68"
 workload = "serve-startup"
 model = "s27b-nvfp4"
 class = "identical"
-matrix = { lanes = [128, 64, 48] }
+matrix = { lanes = [128] }
 id_format = "P0-1-l{lanes}"
 args = ["--kv-cache-dtype", "fp8"]
 b = { env = { SUROGATE_SERVE_CONVERSATION_CHECKPOINTS = "1" } }
@@ -473,6 +799,82 @@ pass = "128 lane：默认是否以 minimum Engine runtime reservation requires �
 refute_text = "=1 时 runtime 不变或 KV 容量不变：checkpoint 不是启动时扣掉的那部分。"
 reads_text = "多轮 agent 服务的代价（warm-turn 重新 prefill）由 T68 的 agentic 实验测。"
 priority = 1
+est_s = 240
+
+[[experiment]]
+id = "T68-l{lanes}"
+topic = "T68"
+title = "对话 checkpoint 按使用计费（启动）"
+source = "fork/docs/performance.md#对话-checkpoint-按使用计费t68"
+workload = "serve-startup"
+model = "s27b-nvfp4"
+class = "different"
+matrix = { lanes = [128] }
+id_format = "T68-l{lanes}"
+args = ["--kv-cache-dtype", "fp8"]
+b = { env = { SUROGATE_FORK_SERVE_ELASTIC_CHECKPOINTS = "1" } }
+primary = "runtime_mib"
+reads = ["started", "kv_tokens", "runtime_mib", "refused", "peak_mib"]
+expect = [{ metric = "runtime_mib", max_delta = -9000.0 }]
+pass = "128 lane 能启动，runtime= 比默认少约 9.4 GiB（计算）；与 P0-1 的同一格对照。"
+priority = 1
+est_s = 240
+
+[[experiment]]
+id = "Z8"
+topic = "Z8"
+title = "主机-设备带宽（nvbandwidth）"
+source = "fork/docs/perf-roadmap/README.md#先在-5090-上跑的零代码实验"
+mode = "record"
+workload = "nvbandwidth"
+reads = ["h2d_gbs", "d2h_gbs"]
+pass = "asyncEngineCount（deviceQuery）与 PCIe 宽度见“机器”一节；带宽记录。"
+priority = 1
+est_s = 300
+
+[[experiment]]
+id = "T20"
+topic = "T20"
+title = "不能捕获的 MoE 整步只预热一次（默认开启）"
+source = "fork/docs/performance.md#不能捕获的整步只预热一次"
+workload = "sft"
+model = "lfm2-8b-a1b"
+class = "identical"
+vars = { base_yaml = "examples/sft/lfm2/lfm25-lora-bf16.yaml", steps = "50" }
+set = { per_device_train_batch_size = "2", gradient_accumulation_steps = "4" }
+a = { env = { SUROGATE_FORK_FORCE_GRAPH_WARMUP = "1" } }
+b = {}
+primary = "tok_s"
+reads = ["tok_s", "step_ms", "peak_mib"]
+expect = [{ metric = "tok_s", min_ratio = 1.8 }]
+refute = [{ metric = "tok_s", verdict = "worse" }]
+pass = "tok/s 至少 1.8 倍；loss 与 MoE 统计逐位相同；allocator 峰值在 ±1% 内（performance.md 的估计 1.9–2.0 倍）。"
+reads_text = "nsys 中每个优化器步的 GemmGrouped 数减半；stderr 中一次 “DSL stack shrunk before full-step capture”：人工。"
+priority = 1
+est_s = 900
+
+# -- 实验：零代码的门槛（plan P0-1 到 P0-5） ---------------------------------------------------
+
+[[experiment]]
+id = "P0-1-l{lanes}"
+topic = "P0-1"
+title = "对话 checkpoint 降到 1 个（GRPO、批处理与无状态服务）"
+source = "fork/docs/performance.md#对话-checkpoint-按使用计费t68"
+workload = "serve-startup"
+model = "s27b-nvfp4"
+class = "identical"
+matrix = { lanes = [64, 48] }
+id_format = "P0-1-l{lanes}"
+args = ["--kv-cache-dtype", "fp8"]
+b = { env = { SUROGATE_SERVE_CONVERSATION_CHECKPOINTS = "1" } }
+primary = "kv_tokens"
+reads = ["started", "kv_tokens", "runtime_mib", "refused", "peak_mib"]
+expect = [{ metric = "started", b_min = 1.0 }, { metric = "runtime_mib", max_delta = -1000.0 }]
+refute = [{ metric = "kv_tokens", verdict = "worse" }]
+pass = "128 lane：默认是否以 minimum Engine runtime reservation requires 拒绝；=1 时能启动。64/48 lane：KV 容量明显增加（计算：64 lane 约 152k → 307k token），runtime 约少 (N-1) × 76 MiB。对比 BENCHMARKS.md 的 104,384 token。"
+refute_text = "=1 时 runtime 不变或 KV 容量不变：checkpoint 不是启动时扣掉的那部分。"
+reads_text = "多轮 agent 服务的代价（warm-turn 重新 prefill）由 T68 的 agentic 实验测。"
+priority = 2
 est_s = 240
 
 [[experiment]]
@@ -647,27 +1049,6 @@ manual_reason = "需要中断与恢复的四次 30 步运行和约 460 GB 磁盘
 # -- train-native：整步 warmup、回放、FP8 冻结权重（T20、T30、T31、T34–T37） ---------------------
 
 [[experiment]]
-id = "T20"
-topic = "T20"
-title = "不能捕获的 MoE 整步只预热一次（默认开启）"
-source = "fork/docs/performance.md#不能捕获的整步只预热一次"
-workload = "sft"
-model = "lfm2-8b-a1b"
-class = "identical"
-vars = { base_yaml = "examples/sft/lfm2/lfm25-lora-bf16.yaml", steps = "50" }
-set = { per_device_train_batch_size = "2", gradient_accumulation_steps = "4" }
-a = { env = { SUROGATE_FORK_FORCE_GRAPH_WARMUP = "1" } }
-b = {}
-primary = "tok_s"
-reads = ["tok_s", "step_ms", "peak_mib"]
-expect = [{ metric = "tok_s", min_ratio = 1.8 }]
-refute = [{ metric = "tok_s", verdict = "worse" }]
-pass = "tok/s 至少 1.8 倍；loss 与 MoE 统计逐位相同；allocator 峰值在 ±1% 内（performance.md 的估计 1.9–2.0 倍）。"
-reads_text = "nsys 中每个优化器步的 GemmGrouped 数减半；stderr 中一次 “DSL stack shrunk before full-step capture”：人工。"
-priority = 1
-est_s = 900
-
-[[experiment]]
 id = "T20-smoke"
 topic = "T20"
 title = "T20 的便宜冒烟：dummy GLM LoRA 10 步只看结果"
@@ -681,7 +1062,7 @@ b = {}
 primary = "tok_s"
 reads = ["tok_s"]
 pass = "10 步的 loss 逐位相同。dummy 模型太小，速度不作数。"
-priority = 1
+priority = 2
 est_s = 200
 
 [[experiment]]
@@ -720,7 +1101,7 @@ expect = [{ metric = "peak_mib", max_delta = -12288.0 }, { metric = "tok_s", min
 refute = [{ metric = "tok_s", verdict = "worse" }]
 pass = "saved-trace 的 bytes= 与 nvidia-smi 峰值至少少 12 GB；loss、梯度范数逐位相同；tok/s 中位数在 ±1% 内或更快。低于 1 GB 说明真实图中的 MoE 张量大多被判为跨层读取，记录下来。"
 reads_text = "nsys 的 Device-to-Device 字节数、默认 OOM 的 BT 能否跑完：人工。"
-priority = 1
+priority = 2
 est_s = 600
 
 [[experiment]]
@@ -1032,18 +1413,6 @@ priority = 2
 est_s = 300
 
 [[experiment]]
-id = "Z8"
-topic = "Z8"
-title = "主机-设备带宽（nvbandwidth）"
-source = "fork/docs/perf-roadmap/README.md#先在-5090-上跑的零代码实验"
-mode = "record"
-workload = "nvbandwidth"
-reads = ["h2d_gbs", "d2h_gbs"]
-pass = "asyncEngineCount（deviceQuery）与 PCIe 宽度见“机器”一节；带宽记录。"
-priority = 1
-est_s = 300
-
-[[experiment]]
 id = "Z9"
 topic = "Z9"
 title = "LM-head dX 的 matmul 启发式（SUROGATE_DEBUG_MATMUL_HEURISTICS=1）"
@@ -1247,7 +1616,7 @@ source = "fork/docs/performance.md#服务端-gqa-形状注册"
 workload = "attention-bench"
 class = "different"
 needs = ["csrc/build-serve/serve_bench/sinfer_causal_softmax_attention_bench"]
-checks = [{ name = "ctest", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_gqa_(attention|fork_shapes)", "--output-on-failure"] }]
+checks = [{ name = "ctest", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_gqa_(attention|fork_shapes)", "--output-on-failure"], reject = 'No tests were found|\*\*\*Skipped|The following tests did not run' }]
 b = { env = { SUROGATE_SERVE_GQA_FORK_SHAPES = "1" } }
 compare = false
 primary = "wall_s"
@@ -1284,7 +1653,7 @@ title = "NVFP4 通用形状单 token GEMV：正确性与 kernel 速度"
 source = "fork/docs/performance.md#服务端-nvfp4-通用形状的单-token-gemvledger-t46"
 workload = "nvfp4-gemv-bench"
 class = "different"
-checks = [{ name = "ctest", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_nvfp4_generic_gemv_fused", "--output-on-failure"] }]
+checks = [{ name = "ctest", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_nvfp4_generic_gemv_fused", "--output-on-failure"], reject = 'No tests were found|\*\*\*Skipped|The following tests did not run' }]
 b = { env = { SUROGATE_SERVE_NVFP4_GENERIC_GEMV_FUSED = "1" } }
 compare = false
 primary = "o_us"
@@ -1322,7 +1691,7 @@ title = "GGUF K-quant 多列解码：正确性与列数扩展表"
 source = "fork/docs/performance.md#gguf-k-quant-多列解码ledger-t58"
 mode = "record"
 workload = "ggml-columns"
-checks = [{ name = "ctest", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_linear_ggml_k", "--output-on-failure"], reject = "Only built-in zero-weight cases ran" }]
+checks = [{ name = "ctest", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_linear_ggml_k", "--output-on-failure"], reject = 'Only built-in zero-weight cases ran|No tests were found|\*\*\*Skipped|The following tests did not run' }]
 reads = ["rows"]
 pass = "四个 ctest 条目都通过（fixture 先用 gen_fixture.py 生成）；columns.csv 的 bitwise 列每行为 1，lean/plain 在 down 与 head 上 T=2 不超过 T=1 的约 1.1 倍。"
 reads_text = "columns.csv（运行目录下的 ggml-columns/）与 NCU=1 的 ncu.csv：人工读。"
@@ -1332,12 +1701,12 @@ est_s = 900
 [[experiment]]
 id = "T58-d{d}-m{mode}"
 topic = "T58"
-title = "GGUF K-quant 多列解码：27B UD-Q4_K_M、1 用户、MTP"
+title = "GGUF K-quant 多列解码：27B UD-Q4_K_M、1 用户、MTP（plain kernel；lean kernel 在优先级 1）"
 source = "fork/docs/performance.md#gguf-k-quant-多列解码ledger-t58"
 workload = "serve-board"
 model = "q38-27b-udq4km"
 class = "identical"
-matrix = { d = [1, 2, 3], mode = [1, 2] }
+matrix = { d = [1, 2, 3], mode = [2] }
 id_format = "T58-d{d}-m{mode}"
 vars = { lanes = "1", users = "1", greedy_conc = "1" }
 args = ["--spec", "mtp", "--draft-tokens", "{d}"]
@@ -1361,7 +1730,7 @@ model = "{m}"
 class = "identical"
 matrix = { m = ["q35-9b-q5km", "tinyllama-q5km", "q35-08b-q4km", "q8b-q4km", "q38-27b-udq4km"] }
 id_format = "T62-{m}"
-checks = [{ name = "ctest", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_fork_ggml_decode_fusion_test$", "--output-on-failure"] }]
+checks = [{ name = "ctest", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_fork_ggml_decode_fusion_test$", "--output-on-failure"], reject = 'No tests were found|\*\*\*Skipped|The following tests did not run' }]
 b = { env = { SUROGATE_FORK_GGML_FUSED_PROJECTIONS = "1" } }
 primary = "ms_per_token"
 reads = ["ms_per_token", "peak_mib", "sm_mhz"]
@@ -1382,7 +1751,7 @@ model = "{m}"
 class = "identical"
 matrix = { m = ["q35-9b-q5km", "tinyllama-q5km", "q35-08b-q4km", "q8b-q4km", "q38-27b-udq4km"] }
 id_format = "T63-{m}"
-checks = [{ name = "ctest", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_fork_ggml_decode_fusion_test$", "--output-on-failure"] }]
+checks = [{ name = "ctest", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_fork_ggml_decode_fusion_test$", "--output-on-failure"], reject = 'No tests were found|\*\*\*Skipped|The following tests did not run' }]
 b = { env = { SUROGATE_FORK_GGML_NORM_Q8 = "1" } }
 primary = "ms_per_token"
 reads = ["ms_per_token", "peak_mib", "sm_mhz"]
@@ -1403,7 +1772,7 @@ model = "{m}"
 class = "identical"
 matrix = { m = ["q35-9b-q5km", "tinyllama-q5km", "q35-08b-q4km", "q8b-q4km", "q38-27b-udq4km"] }
 id_format = "T62-T63-{m}"
-checks = [{ name = "ctest", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_fork_ggml_decode_fusion_test$", "--output-on-failure"] }]
+checks = [{ name = "ctest", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_fork_ggml_decode_fusion_test$", "--output-on-failure"], reject = 'No tests were found|\*\*\*Skipped|The following tests did not run' }]
 b = { env = { SUROGATE_FORK_GGML_FUSED_PROJECTIONS = "1", SUROGATE_FORK_GGML_NORM_Q8 = "1" } }
 primary = "ms_per_token"
 reads = ["ms_per_token", "peak_mib", "sm_mhz"]
@@ -1449,7 +1818,7 @@ expect = [{ metric = "kv_tokens", verdict = "better" }]
 refute = [{ metric = "decode_tok_s", verdict = "worse" }]
 pass = "resolved= 增加约 1.5 × embedding 字节（8B 约 0.92 GiB、27B W8 词表约 1.89 GiB；计算），nvfp4-all 不变；serve_greedy_diff diff 退出码 0；满并发没有显存不足。"
 reads_text = "mem-trace 的 derived planes w8 X MiB, marlin Y MiB（X+Y 不超过投影）：用 SUROGATE_SERVE_MEM_TRACE=1 人工读；expert 放置（--host-moe-layers auto）另跑 T66-moe。"
-priority = 1
+priority = 2
 
 [[experiment]]
 id = "T66-moe"
@@ -1498,7 +1867,7 @@ source = "fork/docs/performance.md#对话-checkpoint-按使用计费t68"
 workload = "serve-startup"
 model = "s27b-nvfp4"
 class = "different"
-matrix = { lanes = [128, 64, 48] }
+matrix = { lanes = [64, 48] }
 id_format = "T68-l{lanes}"
 args = ["--kv-cache-dtype", "fp8"]
 b = { env = { SUROGATE_FORK_SERVE_ELASTIC_CHECKPOINTS = "1" } }
@@ -1506,7 +1875,7 @@ primary = "runtime_mib"
 reads = ["started", "kv_tokens", "runtime_mib", "refused", "peak_mib"]
 expect = [{ metric = "runtime_mib", max_delta = -9000.0 }]
 pass = "128 lane 能启动，runtime= 比默认少约 9.4 GiB（计算）；与 P0-1 的同一格对照。"
-priority = 1
+priority = 2
 est_s = 240
 
 [[experiment]]
@@ -1594,7 +1963,7 @@ class = "different"
 matrix = { u = [4, 8, 16] }
 id_format = "R7-u{u}"
 vars = { users = "{u}" }
-checks = [{ name = "ctest", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_linear_fp8_block", "--output-on-failure"] }]
+checks = [{ name = "ctest", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_linear_fp8_block", "--output-on-failure"], reject = 'No tests were found|\*\*\*Skipped|The following tests did not run' }]
 b = { env = { SUROGATE_SERVE_FP8_BLOCK_MMA = "1", SUROGATE_SERVE_FP8_BLOCK_GEMV_TOKENS = "4" } }
 compare = false
 primary = "decode_tok_s"
@@ -1701,3 +2070,669 @@ title = "use_cuda_graphs: false 下 lmhead_drop_ignored_rows 开与关"
 source = "fork/docs/perf-roadmap/README.md#先在-5090-上跑的零代码实验"
 mode = "manual"
 manual_reason = "lmhead_drop_ignored_rows 是 GRPO/DPO 配置的键，需要所有者的 GRPO 配置各复制一份并改它与 use_cuda_graphs；放进 inputs 后可以改成 grpo 负载的一条。"
+
+# -- ledger T38、T39、T42、T43、T70、T71、T74、T75、T78、T82（优先级 1 的几条在文件开头） ---------------
+# 训练质量的开关（T38、T70、T71、T75）的条目都是 class = "different"：它们比较 loss 曲线或写明所有者要判断什么，
+# 从不进入 best.env。长的质量运行用两条 record（每种设置一条，基线跑两次给出运行间的差），不做 A/B 的重复测量。
+
+# T82：GGUF 单列解码的多行 block --------------------------------------------------------------------
+
+[[experiment]]
+id = "T82-kernels"
+topic = "T82"
+title = "GGUF 单列解码的多行 block：正确性与 kernel 表"
+source = "fork/docs/performance.md#gguf-单列解码的多行-blockledger-t82"
+mode = "record"
+workload = "ggml-columns-rows"
+checks = [
+    { name = "ggml-fixture", cmd = ["{tool.python}", "{root}/csrc/src/testing/serve/ops/linear/ggml/gen_fixture.py"] },
+    { name = "ctest-t82", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_linear_ggml_k_rows|^sinfer_fork_ggml_decode_fusion", "--output-on-failure"], reject = 'Only built-in zero-weight cases ran|No tests were found|\*\*\*Skipped|The following tests did not run' },
+]
+reads = ["rows"]
+pass = "fixture 生成后 ctest 全部通过（2、4、8 行的 32 与 48 warp 各一次，T62 融合网格 4 行一次）；columns.csv 每行 bitwise 为 1；rows2/4/8 在 down、o、down_q5、ssm_out_q5、down_9b、o_8b 上 vs_upstream_T1 明显小于 1，head 与 gate 约为 1。"
+refute_text = "所有形状都在 1 的 ±2% 内（尾波不是瓶颈），或者变慢（48 warp 的版本若在 Q6_K 上变慢，就是 load 提前得少的代价）。"
+reads_text = "columns.csv（运行目录的 ggml-columns/）的 blocks_per_sm 与 performance.md 的驻留表（Q4_K 20/10/5、Q5_K 18/9/4、Q6_K 16/8/4；48 warp 12/6、10/5）对照；NCU=1 的 ncu.csv：人工。"
+priority = 2
+est_s = 900
+
+[[experiment]]
+id = "T82-{m}-r{r}w{w}"
+topic = "T82"
+title = "GGUF 单列解码的多行 block：27B UD-Q4_K_M、1 lane、不带草稿"
+source = "fork/docs/performance.md#gguf-单列解码的多行-blockledger-t82"
+workload = "serve-fusion"
+model = "{m}"
+class = "identical"
+matrix = { m = ["q38-27b-udq4km"], r = [4, 8], w = [32, 48] }
+id_format = "T82-{m}-r{r}w{w}"
+args = ["--spec", "none"]
+checks = [
+    { name = "ggml-fixture", cmd = ["{tool.python}", "{root}/csrc/src/testing/serve/ops/linear/ggml/gen_fixture.py"] },
+    { name = "ctest-t82", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_linear_ggml_k_rows|^sinfer_fork_ggml_decode_fusion", "--output-on-failure"], reject = 'Only built-in zero-weight cases ran|No tests were found|\*\*\*Skipped|The following tests did not run' },
+]
+b = { env = { SUROGATE_FORK_GGML_DECODE_ROWS = "{r}", SUROGATE_FORK_GGML_DECODE_ROWS_WARPS = "{w}" } }
+primary = "ms_per_token"
+reads = ["ms_per_token", "peak_mib", "sm_mhz"]
+expect = [{ metric = "ms_per_token", verdict = "better" }]
+refute = [{ metric = "ms_per_token", verdict = "worse" }]
+pass = "比较输出 IDENTICAL；ms/token 在噪声之外下降。模型给出的范围（4 行、32 warp：27B 0–12.1% 的权重时间）只是估计。只有所有文件都不变慢、某个几何在所有文件上最快时才讨论默认值。"
+refute_text = "任何一个文件变慢。"
+priority = 2
+est_s = 200
+
+[[experiment]]
+id = "T82-{m}-r{r}w{w}"
+topic = "T82"
+title = "GGUF 单列解码的多行 block：9B Q5_K_M、8B Q4_K_M、0.8B Q4_K_M"
+source = "fork/docs/performance.md#gguf-单列解码的多行-blockledger-t82"
+workload = "serve-fusion"
+model = "{m}"
+class = "identical"
+matrix = { m = ["q35-9b-q5km", "q8b-q4km", "q35-08b-q4km"], r = [4, 8], w = [32, 48] }
+id_format = "T82-{m}-r{r}w{w}"
+args = ["--spec", "none"]
+checks = [
+    { name = "ggml-fixture", cmd = ["{tool.python}", "{root}/csrc/src/testing/serve/ops/linear/ggml/gen_fixture.py"] },
+    { name = "ctest-t82", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_linear_ggml_k_rows|^sinfer_fork_ggml_decode_fusion", "--output-on-failure"], reject = 'Only built-in zero-weight cases ran|No tests were found|\*\*\*Skipped|The following tests did not run' },
+]
+b = { env = { SUROGATE_FORK_GGML_DECODE_ROWS = "{r}", SUROGATE_FORK_GGML_DECODE_ROWS_WARPS = "{w}" } }
+primary = "ms_per_token"
+reads = ["ms_per_token", "peak_mib", "sm_mhz"]
+expect = [{ metric = "ms_per_token", verdict = "better" }]
+refute = [{ metric = "ms_per_token", verdict = "worse" }]
+pass = "比较输出 IDENTICAL；ms/token 在噪声之外下降（估计的上限：9B 18%、8B 36%、0.8B 2.7% 的权重时间）。"
+refute_text = "变慢。"
+priority = 4
+est_s = 200
+
+[[experiment]]
+id = "T82-mtp1"
+topic = "T82"
+title = "多行 block 与 MTP 1 个草稿（27B UD-Q4_K_M，草稿头的一列投影）"
+source = "fork/docs/performance.md#gguf-单列解码的多行-blockledger-t82"
+workload = "serve-board"
+model = "q38-27b-udq4km"
+class = "identical"
+vars = { lanes = "1", users = "1", greedy_conc = "1" }
+args = ["--spec", "mtp", "--draft-tokens", "1"]
+b = { env = { SUROGATE_FORK_GGML_DECODE_ROWS = "4" } }
+primary = "decode_tok_s"
+reads = ["decode_tok_s", "acceptance", "peak_mib"]
+expect = [{ metric = "decode_tok_s", verdict = "better" }]
+refute = [{ metric = "decode_tok_s", verdict = "worse" }]
+pass = "greedy 输出逐字相同；对照 BENCHMARKS.md 的 83.3 tok/s；T82 只改一列的 launch（MTP 草稿头的投影）。"
+priority = 2
+est_s = 300
+
+[[experiment]]
+id = "T58-T62-T63-T82-d{d}"
+topic = "T82"
+title = "GGUF 解码的四个开关一起（T58 lean、T62、T63、T82 4 行）：27B UD-Q4_K_M、1 用户、MTP"
+source = "fork/docs/performance.md#与已有开关的组合"
+workload = "serve-board"
+model = "q38-27b-udq4km"
+class = "identical"
+matrix = { d = [1, 2, 3] }
+id_format = "T58-T62-T63-T82-d{d}"
+vars = { lanes = "1", users = "1", greedy_conc = "1" }
+args = ["--spec", "mtp", "--draft-tokens", "{d}"]
+b = { env = { SUROGATE_SERVE_GGML_DECODE_COLUMNS = "1", SUROGATE_FORK_GGML_FUSED_PROJECTIONS = "1", SUROGATE_FORK_GGML_NORM_Q8 = "1", SUROGATE_FORK_GGML_DECODE_ROWS = "4" } }
+primary = "decode_tok_s"
+reads = ["decode_tok_s", "acceptance", "latency_p50_ms", "peak_mib"]
+expect = [{ metric = "decode_tok_s", verdict = "better" }]
+refute = [{ metric = "decode_tok_s", verdict = "worse" }]
+pass = "四个开关的任何组合都逐位相同（每个都逐位相同，作用于不同的 launch 或同一 launch 的不同方面）：greedy 输出逐字相同；比 T58-d{d}-m1 单独时更快才说明 T62、T63、T82 在 MTP 轮上也有收益（收益不能相加）。"
+combines = "T58-d{d}-m1,T62-q38-27b-udq4km,T63-q38-27b-udq4km,T82-q38-27b-udq4km-r4w32"
+priority = 2
+est_s = 300
+
+# T78：其余的查找草稿条目 ----------------------------------------------------------------------------
+
+[[experiment]]
+id = "T78-nvfp4-d{d}"
+topic = "T78"
+title = "MTP 轮的查找草稿：27B nvfp4-all、1 用户、3 个草稿"
+source = "fork/docs/performance.md#mtp-轮的查找草稿ledger-t78"
+workload = "serve-lookup"
+model = "s27b-nvfp4"
+class = "identical"
+matrix = { d = [3] }
+id_format = "T78-nvfp4-d{d}"
+b = { env = { SUROGATE_FORK_SERVE_LOOKUP_DRAFT = "1" } }
+b_expect = ['lookup draft \(ledger T78\): on']
+primary = "rewrite_tok_s"
+reads = ["rewrite_tok_s", "extract_tok_s", "prose_tok_s", "acceptance", "lookup_right", "head_right", "peak_mib"]
+expect = [{ metric = "rewrite_tok_s", verdict = "better" }, { metric = "extract_tok_s", verdict = "better" }]
+refute = [{ metric = "prose_tok_s", verdict = "worse" }, { metric = "rewrite_tok_s", verdict = "worse" }]
+pass = "同 T78-gguf：温度 0 输出逐字相同；rewrite 与 extract 更快，prose 不变；lookup right 明显多于 head right。"
+refute_text = "rewrite/extract 在噪声之内或更慢；prose 变慢。"
+priority = 2
+est_s = 240
+
+[[experiment]]
+id = "T78-gguf-d2-t07"
+topic = "T78"
+title = "查找草稿在温度 0.7（27B UD-Q4_K_M、2 个草稿）：只看速度"
+source = "fork/docs/performance.md#mtp-轮的查找草稿ledger-t78"
+workload = "serve-lookup"
+model = "q38-27b-udq4km"
+class = "different"
+vars = { d = "2", temperature = "0.7" }
+b = { env = { SUROGATE_FORK_SERVE_LOOKUP_DRAFT = "1" } }
+b_expect = ['lookup draft \(ledger T78\): on']
+compare = false
+primary = "rewrite_tok_s"
+reads = ["rewrite_tok_s", "extract_tok_s", "prose_tok_s", "acceptance"]
+pass = "温度 > 0 时是同一分布的另一份样本（结果不同，只记录）：看 tok/s 与接受率是否合理。"
+priority = 3
+est_s = 300
+
+[[experiment]]
+id = "T78-lanes8"
+topic = "T78"
+title = "查找草稿的 lane 池：8 条并发的复制请求（27B nvfp4-all）"
+source = "fork/docs/performance.md#mtp-轮的查找草稿ledger-t78"
+mode = "record"
+workload = "serve-lookup"
+model = "s27b-nvfp4"
+vars = { d = "2", lanes = "8", users = "8" }
+args = ["--spec-max-lanes", "8"]
+a = { env = { SUROGATE_FORK_SERVE_LOOKUP_DRAFT = "1" } }
+reads = ["index_builds", "no_slot", "rewrite_tok_s", "extract_tok_s"]
+pass = "index builds 约等于请求数（每个请求的 lane 建一次），不随轮数增长；no slot 约为（并发 lane 数 − _LANES）× 轮数。"
+refute_text = "index builds 随轮数增长：lane 池在抖动，是缺陷。"
+priority = 5
+est_s = 300
+
+# T42：服务端 nucleus 与宽采样的 FP32 归一化 --------------------------------------------------------
+
+[[experiment]]
+id = "T42-{m}-u{u}"
+topic = "T42"
+title = "FP32 归一化：Llama 的默认采样（top_p 0.9、top_k 不设），解码吞吐"
+source = "fork/docs/performance.md#服务端-nucleus-与宽采样的-fp32-归一化ledger-t42"
+workload = "serve-sampling"
+model = "{m}"
+class = "tolerance"
+matrix = { m = ["llama3-8b-fp8", "llama32-1b"], u = [1, 8, 32] }
+id_format = "T42-{m}-u{u}"
+vars = { users = "{u}" }
+checks = [{ name = "ctest-t42", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_(speculative_round(_sampler_fp32)?|sampler_fp32_wide(_on)?)_test$", "--output-on-failure"], reject = 'No tests were found|\*\*\*Skipped|The following tests did not run' }]
+b = { env = { SUROGATE_SERVE_SAMPLER_FP32 = "1" } }
+primary = "output_tok_s"
+reads = ["output_tok_s", "tpot_p50_ms", "tpot_p99_ms", "ttft_p50_ms", "requests_failed", "peak_mib"]
+expect = [{ metric = "output_tok_s", verdict = "better" }]
+refute = [{ metric = "output_tok_s", max_ratio = 1.05 }, { metric = "requests_failed", verdict = "worse" }]
+pass = "四个 ctest 条目通过（上游的投机轮测试与 fork 的 151,936 / 128,256 词表用例，开关 0 与 1）；容差是检查中的判决带（候选概率 1.1e-6）。路线图的成功标准：Llama-3-8B 至少 1.12 倍 tok/s、Llama-3.2-1B 至少 1.3 倍（估计）。"
+refute_text = "低于 1.05 倍：这条路线不是这些负载的瓶颈，开关保持关闭。"
+reads_text = "ncu 的 sm__inst_executed_pipe_fp64.sum 与 sampling_wide_fp32_kernel 的时间：见 T42-ncu（人工）。"
+priority = 3
+est_s = 300
+
+[[experiment]]
+id = "T42-mtp-p{p}"
+topic = "T42"
+title = "FP32 归一化与投机验证：Qwen3.5-9B NVFP4、MTP 2 个草稿，接受率不变"
+source = "fork/docs/performance.md#服务端-nucleus-与宽采样的-fp32-归一化ledger-t42"
+workload = "serve-sampling"
+model = "q35-9b-nvfp4"
+class = "tolerance"
+matrix = { p = ["0.9", "1"] }
+id_format = "T42-mtp-p{p}"
+vars = { users = "8", top_p = "{p}" }
+args = ["--spec", "mtp", "--draft-tokens", "2"]
+checks = [{ name = "ctest-t42", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_(speculative_round(_sampler_fp32)?|sampler_fp32_wide(_on)?)_test$", "--output-on-failure"], reject = 'No tests were found|\*\*\*Skipped|The following tests did not run' }]
+b = { env = { SUROGATE_SERVE_SAMPLER_FP32 = "1" } }
+primary = "output_tok_s"
+reads = ["output_tok_s", "acceptance", "tpot_p50_ms", "requests_failed"]
+# 证实只看接受率：两侧都读到（min_ratio 需要 A 的值）且判为未定（在噪声底之内或样本重叠）；tok/s 只记录。
+expect = [{ metric = "acceptance", verdict = "undecided", min_ratio = 0.0 }]
+refute = [{ metric = "acceptance", verdict = "worse" }, { metric = "acceptance", verdict = "better" }]
+pass = "top_p 0.9 与 1（不截断的验证列）：两侧的接受率之差在噪声底之内（判据是两次运行的统计误差）；记录 tok/s。"
+refute_text = "接受率在噪声之外变化。"
+priority = 4
+est_s = 300
+
+[[experiment]]
+id = "T42-ncu"
+topic = "T42"
+title = "FP32 归一化：ncu 下的 kernel 时间与运行时 FP64 指令数"
+source = "fork/docs/performance.md#服务端-nucleus-与宽采样的-fp32-归一化ledger-t42"
+mode = "manual"
+manual_reason = "需要在 ncu --target-processes all 下运行服务（performance.md 的命令），读 sm__inst_executed_pipe_fp64.sum（开关 1 时应接近 0）与 gpu__time_duration.sum；本命令不挂 profiler。"
+
+# T43：服务端语法掩码的线程池填充与锁页上传 ----------------------------------------------------------
+
+[[experiment]]
+id = "T43-host"
+topic = "T43"
+title = "语法掩码的主机时间（constraint-fill，不用显卡）"
+source = "fork/docs/performance.md#服务端语法掩码的线程池填充与锁页上传ledger-t43"
+mode = "record"
+workload = "constraint-fill"
+needs = ["csrc/build-serve/llguidance/release/libllguidance.a"]
+reads = ["valid_rows", "noisy_rows", "pool4_rows64", "masks_identical"]
+pass = "最后一行 MASKS identical；只看 VALID 的行：线程池臂的 fraction_of_serial < 1 才说明这台主机上线程池更快（路线图第一阶段的目标是 ≤ 0.25）。"
+refute_text = "VALID 的行里线程池在每个设置下都不快于串行（本机的结果是 1.07–6.0 倍）。"
+reads_text = "每个（语法，行数）的 fraction_of_serial、ratio_p10/p90 与 encode_calls 行：人工读 stdout.txt。语法库要先构建：cmake --build csrc/build-serve --target surogate_xgrammar surogate_llguidance_build。"
+priority = 3
+est_s = 1200
+
+[[experiment]]
+id = "T43-u{u}-n4"
+topic = "T43"
+title = "语法掩码线程池（N=4）：Qwen3-8B、JSON schema 约束的生成"
+source = "fork/docs/performance.md#服务端语法掩码的线程池填充与锁页上传ledger-t43"
+workload = "serve-constrained"
+model = "q8b-bf16"
+class = "identical"
+matrix = { u = [16, 32, 64] }
+id_format = "T43-u{u}-n4"
+vars = { users = "{u}" }
+b = { env = { SUROGATE_SERVE_CONSTRAINT_THREADS = "4" } }
+primary = "tpot_p50_ms"
+reads = ["tpot_p50_ms", "tpot_p99_ms", "output_tok_s", "requests_failed", "peak_mib"]
+expect = [{ metric = "tpot_p50_ms", verdict = "better" }]
+refute = [{ metric = "tpot_p50_ms", verdict = "worse" }, { metric = "requests_failed", verdict = "worse" }]
+pass = "受约束的 TPOT 在噪声之外下降（掩码与 token 按构造逐位相同，主机测试检查过；这里没有输出比较）。估计 16–64 用户每轮遮住 0.4–16 ms 主机时间（路线图），本机测得 64 行的串行掩码时间约 2 ms，是卡上收益的大致上限。"
+refute_text = "TPOT 不变：这段主机时间不在关键路径上，开关保持关闭。"
+reads_text = "nsys 的 cudaMemcpyAsync 次数（每个受约束的轮次从行数次降到连续 lane 段数次）：T43-nsys，人工。"
+priority = 4
+est_s = 300
+
+[[experiment]]
+id = "T43-u64-n{n}"
+topic = "T43"
+title = "语法掩码线程池：64 用户，N=1（只换拷贝）与 N=8"
+source = "fork/docs/performance.md#服务端语法掩码的线程池填充与锁页上传ledger-t43"
+workload = "serve-constrained"
+model = "q8b-bf16"
+class = "identical"
+matrix = { n = [1, 8] }
+id_format = "T43-u64-n{n}"
+vars = { users = "64" }
+b = { env = { SUROGATE_SERVE_CONSTRAINT_THREADS = "{n}" } }
+primary = "tpot_p50_ms"
+reads = ["tpot_p50_ms", "tpot_p99_ms", "output_tok_s", "requests_failed"]
+refute = [{ metric = "tpot_p50_ms", verdict = "worse" }]
+pass = "与 T43-u64-n4 一起看 N 的影响；N=1 只把逐行的 pageable 拷贝换成每段一次的锁页拷贝。"
+priority = 5
+est_s = 300
+
+[[experiment]]
+id = "T43-free-u64"
+topic = "T43"
+title = "语法掩码线程池对无约束请求没有代价（N=4，无 schema）"
+source = "fork/docs/performance.md#服务端语法掩码的线程池填充与锁页上传ledger-t43"
+workload = "serve-sampling"
+model = "q8b-bf16"
+class = "identical"
+vars = { lanes = "64", users = "64", top_p = "0.95", top_k = "20", max_tokens = "512" }
+b = { env = { SUROGATE_SERVE_CONSTRAINT_THREADS = "4" } }
+primary = "tpot_p50_ms"
+reads = ["tpot_p50_ms", "output_tok_s"]
+refute = [{ metric = "tpot_p50_ms", verdict = "worse" }]
+pass = "无约束时开关不起作用：TPOT 在噪声之内。受约束与无约束的 TPOT 差值在 N=0 与 N≥1 之间比较（与 T43-u64-n4 对照）。"
+priority = 5
+est_s = 300
+
+[[experiment]]
+id = "T43-nsys"
+topic = "T43"
+title = "语法掩码：nsys 的拷贝次数与 worker 线程时间线"
+source = "fork/docs/performance.md#服务端语法掩码的线程池填充与锁页上传ledger-t43"
+mode = "manual"
+manual_reason = "需要 nsys profile --trace=cuda,nvtx,osrt 下运行服务，再 nsys stats --report cuda_api_sum 数 cudaMemcpyAsync（performance.md 的命令）；本命令不挂 profiler。"
+
+# T38、T39：cpu_training 的 8-bit CPU AdamW 状态与范数的块交错（C8 = cpu-offload.yaml 改为 Qwen3-8B） ----
+
+[[experiment]]
+id = "T38-c8"
+topic = "T38"
+title = "cpu_training 的 8-bit CPU AdamW 状态：主机内存与步时间（C8，两侧都开 T15）"
+source = "fork/docs/performance.md#在-rtx-5090-主机上检查"
+workload = "sft-hostmem"
+model = "qwen3-8b"
+class = "different"
+vars = { steps = "20" }
+a = { env = { SUROGATE_FORK_CPU_ADAMW_SIMD = "1" } }
+b = { env = { SUROGATE_FORK_CPU_ADAMW_SIMD = "1", SUROGATE_FORK_CPU_ADAMW_8BIT = "1" } }
+primary = "host_peak_mib"
+reads = ["host_peak_mib", "step_ms", "tok_s", "peak_mib"]
+expect = [{ metric = "host_peak_mib", max_delta = -42915.0 }]
+refute = [{ metric = "host_peak_mib", min_delta = -38147.0 }]
+pass = "主机内存峰值少至少 45 GB（42,915 MiB；算术值 48.1 GB）；显存不变。步时间两侧都记录：B 更短即证实速度收益，更长说明这台主机上 8-bit 循环受计算限制，只用它省内存。结果与 FP32 矩不同（矩被量化），所以不进入 best.env。"
+refute_text = "少不到 40 GB（38,147 MiB）：还有别处分配 FP32 矩，查 CPUAdamWState 的使用者。"
+reads_text = "nsys -s cpu 中最后一个反向 kernel 到下一步第一个前向 kernel 的空隙：人工。"
+priority = 3
+est_s = 900
+
+[[experiment]]
+id = "T38-T39-adam8"
+topic = "T38"
+title = "CPU AdamW 与范数的主机基准（adam8.sh，FP32 矩、8-bit 状态、T39 的两种求和）"
+source = "fork/docs/performance.md#t38-的复现"
+mode = "record"
+workload = "adam8-bench"
+class = "different"
+needs = ["csrc/build/compile_commands.json"]
+reads = ["t15_bf16_pin1_ns", "t38_bf16_pin1_ns", "norm_pin1_ms", "norm_ilp_pin1_ms", "quality_lines"]
+pass = "记录这台主机上两种状态的 ns/元素与范数的两种求和（同一进程内交替）；8-bit 循环约 3.0–4.5 ns/元素是本机（4 vCPU）单线程的值，不是这台主机的预期。"
+reads_text = "默认 PINS 是 1 2 4；按 rank 线程掩码中的 CPU 数重跑（PINS=<n> fork/native/bench/cpu-optimizer/adam8.sh csrc/build）。T39 只有在每个 PIN 下都不更慢时才考虑默认打开：人工比较 stdout.txt 中各 PIN 的 mode=norm 行。玩具问题的 ratio 列：人工。"
+priority = 3
+est_s = 600
+
+[[experiment]]
+id = "T38-quality-fp32"
+topic = "T38"
+title = "T38 的质量：FP32 矩（T15）1000 步，跑两次给出运行间的差"
+source = "fork/docs/performance.md#在-rtx-5090-主机上检查"
+mode = "record"
+workload = "sft"
+model = "qwen3-8b"
+class = "different"
+vars = { base_yaml = "examples/training/cpu-offload.yaml", steps = "1000" }
+a = { env = { SUROGATE_FORK_CPU_ADAMW_SIMD = "1" } }
+repeats = 2
+reads = ["loss_last200_of1000", "step_ms", "tok_s"]
+pass = "与 T38-quality-8bit 一起由所有者判断：8-bit 的最后 200 步 loss 与 FP32 的差不超过这两次 FP32 运行之差的 2 倍，且没有发散（两次 FP32 逐位相同时没有波动带，只能看曲线是否重合）。每步 loss 在两侧运行目录的 train-log.json。"
+reads_text = "每步 loss 的曲线：所有者比较 runs/ 下三次运行的 train-log.json。发散或明显变差时不要打开 T38，并记在 ledger T38 的 conflict_history。"
+priority = 6
+est_s = 30000
+
+[[experiment]]
+id = "T38-quality-8bit"
+topic = "T38"
+title = "T38 的质量：8-bit 状态 1000 步（与 T38-quality-fp32 比较）"
+source = "fork/docs/performance.md#在-rtx-5090-主机上检查"
+mode = "record"
+workload = "sft"
+model = "qwen3-8b"
+class = "different"
+vars = { base_yaml = "examples/training/cpu-offload.yaml", steps = "1000" }
+a = { env = { SUROGATE_FORK_CPU_ADAMW_SIMD = "1", SUROGATE_FORK_CPU_ADAMW_8BIT = "1" } }
+reads = ["loss_last200_of1000", "step_ms", "tok_s"]
+pass = "所有者判断，判据见 T38-quality-fp32。"
+priority = 6
+est_s = 30000
+
+[[experiment]]
+id = "T38-checkpoint"
+topic = "T38"
+title = "T38 的 checkpoint：第 10 步恢复与不中断的运行逐位相同，不设开关时拒绝"
+source = "fork/docs/performance.md#在-rtx-5090-主机上检查"
+mode = "manual"
+manual_reason = "需要保存 checkpoint、复制后恢复、再不设开关从它恢复（performance.md 第 4 项）；本命令只做同一进程内的 A/B。"
+
+[[experiment]]
+id = "T39-c8"
+topic = "T39"
+title = "cpu_training：梯度范数的块交错（C8）"
+source = "fork/docs/performance.md#尚未在-gpu-上验证的部分"
+workload = "sft"
+model = "qwen3-8b"
+class = "identical"
+vars = { base_yaml = "examples/training/cpu-offload.yaml", steps = "20" }
+b = { env = { SUROGATE_FORK_CPU_NORM_ILP = "1" } }
+primary = "step_ms"
+reads = ["step_ms", "tok_s", "peak_mib"]
+expect = [{ metric = "step_ms", verdict = "better" }]
+refute = [{ metric = "step_ms", verdict = "worse" }]
+pass = "每步 loss 与梯度范数逐位相同（范数的求和顺序不变）；步时间更短（估计 8B 的范数一遍 0.25–0.5 s）。"
+refute_text = "更慢：本机 4 个线程时它每次都更慢，那样的结果就保持关闭。"
+reads_text = "nsys -s cpu 中 cpu_gradient_norm_squared 的时长；adam8bench norm 在每个 PIN 下的成对比较（T38-T39-adam8）：人工。"
+priority = 3
+est_s = 900
+
+# T70：8-bit AdamW 的 BF16 master 随机舍入（全参、Qwen3-1.7B，examples/training/full-finetune.yaml 改出） ---
+
+[[experiment]]
+id = "T70-speed"
+topic = "T70"
+title = "BF16 master 随机舍入：正确性与优化器 kernel 的代价（Qwen3-1.7B 全参 50 步）"
+source = "fork/docs/performance.md#8-bit-adamw-的-bf16-master-随机舍入"
+workload = "sft"
+model = "qwen3-1_7b"
+class = "different"
+vars = { base_yaml = "examples/training/full-finetune.yaml", steps = "50" }
+set = { optimizer = "adamw_8bit", master_dtype = "null", gradient_dtype = "null", learning_rate = "1e-5" }
+checks = [{ name = "integration-adamw8-sr", cmd = ["{tool.integration_tests}", "[adamw8-sr]"], reject = "No test cases matched" }]
+b = { env = { SUROGATE_FORK_ADAMW8_SR_MASTER = "1" } }
+b_expect = ["is rounded stochastically"]
+b_reject = ["has no effect here"]
+compare = false
+primary = "step_ms"
+reads = ["step_ms", "tok_s", "peak_mib"]
+expect = [{ metric = "step_ms", max_ratio = 1.03 }]
+refute = [{ metric = "step_ms", min_ratio = 1.03 }]
+pass = "integration-tests '[adamw8-sr]' 的三个用例通过；B 的启动日志说明 master 按随机舍入存储；步时间在 ±3% 内（估计：访存受限）。结果与上游不同（质量类改动），不进入 best.env。"
+refute_text = "步时间多出 3% 以上：看 ncu 的 dram__throughput 与 issue stall。"
+reads_text = "nsys stats --report cuda_gpu_kern_sum 中 kFlashAdamW8bitKernel<__nv_bfloat16, true> 与 <…, false> 的总时间：人工。"
+priority = 3
+est_s = 900
+
+[[experiment]]
+id = "T70-quality-sr"
+topic = "T70"
+title = "BF16 master 随机舍入的质量 (a)：开关为 1，Qwen3-1.7B 全参 500 步，lr 1e-5"
+source = "fork/docs/performance.md#8-bit-adamw-的-bf16-master-随机舍入"
+mode = "record"
+workload = "sft"
+model = "qwen3-1_7b"
+class = "different"
+vars = { base_yaml = "examples/training/full-finetune.yaml", steps = "500" }
+set = { optimizer = "adamw_8bit", master_dtype = "null", gradient_dtype = "null", learning_rate = "1e-5" }
+a = { env = { SUROGATE_FORK_ADAMW8_SR_MASTER = "1" } }
+reads = ["loss_last200_of500", "eval_loss_last", "step_ms", "peak_mib"]
+pass = "与 T70-quality-rn（开关关闭，上游的舍入到最近）和 T70-quality-fp32 一起由所有者判断：支持的结果是 (a) 的 loss 曲线在 (c) 两次运行的波动内、(b) 明显更高；推翻的结果是 (a) 偏离 (c)，或 (a) 与 (b) 没有差别。"
+reads_text = "每步 loss 与 eval loss 的曲线：runs/ 下各运行的 train-log.json，所有者比较。"
+priority = 5
+est_s = 1800
+
+[[experiment]]
+id = "T70-quality-rn"
+topic = "T70"
+title = "BF16 master 随机舍入的质量 (b)：开关关闭（上游的舍入到最近），同一配置"
+source = "fork/docs/performance.md#8-bit-adamw-的-bf16-master-随机舍入"
+mode = "record"
+workload = "sft"
+model = "qwen3-1_7b"
+class = "different"
+vars = { base_yaml = "examples/training/full-finetune.yaml", steps = "500" }
+set = { optimizer = "adamw_8bit", master_dtype = "null", gradient_dtype = "null", learning_rate = "1e-5" }
+reads = ["loss_last200_of500", "eval_loss_last", "step_ms", "peak_mib"]
+pass = "所有者判断，判据见 T70-quality-sr。"
+priority = 5
+est_s = 1800
+
+[[experiment]]
+id = "T70-quality-fp32"
+topic = "T70"
+title = "BF16 master 随机舍入的对照 (c)：FP32 master 与 FP32 梯度，跑两次"
+source = "fork/docs/performance.md#8-bit-adamw-的-bf16-master-随机舍入"
+mode = "record"
+workload = "sft"
+model = "qwen3-1_7b"
+class = "different"
+vars = { base_yaml = "examples/training/full-finetune.yaml", steps = "500" }
+set = { optimizer = "adamw_8bit", master_dtype = "fp32", gradient_dtype = "fp32", learning_rate = "1e-5" }
+repeats = 2
+reads = ["loss_last200_of500", "eval_loss_last", "step_ms", "peak_mib"]
+pass = "两次运行之差是 (a)、(b) 的参照带（配置没有 seed 键：两次逐位相同时没有波动带，只能看曲线是否重合）。"
+priority = 5
+est_s = 2400
+
+[[experiment]]
+id = "T70-4b-peak"
+topic = "T70"
+title = "Qwen3-4B 全参、BF16 master 加随机舍入能否放进 32 GB（50 步）"
+source = "fork/docs/performance.md#8-bit-adamw-的-bf16-master-随机舍入"
+mode = "record"
+workload = "sft"
+model = "qwen3-4b"
+class = "different"
+vars = { base_yaml = "examples/training/full-finetune.yaml", steps = "50" }
+set = { optimizer = "adamw_8bit", master_dtype = "null", gradient_dtype = "null", learning_rate = "1e-5", debug_memory_breakdown = "true" }
+a = { env = { SUROGATE_FORK_ADAMW8_SR_MASTER = "1" } }
+reads = ["peak_mib", "step_ms"]
+pass = "运行完成；显存峰值与 allocator 的分解（debug_memory_breakdown，stderr.txt）在 32 GB 内（算术：状态约 24.4 GB，不含激活）。"
+priority = 5
+est_s = 1200
+
+[[experiment]]
+id = "T70-resume"
+topic = "T70"
+title = "随机舍入的恢复：第 10 步恢复到第 20 步与不中断的运行逐位相同"
+source = "fork/docs/performance.md#8-bit-adamw-的-bf16-master-随机舍入"
+mode = "manual"
+manual_reason = "需要保存 checkpoint、从第 10 步恢复并比较第 20 步的权重（开关 0 与 1 各一次）；本命令只做同一进程内的 A/B。"
+
+# T71：蒸馏损失的尾桶 KL（examples/distillation/qwen3-kd.yaml，Qwen3-1.7B → 0.6B） ---------------------
+# 尾桶 KL 是 teacher 与 student 都合并成 K+1 个结果之后的精确 KL，是全词表 KL 的下界，不是完整的 KL。
+
+[[experiment]]
+id = "T71-speed"
+topic = "T71"
+title = "尾桶 KL：正确性与每步的代价（top_k 64，50 步）"
+source = "fork/docs/performance.md#蒸馏损失的尾桶-kl"
+workload = "sft-kd"
+model = "qwen3-0_6b"
+class = "different"
+checks = [{ name = "integration-kd-tail-bucket", cmd = ["{tool.integration_tests}", "[kd-tail-bucket]"], reject = "No test cases matched" }]
+b = { env = { SUROGATE_FORK_KD_TAIL_BUCKET = "1" } }
+primary = "step_ms"
+reads = ["step_ms", "tok_s", "peak_mib"]
+refute = [{ metric = "step_ms", verdict = "worse" }]
+pass = "integration-tests '[kd-tail-bucket]' 通过（V = 32000 与 151936 上与 float64 一致，无尾部的行逐位等于开关关闭）；步时间在噪声之内（估计 < 0.5%）。kd_loss 在尾桶行是另一个量，两侧不可比；不进入 best.env。"
+refute_text = "步时间在噪声之外变长。"
+reads_text = "nsys stats 中 prepare_rows_kernel 的时间：人工。"
+priority = 3
+est_s = 900
+
+[[experiment]]
+id = "T71-quality-k{k}-off"
+topic = "T71"
+title = "尾桶 KL 的质量：开关关闭（上游的 zero 策略），500 步"
+source = "fork/docs/performance.md#蒸馏损失的尾桶-kl"
+mode = "record"
+workload = "sft-kd"
+model = "qwen3-0_6b"
+class = "different"
+matrix = { k = [64, 8] }
+id_format = "T71-quality-k{k}-off"
+vars = { steps = "500", topk = "{k}" }
+# qwen3-kd.yaml 没有评估集，蒸馏时 validation_split_ratio 又默认为 0：不给 validation_datasets 就没有 eval 行。
+# 用 gsm8k 的 test 切分（不进训练集，也没有教师 sidecar，只算 CE）。
+set = { validation_datasets = '[{path: OpenLLM-Ro/ro_gsm8k, type: auto, split: test}]' }
+reads = ["eval_loss_last", "step_ms"]
+pass = "与 T71-quality-k{k}-on 一起由所有者判断：eval loss（只有 CE）两侧可比。支持的结果：开关 1 的 eval loss 更低，top_k 8 时差距更大；推翻的结果：没有差别或更差。效果未测过，不事先假定有收益。"
+reads_text = "eval loss 的曲线：runs/ 下的 train-log.json，所有者比较。"
+priority = 5
+est_s = 1500
+
+[[experiment]]
+id = "T71-quality-k{k}-on"
+topic = "T71"
+title = "尾桶 KL 的质量：开关打开，500 步"
+source = "fork/docs/performance.md#蒸馏损失的尾桶-kl"
+mode = "record"
+workload = "sft-kd"
+model = "qwen3-0_6b"
+class = "different"
+matrix = { k = [64, 8] }
+id_format = "T71-quality-k{k}-on"
+vars = { steps = "500", topk = "{k}" }
+# qwen3-kd.yaml 没有评估集，蒸馏时 validation_split_ratio 又默认为 0：不给 validation_datasets 就没有 eval 行。
+# 用 gsm8k 的 test 切分（不进训练集，也没有教师 sidecar，只算 CE）。
+set = { validation_datasets = '[{path: OpenLLM-Ro/ro_gsm8k, type: auto, split: test}]' }
+a = { env = { SUROGATE_FORK_KD_TAIL_BUCKET = "1" } }
+reads = ["eval_loss_last", "step_ms"]
+pass = "所有者判断，判据见 T71-quality-k{k}-off。"
+priority = 5
+est_s = 1500
+
+# T74、T75：THOR 的工具推理 GRPO（fork/docs/thor-grpo.md 第 6 节） -----------------------------------
+
+[[experiment]]
+id = "T74-gpu-tests"
+topic = "T74"
+title = "Qwen2ForCausalLM：2 层切片的前向与 LoRA 偏置梯度（GPU pytest）"
+source = "fork/docs/thor-grpo.md#6-要在-rtx-5090-上做的测量"
+mode = "record"
+workload = "checks-only"
+checks = [
+    { name = "qwen2-onboarding-gpu", cmd = ["env", "QWEN2_MODEL_PATH={input.qwen2-math-7b}", "{tool.check_pytest}", "-q", "{root}/fork/patches/tests/models/test_qwen2_onboarding_gpu.py"], expect = "passed", reject = '\d+ (skipped|failed|errors?)\b|no tests ran' },
+    { name = "qwen2-lora-gpu", cmd = ["env", "QWEN2_MODEL_PATH={input.qwen2-math-7b}", "{tool.check_pytest}", "-q", "-s", "{root}/fork/patches/tests/models/test_qwen2_lora_gpu.py"], expect = "passed", reject = '\d+ (skipped|failed|errors?)\b|no tests ran' },
+]
+reads = ["wall_s"]
+pass = "两个测试文件都通过（不能有跳过）：前向四项 RMS 小于 5e-2、大激活的相对误差小于 2^-6；q/k/v 适配器梯度的余弦大于 0.98、相对 L2 不超过 max(0.1, 1.5 × 校准最差值)。"
+refute_text = "任何一项失败：先看 tmp/onboarding_qwen2_dumps 中哪一层开始偏离；-s 打印的 JSON 给出最差值。"
+priority = 3
+est_s = 5
+
+[[experiment]]
+id = "T74-smoke"
+topic = "T74"
+title = "Qwen2.5-Math-7B 的 THOR GRPO 能否装下并生成（2 步，batch 32 × 16）"
+source = "fork/docs/thor-grpo.md#6-要在-rtx-5090-上做的测量"
+mode = "record"
+workload = "grpo"
+class = "different"
+vars = { train_cfg = "{input.thor-smoke-train}", infer_cfg = "{input.thor-infer}", orch_cfg = "{input.thor-orch}" }
+a = { env = { SUROGATE_GRPO_SAMPLE_EXCLUDE = "1", SUROGATE_GRPO_DETOK = "incremental" } }
+reads = ["cycle_first_s", "peak_mib", "wall_s"]
+pass = "两步都完成即确认可运行（估计：底座 15.2 GB 加 LoRA 状态 0.65 GB）；OOM 即否定，记下 decode_memory_bytes 与 sequence_len。"
+reads_text = "第一步的 train/cycle_duration_ms、thor_tool_calls 的均值（应大于 0）与 sample_exclude 的比例（应接近 THOR 日志中被代码过滤掉的比例）：从运行目录的日志人工读。"
+priority = 5
+est_s = 1800
+
+[[experiment]]
+id = "T75-exclude-{v}"
+topic = "T75"
+title = "GRPO 逐 rollout 排除出组基线：SUROGATE_GRPO_SAMPLE_EXCLUDE={v}，20 步"
+source = "fork/docs/thor-grpo.md#6-要在-rtx-5090-上做的测量"
+mode = "record"
+workload = "grpo"
+class = "different"
+matrix = { v = [0, 1] }
+id_format = "T75-exclude-{v}"
+vars = { train_cfg = "{input.thor-train20}", infer_cfg = "{input.thor-infer}", orch_cfg = "{input.thor-orch}" }
+checks = [{ name = "thor-reward-main-thread", cmd = ["env", "THOR_ROOT={input.thor-root}", "{tool.check_pytest}", "-q", "{root}/fork/patches/tests/grpo/test_thor_env.py", "-k", "main_thread"], expect = "passed", reject = '\d+ (skipped|failed|errors?)\b|no tests ran' }]
+a = { env = { SUROGATE_GRPO_SAMPLE_EXCLUDE = "{v}", SUROGATE_GRPO_DETOK = "incremental" } }
+reads = ["cycle_s", "pack_s", "peak_mib", "wall_s"]
+pass = "奖励在编排器环境的工作进程主线程上计算（检查通过）。所有者比较两条：=1 时每步进入训练批次的 token（progress/decode_tokens 加 progress/prefill_tokens，不用 progress/tokens）恰好少掉该步 sample_exclude 为 1 的 rollout 的样本 token；周期时间记录。Pass@1 的差别是质量结果，不预测方向。不进入 best.env。"
+refute_text = "=1 时训练 token 少得不对。"
+reads_text = "每步的 progress/decode_tokens、progress/prefill_tokens、sample_exclude 与 AIME/AMC 的 Pass@1：从运行目录的日志人工读。"
+priority = 5
+est_s = 3600
+
+[[experiment]]
+id = "T75-pastcut-false"
+topic = "T75"
+title = "THOR 环境参数 generate_past_cut=false（5 步）"
+source = "fork/docs/thor-grpo.md#6-要在-rtx-5090-上做的测量"
+mode = "record"
+workload = "grpo"
+class = "different"
+vars = { train_cfg = "{input.thor-train5}", infer_cfg = "{input.thor-infer}", orch_cfg = "{input.thor-orch}" }
+a = { env = { SUROGATE_GRPO_SAMPLE_EXCLUDE = "1", SUROGATE_GRPO_DETOK = "incremental" } }
+reads = ["cycle_s", "wall_s"]
+pass = "所有者比较两条：true 时 thor_code_ok_changed_by_cut 的均值就是默认设置与 THOR 的代码过滤结果不同的 rollout 比例，接近 0 说明默认设置的差别可以忽略；两者 time/generate_completions 之差是多生成 token 的代价（没有估计值）。"
+reads_text = "thor_reached_cut、thor_code_ok_changed_by_cut、thor_untrained_tokens 的均值与 time/generate_completions：从运行目录的日志人工读。"
+priority = 6
+est_s = 1800
+
+[[experiment]]
+id = "T75-pastcut-true"
+topic = "T75"
+title = "THOR 环境参数 generate_past_cut=true（5 步）"
+source = "fork/docs/thor-grpo.md#6-要在-rtx-5090-上做的测量"
+mode = "record"
+workload = "grpo"
+class = "different"
+vars = { train_cfg = "{input.thor-train5}", infer_cfg = "{input.thor-infer}", orch_cfg = "{input.thor-orch-pastcut}" }
+a = { env = { SUROGATE_GRPO_SAMPLE_EXCLUDE = "1", SUROGATE_GRPO_DETOK = "incremental" } }
+reads = ["cycle_s", "wall_s"]
+pass = "所有者判断，判据见 T75-pastcut-false。"
+priority = 6
+est_s = 1800

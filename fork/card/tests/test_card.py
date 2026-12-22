@@ -107,12 +107,164 @@ def test_the_repository_catalog_loads_and_covers_the_topics():
     perf = (ROOT / "fork/docs/performance.md").read_text(encoding="utf-8")
     table = perf.split("## 找出受限资源")[0]
     for t in sorted(set(re.findall(r"T(\d+)", table)), key=int):
-        if 13 <= int(t) <= 68:
+        if int(t) >= 13:
             assert f"T{t}" in topics, f"T{t} is in performance.md but has no card experiment"
-    for t in ("T11", "T12", "T28", "T29", "P0-1", "P0-2", "P0-3", "P0-4", "P0-5"):
+    for t in ("T11", "T12", "T28", "T29", "T74", "T75", "P0-1", "P0-2", "P0-3", "P0-4", "P0-5"):
         assert t in topics
     for z in ("Z1", "Z2", "Z3", "Z4", "Z5", "Z6", "Z7", "Z8", "Z9", "Z10", "Z11"):
         assert z in topics, z
+
+
+# Ledger topics whose switch text names a variable but that have no experiment of their own, and why.
+SWITCH_TOPICS_WITHOUT_EXPERIMENT = {
+    "T2": "上游自己的选项 SUROGATE_FUSE_LORA_DX 的 fork 修改；performance.md 的“LoRA 融合输入梯度”没有写卡上检查的"
+    "负载与判据（只说要与 FP32 参考和非融合路径比较），先写出检查再加条目",
+    "T24": "默认开启的缺陷修复；三个 LEGACY 开关只恢复有缺陷的上游 kernel，不是候选；GPU 检查在 errata，"
+    "目录表以 T17-T27-fixes（manual）一条列出",
+    "T26": "默认开启的缺陷修复，没有 fork 自己的开关（SUROGATE_FP8_MOE_WEIGHT_CACHE 是上游的选项）；"
+    "GPU 检查在 errata，目录表以 T17-T27-fixes（manual）一条列出",
+}
+
+SWITCH_NAME = re.compile(r"\b(?:SUROGATE|JEV|SINFER)_[A-Z0-9_]+\b")
+
+
+def ledger_topics() -> list[dict]:
+    return tomllib.loads((ROOT / "fork/patches/ledger.toml").read_text(encoding="utf-8"))["topic"]
+
+
+def test_every_ledger_topic_with_a_switch_has_an_experiment():
+    """A topic whose switch field names a variable needs an experiment of that topic, or a listed reason."""
+    topics = {e.topic for e in C.load(CARD / "experiments.toml").experiments}
+    with_switch = {t["id"] for t in ledger_topics() if SWITCH_NAME.search(t.get("switch", ""))}
+    missing = sorted(with_switch - topics - set(SWITCH_TOPICS_WITHOUT_EXPERIMENT), key=lambda t: int(t[1:]))
+    assert not missing, f"ledger topics with a switch but no card experiment (add one or an exception): {missing}"
+    stale = sorted(t for t in SWITCH_TOPICS_WITHOUT_EXPERIMENT if t in topics or t not in with_switch)
+    assert not stale, f"exceptions that no longer apply (the topic has an experiment or no switch): {stale}"
+    assert all(reason for reason in SWITCH_TOPICS_WITHOUT_EXPERIMENT.values())
+
+
+def test_the_rule_counts_a_topic_without_an_experiment(tmp_path):
+    """The rule above on a catalog without T39: it must report T39."""
+    text = (CARD / "experiments.toml").read_text(encoding="utf-8")
+    blocks = text.split("\n[[experiment]]\n")
+    kept = [b for b in blocks if not re.search(r'^topic = "T39"$', b, re.MULTILINE)]
+    assert len(kept) < len(blocks)
+    cut = tmp_path / "experiments.toml"
+    cut.write_text("\n[[experiment]]\n".join(kept), encoding="utf-8")
+    topics = {e.topic for e in C.load(cut).experiments}
+    with_switch = {t["id"] for t in ledger_topics() if SWITCH_NAME.search(t.get("switch", ""))}
+    assert "T39" in with_switch - topics - set(SWITCH_TOPICS_WITHOUT_EXPERIMENT)
+
+
+# Switches that change training results (quality): never exportable, so every experiment that sets one is "different".
+QUALITY_SWITCHES = (
+    "SUROGATE_FORK_CPU_ADAMW_8BIT",  # T38
+    "SUROGATE_FORK_ADAMW8_SR_MASTER",  # T70
+    "SUROGATE_FORK_KD_TAIL_BUCKET",  # T71
+    "SUROGATE_GRPO_SAMPLE_EXCLUDE",  # T75
+)
+
+
+def test_training_quality_switches_are_of_the_class_different():
+    cat = C.load(CARD / "experiments.toml")
+    seen = set()
+    for e in cat.experiments:
+        names = set(e.a.env) | set(e.b.env)
+        for q in QUALITY_SWITCHES:
+            if q in names:
+                seen.add(q)
+                assert e.cls == "different", f"{e.id} sets {q} but is of the class {e.cls}"
+        if e.topic in ("T38", "T70", "T71", "T75") and e.mode != "manual":
+            assert e.cls == "different", f"{e.id} ({e.topic}) is a training-quality row but of the class {e.cls}"
+    assert seen == set(QUALITY_SWITCHES)
+
+
+def test_every_ctest_check_rejects_skipped_and_missing_tests():
+    """The fork's ctest entries return 77 (skipped) without a card or a fixture, and ctest exits 0 for skips."""
+    cat = C.load(CARD / "experiments.toml")
+    n = 0
+    for e in cat.experiments:
+        for chk in e.checks:
+            if "{tool.ctest}" not in chk["cmd"]:
+                continue
+            n += 1
+            rej = re.compile(chk.get("reject") or r"(?!)")
+            for out in (
+                "No tests were found!!!",
+                "  1/2 Test #1: x ....***Skipped   0.01 sec",
+                "The following tests did not run:",
+            ):
+                assert rej.search(out), f"{e.id}: check {chk['name']} accepts {out!r}"
+            assert not rej.search("100% tests passed, 0 tests failed out of 4"), f"{e.id}: {chk['name']} rejects a pass"
+    assert n
+
+
+EVAL_KEYS = ("eval_steps", "validation_datasets", "validation_split_ratio")
+
+
+def _eval_config(cat, e) -> dict:
+    """The keys that decide whether a training run evaluates: the base YAML with the row's sets applied."""
+    import yaml
+
+    w = cat.workloads[e.workload]
+    base = {**w.get("vars", {}), **e.vars}.get("base_yaml")
+    cfg = yaml.safe_load((ROOT / base).read_text(encoding="utf-8")) or {}
+    sets = {**w.get("config", {}).get("set", {}), **e.raw.get("set", {}), **e.a.set, **e.b.set}
+    for k in EVAL_KEYS:
+        if k in sets:
+            cfg[k] = yaml.safe_load(f"{k}: {sets[k]}")[k]
+    return cfg
+
+
+def test_every_row_that_reads_an_eval_loss_has_an_eval_set():
+    """An eval metric needs eval rows in train-log.json: eval_steps > 0 and an eval split or eval files.
+
+    Distillation turns the implicit validation_split_ratio off (sft_config.py), so a KD row needs
+    validation_datasets; the default ratio is 0.1 elsewhere.
+    """
+    cat = C.load(CARD / "experiments.toml")
+    seen = 0
+    for e in cat.experiments:
+        if not e.workload:
+            continue
+        ms = cat.workloads[e.workload].get("metrics", {})
+        if not any('"log": "eval"' in str(ms.get(r, {}).get("pattern", "")) for r in e.reads):
+            continue
+        seen += 1
+        cfg = _eval_config(cat, e)
+        assert int(cfg.get("eval_steps", 100) or 0) > 0, f"{e.id}: eval_steps is 0"
+        datasets = cfg.get("validation_datasets") or []
+        ratio = cfg.get("validation_split_ratio", 0.0 if cfg.get("distillation") else 0.1)
+        assert datasets or (ratio and ratio > 0), f"{e.id} reads an eval loss, but its config has no eval set"
+        assert isinstance(datasets, list) and all(isinstance(d, dict) and d.get("path") for d in datasets)
+    assert seen
+
+
+def test_a_row_judged_only_by_a_refute_rule_cannot_confirm_on_its_primary_alone():
+    """T42-mtp: the claim is an unchanged acceptance, so acceptance must be judged and must confirm the row."""
+    cat = C.load(CARD / "experiments.toml")
+    for eid in ("T42-mtp-p0.9", "T42-mtp-p1"):
+        e = cat.experiment(eid)
+        spec = cat.workloads[e.workload]["metrics"]["acceptance"]
+        assert spec["better"] != "none", "a metric without a direction is never better or worse: refute cannot fire"
+        assert [r["metric"] for r in e.expect] == ["acceptance"]
+        good = {"a": {"median": 0.7}, "b": {"median": 0.7}}
+        assert S.apply_rule(e.expect[0], good["a"], good["b"], {"verdict": "undecided"}) is True
+        assert S.apply_rule(e.expect[0], None, good["b"], {"verdict": "undecided"}) is None  # A missing: not confirmed
+
+
+def test_priority_one_is_the_first_session_in_the_documented_order():
+    """Priority 1 runs in catalog order: the 27B one-user rows, then serving memory at 128 lanes, then training."""
+    cat = C.load(CARD / "experiments.toml")
+    first = [e.id for e in cat.experiments if e.priority == 1]
+    card_md = (ROOT / "fork/docs/card.md").read_text(encoding="utf-8")
+    section = card_md.split("## 第一次会话", 1)[1].split("\n## ", 1)[0]
+    assert re.findall(r"^\| `([^`]+)`", section, re.MULTILINE) == first, "card.md's first-session table is stale"
+    serve_1user = [i for i in first if i.startswith(("T58-", "T78-"))]
+    memory = ["P0-1-l128", "T68-l128"]
+    assert first[: len(serve_1user)] == serve_1user and first[len(serve_1user) : len(serve_1user) + 2] == memory
+    train = first[len(serve_1user) + 2 :]
+    assert train and all(cat.experiment(i).workload in ("sft", "nvbandwidth") for i in train)
 
 
 def test_every_switch_in_the_catalog_exists_in_the_code():

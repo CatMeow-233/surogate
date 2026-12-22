@@ -1,0 +1,37 @@
+{
+  "title": "city_record",
+  "type": "object",
+  "properties": {
+    "name": {"type": "string"},
+    "population": {"type": "integer"},
+    "districts": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {"type": "string"},
+          "landmark": {"type": "string"}
+        },
+        "required": ["name", "landmark"],
+        "additionalProperties": false
+      }
+    },
+    "industries": {"type": "array", "items": {"type": "string"}},
+    "history": {"type": "string"},
+    "weather": {
+      "type": "object",
+      "properties": {
+        "spring": {"type": "string"},
+        "summer": {"type": "string"},
+        "autumn": {"type": "string"},
+        "winter": {"type": "string"}
+      },
+      "required": ["spring", "summer", "autumn", "winter"],
+      "additionalProperties": false
+    }
+  },
+  "required": ["name", "population", "districts", "industries", "history", "weather"],
+  "additionalProperties": false
+}

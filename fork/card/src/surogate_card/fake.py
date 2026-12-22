@@ -464,8 +464,57 @@ def agentic(args: list[str]) -> int:
     return 0
 
 
+def sampling_client(args: list[str]) -> int:
+    """serve_sampling_http.py: one JSON summary of a closed-loop window."""
+    msg = failing("run")
+    if msg:
+        print(msg, file=sys.stderr)
+        return 1
+    out = {
+        "output_tok_s": value("output_tok_s"),
+        "tpot_p50_ms": value("tpot_p50_ms"),
+        "tpot_p99_ms": value("tpot_p99_ms"),
+        "ttft_p50_ms": value("ttft_p50_ms"),
+        "requests_ok": 50,
+        "requests_failed": 0,
+        "concurrency": int(arg(args, "--concurrency", "1")),
+        "synthetic": True,
+    }
+    print(json.dumps(out, indent=2))
+    return 0
+
+
+def lookup_client(args: list[str]) -> int:
+    """serve_lookup_draft.py run: the outputs (for serve_greedy_diff.py diff) and one rate per kind of request."""
+    msg = failing("run")
+    if msg:
+        print(msg, file=sys.stderr)
+        return 1
+    out = arg(args, "--out")
+    if out:
+        Path(out).write_text(
+            json.dumps({"key": "fake:0", "variant": {}, "text": signature()}, sort_keys=True) + "\n", encoding="utf-8"
+        )
+    for kind in ("rewrite", "extract", "prose"):
+        print(f"{kind}: 4 requests, 4000 decode tokens, {value(f'{kind}_tok_s'):.1f} tok/s after the first token")
+    return 0
+
+
+def hostmem(args: list[str]) -> int:
+    """/usr/bin/time -v: run the wrapped (fake) command, then print its peak resident set as GNU time does."""
+    rest = args
+    if rest[1:3] == ["-m", "surogate_card.fake"]:  # the wrapped tool is itself a fake: [python, -m, module, name, ...]
+        rest = rest[3:]
+    code = main(rest) if rest else 0
+    print(f"\tMaximum resident set size (kbytes): {value('host_peak_mib') * 1024:.0f}", file=sys.stderr)
+    return code
+
+
 TOOLS = {
     "nvidia_smi": nvidia_smi,
+    "sampling_client": sampling_client,
+    "lookup_client": lookup_client,
+    "hostmem": hostmem,
     "ctest": check_tool,
     "http_bench": http_bench,
     "greedy_diff": capture,
