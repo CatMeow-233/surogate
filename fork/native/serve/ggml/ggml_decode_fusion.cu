@@ -286,6 +286,7 @@ struct PlanesState {
     std::mutex mutex;
     std::unordered_map<int, Buffer> by_device;
     std::vector<void*> retired;
+    std::size_t retired_bytes = 0; // kept allocated until the engine goes: planes_bytes() counts them
     ~PlanesState() {
         for (auto& [device, buffer] : by_device) {
             (void)device;
@@ -321,7 +322,10 @@ void* planes_buffer(std::size_t bytes, cudaStream_t stream) {
         (void)cudaGetLastError();
         return nullptr;
     }
-    if (buffer.data != nullptr) { state.retired.push_back(buffer.data); }
+    if (buffer.data != nullptr) {
+        state.retired.push_back(buffer.data);
+        state.retired_bytes += buffer.bytes;
+    }
     buffer.data  = data;
     buffer.bytes = grown;
     return data;
@@ -502,5 +506,16 @@ bool rmsnorm_q8(const sinfer::Tensor& x, const sinfer::Tensor& weight, float eps
 }
 
 LaunchCounts launch_counts() noexcept { return counts; }
+
+std::size_t planes_bytes() noexcept {
+    PlanesState& state = sinfer::ops::engine_slot<PlanesState>();
+    const std::lock_guard<std::mutex> lock(state.mutex);
+    std::size_t total = state.retired_bytes;
+    for (const auto& [device, buffer] : state.by_device) {
+        (void)device;
+        total += buffer.bytes;
+    }
+    return total;
+}
 
 } // namespace surogate_fork::ggml_decode_fusion

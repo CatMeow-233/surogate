@@ -220,7 +220,7 @@ def grpo_native_colocate(train_config, infer_config, orch_config):
             from surogate._fork.colocate_concurrency import resize_concurrency
 
             resize_concurrency(trainer.trainer, config, settings, infer_config, orch_config, fork_explicit_seqs, logger,
-                               execution=execution)
+                               execution=execution, train_config=train_config)
             if execution == "serve":
                 from surogate import _surogate_serve
                 weights = borrow_weights(trainer.trainer, bindings)

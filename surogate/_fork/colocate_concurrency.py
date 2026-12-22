@@ -8,7 +8,7 @@ and a KV capacity of ``context * concurrency`` tokens, whatever the card has lef
 ``SUROGATE_FORK_COLOCATE_CONCURRENCY=auto`` (read once, when the run starts; unset or any other value keeps upstream's
 choice) sizes the lanes after ``GRPOTrainer()`` is built and before the server is created:
 
-    lanes = (free - reserve) // (context * kv_bytes_per_token + lane_bytes)
+    lanes = (free - reserve - fp8_cache) // (context * kv_bytes_per_token + lane_bytes + graph_bytes)
 
 clamped to ``[upstream_default, cap]``: auto never runs fewer lanes than upstream would, and never more than the
 rollouts one step needs (``orch.batch_size``, at most ``orch.max_inflight_rollouts``) or
@@ -22,10 +22,25 @@ rollouts one step needs (``orch.batch_size``, at most ``orch.max_inflight_rollou
   layers are charged the full context, which overestimates.
 - ``lane_bytes`` = 8 x vocabulary + 1 MiB per lane: FP32 logits and probabilities of one row plus sampling state; an
   estimate of what the engine holds per lane besides KV, not read from the engine.
+- ``graph_bytes`` (serve path only) is the SharedServer's ordinary CUDA-graph allowance, which the engine books in its
+  device reservation beside the KV: the family's 12 MiB a lane (``ordinary_graph_allowance_per_lane_bytes`` in
+  ``family/impl/runtime/residual_policy.h``; Qwen3, Llama and the other plain-KV targets do not declare more) for the
+  first 128 lanes (``decode_batch_capacity``, ``kMaximumBatchColumns``), twice because the SharedServer is always armed
+  for adapters (``enable_lora``) and so captures every ordinary family again as base rounds
+  (``build_sequence_candidate`` in ``layouts_impl.h``). That is 24 MiB a lane up to 128 lanes, 3 GiB at 128; lanes
+  past 128 cost no graph bytes. Left out, it took 3 of the 4 GiB reserve at 128 lanes and more.
+- ``fp8_cache`` is the trainer's FP8 weight cache when it can still be allocated: recipe fp8-hybrid with LoRA and
+  ``fp8_weight_cache`` not ``off`` (or ``SUROGATE_ENABLE_FP8_WEIGHT_CACHE`` set). The cache is decided at the
+  trainer's first forward, inside a training phase, while the server sleeps and has released its KV; Auto then
+  takes it when it fits and the T35 tiers fill the free memory with images up to all of it. Either way it can take
+  up to 2 bytes per frozen element (forward image plus W^T, one FP8 byte each), and the next wake must map the KV
+  again. So that amount is set aside here: 2 x the elements of every layer's attention and MLP projections. For a
+  config whose projections are not plain dense ones (MoE experts, MLA, missing keys) the amount is unknown and auto
+  keeps upstream's lanes. Deciding the cache before the server takes its KV would avoid the reservation; not done.
 - ``reserve`` is ``SUROGATE_FORK_COLOCATE_RESERVE_MIB`` if set, else max(4 GiB, 12% of the card): the server's own
-  workspaces and graph pools, and what the trainer allocates lazily at its first training phase (optimizer state,
-  saved-tensor buffers, caches) after the server has taken its KV. A guess; the 5090 check in
-  fork/docs/performance.md measures both.
+  workspaces and its startup prefill graphs, and what the trainer allocates lazily at its first training phase
+  (optimizer state, saved-tensor buffers) after the server has taken its KV. It does not cover the graph allowance or
+  the FP8 cache above, which are priced on their own. A guess; the 5090 check in fork/docs/performance.md measures it.
 
 The two execution paths of ``shared_execution`` hold KV differently, so the hook is told which one runs:
 
@@ -61,6 +76,10 @@ PREFIX = "[colocate concurrency]"
 ATTENTION_LAYERS = ("full_attention", "sliding_attention")
 PAGE_ROWS = 128  # DecodePageRows in csrc/src/runtime/executor/paged_decode_cache.h
 EXECUTIONS = ("serve", "training")
+GRAPH_LANE_BYTES = 12 * (1 << 20)  # ordinary_graph_allowance_per_lane_bytes default, family/impl/runtime/residual_policy.h
+GRAPH_FLAVORS = 2  # SharedServer sets enable_lora: base rounds capture every ordinary family twice
+GRAPH_COLUMNS = 128  # kMaximumBatchColumns, csrc/src/serve/core/limits.h
+FP8_RECIPES = ("fp8-hybrid", "fp8_hybrid")
 
 
 def enabled(value: str | None = None) -> bool:
@@ -113,6 +132,40 @@ def cap_lanes(orch_batch_size, max_inflight, env: str | None = None) -> int:
     return cap
 
 
+def graph_lane_bytes(execution: str) -> int:
+    """The SharedServer's ordinary graph allowance per lane (first 128 lanes); the training path has no SharedServer."""
+    return GRAPH_LANE_BYTES * GRAPH_FLAVORS if execution == "serve" else 0
+
+
+def frozen_projection_elements(text: dict) -> int | None:
+    """Elements of the rank-2 projection weights of every layer (q, k, v, o, gate, up, down), or None when unknown."""
+    if any(text.get(k) for k in ("num_experts", "num_local_experts", "n_routed_experts", "kv_lora_rank", "q_lora_rank")):
+        return None
+    layers = text.get("num_hidden_layers")
+    hidden = text.get("hidden_size")
+    heads = text.get("num_attention_heads")
+    inter = text.get("intermediate_size")
+    if not layers or not hidden or not heads or not inter:
+        return None
+    kv_heads = text.get("num_key_value_heads", heads)
+    head_dim = text.get("head_dim") or hidden // heads
+    q, kv = int(heads) * int(head_dim), int(kv_heads) * int(head_dim)
+    hidden, inter = int(hidden), int(inter)
+    return int(layers) * (hidden * q + 2 * hidden * kv + q * hidden + 3 * hidden * inter)
+
+
+def fp8_cache_applies(train_config, env: dict) -> bool:
+    """Whether the trainer may allocate its FP8 weight cache lazily (see the module docstring)."""
+    if train_config is None:
+        return False
+    recipe = str(getattr(train_config, "recipe", "") or "").lower()
+    if recipe not in FP8_RECIPES or not getattr(train_config, "lora", False):
+        return False
+    if env.get("SUROGATE_ENABLE_FP8_WEIGHT_CACHE") is not None:
+        return True
+    return str(getattr(train_config, "fp8_weight_cache", "auto") or "auto").lower() != "off"
+
+
 def page_pool_budget(settings: dict, free: int) -> int:
     """The training path's decode page pool budget, as SharedModelServer sets it (0 means a quarter of free)."""
     configured = int(settings.get("decode_cache_bytes", 0) or 0)
@@ -131,31 +184,59 @@ class Choice:
     reason: str
 
 
+def lanes_that_fit(usable: int, lane: int, graph_lane: int) -> int:
+    """Lanes in ``usable`` bytes when each costs ``lane``, and the first GRAPH_COLUMNS also ``graph_lane``."""
+    if usable <= 0:
+        return 0
+    full = GRAPH_COLUMNS * (lane + graph_lane)
+    if usable < full:
+        return usable // (lane + graph_lane)
+    return GRAPH_COLUMNS + (usable - full) // lane
+
+
 def choose(*, free: int, total: int, context: int, per_token: int | None, vocab: int, floor: int, cap: int,
-           reserve: int, pool: int | None = None) -> Choice:
-    """The lane count for the numbers given (see the module docstring); ``pool`` is the page pool budget or None."""
+           reserve: int, pool: int | None = None, graph_lane: int = 0, fp8_cache: int | None = 0) -> Choice:
+    """The lane count for the numbers given (see the module docstring); ``pool`` is the page pool budget or None.
+
+    ``graph_lane`` is the server's graph allowance per lane (first 128 lanes), ``fp8_cache`` the bytes the trainer's
+    FP8 weight cache may still take (None: it may, but how much is unknown)."""
     if per_token is None:
         return Choice(floor, "KV bytes per token unknown for this architecture; upstream's lanes kept")
+    if fp8_cache is None:
+        return Choice(floor, "fp8-hybrid LoRA may allocate an FP8 weight cache while the server sleeps, and its size is "
+                             "unknown for this architecture; upstream's lanes kept")
     lane = context * per_token + 8 * vocab + MIB
-    usable = free - reserve
-    fit = max(0, usable) // lane
+    usable = free - reserve - fp8_cache
+    fit = lanes_that_fit(usable, lane, graph_lane)
     pool_note = ""
     if pool is not None:
         pool_fit = page_pool_lanes(pool, context, per_token)
         fit = min(fit, pool_fit)
         pool_note = f", decode page pool {pool / GIB:.2f} GiB holds {pool_fit}"
     lanes = max(floor, min(cap, fit))
-    why = (f"free {free / GIB:.2f} GiB of {total / GIB:.2f} GiB, reserve {reserve / GIB:.2f} GiB, "
-           f"{lane / MIB:.1f} MiB per lane ({context} tokens x {per_token} B + logits){pool_note}, fits {fit}, "
-           f"bounds [{floor}, {cap}]")
+    graphs = graph_lane * min(lanes, GRAPH_COLUMNS)
+    extra = f", FP8 weight cache {fp8_cache / GIB:.2f} GiB" if fp8_cache else ""
+    why = (f"free {free / GIB:.2f} GiB of {total / GIB:.2f} GiB, reserve {reserve / GIB:.2f} GiB{extra}, "
+           f"{lane / MIB:.1f} MiB per lane ({context} tokens x {per_token} B + logits)"
+           f" + {graph_lane / MIB:.0f} MiB graphs for the first {GRAPH_COLUMNS}{pool_note}, fits {fit}, "
+           f"bounds [{floor}, {cap}], graphs={graphs / GIB:.2f} GiB")
     return Choice(lanes, why)
 
 
+def fp8_cache_reserve(text: dict, train_config, env: dict) -> int | None:
+    """Bytes set aside for the trainer's FP8 weight cache: 0 when it cannot be allocated, None when unknown."""
+    if not fp8_cache_applies(train_config, env):
+        return 0
+    elements = frozen_projection_elements(text)
+    return None if elements is None else 2 * elements
+
+
 def resize_concurrency(trainer, model_config: dict, settings: dict, infer_config, orch_config, explicit, logger,
-                       env: dict | None = None, *, execution: str) -> Choice | None:
+                       env: dict | None = None, *, execution: str, train_config=None) -> Choice | None:
     """native_colocate hook, after GRPOTrainer() and before the server. None when the switch is off.
 
-    ``execution`` is what ``shared_execution`` chose: "serve" or "training" (see the module docstring)."""
+    ``execution`` is what ``shared_execution`` chose: "serve" or "training" (see the module docstring);
+    ``train_config`` gives the recipe, LoRA and ``fp8_weight_cache`` that decide the FP8 cache reservation."""
     env = os.environ if env is None else env
     if not enabled(env.get(ENV)):
         return None
@@ -176,7 +257,9 @@ def resize_concurrency(trainer, model_config: dict, settings: dict, infer_config
                                                  getattr(orch_config, "max_inflight_rollouts", None),
                                                  env.get(ENV_CAP))),
                         reserve=reserve_bytes(total, env.get(ENV_RESERVE)),
-                        pool=page_pool_budget(settings, free) if execution == "training" else None)
+                        pool=page_pool_budget(settings, free) if execution == "training" else None,
+                        graph_lane=graph_lane_bytes(execution),
+                        fp8_cache=fp8_cache_reserve(text, train_config, env))
         settings["max_concurrency"] = choice.lanes
         settings["kv_capacity"] = context * choice.lanes
         infer_config.max_num_seqs = choice.lanes

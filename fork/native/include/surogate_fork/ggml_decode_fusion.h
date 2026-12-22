@@ -98,6 +98,11 @@ bool dense_decode_ranges_launch(const ProjectionRange* projections, int count, s
 bool rmsnorm_q8(const sinfer::Tensor& x, const sinfer::Tensor& weight, float eps, bool unit_offset,
                 sinfer::Tensor& out, cudaStream_t stream);
 
+/// Bytes the fused norm's planes buffers of this engine hold (live and retired, every device). The
+/// buffer grows in the pre-capture warm-up like ggml::scratch_for's, so ggml::scratch_bytes() adds
+/// this for prepare_graphs to leave out of the graph figure, as it leaves out the scratch.
+[[nodiscard]] std::size_t planes_bytes() noexcept;
+
 // ---------------------------------------------------------------- launch counts
 
 /// Fused launches the calling thread has made since it started: what the GPU test reads to see

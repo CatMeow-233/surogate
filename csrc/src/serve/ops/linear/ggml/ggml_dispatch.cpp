@@ -167,7 +167,7 @@ std::size_t scratch_bytes() noexcept {
         (void)device;
         total += scratch.bytes;
     }
-    return total;
+    return total + surogate_fork::ggml_decode_fusion::planes_bytes(); // fork T63: the fused norm's planes
 }
 
 namespace {

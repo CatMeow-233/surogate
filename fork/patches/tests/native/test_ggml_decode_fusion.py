@@ -307,6 +307,24 @@ def test_upstream_hunks():
         assert body.index("rmsnorm_q8(") < body.index("ops::rmsnorm(")
 
 
+def test_planes_buffer_is_left_out_of_the_graph_figure():
+    """T63's planes buffer grows in prepare_graphs' warm-up, between the two footprint samples: it must be in the
+    bytes subtracted from the graph figure (ggml::scratch_bytes), or it is booked as graph memory against the
+    allowance that T85 makes a hard limit (review SERVE-C1)."""
+    scratch = definition(GGML / "ggml_dispatch.cpp", r"std::size_t scratch_bytes\(\) noexcept")
+    assert "return total + surogate_fork::ggml_decode_fusion::planes_bytes(); // fork T63" in scratch
+    prepare = (RUNTIME / "program_impl.h").read_text(encoding="utf-8")
+    assert "ops::detail::ggml::scratch_bytes();" in prepare.split("const std::size_t plane_bytes =", 1)[1][:300]
+    fork = FORK_CU.read_text(encoding="utf-8")
+    grow = definition(FORK_CU, r"void\* planes_buffer\(")
+    assert "state.retired_bytes += buffer.bytes;" in grow
+    counted = definition(FORK_CU, r"std::size_t planes_bytes\(\) noexcept")
+    assert "sinfer::ops::engine_slot<PlanesState>()" in counted and "state.retired_bytes" in counted
+    assert "total += buffer.bytes;" in counted
+    assert "[[nodiscard]] std::size_t planes_bytes() noexcept;" in FORK_H.read_text(encoding="utf-8")
+    assert fork.count("cudaMalloc(") == 1, "every planes allocation goes through planes_buffer"
+
+
 def test_windows_close_right_after_their_projection():
     """A window spans its norm and the projection that reads the planes, nothing after it."""
     attn = definition(RUNTIME / "text_context_impl.h", r"void TextContext::attn_mix\(")

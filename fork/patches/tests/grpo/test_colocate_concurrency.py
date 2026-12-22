@@ -3,8 +3,9 @@
 surogate/_fork/colocate_concurrency.py is driven with a stand-in trainer that reports a chosen free-memory figure.
 The tests check the KV arithmetic against hand-computed values for published configs, the clamping (never below
 upstream's lanes, never above the step's rollouts or the cap), the decode page pool bound of the 'training' execution
-path, that an explicit ``max_num_seqs`` and the switch being off leave upstream's settings, and the two hooks in
-native_colocate.py. Whether the reserve covers the server and the
+path, the SharedServer's per-lane graph allowance and the FP8 weight cache set aside on the 'serve' path (against the
+engine and trainer sources they mirror), that an explicit ``max_num_seqs`` and the switch being off leave upstream's
+settings, and the two hooks in native_colocate.py. Whether the reserve covers the server and the
 trainer's lazy allocations is a GPU question: the 5090 check is in fork/docs/performance.md.
 """
 
@@ -117,15 +118,17 @@ def test_resize_applies_the_choice():
     s, infer, log = settings(), SimpleNamespace(max_num_seqs=16), Log()
     env = {cc.ENV: "auto"}
     choice = cc.resize_concurrency(Trainer([24 * GIB]), QWEN3_06B, s, infer, orch(), None, log, env=env, execution="serve")
-    lanes = min(128, (24 * GIB - 4 * GIB) // (2048 * 114688 + 8 * 151936 + MIB))
-    assert choice.lanes == lanes == 90
-    assert s["max_concurrency"] == 90 and s["kv_capacity"] == 90 * 2048 and infer.max_num_seqs == 90
-    assert log.lines[0].startswith("[colocate concurrency] serve path, 90 lanes, KV 184320 tokens:")
+    # Serve path: each of the first 128 lanes also costs the SharedServer's 2 x 12 MiB graph allowance.
+    lanes = min(128, (24 * GIB - 4 * GIB) // (2048 * 114688 + 8 * 151936 + MIB + 24 * MIB))
+    assert choice.lanes == lanes == 81
+    assert s["max_concurrency"] == 81 and s["kv_capacity"] == 81 * 2048 and infer.max_num_seqs == 81
+    assert log.lines[0].startswith("[colocate concurrency] serve path, 81 lanes, KV 165888 tokens:")
+    assert "graphs=1.90 GiB" in log.lines[0]
     # A text_config wrapper (multimodal checkpoints) is read the same way.
     s2 = settings()
     cc.resize_concurrency(Trainer([24 * GIB]), {"text_config": QWEN3_06B}, s2, SimpleNamespace(max_num_seqs=16),
                           orch(), None, Log(), env=env, execution="serve")
-    assert s2["max_concurrency"] == 90
+    assert s2["max_concurrency"] == 81
     # The step's rollouts bound it.
     s3 = settings(lanes=8)
     cc.resize_concurrency(Trainer([24 * GIB]), QWEN3_06B, s3, SimpleNamespace(max_num_seqs=8), orch(batch_size=8),
@@ -164,7 +167,7 @@ def test_hooks_in_native_colocate():
               "            from surogate._fork.colocate_concurrency import resize_concurrency\n\n"
               "            resize_concurrency(trainer.trainer, config, settings, infer_config, orch_config, "
               "fork_explicit_seqs, logger,\n"
-              "                               execution=execution)\n")
+              "                               execution=execution, train_config=train_config)\n")
     assert second in text
     # The execution path the hook is told about is the one chosen before the trainer is built.
     assert text.index("execution = shared_execution(config,") < text.index("resize_concurrency(trainer.trainer")
@@ -191,7 +194,7 @@ def test_training_path_is_bounded_by_the_decode_page_pool():
     # The serve path, same memory, is not bounded by the pool.
     s_serve = settings()
     assert cc.resize_concurrency(Trainer([24 * GIB]), QWEN3_06B, s_serve, SimpleNamespace(max_num_seqs=16), orch(),
-                                 None, Log(), env=env, execution="serve").lanes == 90
+                                 None, Log(), env=env, execution="serve").lanes == 81
     # An explicit page pool budget is used as given; below upstream's lanes upstream's lanes stay.
     for budget, lanes in ((12 * GIB, 54), (2 * GIB, 16)):
         s2 = settings()
@@ -217,3 +220,89 @@ def test_page_pool_budget_matches_set_decode_cache_budget():
     assert cc.page_pool_budget({"decode_cache_bytes": 0}, 10) == 2
     assert cc.page_pool_budget({}, 3) == 1
     assert cc.page_pool_budget({"decode_cache_bytes": 5 * GIB}, 24 * GIB) == 5 * GIB
+
+
+def test_serve_path_prices_the_shared_servers_graph_allowance():
+    """The engine books 2 x 12 MiB of ordinary graphs for each of the first 128 lanes beside the KV (review MEM-1)."""
+    per_token, vocab = cc.kv_bytes_per_token(QWEN3_06B), 151936
+    lane = 1024 * per_token + 8 * vocab + MIB
+    common = dict(free=24 * GIB, total=32 * GIB, context=1024, per_token=per_token, vocab=vocab, floor=16, cap=256,
+                  reserve=4 * GIB)
+    assert cc.choose(**common).lanes == (20 * GIB) // lane == 179  # without the allowance
+    got = cc.choose(**common, graph_lane=cc.graph_lane_bytes("serve"))
+    # 128 lanes with graphs fit in 20 GiB; past them a lane costs only its KV and logits.
+    assert got.lanes == 128 + (20 * GIB - 128 * (lane + 24 * MIB)) // lane == 152
+    # What is left of the reserve after KV, logits and graphs is the whole reserve.
+    assert 24 * GIB - got.lanes * lane - 128 * 24 * MIB >= 4 * GIB
+    assert "graphs=3.00 GiB" in got.reason
+    assert cc.lanes_that_fit(10 * (lane + 24 * MIB) + 5, lane, 24 * MIB) == 10
+    assert cc.lanes_that_fit(-1, lane, 24 * MIB) == 0
+    assert cc.graph_lane_bytes("training") == 0 and cc.graph_lane_bytes("serve") == 24 * MIB
+
+
+def test_graph_allowance_constants_match_the_engine():
+    policy = (REPO / "csrc/src/serve/family/impl/runtime/residual_policy.h").read_text(encoding="utf-8")
+    assert "return 12ULL * 1024ULL * 1024ULL;" in policy and cc.GRAPH_LANE_BYTES == 12 * MIB
+    limits = (REPO / "csrc/src/serve/core/limits.h").read_text(encoding="utf-8")
+    assert f"kMaximumBatchColumns = {cc.GRAPH_COLUMNS};" in limits
+    layouts = (REPO / "csrc/src/serve/family/impl/runtime/layouts_impl.h").read_text(encoding="utf-8")
+    assert "impl->base_rounds ? 2U : 1U" in layouts and "impl->base_rounds = inputs.lora_enabled" in layouts
+    shared = (REPO / "csrc/src/binding/py_serve_shared.cpp").read_text(encoding="utf-8")
+    assert "options.enable_lora = true;" in shared
+    colocate = (REPO / "surogate/grpo/native_colocate.py").read_text(encoding="utf-8")
+    assert "use_cuda_graph=True" in colocate
+
+
+QWEN3_4B = dict(model_type="qwen3", num_hidden_layers=36, num_attention_heads=32, num_key_value_heads=8, head_dim=128,
+                hidden_size=2560, intermediate_size=9728, vocab_size=151936)
+
+
+def fp8_lora(cache="auto"):
+    return SimpleNamespace(recipe="fp8-hybrid", lora=True, fp8_weight_cache=cache)
+
+
+def test_fp8_weight_cache_is_set_aside_under_fp8_hybrid_lora():
+    """The trainer's FP8 cache is decided while the server sleeps and could take the KV the lanes need (review)."""
+    elements = cc.frozen_projection_elements(QWEN3_4B)
+    q, kv = 32 * 128, 8 * 128
+    assert elements == 36 * (2560 * q + 2 * 2560 * kv + q * 2560 + 3 * 2560 * 9728) == 3_633_315_840
+    assert cc.fp8_cache_reserve(QWEN3_4B, fp8_lora(), {}) == 2 * elements  # about 6.77 GiB, more than the reserve
+    assert cc.fp8_cache_reserve(QWEN3_4B, fp8_lora("off"), {}) == 0
+    assert cc.fp8_cache_reserve(QWEN3_4B, fp8_lora("off"), {"SUROGATE_ENABLE_FP8_WEIGHT_CACHE": "1"}) == 2 * elements
+    assert cc.fp8_cache_reserve(QWEN3_4B, fp8_lora("on"), {}) == 2 * elements
+    for other in (SimpleNamespace(recipe="bf16", lora=True, fp8_weight_cache="auto"),
+                  SimpleNamespace(recipe="fp8_hybrid", lora=False, fp8_weight_cache="auto"), None):
+        assert cc.fp8_cache_reserve(QWEN3_4B, other, {}) == (2 * elements if other is not None and other.recipe ==
+                                                             "fp8_hybrid" and other.lora else 0)
+    moe = {**QWEN3_4B, "num_experts": 128}
+    assert cc.fp8_cache_reserve(moe, fp8_lora(), {}) is None
+    assert cc.fp8_cache_reserve(moe, SimpleNamespace(recipe="bf16", lora=True), {}) == 0
+
+    env = {cc.ENV: "auto"}
+    s, log = settings(context=1024), Log()
+    choice = cc.resize_concurrency(Trainer([24 * GIB]), QWEN3_4B, s, SimpleNamespace(max_num_seqs=16), orch(), None,
+                                   log, env=env, execution="serve", train_config=fp8_lora())
+    per_token = cc.kv_bytes_per_token(QWEN3_4B)
+    lane = 1024 * per_token + 8 * 151936 + MIB
+    usable = 24 * GIB - 4 * GIB - 2 * elements
+    assert choice.lanes == cc.lanes_that_fit(usable, lane, 24 * MIB) < cc.lanes_that_fit(20 * GIB, lane, 24 * MIB)
+    assert "FP8 weight cache 6.77 GiB" in log.lines[0]
+    # Without train_config (or bf16) nothing is set aside.
+    s2 = settings(context=1024)
+    assert cc.resize_concurrency(Trainer([24 * GIB]), QWEN3_4B, s2, SimpleNamespace(max_num_seqs=16), orch(), None,
+                                 Log(), env=env, execution="serve").lanes == cc.lanes_that_fit(20 * GIB, lane, 24 * MIB)
+    # Unknown cache size (MoE under fp8-hybrid LoRA): upstream's lanes.
+    s3, log3 = settings(context=1024), Log()
+    cc.resize_concurrency(Trainer([24 * GIB]), {**QWEN3_06B, "num_experts": 8, "intermediate_size": 3072}, s3,
+                          SimpleNamespace(max_num_seqs=16), orch(), None, log3, env=env, execution="serve",
+                          train_config=fp8_lora())
+    assert s3["max_concurrency"] == 16 and "FP8 weight cache" in log3.lines[0]
+
+
+def test_fp8_cache_figures_match_the_trainer():
+    cache = (REPO / "csrc/src/runtime/executor/graph_executor_weight_cache.cpp").read_text(encoding="utf-8")
+    assert "get_dtype_size(ETensorDType::FP8_E4M3)" in cache  # one byte per element per image
+    assert "for_each_fp8_cacheable_weight(/*backward=*/true" in cache  # a W^T image besides the forward one
+    assert "!mWeights.is_trainable(name)" in cache  # frozen weights only: LoRA's base
+    config = (REPO / "surogate/core/config/sft_config.py").read_text(encoding="utf-8")
+    assert 'fp8_weight_cache: Literal["auto", "on", "off"] | None = "auto"' in config
