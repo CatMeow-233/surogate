@@ -157,7 +157,7 @@ switch = "always on"
 # edit to the moved lines conflicts with this hunk; port it into the fork function.
 files = ["csrc/src/runtime/ops/moe_grouped_gemm.cpp"]
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # compiles src/moe_weight_grad.cpp into surogate-common (shared with T5, T10, T14–T17, T20, T21, T24, T34, T37, T46)
+    "fork/native/cmake/fork_native.cmake",   # compiles src/moe_weight_grad.cpp into surogate-common (shared with T5, T10, T14–T17, T20, T21, T24, T34, T37, T46, T58, T62, T63, T66–T68)
     "fork/native/include/surogate_fork/moe_weight_grad.h",
     "fork/native/include/surogate_fork/moe_weight_grad_policy.h",
     "fork/native/src/moe_weight_grad.cpp",
@@ -384,7 +384,7 @@ files = [
     "surogate/grpo/trainer.py",        # GRPO: the same call (the file is shared with T6–T8)
 ]
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # attaches the C++ test to dsl-run-state-tests (shared with T3, T5, T14–T17, T20, T21, T24, T34, T37, T46)
+    "fork/native/cmake/fork_native.cmake",   # attaches the C++ test to dsl-run-state-tests (shared with T3, T5, T14–T17, T20, T21, T24, T34, T37, T46, T58, T62, T63, T66–T68)
     "fork/native/tests/test-fork-tied-lm-head.cpp",
     "fork/native/src/cpu_adamw_checkpoint.cpp",   # build_layout: the CPU step's tied dedupe since T21 (shared with T21)
     "fork/patches/tests/native/test_tied_lm_head.py",
@@ -551,7 +551,7 @@ files = [
 ]
 fork_files = [
     "fork/native/cmake/cpu_step_kernels.cmake",   # shared with T15
-    "fork/native/cmake/fork_native.cmake",   # adds cpu_step_kernels.cpp to surogate-common (shared with T3, T5, T10, T15–T17, T20, T21, T24, T34, T37, T46)
+    "fork/native/cmake/fork_native.cmake",   # adds cpu_step_kernels.cpp to surogate-common (shared with T3, T5, T10, T15–T17, T20, T21, T24, T34, T37, T46, T58, T62, T63, T66–T68)
     "fork/native/include/surogate_fork/cpu_step_kernels.h",   # shared with T15
     "fork/native/src/cpu_step_kernels.cpp",   # shared with T15
     "fork/native/include/surogate_fork/omp_team.h",   # serial groups (shared with T5)
@@ -604,7 +604,7 @@ switch = "SUROGATE_FORK_CPU_ADAMW_SIMD=1 (default off, read once per process; re
 files = ["csrc/src/runtime/optimizers/cpu_adamw.cpp"]
 fork_files = [
     "fork/native/cmake/cpu_step_kernels.cmake",   # shared with T14
-    "fork/native/cmake/fork_native.cmake",   # compiles cpu_step_kernels.cpp into surogate-common (shared with T3, T5, T10, T14, T16, T17, T20, T21, T24, T34, T37, T46)
+    "fork/native/cmake/fork_native.cmake",   # compiles cpu_step_kernels.cpp into surogate-common (shared with T3, T5, T10, T14, T16, T17, T20, T21, T24, T34, T37, T46, T58, T62, T63, T66–T68)
     "fork/native/include/surogate_fork/cpu_step_kernels.h",   # shared with T14
     "fork/native/src/cpu_step_kernels.cpp",   # shared with T14
     "fork/native/openmp-contract/CMakeLists.txt",   # builds cpu-step-contract, its references at -O3 (shared with T5, T13, T14)
@@ -668,7 +668,7 @@ files = [
     "csrc/src/testing/serve/ops/test_gqa_attention.cpp",
 ]
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # _surogate_fork_attach_serve (shared with T3, T5, T10, T14, T15, T17, T20, T21, T24, T34, T37, T46)
+    "fork/native/cmake/fork_native.cmake",   # _surogate_fork_attach_serve (shared with T3, T5, T10, T14, T15, T17, T20, T21, T24, T34, T37, T46, T58, T62, T63, T66–T68)
     "fork/native/include/surogate_fork/gqa_fork_shapes.h",
     "fork/native/serve/gqa_attention_decode_gqa128_32q8.cu",
     "fork/native/serve/gqa_attention_decode_gqa128_40q8.cu",
@@ -712,7 +712,7 @@ files = [
 ]
 fork_files = [
     "fork/native/include/surogate_fork/doc_mask_staging.h",       # shared with T18
-    "fork/native/cmake/fork_native.cmake",   # fork include root for _surogate and dsl-run-state-tests, attaches the C++ test (shared with T3, T5, T10, T14–T16, T20, T21, T24, T34, T37, T46)
+    "fork/native/cmake/fork_native.cmake",   # fork include root for _surogate and dsl-run-state-tests, attaches the C++ test (shared with T3, T5, T10, T14–T16, T20, T21, T24, T34, T37, T46, T58, T62, T63, T66–T68)
     "fork/native/tests/test-fork-doc-mask-staging.cpp",
     "fork/patches/tests/native/test_doc_mask_staging.py",         # shared with T18
 ]
@@ -790,7 +790,7 @@ files = [
 ]
 fork_files = [
     "fork/native/include/surogate_fork/full_step_warmup.h",
-    "fork/native/cmake/fork_native.cmake",   # _surogate_fork_attach_binding: fork include root for _surogate (shared with T3, T5, T10, T14–T17, T21, T24, T34, T37, T46)
+    "fork/native/cmake/fork_native.cmake",   # _surogate_fork_attach_binding: fork include root for _surogate (shared with T3, T5, T10, T14–T17, T21, T24, T34, T37, T46, T58, T62, T63, T66–T68)
     "fork/patches/tests/native/test_full_step_warmup.py",
 ]
 tests = ["fork/patches/tests/native/test_full_step_warmup.py"]
@@ -839,7 +839,7 @@ files = [
     "csrc/src/utilities/safetensors.cpp",
 ]
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # compiles src/cpu_adamw_checkpoint.cpp into surogate-common (shared with T3, T5, T10, T14–T17, T20, T24, T34, T37, T46)
+    "fork/native/cmake/fork_native.cmake",   # compiles src/cpu_adamw_checkpoint.cpp into surogate-common (shared with T3, T5, T10, T14–T17, T20, T24, T34, T37, T46, T58, T62, T63, T66–T68)
     "fork/native/include/surogate_fork/cpu_adamw_checkpoint.h",
     "fork/native/include/surogate_fork/pageable_host.h",
     "fork/native/src/cpu_adamw_checkpoint.cpp",
@@ -1003,7 +1003,7 @@ files = [
     "csrc/src/recipes/nvfp4/kernels/quant_nvfp4_cutlass.cu",   # graphs: the standard SR kernels take the generation
 ]
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # compiles src/nvfp4_4o6.cu, attaches the GPU test (shared with T3, T5, T10, T14–T17, T20, T21, T34, T37, T46)
+    "fork/native/cmake/fork_native.cmake",   # compiles src/nvfp4_4o6.cu, attaches the GPU test (shared with T3, T5, T10, T14–T17, T20, T21, T34, T37, T46, T58, T62, T63, T66–T68)
     "fork/native/include/surogate_fork/nvfp4_4o6.h",
     "fork/native/include/surogate_fork/nvfp4_4o6_arith.h",
     "fork/native/include/surogate_fork/sr_graph_generation.cuh",
@@ -1422,7 +1422,7 @@ files = [
     "csrc/src/serve/ops/attn_input_proj/nvfp4/nvfp4_attn_input_plan.cpp",
 ]
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # _surogate_fork_attach_serve: the unit and the GPU test (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37)
+    "fork/native/cmake/fork_native.cmake",   # _surogate_fork_attach_serve: the unit and the GPU test (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T58, T62, T63, T66–T68)
     "fork/native/include/surogate_fork/nvfp4_generic_gemv_fused.h",
     "fork/native/include/surogate_fork/nvfp4_generic_gemv_outputs.cuh",
     "fork/native/serve/nvfp4_generic_gemv_fused.cu",
@@ -1441,7 +1441,7 @@ conflict_history = [
 [[topic]]
 id = "T66"
 title = "serve: the derived-plane projection leaves out a gather-only W8 token embedding"
-commits = []   # filled in when the change is committed
+commits = ["d2774ed4"]
 switch = "SUROGATE_FORK_SERVE_SKIP_EMBED_PROJECTION=1 (default off: upstream's 1.5x of every W8 device object; on, text/token_embedding and mtp/token_embedding are left out when the artifact stores its own text/output_head; read once per process; per-request outputs unchanged, but the KV capacity, the automatic expert-pool size of banked-expert targets and the layer count --host-moe-layers auto picks can all change, since every caller of the projection sees the smaller figure)"
 # targets::projected_derived_residency_bytes (registry.cpp) reserves 1.5x the bytes of every
 # W8G32_F16S device object before the KV cache is sized, for the FP8/FP4 and Marlin planes derived lazily from W8
@@ -1460,7 +1460,7 @@ switch = "SUROGATE_FORK_SERVE_SKIP_EMBED_PROJECTION=1 (default off: upstream's 1
 # fork/docs/performance.md.
 files = ["csrc/src/serve/targets/registry.cpp"]   # shared with T68
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # _surogate_fork_attach_serve: fork include directory on sinfer_engine (shared with T67, T68)
+    "fork/native/cmake/fork_native.cmake",   # _surogate_fork_attach_serve: fork include directory on sinfer_engine (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T46, T58, T62, T63, T67, T68)
     "fork/native/include/surogate_fork/serve_derived_projection.h",
     "fork/patches/tests/native/test_serve_derived_projection.py",
     "fork/patches/bench/serve_greedy_diff.py",   # greedy outputs with and without the switch (5090 check)
@@ -1473,7 +1473,7 @@ conflict_history = [
 [[topic]]
 id = "T67"
 title = "serve: the per-lane logit_bias and token_counts tables as a pool of columns"
-commits = []   # filled in when the change is committed
+commits = ["d2774ed4"]
 switch = "SUROGATE_FORK_SERVE_SAMPLING_ROW_POOL=K (an integer >= 1; default unset: one column per lane, column = lane, upstream's per-request memset; set, min(K, lanes) columns, handed only to requests with a logit_bias or a nonzero penalty, a request that needs one while all are held queued by can_admit_lane; read once per process; each request's sampled values bit-identical; admission stays first come, first served, so a queue head refused for want of a column holds back every request behind it, those that need none too, and a penalty that applies to every request (--presence-penalty, --frequency-penalty, --repetition-penalty or generation_config.json) caps the requests running at once at K; the engine prints the pool at startup and warns once at the first such refusal)"
 # persistent_layout (layouts_impl.h) lays out `sampling token counts` (I32) and `sampling logit
 # bias` (FP32) as [token_domain, max_concurrency]: 8 B per vocabulary entry per lane (Qwen3.6-27B, token_domain
@@ -1515,7 +1515,7 @@ conflict_history = [
 [[topic]]
 id = "T68"
 title = "serve: conversation checkpoints charged by use, a one-slot floor and the rest through the overcommit gate"
-commits = []   # filled in when the change is committed
+commits = ["d2774ed4"]
 switch = "SUROGATE_FORK_SERVE_ELASTIC_CHECKPOINTS=1 (default off: upstream's one committed slot per lane; on, the checkpoint region commits one slot and device_reservation_bytes charges one, slots past it are mapped only when the elastic gate admits them, a refusal is the existing no-checkpoint path; the gate also keeps the derived-plane reserve the KV sizing left for W8-derived planes that are not allocated yet, so checkpoints never take it (under --enforce-eager no warmup derives the planes and a refused plane stays refused); read once per process; results differ only for a turn that upstream would have resumed from a checkpoint and that now prefills again, which on NVFP4/FP8 can change tokens at near-ties; single-stage engines only: pipeline stages gate each on their own device and can disagree)"
 # The code form of SUROGATE_SERVE_CONVERSATION_CHECKPOINTS=1. #115 sized the store at one checkpoint per lane and charges it in full:
 # layouts_impl.h sets checkpoints.capacity = max_concurrency and adds reservation_bytes() (slot x capacity) to
@@ -1567,7 +1567,7 @@ conflict_history = [
 [[topic]]
 id = "T62"
 title = "serve: GGUF K-quant projections of one activation in one dense_decode grid"
-commits = []
+commits = ["ac7b9191"]
 switch = "SUROGATE_FORK_GGML_FUSED_PROJECTIONS=1 (default off, read once per process); outputs bit-identical by construction, not yet confirmed on a GPU"
 # GGUF decode (T=1, 2; T<=4 with <=4096 rows) runs each projection of an attention layer's input as its own
 # dense_decode_kernel<Codec> launch: q, k, v (and Qwen3.5's gate) after one shared quantise
@@ -1587,7 +1587,7 @@ switch = "SUROGATE_FORK_GGML_FUSED_PROJECTIONS=1 (default off, read once per pro
 # launch counts are GPU-unverified; the 5090 measurement is in fork/docs/performance.md ("GGUF 解码的融合启动").
 files = ["csrc/src/serve/ops/linear/ggml/ggml_dispatch.cpp"]   # shared with T63
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # compiles serve/ggml/ggml_decode_fusion.cu into sinfer_ops, builds the GPU test (shared with T3, T5, T10, T14-T17, T20, T21, T24, T63)
+    "fork/native/cmake/fork_native.cmake",   # compiles serve/ggml/ggml_decode_fusion.cu into sinfer_ops, builds the GPU test (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T46, T58, T63, T66–T68)
     "fork/native/include/surogate_fork/ggml_decode_fusion.h",   # shared with T63
     "fork/native/include/surogate_fork/ggml_decode_ranges.h",   # admission, launch table, row selection (host-checked)
     "fork/native/serve/ggml/ggml_decode_fusion.cu",   # shared with T63
@@ -1608,7 +1608,7 @@ conflict_history = [
 [[topic]]
 id = "T63"
 title = "serve: the decode rmsnorm writes the q8_1 planes its GGUF projections read"
-commits = []
+commits = ["ac7b9191"]
 switch = "SUROGATE_FORK_GGML_NORM_Q8=1 (default off, read once per process); outputs bit-identical by construction, not yet confirmed on a GPU"
 # GGUF decode quantises the rmsnorm output again in front of its projections (quantize_q8_1_planes_kernel, one
 # launch for q/k/v and one for gate/up). With the switch on, residual_policy.h's default attention_norm and
@@ -1641,7 +1641,7 @@ files = [
     "csrc/src/serve/family/impl/runtime/text_context_impl.h",
 ]
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # adds the fork include directory to sinfer_engine (shared with T62)
+    "fork/native/cmake/fork_native.cmake",   # adds the fork include directory to sinfer_engine (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T46, T58, T62, T66–T68)
     "fork/native/include/surogate_fork/ggml_decode_fusion.h",   # shared with T62
     "fork/native/include/surogate_fork/ggml_norm_q8.h",   # window, binding, kernel choice (host-checked)
     "fork/native/include/surogate_fork/ggml_q8_planes_arith.h",
@@ -1663,7 +1663,7 @@ conflict_history = [
 [[topic]]
 id = "T58"
 title = "serve: weight-once multi-column decode for GGML K-quants (2 to 8 columns)"
-commits = []   # not committed yet
+commits = ["eeb33b42"]
 switch = "SUROGATE_SERVE_GGML_DECODE_COLUMNS=0 (default, upstream routes) | 1 (lean column kernel) | 2 (plain column kernel: upstream's dense_k_dots widened to the batch); with _MAX=2..8 (default 4), _MIN_ROWS (default 4096: from T = 3 a matrix with at most this many rows keeps upstream's route) and _ROWS_PER_BLOCK=1|4 (default 1); read at the first K-quant launch, the three sub-variables only when the switch is 1 or 2 (an invalid value then throws); every setting gives bit-identical outputs"
 # Upstream decodes a Q4_K/Q5_K/Q6_K projection of T columns with dense_decode_kernel, one warp per (row, column), at
 # T <= 2 and at T <= 4 when rows <= 4096, so each column reads the weight again; from T = 3 with more rows it takes
@@ -1704,11 +1704,11 @@ fork_files = [
     "fork/native/serve/ggml_columns_kernels.cuh",
     "fork/native/serve/ggml_dense_columns.cu",
     "fork/native/serve/ggml_swiglu_columns.cu",
-    "fork/native/cmake/fork_native.cmake",   # sinfer_ops sources, three ctest entries, the bench target (shared with T16)
+    "fork/native/cmake/fork_native.cmake",   # sinfer_ops sources, three ctest entries, the bench target (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T46, T62, T63, T66–T68)
     "fork/native/bench/ggml-columns/ggml_columns_bench.cu",
     "fork/native/bench/ggml-columns/run.sh",
     "fork/patches/tests/native/test_ggml_decode_columns.py",
-    "fork/patches/tests/native/test_gqa_fork_shapes.py",   # its fork/native/serve globs narrowed to the GQA decode units (shared with T16)
+    "fork/patches/tests/native/test_gqa_fork_shapes.py",   # its fork/native/serve globs narrowed to the GQA decode units (shared with T16, T46)
 ]
 tests = ["fork/patches/tests/native/test_ggml_decode_columns.py"]
 conflict_history = [
