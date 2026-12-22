@@ -87,6 +87,18 @@ function(_surogate_fork_attach_ggml_columns)
             ENVIRONMENT "SUROGATE_SERVE_GGML_DECODE_COLUMNS=2;${_all}")
         set_tests_properties(sinfer_linear_ggml_k_columns_lean_rows4_test PROPERTIES
             ENVIRONMENT "SUROGATE_SERVE_GGML_DECODE_COLUMNS=1;SUROGATE_SERVE_GGML_DECODE_COLUMNS_ROWS_PER_BLOCK=4;${_all}")
+        # T82: the one-column launches in blocks of 2, 4 and 8 rows, at 32 and at 48 warps, against
+        # the same 300-column reference; the zero-weight-only run fails here too.
+        foreach(_rows 2 4 8 2w48 4w48 8w48)
+            add_test(NAME sinfer_linear_ggml_k_rows${_rows}_test COMMAND sinfer_linear_ggml_k_test)
+            string(REGEX REPLACE "w48$" "" _height "${_rows}")
+            set(_env "SUROGATE_FORK_GGML_DECODE_ROWS=${_height}")
+            if(_rows MATCHES "w48$")
+                list(APPEND _env "SUROGATE_FORK_GGML_DECODE_ROWS_WARPS=48")
+            endif()
+            set_tests_properties(sinfer_linear_ggml_k_rows${_rows}_test PROPERTIES SKIP_RETURN_CODE 77
+                FAIL_REGULAR_EXPRESSION "Only built-in zero-weight cases ran" ENVIRONMENT "${_env}")
+        endforeach()
     endif()
     if(TARGET sinfer_ggml_qkv_quant_bench)
         add_executable(sinfer_ggml_columns_bench EXCLUDE_FROM_ALL
@@ -124,6 +136,8 @@ function(_surogate_fork_attach_serve)
             # T58: the weight-once K-quant column kernels that ggml_linear.cu and ggml_swiglu.cu call.
             "${SUROGATE_FORK_NATIVE_DIR}/serve/ggml_dense_columns.cu"
             "${SUROGATE_FORK_NATIVE_DIR}/serve/ggml_swiglu_columns.cu"
+            # T82: one-column K-quant decode in blocks of several rows (T58's hook calls it).
+            "${SUROGATE_FORK_NATIVE_DIR}/serve/ggml_decode_rows.cu"
         )
         # T46: the one-token NVFP4 GEMV that the linear_add, attn_input_proj and gdn_input_proj
         # plans call for generic shapes under SUROGATE_SERVE_NVFP4_GENERIC_GEMV_FUSED=1 (an
@@ -248,6 +262,11 @@ function(_surogate_fork_attach_serve)
         if(TARGET serve-tests)
             add_dependencies(serve-tests sinfer_fork_ggml_decode_fusion_test)
         endif()
+        # T82: the fused grid in blocks of four rows against the per-range launches, which then
+        # take T82's own kernel (sinfer_linear_ggml_k_rows4_test ties that one to upstream's bits).
+        add_test(NAME sinfer_fork_ggml_decode_fusion_rows4_test COMMAND sinfer_fork_ggml_decode_fusion_test)
+        set_tests_properties(sinfer_fork_ggml_decode_fusion_rows4_test PROPERTIES SKIP_RETURN_CODE 77
+            ENVIRONMENT "SUROGATE_FORK_GGML_DECODE_ROWS=4")
     endif()
 endfunction()
 cmake_language(DEFER DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" CALL _surogate_fork_attach_serve)

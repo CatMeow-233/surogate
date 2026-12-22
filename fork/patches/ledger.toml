@@ -1996,3 +1996,54 @@ tests = [
 conflict_history = [
     "2026-12-22 reverse replay of the worktree change onto the 2026-10-23 sync point (git merge-file, base 282f9901), conflict blocks at 90/30/14 days with/without the change: fused_classifier.cu 3/0/0 against 0/0/0 (the KD kernels and launchers that 87d55b15 and 9cd58353, candidate-set objectives, 2026-09-19/20, changed), kernels.h 0/0/0, fused_lm_head_loss.cpp 0/0/0",
 ]
+
+[[topic]]
+id = "T82"
+title = "serve: one-column GGUF K-quant decode in thread blocks of several weight rows"
+commits = []
+switch = "SUROGATE_FORK_GGML_DECODE_ROWS=0 (default off, upstream's one-warp blocks) | 2 | 4 | 8 (weight rows a block), with _WARPS=32 (default: at most 64 registers) | 48 (at most 40; a Q6_K block set at 4 or 8 rows asks for 40 warps, 48 registers); read once per process at the first one-column K-quant launch, _WARPS only when the switch is on (an invalid value then throws); every setting gives bit-identical outputs, not yet confirmed on a GPU"
+# Upstream decodes one column of a Q4_K/Q5_K/Q6_K projection with dense_decode_kernel, one 32-thread block per
+# weight row. sm_120 keeps at most 24 blocks an SM (ptxas ignores a minimum of 25 or 32 blocks), so those blocks stop
+# at 24 of 48 warp slots whatever their registers (45/56/74 on sm_120a): on 170 SMs a wave is 4080 rows, a 5120-row
+# projection (27B down, o, GDN out_proj) runs 1.25 waves and a 4096-row one (9B, 8B) 1.004 waves.
+# fork/native/serve/ggml_decode_rows.cu runs dense_decode_kernel's body at token 0 (the same dense_k_dot<Codec> call
+# on the same pointers, the same store) with Rows warps a block, warp w of block b on row b * Rows + w, and launch
+# bounds from fork/native/include/surogate_fork/ggml_decode_rows_policy.h (which the host check compiles). No upstream
+# file changes: run_dense already calls T58's ggml_decode_columns_linear for every K-quant launch (plain linears,
+# linear_add, the attention projections, ggml_project_rows, the LM head), and that fork function hands tokens == 1 to
+# ggml_decode_rows_linear (false with the switch off: upstream's kernel runs). T62's fused projection grid
+# (ggml_decode_fusion.cu) takes the same switch at one column with dense_decode_ranges_rows_kernel<Codecs, Rows>,
+# always bounded for 32 warps (at 40 registers ptxas puts 8-48 bytes of every format set but Q4_K alone on the
+# stack); its one-warp kernel only had its format dispatch factored out, sm_120a SASS identical instruction for
+# instruction before and after. Not built: the fused SwiGLU at one column (swiglu_decode_kernel<G, U, 2> already
+# reaches 48 resident warps for Q4_K/Q5_K pairs at 40 registers, 40 with a Q6_K side at 48), and a T58-style column kernel
+# for IQ4_XS, IQ4_NL, Q8_0, Q3_K and IQ3_S (their 2-4 column routes, dense_affine_decode_kernel<Type, Columns> and
+# dense_block32_decode_mma_kernel, already read the weight once a launch, and upstream's run_consistent_columns holds
+# their columns to the one-column bits). The T58 bench gained the T=1 rows variants and those formats' shapes;
+# fork/native/bench/ggml-columns/occupancy_model.py models waves, warps and bytes in flight per tensor of a GGUF file
+# (four built-in tensor lists) at the residency the compiled registers give (cuda_occupancy.h rules: the launch
+# bounds are only a floor, Q4_K and Q5_K at 32 warps reside at 40 and 36 warps) and says where no gain can come from
+# (vocabulary heads, k/v, the 0.8B; the 17408- and 12288-row gate/up only by its loose wave bound). Risk, the reason the switch is off: at 48 warps, and for Q6_K at 4 and 8 rows and 32 warps, the SASS issues
+# part of the second superblock's loads after the first dot product (fewer bytes in flight per warp than upstream). Evidence here: sm_120a ptxas and SASS (0 spill; floating-point instruction counts equal dense_decode_kernel's
+# per format), host check of the geometry; speed and the GPU tests are unverified until an RTX 5090 run
+# (fork/docs/performance.md, "GGUF 单列解码的多行 block").
+files = []
+fork_files = [
+    "fork/native/include/surogate_fork/ggml_decode_rows_policy.h",
+    "fork/native/include/surogate_fork/ggml_decode_rows.h",
+    "fork/native/serve/ggml_decode_rows.cu",
+    "fork/native/serve/ggml_dense_columns.cu",   # T58's hook hands one column to T82 (shared with T58)
+    "fork/native/include/surogate_fork/ggml_decode_columns.h",   # the hook's comment (shared with T58)
+    "fork/native/serve/ggml/ggml_decode_fusion.cu",   # T62's grid at one column (shared with T62, T63)
+    "fork/native/cmake/fork_native.cmake",   # sinfer_ops source, seven ctest entries (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T46, T58, T62, T63, T66–T68)
+    "fork/native/bench/ggml-columns/ggml_columns_bench.cu",   # rows variants and the other formats' shapes (shared with T58)
+    "fork/native/bench/ggml-columns/run.sh",   # (shared with T58)
+    "fork/native/bench/ggml-columns/occupancy_model.py",
+    "fork/native/tests/host/ggml_decode_rows_check.cpp",
+    "fork/native/tests/test-fork-ggml-decode-fusion.cpp",   # odd-length T=1 ranges with guard bytes (shared with T62, T63)
+    "fork/patches/tests/native/test_ggml_decode_rows.py",
+]
+tests = [
+    "fork/patches/tests/native/test_ggml_decode_rows.py",
+    "fork/native/tests/host/ggml_decode_rows_check.cpp",
+]

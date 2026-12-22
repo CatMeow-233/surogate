@@ -23,7 +23,9 @@ namespace surogate_fork {
 
 /// out[rows, tokens] (+)= W . x for a Q4_K, Q5_K or Q6_K weight when the policy takes the call;
 /// `codes` and `ds` are the q8_1 planes quantize_q8_1_planes_launch wrote for `tokens` columns.
-/// Returns false, launching nothing, for any other type or when the policy declines.
+/// Returns false, launching nothing, for any other type or when the policy declines. A one-column
+/// call (tokens == 1) is handed to T82's ggml_decode_rows_linear (ggml_decode_rows.h), which also
+/// returns false with its switch off.
 bool ggml_decode_columns_linear(sinfer::ops::detail::ggml::GgmlType type, const void* blocks,
                                 std::int32_t rows, std::int32_t k, const std::int8_t* codes,
                                 const __half2* ds, std::int32_t tokens, __nv_bfloat16* out,

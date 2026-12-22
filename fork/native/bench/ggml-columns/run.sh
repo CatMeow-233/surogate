@@ -32,15 +32,16 @@ nvidia-smi --query-gpu=index,name,pci.bus_id,driver_version,power.limit,clocks.s
     --format=csv > "$OUT/gpu.csv" || true
 cat "$OUT/gpu.csv" >&2 || true
 
-env -u SUROGATE_SERVE_GGML_DECODE_COLUMNS "$BIN" "$@" > "$OUT/columns.csv"
+env -u SUROGATE_SERVE_GGML_DECODE_COLUMNS -u SUROGATE_FORK_GGML_DECODE_ROWS "$BIN" "$@" > "$OUT/columns.csv"
 echo "wrote $OUT/columns.csv" >&2
 
 if [ "${NCU:-0}" = "1" ]; then
     # One cold launch per kernel; the DRAM bytes against the weight bytes show whether each extra
-    # column re-reads the weight (upstream) or not (lean*, plain*).
-    env -u SUROGATE_SERVE_GGML_DECODE_COLUMNS ncu --csv --cache-control all --clock-control base \
-        --metrics gpu__time_duration.sum,dram__bytes_read.sum \
-        --kernel-name 'regex:dense_decode_kernel|dense_i8_kernel|columns_kernel|swiglu_|mul_mat_vec_q' \
+    # column re-reads the weight (upstream K-quants) or not (lean*, plain*, and the other formats'
+    # upstream routes); achieved occupancy and waves per SM show T82's residency at T = 1.
+    env -u SUROGATE_SERVE_GGML_DECODE_COLUMNS -u SUROGATE_FORK_GGML_DECODE_ROWS ncu --csv --cache-control all --clock-control base \
+        --metrics gpu__time_duration.sum,dram__bytes_read.sum,sm__warps_active.avg.pct_of_peak_sustained_active,launch__waves_per_multiprocessor,launch__registers_per_thread,launch__occupancy_limit_blocks,launch__occupancy_limit_registers \
+        --kernel-name 'regex:dense_decode_kernel|dense_decode_rows_kernel|dense_i8_kernel|columns_kernel|swiglu_|mul_mat_vec_q|dense_affine_|dense_block32_' \
         "$BIN" --repeat 1 --cache cold "$@" > "$OUT/ncu.csv"
     echo "wrote $OUT/ncu.csv" >&2
 fi

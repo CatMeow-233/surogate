@@ -15,6 +15,7 @@
 // the routing conditions they mirror.
 
 #include "surogate_fork/ggml_decode_fusion.h"
+#include "surogate_fork/ggml_decode_rows_policy.h" // T82
 #include "surogate_fork/ggml_q8_planes_arith.h"
 
 #include "core/device.h"
@@ -67,19 +68,13 @@ __device__ __forceinline__ void range_row(const void* blocks, int row, int rows,
     }
 }
 
-// Grid (sum of the ranges' rows, tokens), one warp a block, as dense_decode_kernel's grid
-// (rows, tokens) for each range. The range is uniform over a block, so the switch never diverges.
-// `Codecs` is the set of formats the launch holds (bit 1 << ranges::Codec): only those bodies are
-// compiled in, so a launch of one format keeps that format's register count (Q4_K 45, Q5_K 56,
-// Q6_K 74 on sm_120a), and a mixed launch takes the largest of its formats'.
-// `accumulate` is false on every call (the projections overwrite); it stays a runtime operand so
-// the store is the expression dense_decode_kernel evaluates.
+// The row a pick selected, with the body of its format: only the formats in `Codecs` (bit
+// 1 << ranges::Codec) are compiled in.
 template <int Codecs>
-__global__ __launch_bounds__(32) void dense_decode_ranges_kernel(
-    const RangeArgs args, const std::int8_t* __restrict__ codes, const __half2* __restrict__ ds,
-    int k, bool accumulate) {
-    const int token = blockIdx.y;
-    const auto p    = ranges::pick(args, static_cast<int>(blockIdx.x));
+__device__ __forceinline__ void range_pick_row(const ranges::Pick<const void*, __nv_bfloat16*>& p,
+                                               int token, const std::int8_t* __restrict__ codes,
+                                               const __half2* __restrict__ ds, int k,
+                                               bool accumulate) {
     if constexpr ((Codecs & (1 << kQ4K)) != 0) {
         if (p.codec == kQ4K) {
             range_row<gg::GgmlQ4KPrefill>(p.blocks, p.local, p.rows, token, codes, ds, k, p.out,
@@ -101,6 +96,38 @@ __global__ __launch_bounds__(32) void dense_decode_ranges_kernel(
             return;
         }
     }
+}
+
+// Grid (sum of the ranges' rows, tokens), one warp a block, as dense_decode_kernel's grid
+// (rows, tokens) for each range. The range is uniform over a block, so the switch never diverges.
+// `Codecs` is the set of formats the launch holds (bit 1 << ranges::Codec): only those bodies are
+// compiled in, so a launch of one format keeps that format's register count (Q4_K 45, Q5_K 56,
+// Q6_K 74 on sm_120a), and a mixed launch takes the largest of its formats'.
+// `accumulate` is false on every call (the projections overwrite); it stays a runtime operand so
+// the store is the expression dense_decode_kernel evaluates.
+template <int Codecs>
+__global__ __launch_bounds__(32) void dense_decode_ranges_kernel(
+    const RangeArgs args, const std::int8_t* __restrict__ codes, const __half2* __restrict__ ds,
+    int k, bool accumulate) {
+    const int token = blockIdx.y;
+    const auto p    = ranges::pick(args, static_cast<int>(blockIdx.x));
+    range_pick_row<Codecs>(p, token, codes, ds, k, accumulate);
+}
+
+// T82: the same rows, Rows warps a block (warp w of block b takes launch row b * Rows + w, so a
+// block may hold rows of two ranges; the range is uniform over a warp). One column only
+// (grid.y == 1). Always bounded for 32 resident warps an SM (at most 64 registers), whatever
+// SUROGATE_FORK_GGML_DECODE_ROWS_WARPS says: at 40 registers ptxas puts 8-48 bytes of every format
+// set but Q4_K alone on the stack (sm_120a, nvcc 13.5), and this file's kernels keep off local memory.
+template <int Codecs, int Rows>
+__global__ __launch_bounds__(ggml_decode_rows::threads(Rows), ggml_decode_rows::min_blocks(Rows, 32, false))
+void dense_decode_ranges_rows_kernel(const RangeArgs args, const std::int8_t* __restrict__ codes,
+                                     const __half2* __restrict__ ds, int k, bool accumulate) {
+    const std::int64_t row =
+        ggml_decode_rows::warp_row(blockIdx.x, static_cast<int>(threadIdx.x >> 5), Rows);
+    if (row >= args.total) { return; }
+    const auto p = ranges::pick(args, static_cast<int>(row));
+    range_pick_row<Codecs>(p, 0, codes, ds, k, accumulate);
 }
 
 // ======================================================================= T63: rmsnorm + q8 planes
@@ -329,8 +356,24 @@ bool dense_decode_ranges_launch(const ProjectionRange* projections, int count, s
     auto* codes = static_cast<const std::int8_t*>(planes);
     auto* ds    = reinterpret_cast<const __half2*>(codes + static_cast<std::size_t>(tokens) * k);
     const dim3 grid(static_cast<unsigned>(args.total), static_cast<unsigned>(tokens));
+    // T82: one column in blocks of several rows when SUROGATE_FORK_GGML_DECODE_ROWS is on.
+    const GgmlDecodeRowsPolicy& rows_policy = ggml_decode_rows_policy();
+    const bool multi_row = ggml_decode_rows_takes(rows_policy, tokens, args.total);
     const auto launch = [&]<int Codecs>() {
-        dense_decode_ranges_kernel<Codecs><<<grid, 32, 0, stream>>>(args, codes, ds, k, false);
+        if (!multi_row) {
+            dense_decode_ranges_kernel<Codecs><<<grid, 32, 0, stream>>>(args, codes, ds, k, false);
+            return;
+        }
+        const auto rows_launch = [&]<int Rows>() {
+            const auto blocks = static_cast<unsigned>(ggml_decode_rows::grid_blocks(args.total, Rows));
+            dense_decode_ranges_rows_kernel<Codecs, Rows>
+                <<<blocks, ggml_decode_rows::threads(Rows), 0, stream>>>(args, codes, ds, k, false);
+        };
+        switch (rows_policy.rows_per_block) {
+        case 2: rows_launch.template operator()<2>(); break;
+        case 4: rows_launch.template operator()<4>(); break;
+        default: rows_launch.template operator()<8>(); break;
+        }
     };
     switch (args.codecs) {
     case 1: launch.template operator()<1>(); break;

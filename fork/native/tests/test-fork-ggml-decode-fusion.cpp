@@ -33,6 +33,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -142,7 +143,14 @@ void check_ranges(std::mt19937& rng) {
         {5120, 2, {{GgmlType::Q4_K, 17408}, {GgmlType::Q4_K, 17408}}, true}, // a 27B gate/up pair
         {4096, 3, {{GgmlType::Q4_K, 6144}, {GgmlType::Q4_K, 1024}}, false},  // 6144 rows at 3 tokens: tile route
         {4096, 1, {{GgmlType::Q8_0, 4096}, {GgmlType::Q4_K, 1024}}, false},  // not a K-quant
+        // Odd lengths at one column: with T82's multi-row grid (SUROGATE_FORK_GGML_DECODE_ROWS) a block
+        // holds rows of two ranges (at 1027 for 2, 4 and 8 rows) and the last block has idle
+        // warps (1799 rows); the guard bytes below catch a store past a range.
+        {4096, 1, {{GgmlType::Q4_K, 1027}, {GgmlType::Q6_K, 513}, {GgmlType::Q5_K, 259}}, true},
     };
+    // Bytes after every fused output that no launch may write.
+    constexpr std::size_t kGuard = 64;
+    constexpr std::uint8_t kGuardByte = 0xA5;
     for (const Case& c : cases) {
         const std::size_t plane_bytes = gg::q8_1_bytes(c.k, c.tokens);
         Device planes(plane_bytes), x(static_cast<std::size_t>(c.k) * c.tokens * 2);
@@ -159,7 +167,8 @@ void check_ranges(std::mt19937& rng) {
             CHECK_CUDA(cudaMemcpy(weights.back()->p, bytes.data(), bytes.size(), cudaMemcpyHostToDevice));
             const std::size_t out_bytes = static_cast<std::size_t>(rows) * c.tokens * 2;
             upstream.push_back(std::make_unique<Device>(out_bytes));
-            fused.push_back(std::make_unique<Device>(out_bytes));
+            fused.push_back(std::make_unique<Device>(out_bytes + kGuard));
+            CHECK_CUDA(cudaMemset(static_cast<std::uint8_t*>(fused.back()->p) + out_bytes, kGuardByte, kGuard));
             ranges.push_back({type, weights.back()->p, rows, static_cast<__nv_bfloat16*>(fused.back()->p)});
         }
         const bool ran = fusion::dense_decode_ranges_launch(ranges.data(), static_cast<int>(ranges.size()), c.k,
@@ -174,8 +183,13 @@ void check_ranges(std::mt19937& rng) {
         CHECK_CUDA(cudaDeviceSynchronize());
         for (std::size_t i = 0; i < ranges.size(); ++i) {
             const std::size_t out_bytes = static_cast<std::size_t>(ranges[i].rows) * c.tokens * 2;
-            expect(download(upstream[i]->p, out_bytes) == download(fused[i]->p, out_bytes),
+            auto got = download(fused[i]->p, out_bytes + kGuard);
+            const bool guard_kept = std::all_of(got.begin() + static_cast<std::ptrdiff_t>(out_bytes), got.end(),
+                                                [](std::uint8_t b) { return b == kGuardByte; });
+            got.resize(out_bytes);
+            expect(download(upstream[i]->p, out_bytes) == got,
                    "fused range output equals linear_prequantized_launch bit for bit");
+            expect(guard_kept, "the fused launch writes nothing past a range's output");
         }
     }
 }

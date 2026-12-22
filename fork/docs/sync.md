@@ -401,6 +401,12 @@ git log --oneline HEAD..MERGE_HEAD -- <文件>                # 上游改了什�
 - 解决：以上游为准，再把模板参数、两处 `if constexpr (kTail)` 和启动分支放回。上游改了 KD 梯度的稠密表达式或保留 id 的修正时，`kept_dlogit` 与 `prob_tau *= tail_keep` 要跟着改，`fork/native/src/kd_tail_bucket.cu` 中 p 的表达式（`softcap_value(...) * inv_tau - lse_tau`）必须与反向 kernel 的 `prob_tau` 相同；上游改了 `maybe_softcap_value` 时 pin 会失败，同步复制到 `softcap_value`。上游自己加上缺失质量的其他策略时，比较后决定是否删去 T71。
 - 测试：`fork/patches/tests/native/test_kd_tail_bucket.py`（`fork/dev test patches`，不需要 GPU；探针需要 C++ 编译器，oracle 需要 torch，没有时跳过）；GPU 主机上 `integration-tests '[kd-tail-bucket]'`。
 
+### T82 GGUF 单列解码的多行 block（`SUROGATE_FORK_GGML_DECODE_ROWS`，默认关闭）
+
+- 文件：没有上游文件。T82 经过 T58 留在 `run_dense`（`ggml_linear.cu`）里的钩子：fork 的 `ggml_decode_columns_linear`（`fork/native/serve/ggml_dense_columns.cu`）把一列的调用交给 `fork/native/serve/ggml_decode_rows.cu`；T62 的融合网格在 `fork/native/serve/ggml/ggml_decode_fusion.cu` 中按同一个开关选多行 kernel。原因与 5090 检查见 [performance.md](performance.md#gguf-单列解码的多行-blockledger-t82)。
+- 解决：T58 的钩子冲突时按 T58 一节处理，T82 随之恢复。上游改了 `dense_decode_kernel` 的函数体时（`test_ggml_decode_rows.py` 与 T62 的测试固定同一个摘要），把新的函数体抄进 `dense_decode_rows_kernel`；上游自己改了一列 decode 的 block 形状（例如一个 block 多行）时，比较两者再决定是否删去 T82。函数体或 nvcc 改变了寄存器数、因而改变了驻留时，有 nvcc 的 pytest 会失败：按 ptxas 的新值更新 `occupancy_model.py` 的 `T82_REGISTERS`、performance.md 资源表的驻留列和卡上 `blocks_per_sm` 的预期值。
+- 测试：`fork/patches/tests/native/test_ggml_decode_rows.py`（`fork/dev test patches`，不需要 GPU；找到 nvcc 时比较 SASS 的浮点指令数与寄存器）；GPU 主机上 `ctest -R '^sinfer_linear_ggml_k_rows|^sinfer_fork_ggml_decode_fusion_rows4_test$'`（`make serve-test-build` 之后，在 `csrc/build-serve` 中）。
+
 ### 移动过的上游笔记与删除的文件
 
 - 上游修改已移动的笔记：没有冲突，修改合入 `docs/upstream-notes/` 中的文件。

@@ -26,6 +26,7 @@
 | [服务端语法掩码的线程池填充与锁页上传（ledger T43）](#服务端语法掩码的线程池填充与锁页上传ledger-t43) | T43 |
 | [8-bit AdamW 的 BF16 master 随机舍入](#8-bit-adamw-的-bf16-master-随机舍入) | T70 |
 | [蒸馏损失的尾桶 KL](#蒸馏损失的尾桶-kl) | T71 |
+| [GGUF 单列解码的多行 block](#gguf-单列解码的多行-blockledger-t82) | T82 |
 
 尚未实现的改进项、要先在 5090 上跑的零代码实验和研究中发现的缺陷见[性能路线图](perf-roadmap/README.md)（2026 年 10 月无 GPU 的效率研究，按收益排序，标出各项在本分支的状态）。
 
@@ -1534,3 +1535,140 @@ ledger T71，开关 `SUROGATE_FORK_KD_TAIL_BUCKET=1`，默认关闭（每个进�
 1. 正确性：`csrc/build/integration-tests '[kd-tail-bucket]'`：V = 32000（融合 kernel）与 151936（分块 kernel）上的梯度与 float64 一致（2e-5），无尾部的行的 dlogits 逐位等于开关关闭的结果（`kd_loss` 由各行 block 用 atomicAdd 累加，顺序不定，只比到 1e-6 相对误差）；带 capture 占位条目的行同样与 float64 一致。
 2. 速度：`examples/distillation/qwen3-kd.yaml`（Qwen3-1.7B → 0.6B，`top_k: 64`）开关 0/1 各 50 步，比较步时与 `nsys stats --report cuda_gpu_kern_sum` 中 `prepare_rows_kernel` 的时间。估计（未测）：每行读 K 个 logit，相对 LM-head 反向可忽略（< 0.5 % 步时）。
 3. 质量 A/B：同一配置，`top_k` 取 64 与 8（8 时尾部更大），开关 0/1，各 500 步，记录 eval loss（只有 CE，两组可比）。支持的结果：开关 1 的 eval loss 更低，`top_k: 8` 时差距更大；推翻的结果：没有差别或更差。效果未测过，不要事先假定有收益。
+
+## GGUF 单列解码的多行 block（ledger T82）
+
+开关 `SUROGATE_FORK_GGML_DECODE_ROWS`，默认关闭（`0`）。只影响 GGUF/GGML 的 Q4_K、Q5_K、Q6_K 权重在一列（一个用户、不带草稿的解码步，以及 MTP 草稿头的一列投影）走 `dense_decode_kernel` 的那些 launch；2 列及以上、其他格式、prefill、融合的 SwiGLU 都不变。
+
+| 变量 | 取值 | 输出 |
+|---|---|---|
+| `SUROGATE_FORK_GGML_DECODE_ROWS` | `0` 或不设：上游的一行一个 block（默认）；`2`、`4`、`8`：一个 block 放几行（几个 warp） | 逐位相同 |
+| `SUROGATE_FORK_GGML_DECODE_ROWS_WARPS` | `32`（默认，launch bounds 要求每 SM 驻留 32 个 warp，至多 64 个寄存器）或 `48`（至多 40 个寄存器；含 Q6_K 的 4 行、8 行 block 改为 40 个 warp、至多 48 个寄存器，因为 40 个寄存器时 ptxas 给它 8 B spill） | 逐位相同 |
+
+两个变量在进程第一次走一列 K-quant decode 时读取一次；非法值抛 `std::invalid_argument` 并写出变量名；开关关闭时第二个变量不读。结果逐位相同，但速度没有在卡上测过，而且可能变慢（48 warp 的版本，以及 Q6_K 在 4、8 行、32 warp 时，每个 warp 在第一条点积之前发出的 load 比上游少，见下面的表），所以默认关闭。
+
+### 问题
+
+sm_120 每个 SM 至多驻留 24 个 block、48 个 warp（本机 ptxas：`__launch_bounds__(32, 25)` 与 `(32, 32)` 都告警 “minnctapersm ... out of range” 并被忽略）。上游的 `dense_decode_kernel` 一行一个 32 线程 block，所以不管寄存器（sm_120a 上 Q4_K 45、Q5_K 56、Q6_K 74 个）多少，每个 SM 最多 24 个 warp，170 个 SM 上一波是 4080 行：27B 的 5120 行投影（down、o、GDN out）要 1.25 波，最后一波每个 SM 只剩约 6 个 warp；9B 与 8B 的 4096 行投影是 1.004 波，最后 16 行单独跑一波。
+
+### 做法
+
+- kernel：`fork/native/serve/ggml_decode_rows.cu` 的 `dense_decode_rows_kernel<Codec, Rows, Warps>`。block 有 `Rows` 个 warp，第 b 个 block 的第 w 个 warp 算第 b·Rows+w 行，函数体是 `dense_decode_kernel` 在 token 0 的函数体（同一个 `dense_k_dot<Codec>` 调用、同样的指针、同样的写回表达式）。block 几何与 launch bounds 在 `fork/native/include/surogate_fork/ggml_decode_rows_policy.h`，主机检查编译的就是这个头文件。
+- 没有改上游文件：上游的 `run_dense`（`ggml_linear.cu`）在量化 activation 平面之后对每个 K-quant launch 都调用 T58 的 `ggml_decode_columns_linear`，T82 在那里把一列的调用交给 `ggml_decode_rows_linear`（开关关闭时返回 false，上游 kernel 照常运行）。因此覆盖普通 linear、`linear_add`、共用一次量化的注意力投影、`ggml_project_rows` 与 LM head。
+- T62 的融合投影网格（`SUROGATE_FORK_GGML_FUSED_PROJECTIONS=1`）在一列时也按同一个开关用多行 block（`dense_decode_ranges_rows_kernel<Codecs, Rows>`），每个 warp 自己选 range，一个 block 可以跨两个 range。它总是按 32 个 warp 约束（至多 64 个寄存器），不看 `_WARPS`：40 个寄存器时，除只含 Q4_K 的格式集合外，ptxas 都把 8–48 B 放到栈上。原来的一行一个 block 的 kernel 只是把三个格式的分派提成一个共用函数，sm_120a SASS 逐条相同（改动前后对比）。
+- 没做的部分：融合的 SwiGLU 在一列时（`swiglu_decode_kernel<G, U, 2>`，一个 block 两个 warp）本来就能驻留 48 个 warp（Q4_K、Q5_K 对 40 个寄存器）或 40 个（含 Q6_K 的对 48 个寄存器），多行 block 不能提高驻留，所以没有做。四个文件中只有 8B 与 0.8B 的 gate/up 在一列时走融合 SwiGLU（27B、9B 的 K-quant 对超过 64 MiB，走两个 linear 或 T62 网格，已经覆盖）。
+
+### 数值
+
+每个 warp 跑的是 `dense_decode_kernel` 的同一段代码，所以每个输出都与上游逐位相同；开关不影响 greedy 输出，也不影响 MTP 的接受率。无 GPU 的证据（`fork/patches/tests/native/test_ggml_decode_rows.py`）：
+
+- 主机检查（`fork/native/tests/host/ggml_decode_rows_check.cpp`）：开关的解析；对 2、4、8 行与 1 到 248320 的各种行数，每一行恰好由一个 warp 算一次，写到上游 block (row, 0) 写的位置，空闲 warp 只出现在最后一个 block；T62 的表（`ggml_decode_ranges.h`）在多行网格下每个 warp 选中的 range、局部行、格式与指针都与按行数累加独立求出的一致，每个 range 的每一行恰好算一次。把 `warp_row` 故意改错时这两项都失败。
+- 源码固定：fork kernel 的函数体等于上游 `dense_decode_kernel` 在 `const float acc` 之后的文本（上游函数体的摘要与 T62 测试固定的相同）。
+- 有 nvcc 时：sm_120a SASS 中，18 个 `dense_decode_rows_kernel` 与 9 个单一格式的 `dense_decode_ranges_rows_kernel` 的浮点与转换指令数都等于同一格式的 `dense_decode_kernel`，没有 local memory，寄存器不超过 launch bounds 规定的上限。设备上的逐位结果由下面的 GPU 测试确认。
+
+### 资源与本机编译
+
+2026-12-22，4 vCPU 无 GPU 的虚拟机（与其他会话共用），nvcc 13.5，`sinfer_ops` 的编译选项（`-std=c++20 -O3 -lineinfo --compress-mode=size`），sm_120a。`ggml_decode_rows.cu`（18 个 kernel）约 8 s；`ggml_decode_fusion.cu` 从约 12 s 变为约 17 s（多 21 个 kernel）；`ggml_dense_columns.cu` 约 32 s。
+
+| kernel（sm_120a） | 寄存器 | 每 SM 驻留 warp | 主循环每 superblock 指令 | 主循环中第一条 dp4a 之前发出的 load |
+|---|---:|---:|---:|---:|
+| 上游 `dense_decode_kernel` Q4_K / Q5_K / Q6_K | 45 / 56 / 74 | 24 / 24 / 24（block 上限） | 71.5 / 80 / 100.5 | 18/18、22/22、10/10 |
+| T82 Q4_K，32 warp，2/4/8 行 | 48 | 40 / 40 / 40 | 64.5 | 18/18 |
+| T82 Q5_K，32 warp，2/4/8 行 | 55 / 56 / 56 | 36 / 36 / 32 | 73.5 | 22/22 |
+| T82 Q6_K，32 warp，2 行 / 4、8 行 | 64 / 61 | 32 | 95.5 / 93.5 | 9/10 / 5/10 |
+| T82 Q4_K，48 warp，2 行 / 4、8 行 | 40 | 48 | 64.5 | 15/18 / 17/18 |
+| T82 Q5_K，48 warp，2 行 / 4、8 行 | 40 | 48 | 76 / 75.5 | 11/22 / 18/22 |
+| T82 Q6_K，48 warp，2 行 / 4、8 行 | 40 / 46 | 48 / 40 | 105 / 101.5 | 8/10 |
+| T62 多行网格（32 warp），单一格式 Q4_K / Q5_K / Q6_K，2/4/8 行 | 55 / 56 / 63 | 36 / 36 / 32（8 行时都是 32） | 65 / 73.5 / 95.5 | 18/18、22/22、8/10 |
+| T62 多行网格（32 warp），混合格式，2/4/8 行 | 64 | 32 | — | — |
+
+“每 SM 驻留 warp” 是 `cudaOccupancyMaxActiveBlocksPerMultiprocessor` 对这些寄存器数给出的值，不是 launch bounds 的目标：按 `cuda_occupancy.h`（`cudaOccMaxBlocksPerSMRegsLimit`），每个 warp 占寄存器数 ×32、向上取整到 256，从 SM 的 4 个 16 K 寄存器的子分区里分配，再受每 SM 24 个 block、48 个 warp 的限制。launch bounds 只是下限：ptxas 用的寄存器比它允许的少时（Q4_K、Q5_K 在 32 warp 时），驻留的 warp 更多。例如 48 个寄存器：16384 / 1536 = 10 个 warp 一个子分区，共 40 个；56 个：16384 / 1792 = 9，共 36 个，8 行一个 block 时只能放 4 个 block（32 个 warp）。
+
+全部 0 spill、没有 local memory。浮点指令数与上游相同（见上）；主循环更短是因为不再按 token 算偏移。要注意最后一列：Q6_K 在 4、8 行、32 warp 时，第二个 superblock 的权重字（`ql`/`qh`）与 scale 在第一条 dp4a 之后才发出，每个 warp 在飞行中的权重字节约为上游的一半，32 个 warp 合起来比上游 24 个 warp 还少；2 行（9/10）和 48 warp 的版本（8/10）没有这个问题。所以 Q6_K 上 4、8 行可能比上游慢，卡上的测量要把 `rows2` 与 `rows4` 分开看。T62 的混合格式多行网格的代码比单行的长（2024 对 1072 条），多出的是循环尾部的外置副本，主循环与单一格式的相同。
+
+### 每个形状的模型（估计，不是测量）
+
+`fork/native/bench/ggml-columns/occupancy_model.py` 按 GGUF 文件头里的张量表（内置四个文件：`unsloth/Qwen3.8-27B-GGUF` UD-Q4_K_M、`bartowski/Qwen_Qwen3.5-9B-GGUF` Q5_K_M、`bartowski/Meta-Llama-3-8B-Instruct-GGUF` Q4_K_M、`unsloth/Qwen3.5-0.8B-GGUF` Q4_K_M；`--gguf <文件>` 读任意文件）列出一步解码的每个投影走哪条路线，并对走 `dense_decode_kernel` 的投影给出波数、第一波与最后一波每 SM 的 warp 数、每 SM 飞行中的字节和两个模型时间：波模型（同一波的 warp 进度相同，所以不满的最后一波单独跑，是尾部代价的上界）与流体模型（没有尾部，只看稳态飞行中的字节，是下界）。默认用 5090 上测过的 1674.5 GB/s 读带宽和假设的 700 ns 负载延迟；700 ns 时每 SM 要有约 6.7 KB 在飞行中才能吃满它那一份带宽，上游 24 个 warp 时 Q4_K 6.8 KB、Q5_K 8.2 KB、Q6_K 9.8 KB。
+
+```bash
+python3 -I fork/native/bench/ggml-columns/occupancy_model.py                     # 四个文件
+python3 -I fork/native/bench/ggml-columns/occupancy_model.py --gguf <file.gguf> --latency-ns 900
+```
+
+结果（700 ns；括号里是 500 / 900 ns）：
+
+| 文件 | 每 token 读的权重 | 走 `dense_decode` 的份额 | T82（4 行，32 warp）可省的时间，占权重时间 |
+|---|---:|---:|---|
+| 27B UD-Q4_K_M | 14.70 GiB | 48 % | 0–12.1 %（0–7.2 %；4.0–20.2 %） |
+| 9B Q5_K_M | 5.90 GiB | 75 % | 0–18 %（0–13.0 %；1.8–24.8 %） |
+| 8B Q4_K_M | 4.30 GiB | 54 % | 0–36 %（0–25 %；0.1–46 %） |
+| 0.8B Q4_K_M | 0.48 GiB | 62 % | 0–2.7 %（0–1.9 %；0–3.5 %） |
+
+上界来自 1.25 波（27B 的 5120 行：down、o、GDN out_proj，每 token 91 次 launch）和 1.004 波（9B、8B 的 4096 行）的形状，它假设一波的 warp 同时结束，所以偏大；下界为 0，因为 700 ns 时 24 个 warp 已经足够吃满带宽。每个几何按它的寄存器在卡上的驻留计算（脚本里的 `T82_REGISTERS` 与 `register_warps`，即上表的驻留列；有 nvcc 时 pytest 检查本机编译出的寄存器仍给出同样的驻留），所以 32 warp 的几何在 Q4_K 上是 40 个 warp、Q5_K 上 36 个（8 行 32 个）。真实值由下面的测量决定。按模型看，下面这些形状不会有收益：
+
+- 词表头（27B 248320×5120 Q6_K、9B 248320×4096、8B 128256×4096、0.8B 的 tied 248320×1024）：31–61 波，24 个 warp 时每 SM 9.8 KB 在飞行中，带宽已满，最后一波占比不到 2 %。
+- 17408 行的 gate/up（27B 中不融合的 K-quant 对）与 9B 的 12288 行 gate/up：上游 4.27 与 3.01 波，Q4_K、Q5_K 在 24 个 warp 时带宽已满，所以流体模型（下界）为 0。波模型（上界）给出 +10–15 %（27B：Q4_K 40 个 warp 2.56 波、Q5_K 36 个 2.84 波、Q6_K 2.56 波）与 +27 %（9B，48 warp，1.51 波），但这只是波数取整的差别，在这里特别偏大；预期接近 0。
+- 1024 行及以下的 k、v（各文件）与 0.8B 的所有投影：一波都不到，每 SM 3–6 个 warp，受延迟与 launch 约束，多行 block 不增加飞行中的字节。
+- 融合的 SwiGLU（8B、0.8B）：本来就是 48 个 warp，没有改。
+
+27B 中这一路线以外的大头：IQ4_XS（每 token 5.3 GiB，最大的格式）的一列走 `dense_affine_decode_kernel`，一个 warp 一个 block、一个 warp 算 4 行，5120 行的 down 每 SM 只有 7.5 个 warp；GDN 的输入投影（attn_qkv 10240 行、attn_gate 6144 行，Q4_K/Q5_K/IQ4_XS）走 `ggml_gdn_input` 的 `mul_mat_vec_q`。两者都不在 T82 的范围内，模型只列出它们。
+
+### 其他格式在 2–4 列是否只读一次权重
+
+27B UD-Q4_K_M 还有 IQ4_XS、IQ4_NL、Q8_0、Q3_K、IQ3_S（文件头的张量表，见上面的模型脚本）。按 `ggml_linear.cu` 的 `run_dense`：
+
+- IQ4_XS、Q3_K、IQ3_S（以及 rows > 4096 时的 Q8_0、IQ4_NL）在 T≤4 走 `dense_affine_decode_kernel<Type, Columns, ...>`，`Columns` 在 T=2 时为 2、T=3、4 时为 4，grid 的 y 维是 ⌈T/Columns⌉ = 1：每个 lane 先把权重解到寄存器（`lo`/`hi`），再对每一列做点积，一次 launch 只读一次权重。
+- Q8_0、IQ4_NL 在 rows ≤ 4096（或满足 `tensor_decode` 的条件）时走 `dense_block32_decode_mma_kernel`，一个 block 16 行、8 个 warp，T≤8 的所有列在同一个 tile 里，也只读一次。
+- 融合的 SwiGLU：Q8_0/IQ4_NL 对在 T≥2 走 `swiglu_decode_mma_kernel`（所有列在一个 tile 中）；IQ4_XS 不进融合 SwiGLU，走上面的单独投影。
+- 逐位：上游的 `test_ggml_k.cpp`（`run_consistent_columns`）对每种格式都把 T=1–8、9、17、… 与一次 300 列的 launch 逐位比较，所以这些路线的每一列本来就与一列的结果相同。
+
+因此不需要把 T58 的做法扩到这些格式，没有写代码。T58 的 bench 加了这些形状（只跑上游路线），在卡上回答两件事：每多一列的时间，以及 `NCU=1` 时 `dram__bytes_read.sum` 是否在每个 T 都约等于权重字节。
+
+### 与已有开关的组合
+
+- T58（`SUROGATE_SERVE_GGML_DECODE_COLUMNS`）：T58 只管 2–8 列，T82 只管 1 列，互不影响；T82 经过 T58 的钩子函数，T58 的开关关着时也一样。
+- T62（`SUROGATE_FORK_GGML_FUSED_PROJECTIONS=1`）：一列的融合网格也用多行 block（32 个 warp）。T62 原来的单行混合格式网格（例如 Q4_K + Q6_K 80 个寄存器，24 个 warp）在多行下是 32 个 warp。
+- T63（`SUROGATE_FORK_GGML_NORM_Q8=1`）：平面从哪来不影响 T82，两者独立。
+- 三个开关的任何组合都逐位相同（每个都逐位相同，作用于不同的 launch 或同一 launch 的不同方面）。
+
+### RTX 5090 上的测量
+
+构建目录用 `make serve-test-build` 的 `csrc/build-serve`（`SERVE_TEST_CUDA_ARCH=120a`）。
+
+```bash
+# 1. 正确性：上游 batch-invariance 测试在 2、4、8 行的 32 warp 与 48 warp 下各跑一次（每次都把一列与
+#    300 列的 launch 逐位比较）；T62 的融合测试在 4 行下再跑一次（融合网格对各 range 单独的 launch，
+#    含一个长度为 1027、513、259 的一列用例：block 跨 range、最后一个 block 有空闲 warp，输出之后的
+#    保护字节不得被写）。
+python csrc/src/testing/serve/ops/linear/ggml/gen_fixture.py
+make serve-test-build
+cd csrc/build-serve && ctest -R '^sinfer_linear_ggml_k_rows|^sinfer_fork_ggml_decode_fusion' --output-on-failure && cd -
+
+# 2. kernel：T=1 的上游、dense 与 T82 的五种几何，加上其他格式在 1-4 列的上游路线。
+#    先锁定时钟或记下功耗上限；同一张卡上跑完整组。
+fork/native/bench/ggml-columns/run.sh csrc/build-serve --repeat 31 --tokens 1,2,3,4 \
+  --variants upstream,dense,rows2,rows4,rows8,rows4w48,rows8w48
+NCU=1 fork/native/bench/ggml-columns/run.sh csrc/build-serve --repeat 1 --cache cold --tokens 1,2,4 \
+  --variants upstream,dense,rows4,rows4w48
+
+# 3. 端到端：一个用户、不带草稿（T82 只影响一列的步），开关 0、4、8、4+48 各起一次服务，
+#    每种至少 3 次，同一张卡；27B UD-Q4_K_M、9B Q5_K_M、Llama-3-8B Q4_K_M、0.8B Q4_K_M。
+for s in 0 4 8 4w48; do
+  rows=${s%w48}; warps=32; [ "$s" != "$rows" ] && warps=48
+  SUROGATE_SERVE_ROUND_TIMING=1 SUROGATE_FORK_GGML_DECODE_ROWS=$rows SUROGATE_FORK_GGML_DECODE_ROWS_WARPS=$warps \
+    surogate serve <model.gguf> --port 8000 --served-model-name bench --no-thinking \
+      --max-model-len 4096 --max-num-seqs 1 --no-prefix-reuse --spec none 2> serve_$s.log &
+  # 等待服务就绪后：
+  python fork/patches/bench/ggml_decode_fusion_client.py run --model bench --seconds 90 --out rows_$s.json
+  kill %1; wait
+done
+python fork/patches/bench/ggml_decode_fusion_client.py compare rows_0.json rows_4.json   # 每一对都应 IDENTICAL
+# 再在 27B 上用 --spec mtp --draft-tokens 1 跑 0 与 4（对照 BENCHMARKS.md 的 83.3 tok/s），并与 T58、T62 一起打开各跑一次。
+```
+
+怎么读：
+
+- 第 1 步全部通过。失败说明多行 block 改变了某个输出，按缺陷处理，不能放宽。fixture 缺失时 fork 的条目判为失败（同 T58）。
+- 第 2 步的 `columns.csv`：所有行 `bitwise` 为 1。`blocks_per_sm`：`dense` 在 T=1 应为 24（block 上限）；`rows2/4/8` 在 Q4_K 上应为 20/10/5（40 个 warp，48 个寄存器）、Q5_K 上 18/9/4（36/36/32 个 warp，55–56 个寄存器）、Q6_K 上 16/8/4（32 个 warp）；`rows4w48`、`rows8w48` 在 Q4_K、Q5_K 上应为 12、6，Q6_K 上为 10、5（数值按上面的驻留规则从本机 ptxas 的寄存器算出，见 `occupancy_model.py` 的 `t82_occupancy_warps`）。卡上读到的值不同说明卡上的寄存器与本机 ptxas 不同（更大的值是寄存器更少，不是错误；比 launch bounds 的 16/8/4、12/6、10/5 更小才是错误），记下来并按读到的值重跑模型。证实：`rows*` 在 down（5120×17408）、o（5120×6144）、`down_q5`、`ssm_out_q5`、`down_9b`、`o_8b` 上的 `vs_upstream_T1` 明显小于 1，在 head 与 gate 上约为 1。证伪：所有形状都在 1 的 ±2 % 内（说明尾波不是瓶颈），或者变慢（48 warp 的版本若在 Q6_K 上变慢，就是 load 提前得少的代价）。`ncu.csv` 的 `sm__warps_active` 与 `launch__waves_per_multiprocessor` 应显示多行版本的驻留更高、波数小于 1（5120 行）。其他格式：`down_iq4xs` 等在 T=2–4 的 `dram__bytes_read.sum` 约等于 T=1 的，`bitwise` 为 1，即已经只读一次。
+- 第 3 步：ms/token（`round-timing` 行的 decode ms 之和除以 rounds 之和，丢掉前两行）在 3 次运行的离散之外下降才算证实；比较全部 IDENTICAL。模型给出的范围（4 行、32 warp：27B 0–12.1 %、9B 0–18 %、8B 0–36 %、0.8B 0–2.7 % 的权重时间）只是估计。
+- 只有所有文件都不变慢、某个几何在所有文件上最快时，才讨论把它设为默认。

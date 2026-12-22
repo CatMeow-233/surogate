@@ -7,6 +7,7 @@
 #include "ggml_columns_kernels.cuh"
 
 #include "surogate_fork/ggml_decode_columns.h"
+#include "surogate_fork/ggml_decode_rows.h" // T82
 
 namespace surogate_fork {
 
@@ -37,6 +38,11 @@ bool ggml_decode_columns_linear(gg::GgmlType type, const void* blocks, std::int3
                                 std::int32_t k, const std::int8_t* codes, const __half2* ds,
                                 std::int32_t tokens, __nv_bfloat16* out, bool accumulate,
                                 cudaStream_t stream) {
+    // T82: run_dense reaches this hook for every K-quant launch; one column goes to the multi-row
+    // blocks of SUROGATE_FORK_GGML_DECODE_ROWS (default off: false, upstream's kernel runs).
+    if (tokens == 1) {
+        return ggml_decode_rows_linear(type, blocks, rows, k, codes, ds, tokens, out, accumulate, stream);
+    }
     const GgmlDecodeColumnsPolicy& policy = ggml_decode_columns_policy();
     if (!ggml_decode_columns_takes(policy, tokens, rows)) { return false; }
     return ggml_decode_columns_linear_with(policy.kernel, policy.rows_per_block, type, blocks, rows,

@@ -15,6 +15,13 @@
 //   plain1, plain4  the fork's plain column kernel (upstream's dense_k_dots widened to T);
 //   mmvq      the llama.cpp-style mmvq_launch (kMmvqMaxColumns = 8), which the engine reaches only
 //             through linear_launch_f32 (no caller); projections only. Its activation is block_q8_1.
+//   rows2, rows4, rows8, rows4w48, rows8w48
+//             ledger T82 at T = 1 (projections only): dense_decode_kernel's body in blocks of 2, 4
+//             or 8 rows, bounded for 32 resident warps an SM (or 48, "w48"; 40 for Q6_K at 4 and 8
+//             rows). The dense row at T = 1 reports upstream's own residency for comparison.
+// Shapes of other formats (Q8_0, IQ4_NL, IQ4_XS, Q3_K, IQ3_S: the rest of the 27B UD-Q4_K_M file)
+// run the upstream variant only, so the CSV answers whether their 2-4 column routes read the
+// weight once (time and, with NCU=1, DRAM bytes against T = 1) and keep every column's bits.
 // Weights are synthetic finite blocks (random codes, small scales), not checkpoint tensors; the
 // time of a decode kernel does not depend on the values. Each kernel runs under a CUDA graph:
 // cold flushes the L2 (256 MiB write) before every launch, outside the timed region; warm times 20
@@ -25,7 +32,8 @@
 // engine's tests hold), mismatches counts the outputs that differ and max_abs_diff their largest
 // difference. vs_upstream_T1 is the time over upstream's T = 1 time on the same shape and cache.
 // blocks_per_sm and waves are the fork kernels' residency (cudaOccupancyMaxActiveBlocksPerMultiprocessor)
-// and grid / (blocks_per_sm x SMs).
+// and grid / (blocks_per_sm x SMs); the dense row at T = 1 gives upstream's dense_decode_kernel's
+// (24 blocks of one warp on sm_120 is the block limit, not registers).
 //
 // Run it through fork/native/bench/ggml-columns/run.sh, which records the clocks and power limit.
 #include "ops/linear/ggml/ggml_dense_decode.cuh"
@@ -36,6 +44,7 @@
 #include "api/ops/silu_mul.h"
 #include "sinfer_bench_common.h"
 #include "surogate_fork/ggml_decode_columns.h"
+#include "surogate_fork/ggml_decode_rows.h"
 
 #include <algorithm>
 #include <cmath>
@@ -64,6 +73,9 @@ struct Shape {
 
 // The 27B shapes: hidden 5120, MLP 17408, attention output 6144 wide, vocabulary
 // 248320 (Qwen3.x-27B; the UD-Q4_K_M file stores the head and the down projections in Q6_K).
+// Then the one-column (T82) shapes the 27B's Q5_K layers and the 9B and 8B files add, and the
+// 27B UD-Q4_K_M file's other formats (fork/native/bench/ggml-columns/occupancy_model.py lists
+// each file's tensors).
 std::vector<Shape> default_shapes() {
     using T = gg::GgmlType;
     return {{"down", false, T::Q6_K, 5120, 17408},
@@ -71,14 +83,30 @@ std::vector<Shape> default_shapes() {
             {"gate_up", true, T::Q4_K, 17408, 5120},
             {"gate", false, T::Q4_K, 17408, 5120},
             {"o", false, T::Q4_K, 5120, 6144},
-            {"o_q6", false, T::Q6_K, 5120, 6144}};
+            {"o_q6", false, T::Q6_K, 5120, 6144},
+            {"down_q5", false, T::Q5_K, 5120, 17408},    // 27B: 22 of 65 down projections
+            {"ssm_out_q5", false, T::Q5_K, 5120, 6144},  // 27B: 33 of 48 GDN out projections
+            {"down_9b", false, T::Q6_K, 4096, 12288},    // Qwen3.5-9B Q5_K_M
+            {"o_8b", false, T::Q4_K, 4096, 4096},        // Llama-3-8B Q4_K_M q and o
+            {"down_iq4xs", false, T::IQ4_XS, 5120, 17408},
+            {"up_iq4xs", false, T::IQ4_XS, 17408, 5120},
+            {"q_iq4xs", false, T::IQ4_XS, 12288, 5120},
+            {"down_iq4nl", false, T::IQ4_NL, 5120, 17408},
+            {"v_q8_0", false, T::Q8_0, 1024, 5120},
+            {"up_q3k", false, T::Q3_K, 17408, 5120},
+            {"down_iq3s", false, T::IQ3_S, 5120, 17408}};
+}
+
+bool k_quant(gg::GgmlType t) {
+    return t == gg::GgmlType::Q4_K || t == gg::GgmlType::Q5_K || t == gg::GgmlType::Q6_K;
 }
 
 gg::GgmlType parse_type(const std::string& s) {
-    for (auto t : {gg::GgmlType::Q4_K, gg::GgmlType::Q5_K, gg::GgmlType::Q6_K}) {
+    using T = gg::GgmlType;
+    for (auto t : {T::Q4_K, T::Q5_K, T::Q6_K, T::Q8_0, T::IQ4_NL, T::IQ4_XS, T::Q3_K, T::IQ3_S}) {
         if (s == gg::type_name(t)) { return t; }
     }
-    throw std::invalid_argument("unsupported type (Q4_K, Q5_K or Q6_K): " + s);
+    throw std::invalid_argument("unsupported type (Q4_K, Q5_K, Q6_K, Q8_0, IQ4_NL, IQ4_XS, Q3_K or IQ3_S): " + s);
 }
 
 // name:linear|swiglu:TYPE:rows:k
@@ -91,6 +119,7 @@ Shape parse_shape(const std::string& spec) {
     }
     Shape s{f[0], f[1] == "swiglu", parse_type(f[2]), std::stoi(f[3]), std::stoi(f[4])};
     if (s.rows <= 0 || s.k <= 0 || s.k % gg::QK_K) { throw std::invalid_argument("bad rows or k: " + spec); }
+    if (s.swiglu && !k_quant(s.type)) { throw std::invalid_argument("swiglu shapes are K-quant only: " + spec); }
     return s;
 }
 
@@ -121,11 +150,16 @@ DeviceBuffer make_blocks(std::size_t count, unsigned seed) {
 }
 
 DeviceBuffer make_weight(gg::GgmlType type, int rows, int k, unsigned seed) {
-    const auto count = std::size_t(rows) * (k / gg::QK_K);
+    const auto count = std::size_t(rows) * (k / gg::block_values(type));
     switch (type) {
     case gg::GgmlType::Q4_K: return make_blocks<gg::block_q4_K>(count, seed);
     case gg::GgmlType::Q5_K: return make_blocks<gg::block_q5_K>(count, seed);
     case gg::GgmlType::Q6_K: return make_blocks<gg::block_q6_K>(count, seed);
+    case gg::GgmlType::Q8_0: return make_blocks<gg::block_q8_0>(count, seed);
+    case gg::GgmlType::IQ4_NL: return make_blocks<gg::block_iq4_nl>(count, seed);
+    case gg::GgmlType::IQ4_XS: return make_blocks<gg::block_iq4_xs>(count, seed);
+    case gg::GgmlType::Q3_K: return make_blocks<gg::block_q3_K>(count, seed);
+    case gg::GgmlType::IQ3_S: return make_blocks<gg::block_iq3_s>(count, seed);
     default: throw std::invalid_argument("unsupported format");
     }
 }
@@ -153,13 +187,18 @@ struct Variant {
     int rows_per_block = 1;
     bool mmvq = false;
     bool dense = false; // upstream's dense_decode_kernel at every T
+    int decode_rows = 0; // T82 at T = 1: rows a block (0: not a T82 variant)
+    int decode_warps = 32;
 };
 
 std::vector<Variant> all_variants() {
     using K = sf::GgmlDecodeColumnsKernel;
     return {{"upstream", K::Off, 1, false}, {"dense", K::Off, 1, false, true}, {"lean1", K::Lean, 1, false},
             {"lean4", K::Lean, 4, false},   {"plain1", K::Plain, 1, false},    {"plain4", K::Plain, 4, false},
-            {"mmvq", K::Off, 1, true}};
+            {"mmvq", K::Off, 1, true},
+            {"rows2", K::Off, 1, false, false, 2, 32}, {"rows4", K::Off, 1, false, false, 4, 32},
+            {"rows8", K::Off, 1, false, false, 8, 32}, {"rows4w48", K::Off, 1, false, false, 4, 48},
+            {"rows8w48", K::Off, 1, false, false, 8, 48}};
 }
 
 struct Compare {
@@ -188,7 +227,7 @@ public:
           stream_(stream) {
         gate_ = make_weight(s.type, s.rows, s.k, 41);
         if (s.swiglu) { up_ = make_weight(s.type, s.rows, s.k, 43); }
-        row_bytes_ = std::size_t(s.k / gg::QK_K) * gg::block_bytes(s.type);
+        row_bytes_ = std::size_t(s.k / gg::block_values(s.type)) * gg::block_bytes(s.type);
     }
 
     void run(int tokens, const std::vector<Variant>& variants, std::map<std::string, double>& t1) {
@@ -211,6 +250,9 @@ public:
             if (v.mmvq && (shape_.swiglu || tokens > gg::kMmvqMaxColumns)) { continue; }
             if (v.dense && shape_.swiglu) { continue; }
             if (!v.mmvq && v.kernel != sf::GgmlDecodeColumnsKernel::Off && tokens < 2) { continue; }
+            if (v.decode_rows != 0 && (shape_.swiglu || tokens != 1)) { continue; }
+            // Formats other than the three K-quants: upstream's route only.
+            if (!k_quant(shape_.type) && v.name != "upstream") { continue; }
             const auto launch = [&] { launch_variant(v, tokens); };
             CUDA_CHECK(cudaMemsetAsync(out_.p, 0xff, out_.bytes, stream_));
             launch();
@@ -225,6 +267,12 @@ public:
                              ? sf::ggml_decode_columns_swiglu_blocks_per_sm(v.kernel, v.rows_per_block, shape_.type, tokens)
                              : sf::ggml_decode_columns_blocks_per_sm(v.kernel, v.rows_per_block, shape_.type, tokens);
                 grid = (rows + v.rows_per_block - 1) / v.rows_per_block;
+            } else if (v.decode_rows != 0) {
+                per_sm = sf::ggml_decode_rows_blocks_per_sm(v.decode_rows, v.decode_warps, shape_.type);
+                grid   = (rows + v.decode_rows - 1) / v.decode_rows;
+            } else if (v.dense && tokens == 1) {
+                per_sm = dense_blocks_per_sm();
+                grid   = rows;
             }
             for (bool cold : {true, false}) {
                 if ((cold && !cold_) || (!cold && !warm_)) { continue; }
@@ -293,9 +341,32 @@ private:
         return ref;
     }
 
+    // Upstream's dense_decode_kernel residency on this device: the comparison for the T82 rows.
+    int dense_blocks_per_sm() const {
+        int blocks = 0;
+        const auto query = [&]<class Codec>() {
+            CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, gg::dense_decode_kernel<Codec>, 32, 0));
+        };
+        switch (shape_.type) {
+        case gg::GgmlType::Q4_K: query.template operator()<gg::GgmlQ4KPrefill>(); break;
+        case gg::GgmlType::Q5_K: query.template operator()<gg::GgmlQ5KPrefill>(); break;
+        case gg::GgmlType::Q6_K: query.template operator()<gg::GgmlQ6KPrefill>(); break;
+        default: break;
+        }
+        return blocks;
+    }
+
     void launch_variant(const Variant& v, int tokens) {
         const int rows = shape_.rows, k = shape_.k;
         auto* out = static_cast<__nv_bfloat16*>(out_.p);
+        if (v.decode_rows != 0) {
+            if (!sf::ggml_decode_rows_linear_with(v.decode_rows, v.decode_warps, shape_.type, gate_.p, rows, k,
+                                                  codes_, ds_, out, false, stream_)) {
+                throw std::runtime_error("T82 kernel refused " + shape_.name + " " + v.name);
+            }
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
         if (v.mmvq) {
             gg::mmvq_launch<__nv_bfloat16, false>(shape_.type, gate_.p, rows, k,
                                                   static_cast<const gg::block_q8_1*>(q81_.p), tokens, out, stream_);
@@ -405,6 +476,10 @@ int main(int argc, char** argv) {
         if (const char* mode = std::getenv("SUROGATE_SERVE_GGML_DECODE_COLUMNS");
             mode != nullptr && *mode != '\0' && std::strcmp(mode, "0") != 0) {
             throw std::invalid_argument("unset SUROGATE_SERVE_GGML_DECODE_COLUMNS: the upstream rows must be upstream's routes");
+        }
+        if (const char* mode = std::getenv("SUROGATE_FORK_GGML_DECODE_ROWS");
+            mode != nullptr && *mode != '\0' && std::strcmp(mode, "0") != 0) {
+            throw std::invalid_argument("unset SUROGATE_FORK_GGML_DECODE_ROWS: the upstream rows must be upstream's routes");
         }
         if (shapes.empty()) { shapes = default_shapes(); }
         DeviceContext device;
