@@ -79,13 +79,13 @@
 | R2 | `cpu_training`：主机梯度加法并行化并移出预取 stream | W-8B-FFT-cpu 步 −30–50% | M | S | 第一步已实现，默认关闭（T14） |
 | R3 | 实验训练器的 5090 LISA/LoRA 配置关闭 gradient checkpointing | 1.25–1.35 倍 tok/s（修正后的显存估计放得下） | H | S | 未做（零代码） |
 | R4 | 训练路径服务：去掉逐 token 的整段去 token 化（路线图提议增量去 token 化），按存活 session 分轮 | W-MoE-GRPO：约 1k token 的 completion 下 rollout 约 1.2 倍（模拟），周期 −10–15%；非 Qwen 的 1B 稠密模型 rollout 约 2 倍 | H | S | 已用另一种做法实现：T11 默认的 `final` 只在结束 completion 的那一步构造文本（请求有停止字符串时每步仍对全文解码一次来检查），不做增量去 token 化；增量的停止字符串窗口是 `SUROGATE_GRPO_DETOK=incremental`，默认关闭；按存活 session 分轮是 T12（`SUROGATE_GRPO_LIVE_DISPATCH=1`），默认关闭 |
-| R5 | LISA 冻结 embedding/head 并截断反向 | W-EXP-LISA 每 microbatch FLOPs −22%（步约 −15–20%） | M | S | 未做 |
+| R5 | LISA 冻结 embedding/head 并截断反向 | W-EXP-LISA 每 microbatch FLOPs −22%（步约 −15–20%） | M | S | 已实现，默认关闭：`lisa_outside_policy: freeze`（fork 自有代码，未在 GPU 上测） |
 | R6 | colocate 并发按空闲显存自动设定，停止补发多余请求 | W-0.6B-GRPO 周期 −13–20%（C 16→64，解析估计） | M | S | 未做 |
 | R7 | 实验训练器：GA 窗口内打包 + FA2 varlen | W-EXP-LoRA 在平均 300–600 token 的数据上 1.3–2 倍 tok/s | M | M | 未做 |
 | R8 | 原生 SharedServer 睡眠前丢弃保留的前缀 KV | W-0.6B-GRPO 周期 −8–14%（C=16）；W-8B-GRPO −2–3%；怀疑者修正后每步约省 0.8–3 s | M-H | S | 已实现，默认开启（T29） |
-| R9 | 实验训练器：Liger 融合 RMSNorm、RoPE、SwiGLU | W-EXP-LISA/LoRA 步 −8–15% | M | S | 未做 |
-| R10 | 实验训练器：关闭 PEFT 的输入 dtype 转换 | W-EXP-LoRA 每 microbatch 40–70 ms（−8–14%） | M | S | 未做 |
-| R12 | 原生 SFT 的 eval 打包 | W-0.6B-SFT 默认 `eval_steps=100` 时墙钟 −8%，基准配置（`eval_steps` 25）约 −20% | H | S-M | 未做；它依赖的缺陷 0.2 已加保护（T18） |
+| R9 | 实验训练器：Liger 融合 RMSNorm、RoPE、SwiGLU | W-EXP-LISA/LoRA 步 −8–15% | M | S | 以另一种方式实现，默认关闭：`fused_kernels`，`torch` 后端前向逐位相同、为反向保存的更少（只省显存），`liger` 后端调用 Liger 的 Triton 函数（只测了接线）；未在 GPU 上测 |
+| R10 | 实验训练器：关闭 PEFT 的输入 dtype 转换 | W-EXP-LoRA 每 microbatch 40–70 ms（−8–14%） | M | S | 已实现，默认关闭：`lora_input_cast: disabled`（要求 `lora_dropout: 0`），CPU 上 BF16 autocast 下逐位相同；未在 GPU 上测 |
+| R12 | 原生 SFT 的 eval 打包 | W-0.6B-SFT 默认 `eval_steps=100` 时墙钟 −8%，基准配置（`eval_steps` 25）约 −20% | H | S-M | 已实现，默认关闭：`SUROGATE_FORK_EVAL_PACKING=packed`（ledger T50），报告按 token 加权的 loss；未在 GPU 上测 |
 
 各组之间有重叠：train-native C2 即 python-rl §0 #1；train-native #24 即 python-rl R32；train-native #2、#7、#9、#22 与 python-rl R2、R16、R19、R27 都针对 `cpu_training` 的主机端步；train-native #3 与 python-rl R13 是同一个方向；train-native #18 与 python-rl R21 都是 LM head 跳过被忽略的行；serve R8 与 python-rl R28 都是 GDN 的打包训练。
 

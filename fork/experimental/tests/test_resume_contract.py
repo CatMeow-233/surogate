@@ -90,7 +90,13 @@ def test_baseline_keys_are_the_format_3_fields_and_legacy_values_are_frozen():
     assert contract.BASELINE_KEYS | contract.RUN_CONTROL_KEYS | contract.PERFORMANCE_KEYS == FORMAT_3_FIELDS
     # A released legacy value never changes: checkpoints without the key were
     # trained with it. Add new fields; do not edit these entries.
-    assert dict(contract.LEGACY_VALUES) == {"projection_scale_rule": "constant"}
+    assert dict(contract.LEGACY_VALUES) == {
+        "projection_scale_rule": "constant",
+        "lisa_outside_policy": "train",
+        "lora_input_cast": "peft_default",
+        "fused_kernels": (),
+        "fused_kernel_backend": "torch",
+    }
     assert contract.PERFORMANCE_KEYS == {"device", "gradient_checkpointing"}
     # Part of the version-2 rule, like the classes above.
     assert dict(contract.COMPARED_WHEN) == {"gradient_checkpointing": ("compile_model", True)}

@@ -22,6 +22,35 @@ _LAYER_PATHS = (
 )
 
 
+OUTSIDE_POLICIES = ("train", "freeze")
+
+
+def freeze_outside_layers(model, layer_path=None):
+    """Freeze every parameter outside the decoder blocks; return the frozen names.
+
+    With the embedding, final norm and LM head frozen (BAdam-style), nothing
+    below the lowest selected block needs a gradient: autograd then neither
+    keeps activations for the blocks under it nor runs their backward pass. Its
+    input no longer requires a gradient either, except where Hugging Face's
+    ``enable_input_require_grads`` hook forces one on the embedding output;
+    ``gradient_checkpointing_enable`` installs that hook, so this removes it.
+    The trainer's non-reentrant checkpointing does not need it. A tied embedding
+    and LM head are one parameter and are frozen together. Call this after
+    checkpointing is enabled and before the optimizer is built.
+    """
+    _, layers = LayerSampler._discover(model, layer_path)
+    inside = {id(parameter) for parameter in layers.parameters()}
+    frozen = []
+    for name, parameter in model.named_parameters():
+        if id(parameter) not in inside and parameter.requires_grad:
+            parameter.requires_grad_(False)
+            frozen.append(name)
+    disable = getattr(model, "disable_input_require_grads", None)
+    if callable(disable):
+        disable()
+    return frozen
+
+
 def _integer(value):
     return isinstance(value, int) and not isinstance(value, bool)
 
@@ -71,9 +100,18 @@ class LayerSampler:
     optimizers the parameter's state entry is deleted. ``cpu`` retains history on
     CPU; the optimizer must restore active state lazily (the experimental
     rank-scaled optimizer supports this).
+
+    ``outside_policy`` says what happens to the parameters outside the decoder
+    blocks (embedding, final norm, LM head): ``train`` keeps their initial
+    trainability, as LISA does; ``freeze`` requires that
+    :func:`freeze_outside_layers` froze them before the optimizer was built,
+    and checks it. Freezing them truncates the backward pass at the lowest
+    selected block (see that function).
     """
 
-    def __init__(self, model, active_layers, interval, state_policy="drop", layer_path=None, seed=42):
+    def __init__(
+        self, model, active_layers, interval, state_policy="drop", layer_path=None, seed=42, outside_policy="train"
+    ):
         if not _integer(active_layers) or active_layers < 1:
             raise ValueError("active_layers must be a positive integer")
         if not _integer(interval) or interval < 1:
@@ -82,6 +120,9 @@ class LayerSampler:
             raise ValueError("state_policy must be 'drop' or 'cpu'")
         if not _integer(seed):
             raise ValueError("seed must be an integer")
+        if outside_policy not in OUTSIDE_POLICIES:
+            raise ValueError(f"outside_policy must be one of {', '.join(map(repr, OUTSIDE_POLICIES))}")
+        self.outside_policy = outside_policy
         self.model = model
         self.active_layers = active_layers
         self.interval = interval
@@ -105,6 +146,17 @@ class LayerSampler:
             if owner is not None and not name.startswith(f"{self.layer_path}.{owner}."):
                 raise ValueError("parameters shared between decoder blocks and outside modules are unsupported")
         self._check_storage_aliases()
+        if outside_policy == "freeze":
+            trainable = [
+                name
+                for name, parameter in model.named_parameters()
+                if id(parameter) not in self._owners and self._initial_trainable[id(parameter)]
+            ]
+            if trainable:
+                raise ValueError(
+                    "outside_policy 'freeze' needs every parameter outside the decoder blocks frozen before the "
+                    f"optimizer is built (freeze_outside_layers); still trainable: {', '.join(trainable)}"
+                )
         self._signature = [
             [name, list(parameter.shape), str(parameter.dtype), self._initial_trainable[id(parameter)]]
             for name, parameter in model.named_parameters()
@@ -203,11 +255,12 @@ class LayerSampler:
     # Contract keys added after state version 1, each mapped to the value that
     # reproduces the sampler from before the key existed. A state saved without
     # such a key is compared with this value instead of being refused.
-    LEGACY_CONTRACT = MappingProxyType({})
+    LEGACY_CONTRACT = MappingProxyType({"outside_policy": "train"})
 
     def _contract(self):
         return {
             "layer_path": self.layer_path,
+            "outside_policy": self.outside_policy,
             "num_layers": len(self.layers),
             "active_layers": self.active_layers,
             "interval": self.interval,

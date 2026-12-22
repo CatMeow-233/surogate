@@ -1362,3 +1362,30 @@ fork_files = [
 ]
 tests = ["fork/patches/tests/native/test_fp8_frozen_weights.py"]
 conflict_history = []
+
+[[topic]]
+id = "T50"
+title = "native SFT: opt-in packed, token-weighted evaluation"
+commits = []   # filled in when the change is committed
+switch = "SUROGATE_FORK_EVAL_PACKING=off (default: upstream's loop and its mean of batch means) | padded (the same padded batches, token-weighted loss) | packed (the same rows packed with RowPacker, token-weighted loss; falls back to padded for one evaluation with a warning when rows cannot be packed as isolated documents); read at every evaluation"
+# trainer.py keeps one hunk in SurogateTrainerWrapper.run_evaluation: before `if max_steps == 0`, a local import of
+# surogate/_fork/packed_eval.py's run_evaluation and `forked = fork_evaluation(self, in_tokens, out_tokens, pos_ids,
+# max_steps)`, returned when it is not None (always None under `off`). The eval split is always written padded
+# (tokenize.py writes validation with packing False), so short examples spend most of each window on padding.
+# padded/packed report sum(loss_i * n_i) / sum(n_i) over the validate() calls, n_i the targets other than -100 in
+# the rows validate() reads, which execute_eval divides by (all-reduced over the ranks; with ep_size > 1 the ranks of
+# an EP group copy the same host row block, host_batch_row_for_local_rank, so only the first gpus / ep_size blocks
+# are read and counted: packed_eval.engine_rows; derived from the code, not run on several GPUs); upstream reports the mean of the per-batch means, a different statistic, hence off
+# by default. packed reads the same max_steps loader batches and lays their rows out with surogate.train.row_packing
+# (rows cut after the last supervised position, one document per row); validate() takes the document geometry from
+# the position ids, and an eager call with more documents than a captured full-step graph's cap runs exact geometry
+# (T18). Falls back to padded for more than one GPU, ep_size > 1, no [rows, T] position ids (MRoPE), doc_masking off, an
+# unverified token mixer (document_isolation_problem) or a row that does not start at position 0. Speed and the
+# loss agreement on a GPU are unverified; the 5090 check is in fork/docs/performance.md.
+files = ["surogate/train/trainer.py"]
+fork_files = [
+    "surogate/_fork/packed_eval.py",
+    "fork/patches/tests/native/test_packed_eval.py",
+]
+tests = ["fork/patches/tests/native/test_packed_eval.py"]
+conflict_history = []

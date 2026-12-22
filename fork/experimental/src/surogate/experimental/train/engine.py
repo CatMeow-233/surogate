@@ -177,12 +177,46 @@ def _build_model(config: TrainConfig, device: torch.device, dtype: torch.dtype, 
             revision=config.model_revision or getattr(model.config, "_commit_hash", None),
         )
         model = get_peft_model(model, adapter_config)
+        if config.lora_input_cast == "disabled":
+            _disable_lora_input_cast(model)
     if config.gradient_checkpointing:
         if not getattr(model, "supports_gradient_checkpointing", False):
             raise ValueError("the selected model does not support gradient checkpointing")
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     model.train()
     return model, architecture
+
+
+def _disable_lora_input_cast(model: torch.nn.Module) -> int:
+    """Stop PEFT from casting each adapted module's input to the adapter dtype (``lora_input_cast: disabled``).
+
+    With BF16 base weights PEFT keeps FP32 adapters (``autocast_adapter_dtype``) and, by default,
+    converts the BF16 input of every adapted module to FP32 before the adapter. Under the
+    trainer's BF16 autocast the adapter's first linear converts that FP32 copy back to BF16, an
+    exact round trip, so the adapter computes the same values from the input itself, provided
+    ``lora_dropout`` is 0 (the config refuses the switch otherwise: PEFT's dropout would run on the
+    BF16 input instead of the FP32 copy and round differently). Disabling the
+    cast removes the FP32 and BF16 copies it writes in every forward pass, and autograd then keeps
+    the input itself for the adapter's weight gradient instead of a BF16 copy, which saves memory
+    where another module already keeps that input (k/v with q, up with gate, o with attention).
+    This is the persistent form of ``peft.helpers.disable_input_dtype_casting``.
+    Without autocast an FP32 adapter would reject a BF16 input, which is why the trainer runs every
+    BF16 forward under autocast. The adapter weights stay FP32.
+    """
+    from peft.tuners.tuners_utils import BaseTunerLayer
+
+    count = 0
+    for module in model.modules():
+        if isinstance(module, BaseTunerLayer):
+            if not hasattr(module, "cast_input_dtype_enabled"):
+                raise ValueError(
+                    "lora_input_cast: disabled needs a peft version whose layers have cast_input_dtype_enabled"
+                )
+            module.cast_input_dtype_enabled = False
+            count += 1
+    if not count:
+        raise ValueError("lora_input_cast: disabled found no PEFT adapter layer")
+    return count
 
 
 def _check_in_backward_aliases(model: torch.nn.Module) -> None:
@@ -239,7 +273,7 @@ def _prepare_output(output: Path, resumed: dict[str, Any] | None, requested: dic
 def run_training(config: TrainConfig, *, resume_from: str | None = None) -> dict[str, Any]:
     """Train a separate experimental model and save a completed-step resume artifact."""
     from surogate.experimental.train.data import BatchStream, JSONLDataset
-    from surogate.experimental.train.layers import LayerSampler
+    from surogate.experimental.train.layers import LayerSampler, freeze_outside_layers
     from surogate.experimental.train.optim import RankScaledAdamW
 
     config.validate()
@@ -271,6 +305,11 @@ def run_training(config: TrainConfig, *, resume_from: str | None = None) -> dict
     metrics_path = _prepare_output(output, resumed, requested)
     _seed_rng(config.seed, device)
     model, architecture = _build_model(config, device, dtype, resumed["model_config"] if resumed else None)
+    outside_frozen = (
+        freeze_outside_layers(model, config.layer_path)
+        if config.lisa_layers and config.lisa_outside_policy == "freeze"
+        else []
+    )
     named_parameters = [(name, parameter) for name, parameter in model.named_parameters() if parameter.requires_grad]
     if not named_parameters:
         raise ValueError("the model has no trainable parameters")
@@ -317,6 +356,7 @@ def run_training(config: TrainConfig, *, resume_from: str | None = None) -> dict
             state_policy=config.lisa_state_policy,
             layer_path=config.layer_path,
             seed=config.seed,
+            outside_policy=config.lisa_outside_policy,
         )
         if config.lisa_layers
         else None
@@ -346,8 +386,28 @@ def run_training(config: TrainConfig, *, resume_from: str | None = None) -> dict
         "parameter_report_scope": "initial trainable candidates before optional layer sampling",
         "initial_trainable_parameter_count": sum(parameter.numel() for parameter in parameters),
         "trainable_parameter_report": parameter_report,
+        "lisa_outside_frozen_parameters": outside_frozen,
     }
-    (output / "manifest.json").write_text(json.dumps(manifest, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    fused = None
+    if config.fused_kernels:
+        from surogate.experimental.train.fusion import apply_fused_kernels
+
+        if config.fused_kernel_backend == "liger" and device.type != "cuda":
+            raise ValueError("fused_kernel_backend: liger runs Triton kernels and needs a CUDA device")
+        fused = apply_fused_kernels(model, config.fused_kernels, config.fused_kernel_backend)
+        manifest["fused_kernels"] = fused.summary()
+    try:
+        (output / "manifest.json").write_text(json.dumps(manifest, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        if resumed is not None:
+            _restore_rng(resumed["rng_state"], device)
+            # The live model/optimizer now own their restored state. Do not retain a
+            # second full checkpoint dictionary throughout a large-model run.
+            resumed = None
+    except BaseException:
+        # The RoPE replacement is process-wide; never leave it behind.
+        if fused is not None:
+            fused.restore()
+        raise
     forward_model = torch.compile(model) if config.compile_model else model
     hooks = []
     if config.optimizer_in_backward:
@@ -357,11 +417,6 @@ def run_training(config: TrainConfig, *, resume_from: str | None = None) -> dict
             parameter.grad = None
 
         hooks = [parameter.register_post_accumulate_grad_hook(update_parameter) for parameter in parameters]
-    if resumed is not None:
-        _restore_rng(resumed["rng_state"], device)
-        # The live model/optimizer now own their restored state. Do not retain a
-        # second full checkpoint dictionary throughout a large-model run.
-        resumed = None
 
     def save_checkpoint() -> str:
         path = output / "checkpoints" / f"step-{step:08d}.pt"
@@ -433,6 +488,8 @@ def run_training(config: TrainConfig, *, resume_from: str | None = None) -> dict
                     del outputs, logits
                     loss.backward()
                     del loss_sum, loss, batch
+                if fused is not None:
+                    fused.check_called()
                 mean_loss = float((summed_loss / valid_tokens).item())
                 if not math.isfinite(mean_loss):
                     raise FloatingPointError("non-finite experimental loss; no new checkpoint was saved")
@@ -473,6 +530,8 @@ def run_training(config: TrainConfig, *, resume_from: str | None = None) -> dict
     finally:
         for hook in hooks:
             hook.remove()
+        if fused is not None:
+            fused.restore()
     final = output / "final"
     model.save_pretrained(final, safe_serialization=True)
     export_kind = "peft_adapter" if config.lora_rank else "huggingface_model"

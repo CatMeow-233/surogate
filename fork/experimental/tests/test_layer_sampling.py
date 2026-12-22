@@ -201,21 +201,24 @@ def test_sampler_contract_key_added_later_compares_with_its_legacy_value():
     optimizer_model = _Model()
     sampler = LayerSampler(optimizer_model, 1, 1)
     sampler.on_step(0, torch.optim.AdamW(optimizer_model.parameters()))
-    state = sampler.state_dict()  # written before the key existed
+    state = sampler.state_dict()
+
+    del state["outside_policy"]  # as a state saved before that key existed
 
     class LaterSampler(LayerSampler):
-        LEGACY_CONTRACT = {"outside_policy": "train"}
+        LEGACY_CONTRACT = {**LayerSampler.LEGACY_CONTRACT, "future_policy": "off"}
 
-        def __init__(self, *args, outside_policy="train", **kwargs):
-            self.outside_policy = outside_policy
+        def __init__(self, *args, future_policy="off", **kwargs):
             super().__init__(*args, **kwargs)
+            self.future_policy = future_policy
 
         def _contract(self):
-            return {**super()._contract(), "outside_policy": self.outside_policy}
+            return {**super()._contract(), "future_policy": self.future_policy}
 
     LaterSampler(_Model(), 1, 1).load_state_dict(state)
-    with pytest.raises(ValueError, match=r'configuration: outside_policy \(checkpoint "train", requested "freeze"\)'):
-        LaterSampler(_Model(), 1, 1, outside_policy="freeze").load_state_dict(state)
+    LayerSampler(_Model(), 1, 1).load_state_dict(state)  # outside_policy itself: legacy "train"
+    with pytest.raises(ValueError, match=r'configuration: future_policy \(checkpoint "off", requested "on"\)'):
+        LaterSampler(_Model(), 1, 1, future_policy="on").load_state_dict(state)
     with pytest.raises(ValueError, match=r"configuration: interval \(checkpoint 1, requested 2\)$"):
         LayerSampler(_Model(), 1, 2).load_state_dict(state)
 

@@ -11,6 +11,11 @@ from typing import Any
 
 from surogate.experimental.train.contract import compared_values
 
+# The names surogate.experimental.train.fusion implements (kept here so that validating a
+# configuration does not import the kernels).
+FUSED_KERNELS = ("rms_norm", "rope", "swiglu")
+FUSED_KERNEL_BACKENDS = ("torch", "liger")
+
 
 @dataclass
 class TrainConfig:
@@ -45,6 +50,7 @@ class TrainConfig:
     lisa_layers: int = 0
     lisa_interval: int = 20
     lisa_state_policy: str = "drop"
+    lisa_outside_policy: str = "train"
     layer_path: str | None = None
     lora_rank: int = 0
     lora_alpha: float = 32.0
@@ -52,7 +58,10 @@ class TrainConfig:
     lora_targets: tuple[str, ...] = field(
         default_factory=lambda: ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
     )
+    lora_input_cast: str = "peft_default"
     gradient_checkpointing: bool = True
+    fused_kernels: tuple[str, ...] = ()
+    fused_kernel_backend: str = "torch"
     optimizer_in_backward: bool = False
     compile_model: bool = False
     save_every: int = 50
@@ -90,6 +99,12 @@ class TrainConfig:
             raise ValueError("truncation must be error or right")
         if self.lisa_state_policy not in {"drop", "cpu"}:
             raise ValueError("lisa_state_policy must be drop or cpu")
+        if self.lisa_outside_policy not in {"train", "freeze"}:
+            raise ValueError("lisa_outside_policy must be train or freeze")
+        if self.lora_input_cast not in {"peft_default", "disabled"}:
+            raise ValueError("lora_input_cast must be peft_default or disabled")
+        if self.fused_kernel_backend not in FUSED_KERNEL_BACKENDS:
+            raise ValueError(f"fused_kernel_backend must be one of {', '.join(FUSED_KERNEL_BACKENDS)}")
         if self.projection_scale_rule not in {"rms", "constant"}:
             raise ValueError("projection_scale_rule must be rms or constant")
         for name in (
@@ -135,6 +150,14 @@ class TrainConfig:
         if any(not isinstance(name, str) or not name for name in self.lora_targets):
             raise ValueError("lora_targets must contain nonempty strings")
         self.lora_targets = tuple(self.lora_targets)
+        if not isinstance(self.fused_kernels, (list, tuple)) or any(
+            not isinstance(name, str) or name not in FUSED_KERNELS for name in self.fused_kernels
+        ):
+            raise ValueError(f"fused_kernels must be a list of names from {', '.join(FUSED_KERNELS)}")
+        if len(set(self.fused_kernels)) != len(self.fused_kernels):
+            raise ValueError("fused_kernels must not repeat a name")
+        # Canonical order, so that the contract does not depend on how the list was written.
+        self.fused_kernels = tuple(name for name in FUSED_KERNELS if name in self.fused_kernels)
         if self.layer_path is not None and (not isinstance(self.layer_path, str) or not self.layer_path):
             raise ValueError("layer_path must be a nonempty module path or null")
         for name in (
@@ -147,6 +170,22 @@ class TrainConfig:
         ):
             if not isinstance(getattr(self, name), bool):
                 raise ValueError(f"{name} must be true or false")
+        if self.lisa_outside_policy != "train" and not self.lisa_layers:
+            raise ValueError("lisa_outside_policy applies to LISA-style layer sampling; set lisa_layers")
+        if self.lora_input_cast != "peft_default" and not self.lora_rank:
+            raise ValueError("lora_input_cast applies to LoRA adapters; set lora_rank")
+        if self.lora_input_cast == "disabled" and self.lora_dropout:
+            # PEFT applies dropout to the (cast) adapter input: without the cast it runs on the BF16
+            # input instead of an FP32 copy, so the scaled values and the results differ.
+            raise ValueError(
+                "lora_input_cast: disabled is result-identical only with lora_dropout 0; set lora_dropout: 0"
+            )
+        if self.fused_kernel_backend != "torch" and not self.fused_kernels:
+            raise ValueError("fused_kernel_backend applies only when fused_kernels names a kernel")
+        if "rope" in self.fused_kernels and self.fused_kernel_backend == "torch":
+            raise ValueError("the torch fused-kernel backend has no RoPE kernel; use fused_kernel_backend: liger")
+        if self.fused_kernels and self.compile_model:
+            raise ValueError("fused_kernels and compile_model are separate experiments; choose one")
         if self.lora_rank and self.lisa_layers:
             raise ValueError("choose LoRA or LISA-style layer sampling; their combination is not implemented")
         if self.lisa_layers and self.lisa_state_policy == "cpu" and self.optimizer != "rank_scaled":

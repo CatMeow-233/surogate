@@ -16,6 +16,8 @@
 | [GRPO 训练路径 rollout 服务的主机开销](#grpo-训练路径-rollout-服务的主机开销) | T11、T12 |
 | [服务端 GQA 形状注册](#服务端-gqa-形状注册) | T16 |
 | [冻结权重的 FP8 操作数](#冻结权重的-fp8-操作数) | T34、T35、T36、T37 |
+| [原生 SFT 的打包评估](#原生-sft-的打包评估ledger-t50) | T50 |
+| [实验训练器的速度与显存开关](#实验训练器的速度与显存开关) | 无（fork 自有代码 `fork/experimental`） |
 
 尚未实现的改进项、要先在 5090 上跑的零代码实验和研究中发现的缺陷见[性能路线图](perf-roadmap/README.md)（2026 年 10 月无 GPU 的效率研究，按收益排序，标出各项在本分支的状态）。
 
@@ -463,6 +465,32 @@ dense Qwen3/Qwen3.5 的 `grpo-colocate` 用原生 SharedServer。每步进入训
 验证（没有 GPU）：源码 pin `fork/patches/tests/native/test_shared_sleep_kv.py`（`fork/dev test patches`）在改动前失败，并检查上面论证所依据的上游代码；改动在 upstream/main `82d42c72` 上同样适用，pin 也通过；`generation_service.cpp`（`sinfer_serve` 的主机翻译单元，按 sm_120a 配置）编译通过，`-Wall -Wextra` 下改动的几行没有警告。
 
 5090 检查（未验证）：W-0.6B-GRPO（Qwen3-0.6B LoRA colocate，`max_num_seqs` 16，`max_tokens` 1536）与 W-8B-GRPO 各跑 20 步，带与不带 `SUROGATE_SHARED_SLEEP_KEEP_KV=1`。每步记录：发布耗时 `train/publish_duration_ms`；`begin_training()` 耗时（同上一节的差值）；`engine: awake, restored X GiB` 一行，T29 下应少掉保留 KV 的那部分；`nsys profile --cuda-memory-usage=true` 后 `nsys stats -r cuda_api_sum` 中每步的 `cudaMallocHost`/`cudaFreeHost` 次数，应从约（有页的 granule 数 × 层数 × 2）降到约 0；主机锁页内存的峰值；发布后第一轮的前缀命中与 rollout token 应不变。成功标准：0.6B、C=16 时每步至少省 1 s。
+
+## 原生 SFT 的打包评估（ledger T50）
+
+评估集总是按每行一个样本、补齐到 `sequence_len` 写出（`surogate/train/tokenize.py` 写 validation 时 packing 为 False），短样本时每个窗口的大部分位置是 padding，前向照样计算它们。`SurogateTrainerWrapper.run_evaluation` 最多评估 `max_steps`（周期评估为 100）个 loader batch，报告各 batch token 平均 loss 的平均。T50 在它开头调用 `surogate/_fork/packed_eval.py`，由 `SUROGATE_FORK_EVAL_PACKING` 选择（每次评估时读取）：
+
+| 取值 | 评估的行 | 报告的 loss | 与默认相比 |
+| --- | --- | --- | --- |
+| `off`（默认） | 上游的循环，不变 | 各 batch 均值的平均 | 相同 |
+| `padded` | 同样的 batch，同样补齐 | 按 token 加权：Σ lossᵢ·nᵢ / Σ nᵢ，nᵢ 为第 i 次 `validate` 读取的那些行中不为 -100 的 target 数（`execute_eval` 除的就是它；见表下） | 统计量不同（各 batch 的监督 token 数不同时） |
+| `packed` | 同样那些 loader batch 的行，用 `surogate/train/row_packing.py` 的 `RowPacker` 排进尽量少的窗口：每行在最后一个监督位置之后截断，各自是一个文档（位置从 0 重新开始，这就是引擎注意力与线性注意力层的文档边界） | 同 `padded`，覆盖完全相同的监督 token | 与 `padded` 只差其他 GEMM 与注意力形状带来的舍入 |
+
+`validate` 不一定读取主机 batch 的每一行：`ep_size > 1` 时同一个专家并行组的各 rank 复制同一个行块（`csrc/src/binding/py_train.cpp` 的 `host_batch_row_for_local_rank`），`gpus` 个行块中只有前 `gpus / ep_size` 个被评估，上游的循环也是这样。`execute_eval` 用各 rank all-reduce 后的监督 token 数除 CE 之和，重复的行块在和与计数中出现的次数相同，所以 lossᵢ 是被读取的行块上的 token 均值，nᵢ 也只数这些行（`packed_eval.engine_rows`）。多卡的这一推导只来自读代码，没有在多卡上运行过。
+
+`packed` 返回的批数是打包后的微步数，调用方据此算出的 `eval_tokens` 就是实际计算的窗口 token 数。不能把行打包成相互隔离的文档时，`packed` 在这一次评估中改用 `padded` 并打印一次警告：多于一张 GPU（打包只为单卡实现）、`ep_size > 1`、没有显式 `[rows, T]` 位置（MRoPE 模型）、`doc_masking` 关闭、模型含有未验证文档边界的 token mixer（`document_isolation_problem`），或某行的第一个位置不是 0（连续流写出的评估 shard）。每次 `validate` 都是 eager 的；捕获过带文档的整步 graph 之后，文档数超过 cap 的 eager 调用按精确几何运行（T18），所以打包的微步不会被截断；不超过 cap 的按捕获时的 cap-and-pad 几何运行，结果正确，可能较慢。GDN 混合模型在 eager 下按文档逐段运行 GDN，收益会小一些。每次评估打印一行：loader batch 数、行数、微步数、实际计算的位置中能影响 loss 的比例、监督 token 数、加权 loss 与耗时；这就是对自己数据的 padding 比例检查。
+
+为什么默认关闭：`padded` 与 `packed` 报告的统计量与上游不同（早停与 eval 曲线都按它判断）；速度只在 GPU 上才能确认。
+
+验证（没有 GPU）：`fork/patches/tests/native/test_packed_eval.py`（`fork/dev test patches`）用一个替身 wrapper 驱动该模块：eval loader 像原生 DataLoader 一样提供补齐的行，`validate` 是一次前向的 FP64 oracle，每个 token 的 loss 取决于本文档内此前所有 token 及其位置（文档在位置不按 1 递增处与每行末尾结束，即引擎的文档掩码）。`packed` 与 `padded` 的加权 loss 都在 1e-6 相对误差内等于 oracle 对全部监督 token 的精确均值，覆盖的监督 token 数相同，微步更少；让行之间互相可见的 oracle 使 `packed` 偏离超过 1e-3，说明这个相等是真检查；上游的 batch 均值平均是另一个统计量；`max_steps` 照上游限制行数；`padded` 在 2 卡与 2 卡 `ep_size: 2` 时按 `validate` 读取的行加权（替身 `validate` 照 `MultiGPUPyTrainer::validate` 的行块分配与 `execute_eval` 的全局计数计算），结果在 1e-6 相对误差内等于被读取行的精确 token 均值；多卡、`ep_size > 1`、无位置、`doc_masking` 关闭与非 0 起始位置五种回退各打印一次警告，未验证的 token mixer 同样被识别为不能打包。pin 检查 `run_evaluation` 开头的挂接，以及前提所依赖的上游代码（评估集补齐写出、`validate` 从位置取文档几何、eval loss 除以 all-reduce 后的有效 token 数、`validate` 按 `host_batch_row_for_local_rank` 选行块、T18 的精确几何、`RowPacker` 的接口）。
+
+预期（roadmap R12 的估计，未测）：GSM8K 一类数据的评估行有 85-90% 是 padding；W-0.6B-SFT 每次评估约 5.3 s，每 100 步训练约 54 s，默认 `eval_steps=100` 时墙钟约 -8%，`eval_steps: 25` 的示例配置约 -20%。
+
+5090 检查（未验证）：W-0.6B-SFT，即 `examples/sft/qwen3/qwen3-lora-bf16.yaml`（Qwen3-0.6B LoRA，B=2，GA=4，`sequence_len` 2048，`eval_steps: 25`，100 步），每次用新的 `output_dir` 运行三次 `surogate sft <配置>`：不设 `SUROGATE_FORK_EVAL_PACKING`、设为 `padded`、设为 `packed`。读每次评估的 `log_eval` 记录（`duration_ms` 与 loss）和 T50 打印的那一行，以及整个运行的墙钟。确认标准：`packed` 的 `duration_ms` 不超过 `padded` 的 20%；`packed` 与 `padded` 的 loss 在 bf16 舍入内相等（这里取相对差 1e-3 为界，是估计的界，不是测得的），且两者的监督 token 数相同；`off` 与 `padded` 的训练 loss 逐位相同（评估不改变训练）；墙钟按上面的估计缩短。再在 8B LoRA 上做同样的 `padded`/`packed` 对照。若 `packed` 与 `padded` 的 loss 差得更多，先用 `use_cuda_graphs: false` 重跑两者，区分是 graph 的 cap-and-pad 几何还是打包本身。
+
+## 实验训练器的速度与显存开关
+
+实验训练器（`fork/experimental`）有四个开关，都默认关闭，恢复训练时都要求相同：`lisa_outside_policy: freeze`（LISA 时冻结 embedding、最终 norm 与 LM head，反向在被选中的最低一层截断）、`fused_kernels` 与 `fused_kernel_backend`（torch 后端的 RMSNorm 与 SwiGLU 前向逐位相同、为反向保存的更少；Liger 后端是 Triton kernel）、`lora_input_cast: disabled`（去掉 PEFT 对每个 adapter 输入的 FP32 转换，CPU 上 BF16 autocast 下结果逐位相同；`lora_dropout` 大于 0 时结果不同，配置因此拒绝这一组合）。CPU 上测得的保存字节数、数值性质与 5090 上的测量方法见 [实验训练指南的 “Speed and memory switches”](../experimental/docs/training.md#speed-and-memory-switches)；这些开关都还没有 GPU 上的速度或显存结果。
 
 ## GRPO 训练路径 rollout 服务的主机开销
 

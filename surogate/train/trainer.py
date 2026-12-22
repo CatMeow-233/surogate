@@ -1989,6 +1989,12 @@ class SurogateTrainerWrapper:
         Returns:
             Tuple of (mean_loss, elapsed_ms, batches_processed)
         """
+        # Packed or token-weighted evaluation; None (upstream's loop) unless SUROGATE_FORK_EVAL_PACKING is set.
+        from surogate._fork.packed_eval import run_evaluation as fork_evaluation
+
+        forked = fork_evaluation(self, in_tokens, out_tokens, pos_ids, max_steps)
+        if forked is not None:
+            return forked
         if max_steps == 0:
             return 0.0, 0, 0
 

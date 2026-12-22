@@ -59,6 +59,9 @@ examples archive describes that release, which behaves differently:
 - 0.1.0a3 has no `projection_scale_rule`: it always uses the `constant` rule
   and rejects the key as unknown. Delete that line to run this checkout's
   `5090-lisa.yaml` with 0.1.0a3.
+- 0.1.0a3 has none of the [speed and memory switches](#speed-and-memory-switches)
+  (`lisa_outside_policy`, `fused_kernels`, `fused_kernel_backend`,
+  `lora_input_cast`) and rejects them as unknown keys.
 - 0.1.0a3 rejects `optimizer_in_backward` for tied weights such as Qwen3-4B's
   embedding and LM head, so `5090-oib.yaml`, this checkout's and the one in the
   0.1.0a3 examples archive, fails at startup with it.
@@ -226,6 +229,118 @@ FP16 GradScaler is not implemented. Use FP32 or BF16. These constraints protect
 the ordering of updates; accepting convergence risk does not make repeated or
 premature updates a valid experiment. A backward failure can leave some
 parameters updated, so recovery uses the preceding complete checkpoint.
+
+## Speed and memory switches
+
+Four keys change how the same experiment runs. Each is off by default, keeps
+the trainer's earlier behavior at its default, and is compared on resume (a
+resume cannot toggle it). None has been measured on a GPU; the numbers below are
+CPU measurements of what autograd keeps (saved-tensor hooks, `fork/experimental/tests/_saved_tensors.py`)
+or arithmetic, labelled as such. The RTX 5090 runs that decide whether a switch
+helps are at the end of this section.
+
+| Key | Values (default first) | Results compared with the default | Why off by default |
+| --- | --- | --- | --- |
+| `lisa_outside_policy` | `train`, `freeze` | different: another algorithm | changes what is trained |
+| `fused_kernels` | `[]`, any of `rms_norm`, `swiglu`, `rope` | forward bitwise equal (torch backend); `swiglu` gradients bitwise equal, `rms_norm` gradients equal within rounding; Liger: within rounding, unmeasured | not bitwise (`rms_norm`, Liger); no GPU speed measured |
+| `fused_kernel_backend` | `torch`, `liger` | see `fused_kernels` | Liger needs the `liger-kernel` package and CUDA |
+| `lora_input_cast` | `peft_default`, `disabled` | bitwise equal in the CPU BF16-autocast test, with `lora_dropout: 0` (the only setting the config accepts with `disabled`) | bitwise equality and the saving are shown on CPU only |
+
+### Frozen embedding and head under layer sampling
+
+`lisa_outside_policy: freeze` (needs `lisa_layers`) freezes every parameter
+outside the decoder blocks before the optimizer is built: the embedding, the
+final norm and the LM head (one parameter when they are tied, as in Qwen3-4B).
+It also removes the `enable_input_require_grads` hook that Hugging Face's
+`gradient_checkpointing_enable` installs on the embedding output; the trainer's
+non-reentrant checkpointing does not need it. Nothing below the lowest selected
+block then requires a gradient, so autograd neither keeps activations for the
+blocks under it nor runs their backward pass. This is BAdam-style truncation,
+not LISA, which keeps the embedding and head trainable by design.
+
+The manifest lists the frozen names (`lisa_outside_frozen_parameters`), they
+are left out of the optimizer and the trainable-parameter report, and the
+sampler state records the policy. CPU tests (`fork/experimental/tests/test_lisa_outside_policy.py`,
+tiny 4-block Llama with tied embeddings): with block 2 selected, backward runs
+in blocks 2-3 instead of 0-3, the selected block's gradients are bitwise equal
+to those under `train`, and autograd keeps 64,320 instead of 121,840 bytes
+without checkpointing (10,320 instead of 18,160 with it); a resumed run matches
+the uninterrupted one bitwise. With two of 36 blocks sampled uniformly, the
+expected lowest selected index is 11.3, so about 31% of the blocks skip their
+backward pass (arithmetic, not a measurement).
+
+### Fused RMSNorm, SwiGLU and RoPE
+
+`fused_kernels` names the operations to replace; `fused_kernel_backend`
+chooses the implementation. Supported modules are the Llama, Mistral, Qwen2,
+Qwen3 and Qwen3-MoE RMSNorm, MLP and attention classes; a probe checks each
+RMSNorm module's arithmetic and each MLP's activation before replacing them, and
+the first step fails if a requested kernel was never called. Not with
+`compile_model`. The module docstring of
+`fork/experimental/src/surogate/experimental/train/fusion.py` describes the mechanics.
+
+- `torch` backend (`rms_norm`, `swiglu`): PyTorch autograd functions that run the
+  Hugging Face forward operations unchanged and keep less for backward. RMSNorm
+  keeps its input instead of an FP32 copy of it plus the normalized tensor;
+  SwiGLU no longer keeps `silu(gate)`. CPU byte counts (exact, asserted in
+  `fork/experimental/tests/test_fused_kernels.py`): RMSNorm saves 4 bytes per normalized element
+  with a trainable norm weight, 2 bytes in BF16 with a frozen one (LoRA), and
+  nothing in FP32 with a frozen one; SwiGLU saves one intermediate element (2
+  bytes in BF16) per token and MLP channel. For Qwen3-4B in BF16 at 2,048 tokens
+  without checkpointing that is about 4.1 GiB when every norm weight trains
+  (full fine-tuning) and about 2.7 GiB when they are frozen (LoRA, and the
+  unselected blocks under LISA) (arithmetic from these counts); with
+  checkpointing only the block being recomputed benefits. It launches about as many kernels as
+  Hugging Face's code: expect memory, not speed.
+- `liger` backend (`rms_norm`, `swiglu`, `rope`; CUDA only): Liger Kernel's
+  Triton functions (`LigerRMSNormFunction`, `LigerSiLUMulFunction`,
+  `liger_rotary_pos_emb`), one kernel per operation and direction. Install
+  `liger-kernel` (tested against the 0.8.7 API) in the training environment; it
+  is not a dependency of this package. CPU tests cover only its wiring, through
+  a stand-in module. The manifest records the backend and its version.
+
+### LoRA input casting
+
+With BF16 base weights PEFT keeps FP32 adapters and casts each adapted
+module's input to FP32; the trainer's BF16 autocast then casts it back to BF16
+for the adapter's first linear layer. `lora_input_cast: disabled` (needs
+`lora_rank`) turns that cast off in every PEFT layer; the adapter weights stay
+FP32. The round trip is exact, so with `lora_dropout: 0` the adapter computes the
+same values. With `lora_dropout` above 0 it does not: PEFT applies the dropout to
+the adapter input, which is then BF16 instead of an FP32 copy, so the rescaled
+values round differently (CPU test: loss 0.012688188813626766 with the cast,
+0.012690662406384945 without, dropout 0.1, the same random draws). The config
+therefore refuses `disabled` with a nonzero `lora_dropout`. CPU test
+(`fork/experimental/tests/test_lora_input_cast.py`, tiny Qwen3, BF16 base, CPU BF16 autocast):
+loss, logits and every adapter gradient are bitwise equal, and autograd keeps one
+BF16 copy fewer per token for k_proj, v_proj and up_proj (whose inputs q_proj and
+gate_proj already keep) and for o_proj (whose input attention keeps): 2 × (3 ×
+hidden + heads × head_dim) bytes per token and layer. For Qwen3-4B that is 23.0
+KiB per token and layer, about 1.6 GiB at 2,048 tokens without checkpointing
+(arithmetic); with checkpointing almost nothing is kept either way, and what
+remains is the FP32 copies the cast writes and reads in every forward pass. With
+FP32 weights there is no cast and the switch changes nothing.
+
+### RTX 5090 measurements
+
+Run each pair from the same checkout on the same card, 50 steps or more, and
+compare the median `step_seconds` over steps 6-50 and the largest
+`peak_cuda_bytes` in `metrics.jsonl` (standard protocol: three repeats). Copy the
+example, change only the named keys, and use a new `output_dir` per run:
+
+```bash
+fork/dev exp-train my-5090-lisa-freeze.yaml
+```
+
+| Switch | Base config | Runs | Read | Confirms |
+| --- | --- | --- | --- | --- |
+| `lisa_outside_policy` | `5090-lisa.yaml`, `max_steps: 50` | `train`; `freeze`; both again with `lisa_interval: 1` and a fixed seed | `step_seconds`, `peak_cuda_bytes`, `loss` and `selected_layers` per step | median step at least 15% shorter with checkpointing on; the loss difference is a result to record, not a failure |
+| `fused_kernels` | `5090-lisa.yaml` and `5090-lora.yaml` | `[]`; `[rms_norm, swiglu]` (torch); `[rms_norm, swiglu, rope]` with `fused_kernel_backend: liger`; each with `gradient_checkpointing` true and false | `step_seconds`, `peak_cuda_bytes`, 200-step loss curve; kernels per step from `nsys profile -o fused <command>` then `nsys stats -r cuda_gpu_kern_sum fused.nsys-rep` | torch backend: lower peak without checkpointing (about 2.7 GiB estimated for both configurations) and an unchanged step time; liger: at least 8% shorter steps, losses within run-to-run noise |
+| `lora_input_cast` | `5090-lora.yaml` | `peft_default`; `disabled`; both with `gradient_checkpointing: false` | `step_seconds`, `peak_cuda_bytes`, `loss` per step | the losses of the two runs are bitwise equal at every step (if not, record by how much); with checkpointing off the peak drops by about 1.6 GiB; a step reduction of 6% or more would confirm the roadmap's estimate |
+
+Record driver, CUDA, PyTorch, Transformers, PEFT and Liger versions with the
+results. Until such runs exist, none of these switches has a measured speed or
+memory effect on a GPU.
 
 ## RTX 5090 starting configurations
 

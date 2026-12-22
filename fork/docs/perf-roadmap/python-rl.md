@@ -21,7 +21,10 @@
 | R4 | implemented differently: text built and parsed once, on the step that ends the completion, with no incremental detokenisation; a request with stop strings still decodes the whole completion on each step to check them (`SUROGATE_GRPO_DETOK=final`, default); windowed stop check (`incremental`, opt-in); live-session round dispatch (`SUROGATE_GRPO_LIVE_DISPATCH=1`, opt-in) | afe88d26, 2586d3ac, e7ee206a | T11, T12 | [performance.md](../performance.md#grpo-训练路径-rollout-服务的主机开销) |
 | R8 | implemented, on by default; `SUROGATE_SHARED_SLEEP_KEEP_KV=1` restores upstream's order | deec1701 | T29 | [performance.md](../performance.md#原生-grpo-sharedserver-睡眠前释放保留的-kvledger-t29) |
 | R22 | implemented as the §0 #3 fix | 6bcf5231, ae28bc19 | T28 | [performance.md](../performance.md#grpo-训练路径服务的排队与中止ledger-t28) |
-| R12 | open; its hazard, defect 0.2, is guarded | none | none | |
+| R5 | implemented, opt-in: `lisa_outside_policy: freeze` (freezes embedding, final norm and LM head, removes the input-require-grads hook) | none yet | none (fork-owned) | [training.md](../../experimental/docs/training.md#frozen-embedding-and-head-under-layer-sampling) |
+| R9 | implemented differently, opt-in: `fused_kernels` with a `torch` backend (bitwise forward, less kept for backward; no RoPE) and a `liger` backend (Liger's Triton functions; only its wiring is tested) | none yet | none (fork-owned) | [training.md](../../experimental/docs/training.md#fused-rmsnorm-swiglu-and-rope) |
+| R10 | implemented, opt-in: `lora_input_cast: disabled` (needs `lora_dropout: 0`); bitwise equal on CPU under BF16 autocast | none yet | none (fork-owned) | [training.md](../../experimental/docs/training.md#lora-input-casting) |
+| R12 | implemented, opt-in: `SUROGATE_FORK_EVAL_PACKING=packed` (and `padded`, the token-weighted reference); its hazard, defect 0.2, is guarded by T18 | none yet | T50 | [performance.md](../performance.md#原生-sft-的打包评估ledger-t50) |
 | R32 | open, now unblocked: defect 0.1 is fixed | none | none | |
 
 **Scope.** This report covers four subsystems:
@@ -264,6 +267,7 @@ Ordering notes:
   - Lifetime: activations are now saved only above the lowest active layer.
   - Quality: eval loss after N steps vs the `train` policy.
 - **Success.** ≥ 15% step reduction with GC on; worst-case peak fits; quality delta recorded.
+- **Status: implemented, opt-in (fork-owned).** `lisa_outside_policy: train|freeze` in `TrainConfig` (contract legacy value `train`); `freeze_outside_layers()` in the experimental `layers` module freezes the parameters before the optimizer is built and calls `disable_input_require_grads()`; `LayerSampler(outside_policy=...)` checks the freeze and records the policy in its state (legacy `train`). No `rotate` policy. CPU evidence (tiny 4-block Llama, block 2 selected): backward runs in blocks 2-3 instead of 0-3, the selected block's gradients are bitwise equal to the `train` policy's, kept activation bytes 64,320 vs 121,840 without GC. The 5090 runs are in [training.md](../../experimental/docs/training.md#rtx-5090-measurements).
 
 ### R6. Auto-size colocate concurrency and stop surplus issue
 - **Evidence.**
@@ -333,6 +337,7 @@ Ordering notes:
 - **Boundary and switch.** `train/kernels/fusion.py: apply_fused_kernels(model_type, names)`, called before model construction. Config `fused_kernels: []` (in the contract).
 - **Measurement.** Profiler CUDA-time split; kernels per microbatch (target about 7.5k → about 4k); peak; 200-step loss parity.
 - **Success.** ≥ 8% step reduction; loss within noise.
+- **Status: implemented differently, opt-in (fork-owned).** `fused_kernels: [rms_norm, swiglu, rope]` with `fused_kernel_backend: torch|liger`, applied per model instance after it is built (RMSNorm and MLP `forward`, the modeling module's `apply_rotary_pos_emb` for RoPE, restored when training ends), not a Liger monkeypatch before construction. The `torch` backend runs the Hugging Face forward operations unchanged (bitwise equal) and keeps less for backward: RMSNorm 4 bytes per element less with a trainable weight, 2 with a frozen BF16 one; SwiGLU drops `silu(gate)`; its SwiGLU gradients are bitwise equal, its RMSNorm gradients equal within rounding. It does not reduce the kernel count, so it is a memory change; it has no RoPE kernel. The `liger` backend calls `LigerRMSNormFunction`, `LigerSiLUMulFunction` and `liger_rotary_pos_emb` (API of liger-kernel 0.8.7, not a dependency); only its wiring is tested, with a stand-in module.
 
 ### R10. Disable PEFT input dtype casting (experimental LoRA)
 - **Evidence.**
@@ -343,6 +348,7 @@ Ordering notes:
 - **Boundary and switch.** Engine LoRA build; config `lora_input_cast: peft_default|disabled`.
 - **Measurement.** Per-linear forward/backward timing; step time; peak with GC off (expect several GiB less); loss parity.
 - **Success.** ≥ 6% step reduction; ≥ 2 GiB lower peak with GC off.
+- **Status: implemented, opt-in (fork-owned).** `lora_input_cast: peft_default|disabled` sets `cast_input_dtype_enabled = False` on every PEFT tuner layer after `get_peft_model`. Correction from the CPU measurement: the cast copies that autograd keeps are those of k_proj, v_proj and up_proj (whose inputs q_proj and gate_proj keep anyway) and o_proj (attention keeps its input); the frozen base weight keeps no input and down_proj's copy is replaced by its input. That is 2 × (3 × hidden + heads × head_dim) bytes per token and layer, 23.0 KiB for Qwen3-4B, about 1.6 GiB at T=2048 with GC off, not 53 KB and 3.9 GB, so the ≥ 2 GiB criterion is not expected to hold. On CPU under BF16 autocast, loss, logits and adapter gradients are bitwise equal with `lora_dropout: 0`. With dropout above 0 they are not (PEFT drops out the adapter input, BF16 instead of an FP32 copy), so the config refuses `disabled` with a nonzero `lora_dropout`.
 
 ### R11. Async and trainable-only checkpoints (experimental)
 - **Evidence.**
@@ -385,6 +391,7 @@ Ordering notes:
   - CPU check of padding fraction from the eval `.bin` mask bits.
   - Allocation/lifetime: none new (eager eval reuses arenas). Peak unchanged. Report end-to-end wall-clock.
 - **Success.** Eval time ≤ 20% of the padded run; per-example losses equal within bf16 tolerance; no truncation.
+- **Status: implemented, opt-in (T50).** `surogate/_fork/packed_eval.py`, one hook at the start of `run_evaluation`; switch `SUROGATE_FORK_EVAL_PACKING=off|padded|packed` (an environment variable rather than an `eval_packing` config key, so no upstream config file changes). `packed` packs all rows of the same `max_steps` loader batches with `RowPacker` and reports the token-weighted loss; `padded` reports the same statistic for the padded layout. The documents-per-micro-step cap is not asserted: T18 already runs an eager call over the cap with exact geometry. No `SkipIgnoredLMHeadRows` flag. Falls back to `padded` (with a warning) for more than one GPU, MRoPE, `doc_masking` off, an unverified token mixer, or rows not starting at position 0. CPU evidence: an FP64 one-forward oracle gives equal token-weighted losses (≤ 1e-6 relative) for `packed` and `padded` with fewer micro-steps, and an oracle without document boundaries breaks the equality.
 
 ### R13. R3 + importance-sampling arm instead of bitwise parity (MoE GRPO)
 - **Evidence.**

@@ -123,6 +123,14 @@ LEGACY_VALUES: Mapping[str, Any] = MappingProxyType(
     {
         # 8e048387: until then every rank-scaled update used the constant rule.
         "projection_scale_rule": "constant",
+        # Added together, each at the value that runs the trainer as it was before it:
+        # LISA kept every parameter outside the decoder blocks trainable;
+        "lisa_outside_policy": "train",
+        # PEFT cast each adapted module's input to the adapter dtype;
+        "lora_input_cast": "peft_default",
+        # every model ran the Hugging Face RMSNorm, RoPE and SwiGLU code.
+        "fused_kernels": (),
+        "fused_kernel_backend": "torch",
     }
 )
 
