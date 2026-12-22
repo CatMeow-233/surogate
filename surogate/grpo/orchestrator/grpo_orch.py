@@ -705,6 +705,12 @@ async def orchestrate(config: GRPOOrchestratorConfig, *, inference_pool=None, in
                 config.rollouts_per_example,
                 config.advantage,
             )
+            from surogate._fork.grpo_sample_exclude import drop_excluded, exclude_samples
+
+            # Identity unless SUROGATE_GRPO_SAMPLE_EXCLUDE=1 (ledger T75)
+            advantages, excluded = exclude_samples(
+                train_rollouts, advantages, config.rollouts_per_example, config.advantage
+            )
 
             # Convert rollouts to training samples
             parallel_preprocess_start = time.perf_counter()
@@ -716,6 +722,7 @@ async def orchestrate(config: GRPOOrchestratorConfig, *, inference_pool=None, in
             loop = asyncio.get_event_loop()
             futures = [loop.run_in_executor(rollout_executor, process_rollout, r) for _, r in enumerate(train_rollouts)]
             results = await asyncio.gather(*futures)
+            results = drop_excluded(results, excluded)  # ledger T75
 
             # Collect results and assign advantages
             train_examples: list[TrainingSample] = []

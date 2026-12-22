@@ -530,6 +530,7 @@ class Buffer:
 
     def update(self, rollouts: list[vf.RolloutOutput]):
         """Updates the buffer state with completed rollouts."""
+        from surogate._fork.grpo_sample_exclude import kept_group_rewards
 
         rollouts_by_example = defaultdict(list)
         for rollout in rollouts:
@@ -537,6 +538,10 @@ class Buffer:
 
         for example_id, example_rollouts in rollouts_by_example.items():
             rewards = [r["reward"] for r in example_rollouts]
+            # Kept rollouts' rewards; None drops the group. Identity unless SUROGATE_GRPO_SAMPLE_EXCLUDE=1 (ledger T75)
+            rewards = kept_group_rewards(example_rollouts, rewards)
+            if rewards is None:
+                continue
             avg_reward = mean(rewards)
             env_name = get_task(example_rollouts[0])
 

@@ -2091,3 +2091,84 @@ tests = ["fork/patches/tests/native/test_lookup_draft.py"]
 conflict_history = [
     "2026-12-22 patch --dry-run of the T78 hunks on the file versions at 282f9901 and 14 days (7076a14a) and 30 days (52349be1) before it: program_impl.h's two launch_mtp_round hunks apply at all three; the consume_mtp_round hunk applies at 282f9901 and fails at 14 and 30 days (upstream rewrote the row loop around validate_licensed_tokens since); program.h's member applies with fuzz 1, its include hunk sits after T67's fork include and so has no upstream context",
 ]
+
+[[topic]]
+id = "T74"
+title = "Qwen2ForCausalLM declaration for training and shared-model GRPO"
+commits = []
+switch = "none needed: the hook only adds a declaration for an architecture upstream rejects (no DSL model registered for Qwen2ForCausalLM / qwen2), so every architecture upstream accepts compiles to the same IR as before"
+# surogate/dsl/models/__init__.py keeps one line after `from .qwen3 import Qwen3Model`: an import of
+# surogate/_fork/models/qwen2.py, whose @nn.hf_config registers Qwen2Model under Qwen2ForCausalLM /
+# qwen2. The class is Qwen3Model with use_qk_norm=False and use_qkv_bias=True by default and not
+# mapped: Qwen2 configs have no attention_bias key, transformers' Qwen2Attention always has q/k/v
+# biases and no o_proj bias, and a mapped key is compared with the C++ PretrainedConfig, which reads
+# a missing attention_bias as false (DslModel::validate_config_mapping). head_size is derived as
+# hidden_size // num_attention_heads when head_dim is absent; rope_theta, eps, tying and rope_scaling
+# come from config.json through PretrainedConfig like every dense declaration. Windowed layers
+# (use_sliding_window with max_window_layers < num_hidden_layers) are refused; the runtime windows
+# only layers that layer_types marks, and Qwen2 configs carry none. The declaration states no serve
+# blocks, so the artifact converter refuses it (there is no Qwen2 serve target), and
+# shared_execution sends a Qwen2 policy to the training server ("training"), with no edit there.
+# CPU proof: the compiled IR, interpreted in fp64 with weights mapped through its own hf_mapping,
+# matches transformers' Qwen2ForCausalLM logits within 1e-10 (tied and untied); zeroing the biases
+# moves them by more than 1e-3. GPU-unverified: fork/patches/tests/models/test_qwen2_onboarding_gpu.py
+# runs upstream's Qwen3 onboarding comparison on a 2-layer Qwen2 slice, and test_qwen2_lora_gpu.py
+# compares one step's LoRA gradients on the q/k/v-bias projections with an fp32 transformers reference
+# (fork/docs/thor-grpo.md).
+files = ["surogate/dsl/models/__init__.py"]
+fork_files = [
+    "surogate/_fork/models/__init__.py",
+    "surogate/_fork/models/qwen2.py",
+    "fork/patches/tests/models/conftest.py",
+    "fork/patches/tests/models/test_qwen2_spec.py",
+    "fork/patches/tests/models/test_qwen2_onboarding_gpu.py",
+    "fork/patches/tests/models/test_qwen2_lora_gpu.py",
+]
+tests = [
+    "fork/patches/tests/models/test_qwen2_spec.py",
+    "fork/patches/tests/models/test_qwen2_onboarding_gpu.py",
+    "fork/patches/tests/models/test_qwen2_lora_gpu.py",
+]
+conflict_history = []
+
+[[topic]]
+id = "T75"
+title = "GRPO per-rollout exclusion from the group baseline (THOR's per-sample filters)"
+commits = []
+switch = "SUROGATE_GRPO_SAMPLE_EXCLUDE=0 (default: both hooks are identities, bit-identical to upstream) | 1 (rollouts whose metrics carry sample_exclude > 0 leave the baseline and the batch); SUROGATE_GRPO_SAMPLE_EXCLUDE_MIN_KEPT=0.5 (fraction of a group that must be kept, ceil, at least 2); both read on every call. THOR environment argument generate_past_cut=false (default: stop at max_response_length) | true (THOR's prompt+response limit: THOR's kept set, more generated tokens)"
+# buffer.py keeps one hunk in Buffer.update: a local import, then after `rewards = [...]` the call
+# `rewards = kept_group_rewards(example_rollouts, rewards)` and `if rewards is None: continue`. On,
+# the flat-group check, the reward EMAs and the pools see the kept rewards, and a group with fewer
+# kept rollouts than the threshold is not accepted (the scheduler keeps generating, as THOR
+# regenerates until its prompts are filled). grpo_orch.py keeps two hunks in the step loop: after
+# upstream's compute_advantages, a local import and `advantages, excluded = exclude_samples(...)`,
+# which recomputes each group's advantage over its kept rollouts with the configured advantage
+# function; after the interleave gather, `results = drop_excluded(results, excluded)`, so excluded
+# rollouts make no training samples (they cost no trainer tokens) while train_rollouts, and every
+# rollout metric logged from it (progress/tokens included), keep all generated rollouts. The
+# threshold is never below 2: one kept rollout gives NaN under std_normalized_advantage. Grouping is upstream's (consecutive
+# runs of rollouts_per_example); a run mixing example ids raises. CPU proof: on synthetic THOR
+# batches (24 groups x 16, varied code failures, lengths and \boxed tails) the kept set equals THOR's
+# filter block from vLLMRollout.generate_sequences plus its flat-group rule, and the advantages from
+# std_normalized_advantage at eps 1e-6 equal THOR's compute_grpo_outcome_advantage bit for bit; both
+# oracles run from the owner's checkout (THOR_ROOT), the cases skip without it. The environment that
+# sets the metric is surogate/_fork/grpo_thor_env.py (fork/docs/thor-grpo.md).
+files = ["surogate/grpo/orchestrator/buffer.py", "surogate/grpo/orchestrator/grpo_orch.py"]
+fork_files = [
+    "surogate/_fork/grpo_sample_exclude.py",
+    "surogate/_fork/grpo_thor_env.py",
+    "surogate/_fork/thor/__init__.py",
+    "surogate/_fork/thor/source.py",
+    "surogate/_fork/thor/rollout.py",
+    "surogate/_fork/thor/scoring.py",
+    "fork/patches/tests/grpo/test_sample_exclude.py",
+    "fork/patches/tests/grpo/test_thor_env.py",
+    "fork/patches/tests/grpo/test_thor_env_pool.py",
+    "fork/docs/thor-grpo.md",
+]
+tests = [
+    "fork/patches/tests/grpo/test_sample_exclude.py",
+    "fork/patches/tests/grpo/test_thor_env.py",
+    "fork/patches/tests/grpo/test_thor_env_pool.py",
+]
+conflict_history = []

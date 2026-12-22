@@ -12,6 +12,7 @@ from .lfm2_moe import Lfm2MoeModel
 from .lfm2_vl import Lfm2VlModel
 from .nemotron_h import NemotronHModel, from_hf_config, parse_hybrid_pattern, to_standard_hybrid_pattern
 from .qwen3 import Qwen3Model
+from surogate._fork.models.qwen2 import Qwen2Model  # noqa: F401  registers Qwen2ForCausalLM (ledger T74)
 from .qwen3_5 import Qwen3_5CausalModel, Qwen3_5ConditionalModel
 from .qwen3_5_moe import Qwen3_5MoECausalModel, Qwen3_5MoEConditionalModel
 from .qwen3_moe import Qwen3MoEModel

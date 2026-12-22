@@ -414,6 +414,20 @@ git log --oneline HEAD..MERGE_HEAD -- <文件>                # 上游改了什�
 - 解决：以上游为准，再把各处放回。前提由 pin 检查：MTP 轮的主体只在验证输入与接受两处读本轮草稿、head 的对齐 id 是被许可的 token、接受 kernel 的温度 0 与温度 > 0 规则、语法 mask 由本轮草稿填写。上游让 head 读本轮草稿（例如让 head 在草稿列上对齐）、改动接受规则，或新增别的 MTP 轮入口时，`test_premises_the_head_never_reads_the_drafts` 或 `test_hooks_in_the_round` 失败：重新核对一致性再放回钩子。上游自己做了查找草稿或只用目标模型的验证轮时，比较两者再决定是否删去 T78。
 - 测试：`fork/patches/tests/native/test_lookup_draft.py`（`fork/dev test patches`，不需要 GPU）；GPU 上的 greedy 对照见 performance.md 的“RTX 5090 上的测量”。
 
+### T74 Qwen2ForCausalLM 声明
+
+- 文件：`surogate/dsl/models/__init__.py`，`from .qwen3 import Qwen3Model` 之后一行，导入 `surogate/_fork/models/qwen2.py` 以注册声明。说明与 5090 检查见 [thor-grpo.md](thor-grpo.md)。
+- 反向回放：没有做三方合并预演。merge base `282f9901` 到 upstream/main `33fc9573` 之间上游改过这个文件 2 次（`a3980954`、`1a566772`），改动在 `lfm2_vl` 之后和 `qwen4_exp` 处，与这一行之间隔着不变的行。
+- 解决：以上游为准，再把这一行放回 `Qwen3Model` 的导入之后。`Qwen2Model` 继承 `Qwen3Model` 和 `Qwen3Block`：上游改了它们的构造参数（`use_qkv_bias`、`use_qk_norm`、`head_size`）或 HF 映射时，按新签名调整 `qwen2.py`，`test_qwen2_spec.py` 的 fp64 对齐会指出差别。上游自己加入 Qwen2 声明时，删去 T74（两个声明会同时匹配 `Qwen2ForCausalLM`）。
+- 测试：`fork/patches/tests/models/test_qwen2_spec.py`（`fork/dev test patches`，不需要 GPU）；GPU 主机上 `fork/patches/tests/models/test_qwen2_onboarding_gpu.py` 与 `fork/patches/tests/models/test_qwen2_lora_gpu.py`。
+
+### T75 GRPO 逐 rollout 排除出组基线
+
+- 文件：`surogate/grpo/orchestrator/buffer.py` 的 `Buffer.update` 一处（局部导入；`rewards = kept_group_rewards(...)`；返回 None 时 `continue`）；`surogate/grpo/orchestrator/grpo_orch.py` 的步循环两处（`compute_advantages` 之后局部导入并调用 `exclude_samples`；`asyncio.gather(*futures)` 之后 `results = drop_excluded(results, excluded)`，把被排除 rollout 的结果换成 None）。开关 `SUROGATE_GRPO_SAMPLE_EXCLUDE`、`SUROGATE_GRPO_SAMPLE_EXCLUDE_MIN_KEPT`，说明见 [thor-grpo.md](thor-grpo.md)。
+- 反向回放：没有做三方合并预演。merge base 到 upstream/main `33fc9573` 之间上游没有改 `buffer.py`，改过 `grpo_orch.py` 3 次（`17a82d18`、`a3980954`、`81f9cedc`），三处挂接点所在的行（`def update`、`advantages = compute_advantages(`、`results = await asyncio.gather(*futures)`）在 upstream/main 上仍然存在。
+- 解决：以上游为准，再把三处放回。前提：`Buffer.update` 仍按 `example_id` 分组、由平组判断决定一组是否进入 `rollout_buffer`；`compute_advantages` 仍按连续的 `rollouts_per_example` 个 rollout 分组；`results` 仍与 `train_rollouts` 一一对应，值为 None 时该 rollout 不产生样本。上游改了其中任何一点时按新代码调整 `grpo_sample_exclude.py`。上游自己提供“排除出基线”的过滤器时，比较两种做法，再决定是否删去 T75。
+- 测试：`fork/patches/tests/grpo/test_sample_exclude.py`（其中一个用例按语法树检查 `grpo_orch.py` 的挂接位置，挂接点移动后它会失败）、`fork/patches/tests/grpo/test_thor_env.py` 与 `fork/patches/tests/grpo/test_thor_env_pool.py`（`fork/dev test patches`；与 THOR 比较的用例需要 `THOR_ROOT` 指向 owner 的 THOR 检出目录，没有时跳过），以及上游的 `tests/grpo/test_buffer.py`。
+
 ### 移动过的上游笔记与删除的文件
 
 - 上游修改已移动的笔记：没有冲突，修改合入 `docs/upstream-notes/` 中的文件。
