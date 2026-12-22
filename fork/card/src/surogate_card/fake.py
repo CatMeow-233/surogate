@@ -359,6 +359,7 @@ def grpo(args: list[str]) -> int:
     if msg:
         print(msg, file=sys.stderr)
         return 1
+    messages()
     note_memory(value("peak_mib"))
     for s in range(8):
         print(
@@ -500,6 +501,25 @@ def lookup_client(args: list[str]) -> int:
     return 0
 
 
+def burst_client(args: list[str]) -> int:
+    """mtp_burst_ttft.py: the summary line, the packed round counter and the outputs file."""
+    msg = failing("run")
+    if msg:
+        print(msg, file=sys.stderr)
+        return 1
+    n = int(arg(args, "--burst", "8"))
+    top = value("burst_max_ttft_ms")
+    print(
+        f"burst {n} x 20 complete bursts: TTFT p50 {top * 0.6:.1f} ms, "
+        f"per-burst max p50 {top:.1f} ms, max {top * 1.2:.1f} ms"
+    )
+    print(f"packed_prefill_rounds_total: +{value('packed_rounds'):.0f}")
+    out = arg(args, "--out")
+    if out:
+        Path(out).write_text(json.dumps({"burst": 0, "index": 0, "text": signature()}) + "\n", encoding="utf-8")
+    return 0
+
+
 def hostmem(args: list[str]) -> int:
     """/usr/bin/time -v: run the wrapped (fake) command, then print its peak resident set as GNU time does."""
     rest = args
@@ -514,6 +534,7 @@ TOOLS = {
     "nvidia_smi": nvidia_smi,
     "sampling_client": sampling_client,
     "lookup_client": lookup_client,
+    "burst_client": burst_client,
     "hostmem": hostmem,
     "ctest": check_tool,
     "http_bench": http_bench,

@@ -7,7 +7,7 @@ noise = 0.004
 base_mib = 600
 gpu_name = "Fake RTX 5090 (synthetic)"
 uuid = "GPU-00000000-fake-0000-0000-000000000000"
-exact = ["kv_tokens", "runtime_mib", "graphs_mib", "acceptance"]
+exact = ["kv_tokens", "runtime_mib", "graphs_mib", "acceptance", "packed_rounds"]
 
 [base]
 tok_s = 12000.0
@@ -33,6 +33,8 @@ rewrite_tok_s = 80.0
 extract_tok_s = 80.0
 prose_tok_s = 80.0
 host_peak_mib = 90000.0
+burst_max_ttft_ms = 220.0
+packed_rounds = 0.0
 
 # A switch that is identical and clearly faster: it should reach best.env.
 [[effect]]
@@ -144,3 +146,34 @@ message = "SUROGATE_FORK_ADAMW8_SR_MASTER=1: the BF16 master of the flash 8-bit 
 [[effect]]
 match = { SUROGATE_FORK_KD_TAIL_BUCKET = "1" }
 differs = true
+
+# -- ledger T85, T86, T89, T92, T93, T94 (all synthetic) -------------------------------------------
+[[effect]]
+match = { SUROGATE_FORK_SERVE_MTP_GRAPH_MIB = "24" }
+add = { kv_tokens = 118000.0, runtime_mib = -3712.0 }
+
+[[effect]]
+match = { SUROGATE_FORK_SERVE_MTP_PACKED_PREFILL = "1" }
+scale = { burst_max_ttft_ms = 0.62 }
+add = { packed_rounds = 20.0 }
+
+[[effect]]
+match = { SUROGATE_FORK_SERVE_DECODE_PDL = "1" }
+scale = { ms_per_token = 0.98 }
+
+# The default (T92) is faster than the upstream restore switch.
+[[effect]]
+match = { SUROGATE_FORK_CPU_NONBLOCK_REUSE = "0" }
+scale = { tok_s = 0.92 }
+
+[[effect]]
+match = { SUROGATE_FORK_COLOCATE_CONCURRENCY = "auto" }
+scale = { cycle_s = 0.85, pack_s = 0.8 }
+message = "[colocate concurrency] serve path, 90 lanes, KV 184320 tokens: from the free memory"
+
+[[effect]]
+experiment = "T93-4b"
+match = { CARD_SIDE = "B" }
+scale = { tok_s = 1.2 }
+add = { peak_mib = 6000.0 }
+message = "[recompute: auto] recompute=false: 9000 MiB stayed free, margin 2048 MiB"

@@ -78,6 +78,8 @@ candidates = [["fork/native/bench/cpu-optimizer/adam8.sh"]]
 candidates = [["fork/native/bench/constraint-fill/run.sh"]]
 [tool.sampling_client]
 candidates = [[".venv/bin/python", "fork/patches/bench/serve_sampling_http.py"], ["python3", "fork/patches/bench/serve_sampling_http.py"]]
+[tool.burst_client]
+candidates = [[".venv/bin/python", "-I", "fork/patches/bench/mtp_burst_ttft.py"], ["python3", "-I", "fork/patches/bench/mtp_burst_ttft.py"]]
 [tool.lookup_client]
 candidates = [[".venv/bin/python", "-I", "fork/patches/bench/serve_lookup_draft.py"], ["python3", "-I", "fork/patches/bench/serve_lookup_draft.py"]]
 
@@ -616,6 +618,24 @@ tpot_p50_ms = { reader = "json", source = "client", key = "tpot_p50_ms", better 
 tpot_p99_ms = { reader = "json", source = "client", key = "tpot_p99_ms", better = "lower", kind = "speed", unit = "ms", label = "TPOT p99" }
 output_tok_s = { reader = "json", source = "client", key = "output_tok_s", better = "higher", kind = "speed", unit = "tok/s", label = "输出 tok/s（窗口内）" }
 requests_failed = { reader = "json", source = "client", key = "requests_failed", better = "lower", kind = "quality", label = "失败的请求数", min_noise = 0.0 }
+peak_mib = { reader = "gpu", field = "peak_mib", better = "lower", kind = "memory", unit = "MiB", label = "显存峰值", min_noise = 0.003 }
+
+# 空闲引擎上同时到达的一批短 prompt（T86）：每次 burst 之后停 2 秒，下一次又落在空闲的引擎上。
+[workload.serve-burst]
+kind = "serve"
+domain = "serve"
+desc = "surogate serve --spec mtp + mtp_burst_ttft.py"
+server = ["{tool.surogate}", "serve", "{model}", "--host", "127.0.0.1", "--port", "{port}", "--served-model-name", "bench", "--no-prefix-reuse", "--max-num-seqs", "{lanes}", "--max-model-len", "{max_len}", "--spec", "mtp", "--draft-tokens", "{d}", "{args}"]
+ready = "http://127.0.0.1:{port}/health"
+client = [["{tool.burst_client}", "--url", "http://127.0.0.1:{port}", "--model", "bench", "--burst", "{burst}", "--bursts", "{bursts}", "--out", "{work}/burst.jsonl"]]
+compare = false
+vars = { lanes = "8", max_len = "4096", d = "1", burst = "8", bursts = "20" }
+warmup_runs = 0
+est_s = 240
+[workload.serve-burst.metrics]
+burst_max_ttft_ms = { reader = "regex", source = "client", pattern = 'per-burst max p50 ([\d.]+) ms', better = "lower", kind = "speed", unit = "ms", label = "每次 burst 最大 TTFT 的中位数" }
+ttft_p50_ms = { reader = "regex", source = "client", pattern = 'complete bursts: TTFT p50 ([\d.]+) ms', better = "lower", kind = "speed", unit = "ms", label = "TTFT p50" }
+packed_rounds = { reader = "regex", source = "client", pattern = 'packed_prefill_rounds_total: \+(\d+)', better = "none", kind = "info", label = "打包 prefill 的轮数" }
 peak_mib = { reader = "gpu", field = "peak_mib", better = "lower", kind = "memory", unit = "MiB", label = "显存峰值", min_noise = 0.003 }
 
 # MTP 轮的查找草稿（T78）：一个用户，fork 的 serve_lookup_draft.py 发复制为主的请求（rewrite、extract）与对照
@@ -2736,3 +2756,252 @@ reads = ["cycle_s", "wall_s"]
 pass = "所有者判断，判据见 T75-pastcut-false。"
 priority = 6
 est_s = 1800
+
+# 投机引擎与依赖启动（T85、T86、T89） ----------------------------------------------------------------
+[[experiment]]
+id = "T85-graphs-d{d}-l{lanes}"
+topic = "T85"
+title = "MTP 图每条 lane 实际占多少显存（32k 上下文，27B nvfp4-all，不设开关）"
+source = "fork/docs/performance.md#rtx-5090-测量未验证"
+mode = "record"
+workload = "serve-startup"
+model = "s27b-nvfp4"
+matrix = { d = [1, 2, 3], lanes = [32, 64] }
+id_format = "T85-graphs-d{d}-l{lanes}"
+vars = { max_len = "32768" }
+args = ["--spec", "mtp", "--draft-tokens", "{d}", "--spec-max-lanes", "all"]
+reads = ["started", "graphs_mib", "runtime_mib", "kv_tokens", "peak_mib"]
+pass = "graphs 的实测值除以 lane 数就是每条 lane 的字节；上游按每条 lane 82 MiB 预留。SUROGATE_FORK_SERVE_MTP_GRAPH_MIB 的取值是 1.5 × 六格里最大的一个，向上取整。"
+refute_text = "每条 lane 超过约 55 MiB：预留能省下的不到三分之一，T85 不值得打开。"
+priority = 2
+est_s = 240
+
+[[experiment]]
+id = "T85-n{n}"
+topic = "T85"
+title = "MTP 图预留改成每条 lane {n} MiB：KV 容量（64 lane、32k 上下文、3 个草稿）"
+source = "fork/docs/performance.md#rtx-5090-测量未验证"
+workload = "serve-startup"
+model = "s27b-nvfp4"
+class = "different"
+matrix = { n = [24, 48] }
+id_format = "T85-n{n}"
+vars = { lanes = "64", max_len = "32768" }
+args = ["--spec", "mtp", "--draft-tokens", "3", "--spec-max-lanes", "all"]
+b = { env = { SUROGATE_FORK_SERVE_MTP_GRAPH_MIB = "{n}" } }
+primary = "kv_tokens"
+reads = ["started", "kv_tokens", "graphs_mib", "runtime_mib", "peak_mib"]
+expect = [{ metric = "started", b_min = 1.0 }, { metric = "kv_tokens", verdict = "better" }]
+refute = [{ metric = "kv_tokens", verdict = "worse" }]
+pass = "引擎能启动，KV 容量增加约 64 × (82 − {n}) MiB 换算的 token 数（计算，FP8 KV 每 token 32 KiB）。24 与 48 只是两个试探值：正式的值由 T85-graphs 的六格决定。"
+refute_text = "B 侧拒绝启动并写出需要的 MiB：{n} 太小，这正是开关应有的行为，不是缺陷。"
+reads_text = "输出不变（批的调度相同时逐位相同）没有在这里检查：按 performance.md 第 4 步用 serve_greedy_diff.py 比较。KV 变大会改变显存压力下的准入，所以归为“结果不同”，不进入 best.env。"
+priority = 3
+est_s = 240
+
+[[experiment]]
+id = "T86-burst{n}"
+topic = "T86"
+title = "空闲 MTP 引擎上 {n} 个同时到达的短 prompt 打包 prefill（27B nvfp4-all、1 个草稿）"
+source = "fork/docs/performance.md#rtx-5090-测量未验证"
+workload = "serve-burst"
+model = "s27b-nvfp4"
+class = "tolerance"
+matrix = { n = [4, 8] }
+id_format = "T86-burst{n}"
+vars = { burst = "{n}" }
+b = { env = { SUROGATE_FORK_SERVE_MTP_PACKED_PREFILL = "1" } }
+primary = "burst_max_ttft_ms"
+reads = ["burst_max_ttft_ms", "ttft_p50_ms", "packed_rounds", "peak_mib"]
+expect = [{ metric = "burst_max_ttft_ms", max_ratio = 0.85 }, { metric = "packed_rounds", b_min = 1.0 }]
+refute = [{ metric = "burst_max_ttft_ms", verdict = "worse" }]
+pass = "每次 burst 最大 TTFT 的中位数比关闭时低 15% 以上（估计 35–45%），B 侧的打包轮数大于 0。"
+refute_text = "最大 TTFT 不降低，或打包轮数是 0（开关没有生效）。"
+reads_text = "打包改变 prompt 的切块，接近平局处的 token 可能不同，所以没有逐字比较：用 mtp_burst_ttft.py diff 比较两侧运行目录里的 burst.jsonl；个别不同是容差，全部不同或输出明显错误是缺陷。"
+priority = 3
+est_s = 240
+
+[[experiment]]
+id = "T86-steady"
+topic = "T86"
+title = "打包 prefill 打开时的稳态：1 用户的生成速度与草稿接受率不变"
+source = "fork/docs/performance.md#rtx-5090-测量未验证"
+workload = "serve-board"
+model = "s27b-nvfp4"
+class = "tolerance"
+vars = { lanes = "8", users = "1", greedy_conc = "1" }
+args = ["--spec", "mtp", "--draft-tokens", "1"]
+b = { env = { SUROGATE_FORK_SERVE_MTP_PACKED_PREFILL = "1" } }
+primary = "decode_tok_s"
+reads = ["decode_tok_s", "acceptance", "ttft_p50_ms", "peak_mib"]
+expect = [{ metric = "decode_tok_s", min_ratio = 0.98 }, { metric = "acceptance", min_ratio = 0.98 }]
+refute = [{ metric = "decode_tok_s", verdict = "worse" }, { metric = "acceptance", verdict = "worse" }]
+pass = "生成 tok/s 与接受率都在 2% 以内不变，单个请求的贪心输出相同（一次只有一个 prompt，不会打包）。"
+refute_text = "接受率下降：打包的 prefill 轮写入的草稿头 KV 有问题，按缺陷处理。"
+priority = 3
+est_s = 360
+
+[[experiment]]
+id = "T89-{m}"
+topic = "T89"
+title = "GGUF 解码链的依赖启动：下一个 kernel 在前一个排空之前就位（设置 1 对 0）"
+source = "fork/docs/performance.md#gguf-解码链的依赖启动ledger-t89"
+workload = "serve-fusion"
+model = "{m}"
+class = "identical"
+matrix = { m = ["tinyllama-q5km", "q35-08b-q4km", "q35-9b-q5km", "q38-27b-udq4km"] }
+id_format = "T89-{m}"
+checks = [{ name = "ctest-t89", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_fork_(decode_pdl|decode_pdl_sass|ggml_decode_fusion_pdl)_test$", "--output-on-failure"], reject = 'No tests were found|\*\*\*Skipped|The following tests did not run' }]
+b = { env = { SUROGATE_FORK_SERVE_DECODE_PDL = "1" } }
+primary = "ms_per_token"
+reads = ["ms_per_token", "peak_mib", "sm_mhz"]
+expect = [{ metric = "ms_per_token", verdict = "better" }]
+refute = [{ metric = "ms_per_token", verdict = "worse" }]
+pass = "比较输出 IDENTICAL；ms/token 在噪声之外下降。小模型受启动约束最强（估计每条边约 0.45 us，来自另一张卡的一对运行）。所有模型都不变慢时才考虑默认打开。"
+refute_text = "输出有任何不同（停用并报告，这是缺陷），或 ms/token 变慢。"
+reads_text = "相邻 twin 之间的间隙（nsys，performance.md 第 3 步）：人工。"
+priority = 3
+est_s = 200
+
+[[experiment]]
+id = "T89-T62-T63-{m}"
+topic = "T89"
+title = "依赖启动与合并发射一起：T62、T63 都打开时再加 T89"
+source = "fork/docs/performance.md#gguf-解码链的依赖启动ledger-t89"
+workload = "serve-fusion"
+model = "{m}"
+class = "identical"
+matrix = { m = ["tinyllama-q5km", "q35-9b-q5km", "q38-27b-udq4km"] }
+id_format = "T89-T62-T63-{m}"
+a = { env = { SUROGATE_FORK_GGML_FUSED_PROJECTIONS = "1", SUROGATE_FORK_GGML_NORM_Q8 = "1" } }
+b = { env = { SUROGATE_FORK_GGML_FUSED_PROJECTIONS = "1", SUROGATE_FORK_GGML_NORM_Q8 = "1", SUROGATE_FORK_SERVE_DECODE_PDL = "1" } }
+primary = "ms_per_token"
+reads = ["ms_per_token", "peak_mib", "sm_mhz"]
+expect = [{ metric = "ms_per_token", verdict = "better" }]
+refute = [{ metric = "ms_per_token", verdict = "worse" }]
+pass = "比较输出 IDENTICAL；合并之后剩下的边更少，T89 的收益应比单独打开时小：两者一起不比 T62-T63 快时只留合并发射。"
+combines = "T89,T62,T63"
+priority = 4
+est_s = 200
+
+[[experiment]]
+id = "T89-nvfp4"
+topic = "T89"
+title = "T89 在 NVFP4 模型上只有 norm 走依赖启动：不能变慢"
+source = "fork/docs/performance.md#gguf-解码链的依赖启动ledger-t89"
+workload = "serve-fusion"
+model = "q8b-nvfp4"
+class = "identical"
+b = { env = { SUROGATE_FORK_SERVE_DECODE_PDL = "1" } }
+primary = "ms_per_token"
+reads = ["ms_per_token"]
+refute = [{ metric = "ms_per_token", verdict = "worse" }]
+pass = "输出 IDENTICAL，ms/token 不变慢。"
+priority = 4
+est_s = 200
+
+# 训练的三项（T92、T93、T94） ------------------------------------------------------------------------
+[[experiment]]
+id = "T92-{m}"
+topic = "T92"
+title = "cpu_training：lm_head 等非块权重每步只搬一次，梯度只在最后一个 micro-step 搬回（默认开启）"
+source = "fork/docs/performance.md#cpu_training-的非块权重与梯度ledger-t92"
+workload = "sft"
+model = "{m}"
+class = "identical"
+matrix = { m = ["qwen3-8b", "qwen3-4b"] }
+id_format = "T92-{m}"
+vars = { base_yaml = "examples/training/cpu-offload.yaml", steps = "20" }
+a = { env = { SUROGATE_FORK_CPU_NONBLOCK_REUSE = "0" } }
+b = {}
+primary = "step_ms"
+reads = ["step_ms", "tok_s", "peak_mib"]
+expect = [{ metric = "step_ms", verdict = "better" }]
+refute = [{ metric = "step_ms", verdict = "worse" }]
+pass = "每步 loss 与梯度范数逐位相同；默认（B）的步时间更短（路线图估计每个 micro-step 8–12%）；显存不变。qwen3-8b 的 lm_head 是单独的，qwen3-4b 与词嵌入共用。"
+refute_text = "任何一步的 loss 或范数不同（设回 0 并报告），或步时间没有变短。"
+reads_text = "nsys 的 H2D 与 D2H 字节数（performance.md 第 2 项）与第 10 步恢复后的逐位相同：人工。"
+priority = 2
+est_s = 900
+
+[[experiment]]
+id = "T92-part-{p}"
+topic = "T92"
+title = "T92 的两部分各自的贡献：只开 {p}（Qwen3-8B）"
+source = "fork/docs/performance.md#cpu_training-的非块权重与梯度ledger-t92"
+workload = "sft"
+model = "qwen3-8b"
+class = "identical"
+matrix = { p = ["gather", "grads"] }
+id_format = "T92-part-{p}"
+vars = { base_yaml = "examples/training/cpu-offload.yaml", steps = "20" }
+a = { env = { SUROGATE_FORK_CPU_NONBLOCK_REUSE = "0" } }
+b = { env = { SUROGATE_FORK_CPU_NONBLOCK_REUSE = "{p}" } }
+primary = "step_ms"
+reads = ["step_ms", "tok_s"]
+refute = [{ metric = "step_ms", verdict = "worse" }]
+pass = "结果逐位相同；与 T92-qwen3-8b（两部分一起）对照看各自省下多少。"
+priority = 5
+est_s = 900
+
+[[experiment]]
+id = "T93-4b"
+topic = "T93"
+title = "recompute: auto 对默认（Qwen3-4B LoRA）：放得下时自动关掉重计算"
+source = "fork/docs/performance.md#recompute-autoledger-t93"
+workload = "sft"
+model = "qwen3-4b"
+class = "tolerance"
+vars = { base_yaml = "examples/sft/qwen3/qwen3-lora-bf16.yaml", steps = "50" }
+b = { set = { recompute = "auto" } }
+b_expect = ['\[recompute: auto\] recompute=(true|false)']
+compare = { kind = "series", series = ["loss"], rtol = 1e-3 }
+primary = "tok_s"
+reads = ["tok_s", "step_ms", "peak_mib", "wall_s"]
+expect = [{ metric = "tok_s", min_ratio = 1.05 }]
+refute = [{ metric = "tok_s", verdict = "worse" }]
+pass = "auto 选 false 时吞吐更高（路线图估计 1.15–1.3 倍，未测量），50 步内不 OOM；与 Z3-qwen3-4b-bf16（显式 false）相同。墙钟包含探测的时间。"
+refute_text = "auto 选了 false 却在中途 OOM，或选了 true 而 Z3 的显式 false 能跑完：余量要调。"
+reads_text = "[recompute: auto] 一行里的最小空闲、余量与探测耗时：人工。"
+priority = 3
+est_s = 600
+
+[[experiment]]
+id = "T93-8b"
+topic = "T93"
+title = "recompute: auto 在放不下时退回 true（Qwen3-8B LoRA）"
+source = "fork/docs/performance.md#recompute-autoledger-t93"
+mode = "record"
+workload = "sft"
+model = "qwen3-8b"
+class = "tolerance"
+vars = { base_yaml = "examples/sft/qwen3/qwen3-lora-bf16.yaml", steps = "30" }
+a = { set = { recompute = "auto" } }
+reads = ["tok_s", "step_ms", "peak_mib", "wall_s"]
+pass = "运行完成：探测中的显存不足被捕获并选 true（按路线图估计 8B 关掉重计算放不下）。"
+refute_text = "运行因为显存不足失败：探测或余量有缺陷。"
+reads_text = "[recompute: auto] 一行写出的决定与原因：人工。"
+priority = 4
+est_s = 700
+
+[[experiment]]
+id = "T94-{w}"
+topic = "T94"
+title = "原生 GRPO 的 rollout 并发按空闲显存决定（auto 对上游的 16）"
+source = "fork/docs/performance.md#原生-co-located-grpo-的-rollout-并发ledger-t94"
+workload = "grpo"
+class = "different"
+matrix = { w = ["06b", "8b"] }
+id_format = "T94-{w}"
+vars = { train_cfg = "{input.grpo-{w}-train}", infer_cfg = "{input.grpo-{w}-infer}", orch_cfg = "{input.grpo-{w}-orch}" }
+b = { env = { SUROGATE_FORK_COLOCATE_CONCURRENCY = "auto" } }
+b_expect = ['\[colocate concurrency\]']
+primary = "cycle_s"
+reads = ["cycle_s", "pack_s", "publish_s", "peak_mib"]
+expect = [{ metric = "cycle_s", verdict = "better" }]
+refute = [{ metric = "cycle_s", verdict = "worse" }]
+pass = "周期变短并接近 R6-seqs 扫描里最好的一档（估计快 13–20%），50 步内没有 OOM 与 wake 失败。infer.yaml 里写了 max_num_seqs 时开关不起作用（显式值优先）。"
+refute_text = "比 16 个 lane 慢，或训练阶段之后服务唤醒失败：提高 SUROGATE_FORK_COLOCATE_RESERVE_MIB。"
+reads_text = "[colocate concurrency] 一行的 lane 数、预留与每 lane 字节，以及 cancelled_rollouts_count：人工。"
+priority = 5
+est_s = 2400
