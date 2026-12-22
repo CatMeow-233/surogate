@@ -1,0 +1,107 @@
+# Fake profile for `fork/dev card run --dry-run`. Every number here is invented: it exists to drive the
+# card harness end to end (ordering, resume, failures, noise, the page). Nothing in it describes a GPU.
+# Format: see the docstring of fork/card/src/surogate_card/fake.py.
+
+seed = 7
+noise = 0.004
+base_mib = 600
+gpu_name = "Fake RTX 5090 (synthetic)"
+uuid = "GPU-00000000-fake-0000-0000-000000000000"
+exact = ["kv_tokens", "runtime_mib", "graphs_mib", "acceptance"]
+
+[base]
+tok_s = 12000.0
+eval_ms = 5000.0
+peak_mib = 20000.0
+kv_tokens = 100000.0
+runtime_mib = 4000.0
+graphs_mib = 40.0
+decode_tok_s = 150.0
+ttft_p50_ms = 80.0
+ttft_p99_ms = 140.0
+latency_p50_ms = 900.0
+acceptance = 0.75
+ms_per_token = 5.7
+cycle_s = 40.0
+publish_s = 2.0
+pack_s = 20.0
+kernel_us = 12.0
+
+# A switch that is identical and clearly faster: it should reach best.env.
+[[effect]]
+match = { SUROGATE_FORK_REPLAY_DCE = "1" }
+scale = { tok_s = 1.06 }
+
+[[effect]]
+match = { SUROGATE_FORK_REPLAY_DCE_TRACE = "1" }
+message = "[fork-replay-dce] layer=0 skipped=2 of 41 ops"
+
+[[effect]]
+match = { SUROGATE_FORK_FP8_CACHE_TIERS = "1" }
+scale = { tok_s = 1.08, peak_mib = 1.2 }
+message = "[fp8 weight cache] tiered: forward 6600 of 6600 MiB, W^T 0 of 6600 MiB"
+
+# A gain inside the noise: must stay undecided.
+[[effect]]
+match = { SUROGATE_FORK_FP8_FROZEN_AMAX = "1" }
+scale = { tok_s = 1.002 }
+message = "[fork fp8 frozen weights] amax=1 tiers=0 resolve_skip=0 direct=0"
+
+# Memory switches: same outputs, more KV.
+[[effect]]
+match = { SUROGATE_FORK_SERVE_SKIP_EMBED_PROJECTION = "1" }
+add = { kv_tokens = 6700.0, runtime_mib = -940.0 }
+
+[[effect]]
+match = { SUROGATE_FORK_SERVE_SAMPLING_ROW_POOL = "8" }
+add = { kv_tokens = 1500.0, runtime_mib = -139.0 }
+message = "sampling row pool (SUROGATE_FORK_SERVE_SAMPLING_ROW_POOL): 8 columns for 128 lanes"
+
+# A switch whose outputs differ although it claims identity: correctness must fail, no speed runs.
+[[effect]]
+match = { SUROGATE_FORK_MOE_SKIP_REPLAYED_SAVES = "1" }
+differs = true
+
+# A switch that is slower.
+[[effect]]
+match = { SUROGATE_FORK_GGML_NORM_Q8 = "1" }
+scale = { ms_per_token = 1.05 }
+
+[[effect]]
+match = { SUROGATE_FORK_GGML_FUSED_PROJECTIONS = "1" }
+scale = { ms_per_token = 0.96 }
+
+# The default (T13) is faster than the upstream restore switch.
+[[effect]]
+match = { SUROGATE_FORK_HOST_GRAD_MEMSET = "1" }
+scale = { tok_s = 0.9 }
+
+# A switch that is ignored by the build: b_reject must catch it.
+[[effect]]
+match = { SUROGATE_FORK_CPU_ADAMW_SIMD = "1" }
+message = "SUROGATE_FORK_CPU_ADAMW_SIMD=1 is ignored: the baseline ISA has FMA"
+
+# A run that crashes.
+[[effect]]
+match = { SUROGATE_FORK_HOST_GRAD_ACCUM = "1" }
+fail = "run"
+message = "fake crash: CUDA error: an illegal memory access was encountered"
+
+# P0-1: the default refuses to start at 128 lanes.
+[[effect]]
+experiment = "P0-1-l128"
+match = { CARD_SIDE = "A" }
+fail = "start"
+message = "minimum Engine runtime reservation requires 12.4 GiB, 2.9 GiB available"
+
+[[effect]]
+match = { SUROGATE_SERVE_CONVERSATION_CHECKPOINTS = "1" }
+add = { kv_tokens = 150000.0, runtime_mib = -9500.0 }
+
+[[effect]]
+match = { SUROGATE_FORK_SERVE_ELASTIC_CHECKPOINTS = "1" }
+add = { kv_tokens = 150000.0, runtime_mib = -9600.0 }
+
+[[effect]]
+match = { SUROGATE_SERVE_GQA_FORK_SHAPES = "1" }
+scale = { decode_tok_s = 1.2 }

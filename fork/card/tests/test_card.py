@@ -1,0 +1,516 @@
+"""Tests of fork/dev card: the catalog, the statistics, and end-to-end dry runs with the fake executables.
+
+The dry runs use tests/data/mini.toml (one experiment per path the harness can take) and
+tests/data/fake.toml (synthetic numbers). They check the order of the phases, resume after an
+interruption (simulated and real Ctrl-C), failures that are recorded and skipped, missing inputs and
+builds, the noise rule, the combined run, best.env and the synthetic banner of the page.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+import tomllib
+from pathlib import Path
+
+import pytest
+
+CARD = Path(__file__).resolve().parents[1]
+ROOT = CARD.parents[1]
+sys.path.insert(0, str(CARD / "src"))
+
+from surogate_card import __main__ as cli  # noqa: E402
+from surogate_card import catalog as C  # noqa: E402
+from surogate_card import readers as RD  # noqa: E402
+from surogate_card import stats as S  # noqa: E402
+
+MINI = CARD / "tests" / "data" / "mini.toml"
+FAKE = CARD / "tests" / "data" / "fake.toml"
+
+
+def run_cli(out: Path, *extra: str, catalog: Path = MINI, fake: Path = FAKE) -> int:
+    return cli.main(
+        [
+            "--root",
+            str(ROOT),
+            "--catalog",
+            str(catalog),
+            "run",
+            "--dry-run",
+            "--fake-profile",
+            str(fake),
+            "--out",
+            str(out),
+            "--gpu",
+            "",
+            *extra,
+        ]
+    )
+
+
+def results(out: Path) -> dict:
+    return json.loads((out / "results.json").read_text(encoding="utf-8"))
+
+
+def exp(res: dict, eid: str) -> dict:
+    return next(e for e in res["experiments"] if e["id"] == eid)
+
+
+# -- statistics ---------------------------------------------------------------------------------
+
+
+def test_abba_interleaves_and_balances():
+    assert S.abba(3) == ["A", "B", "B", "A", "A", "B"]
+    assert S.abba(4) == ["A", "B", "B", "A", "A", "B", "B", "A"]
+
+
+def test_a_difference_inside_the_noise_is_never_a_gain():
+    v = S.verdict([100, 101, 99], [100.5, 101.5, 100.2], "higher", 0.01)
+    assert v["verdict"] == "undecided" and "噪声" in v["why"]
+    # Separated samples but a difference inside the floor: still not a gain.
+    v = S.verdict([100, 100.1, 100.05], [100.5, 100.6, 100.55], "higher", 0.01)
+    assert v["verdict"] == "undecided" and v["why"].startswith("差异")
+
+
+def test_separated_samples_beyond_the_floor_decide():
+    assert S.verdict([100, 101, 99], [110, 111, 109], "higher", 0.01)["verdict"] == "better"
+    assert S.verdict([100, 101, 99], [110, 111, 109], "lower", 0.01)["verdict"] == "worse"
+    # A median gain beyond the floor whose samples overlap stays undecided.
+    assert S.verdict([100, 101, 120], [110, 111, 99], "higher", 0.01)["verdict"] == "undecided"
+
+
+def test_noise_floor_from_an_aa_run():
+    nf = S.noise_floor([100, 100.2, 99.9], [102, 102.1, 101.8], 0.005)
+    assert nf["floor"] == pytest.approx(abs(100.0 - 102.0) / 101.0, rel=1e-6)
+    assert S.noise_floor([1, 1], [1, 1], 0.01)["floor"] == 0.01
+
+
+def test_rules_on_medians():
+    a, b = S.summary([10, 11, 12]), S.summary([20, 21, 22])
+    assert S.apply_rule({"metric": "m", "min_ratio": 1.8}, a, b, None) is True
+    assert S.apply_rule({"metric": "m", "max_delta": -5}, a, b, None) is False
+    assert S.apply_rule({"metric": "m", "verdict": "better"}, a, b, {"verdict": "better"}) is True
+    assert S.apply_rule({"metric": "m", "b_min": 1}, None, None, None) is None
+
+
+# -- catalog --------------------------------------------------------------------------------------
+
+
+def test_the_repository_catalog_loads_and_covers_the_topics():
+    cat = C.load(CARD / "experiments.toml")
+    topics = {e.topic for e in cat.experiments}
+    perf = (ROOT / "fork/docs/performance.md").read_text(encoding="utf-8")
+    table = perf.split("## 找出受限资源")[0]
+    for t in sorted(set(re.findall(r"T(\d+)", table)), key=int):
+        if 13 <= int(t) <= 68:
+            assert f"T{t}" in topics, f"T{t} is in performance.md but has no card experiment"
+    for t in ("T11", "T12", "T28", "T29", "P0-1", "P0-2", "P0-3", "P0-4", "P0-5"):
+        assert t in topics
+    for z in ("Z1", "Z2", "Z3", "Z4", "Z5", "Z6", "Z7", "Z8", "Z9", "Z10", "Z11"):
+        assert z in topics, z
+
+
+def test_every_switch_in_the_catalog_exists_in_the_code():
+    text = (CARD / "experiments.toml").read_text(encoding="utf-8")
+    names = set(re.findall(r"\b((?:SUROGATE|JEV)_[A-Z0-9_]+)\b", text))
+    sources = []
+    for d in ("csrc/src", "surogate", "fork/native"):
+        for p in (ROOT / d).rglob("*"):
+            if p.suffix in (".cpp", ".h", ".cu", ".cuh", ".py") and p.is_file():
+                sources.append(p.read_text(encoding="utf-8", errors="replace"))
+    blob = "\n".join(sources)
+    missing = sorted(n for n in names if n not in blob)
+    assert not missing, f"switches named in the catalog but read nowhere: {missing}"
+
+
+def test_every_documented_path_exists():
+    cat = C.load(CARD / "experiments.toml")
+    for e in cat.experiments:
+        if e.mode == "manual":
+            continue
+        base = C.merged_vars(cat, e).get("base_yaml")
+        if base:
+            assert (ROOT / base).exists(), f"{e.id}: {base}"
+        assert (ROOT / e.source.split("#")[0]).exists(), f"{e.id}: {e.source}"
+
+
+def test_matrix_expansion_and_unknown_placeholders(tmp_path):
+    raw = {"id": "x", "matrix": {"u": [1, 2]}, "vars": {"users": "{u}"}, "b": {"args": ["--n", "{u}"]}}
+    out = C.expand_matrix(raw)
+    assert [e["id"] for e in out] == ["x-u1", "x-u2"]
+    assert out[1]["vars"] == {"users": "2", "u": "2"} and out[1]["b"]["args"] == ["--n", "2"]
+    bad = MINI.read_text(encoding="utf-8").replace('"{work}/config.yaml"]', '"{nowhere}"]', 1)
+    p = tmp_path / "bad.toml"
+    p.write_text(bad, encoding="utf-8")
+    with pytest.raises(C.CatalogError, match="nowhere"):
+        C.load(p)
+
+
+def test_readers(tmp_path):
+    (tmp_path / "server.log").write_text(
+        "KV capacity auto resolved=104384 tokens pages=1/1 runtime=9.50 GiB x\n"
+        "round-timing: decode 500ms/100\nround-timing: decode 500ms/100\n"
+        "round-timing: decode 600ms/100\nround-timing: decode 400ms/100\n"
+    )
+    spec = {"reader": "regex", "source": "server", "pattern": r"runtime=([\d.]+) (MiB|GiB)", "unit_group": 2}
+    assert RD.read(tmp_path, spec, {}) == pytest.approx(9.5 * 1024)
+    spec = {
+        "reader": "regex",
+        "source": "server",
+        "pattern": r"decode (\d+)ms/(\d+)",
+        "agg": "ratio_of_sums",
+        "skip": 2,
+    }
+    assert RD.read(tmp_path, spec, {}) == pytest.approx(5.0)
+    (tmp_path / "train-log.json").write_text(
+        '[\n  {"log": "step", "step": 0, "step_tokens": 1000, "duration_ms": 100, '
+        '"loss": 2.0, "norm": 1.0},\n  {"log": "step", "step": 1, "step_tokens": 1000, '
+        '"duration_ms": 50, "loss": 1.5, "norm": 1.0}\n]\n'
+    )
+    assert RD.read(tmp_path, {"reader": "train_log", "field": "tok_s", "skip": 1}, {}) == pytest.approx(20000)
+    assert RD.read(tmp_path, {"reader": "train_log", "field": "loss"}, {}) == [2.0, 1.5]
+
+
+# -- end to end ---------------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def full_run(tmp_path_factory):
+    out = tmp_path_factory.mktemp("card") / "run"
+    os.environ["CARD_TEST_GOOD"] = "1"  # leaks only if the harness forgets to scrub the environment
+    try:
+        code = run_cli(out, "--max-priority", "9")
+    finally:
+        del os.environ["CARD_TEST_GOOD"]
+    return out, code
+
+
+def test_the_dry_run_finishes_and_says_it_is_synthetic(full_run):
+    out, code = full_run
+    assert code == 0
+    res = results(out)
+    assert res["synthetic"] is True and res["state"] == "done"
+    page = (out / "index.html").read_text(encoding="utf-8")
+    assert '<html lang="zh-CN">' in page and "合成数据" in page.split("<h1>")[0]
+    assert "prefers-color-scheme: dark" in page
+    assert not re.search(r"<script[^>]+src=|<link\b|@import|https?://(?!127\.0\.0\.1)", page)  # no network
+    assert (out / "best.env").read_text(encoding="utf-8").startswith("# 合成数据")
+    assert "CARD_TEST_GOOD" in res["machine"]["scrubbed_env"]
+
+
+def test_the_order_is_machine_then_correctness_then_speed_per_tier(full_run):
+    out, _ = full_run
+    state = json.loads((out / "state.json").read_text(encoding="utf-8"))
+    assert state["machine"]["gpu"]["uuid"] == "GPU-test-card-1"
+    prio = {e.id: e.priority for e in C.load(MINI).experiments}
+    steps = [r for r in state["steps"].values() if r.get("experiment") in prio]  # journal order = run order
+    tier = [prio[r["experiment"]] for r in steps]
+    assert tier == sorted(tier), "a later tier started before an earlier one finished"
+    for t in set(tier):
+        kinds = [r["key"].split(":")[0] for r in steps if prio[r["experiment"]] == t]
+        correctness = [i for i, k in enumerate(kinds) if k in ("check", "capture", "compare")]
+        speed = [i for i, k in enumerate(kinds) if k in ("noise", "warm", "speed")]
+        if correctness and speed:
+            assert max(correctness) < min(speed), (t, kinds)
+
+
+def test_passing_switches_are_measured_with_abba_and_a_noise_floor(full_run):
+    out, _ = full_run
+    res = results(out)
+    good = exp(res, "good")
+    assert good["correctness"]["status"] == "pass" and good["correctness"]["identical"] is True
+    m = good["speed"]["metrics"]["tok_s"]
+    assert m["verdict"] == "better" and m["a"]["n"] == 3 and m["b"]["n"] == 3
+    assert m["floor_source"] == "A/A" and m["floor"] >= 0.01
+    assert m["a"]["median"] == pytest.approx(10000, rel=0.02)  # the leaked CARD_TEST_GOOD=1 did not reach A
+    steps = json.loads((out / "state.json").read_text(encoding="utf-8"))["steps"]
+    sides = [k.split(":")[3] for k in steps if k.startswith("speed:good:")]
+    assert sides == ["A", "B", "B", "A", "A", "B"]
+    assert any(k.startswith("warm:good:") for k in steps)
+
+
+def test_noise_is_undecided_and_failures_are_recorded_not_fatal(full_run):
+    out, _ = full_run
+    res = results(out)
+    assert exp(res, "noisy")["speed"]["metrics"]["tok_s"]["verdict"] == "undecided"
+    d = exp(res, "differs")
+    assert d["correctness"]["status"] == "fail" and d["speed"] is None
+    c = exp(res, "crash")
+    assert c["correctness"]["status"] == "fail" and "fake crash" in c["correctness"]["why"]
+    assert exp(res, "ignored")["correctness"]["status"] == "fail"
+    assert exp(res, "nomodel")["correctness"]["status"] == "missing_input"
+    assert exp(res, "nobuild")["correctness"]["status"] == "missing_build"
+    assert exp(res, "hand")["correctness"]["status"] == "manual"
+    reasons = {x["id"]: x["reason"] for x in res["not_measured"]}
+    assert set(reasons) >= {"differs", "crash", "ignored", "nomodel", "nobuild", "hand"}
+    steps = json.loads((out / "state.json").read_text(encoding="utf-8"))["steps"]
+    assert not any(k.startswith(("speed:differs", "speed:crash", "speed:ignored")) for k in steps)
+
+
+def test_serve_paths(full_run):
+    out, _ = full_run
+    res = results(out)
+    kv = exp(res, "kv")
+    assert kv["correctness"]["identical"] is True
+    assert kv["speed"]["metrics"]["kv_tokens"]["verdict"] == "better"
+    assert kv["speed"]["metrics"]["runtime_mib"]["verdict"] == "better"
+    assert kv["speed"]["outcome"] == "confirmed"
+    assert kv["speed"]["metrics"]["kv_tokens"]["delta"] == pytest.approx(0.1)
+    r = exp(res, "refuse")
+    assert r["speed"]["metrics"]["started"]["a"]["median"] == 0 and r["speed"]["metrics"]["started"]["b"]["median"] == 1
+    assert r["speed"]["outcome"] == "confirmed"
+
+
+def test_best_env_holds_only_the_combined_and_reconfirmed_switches(full_run):
+    out, _ = full_run
+    res = results(out)
+    comb = res["combined"]
+    assert {w["id"] for w in comb["winners"]} == {"good", "good2"}
+    assert comb["final"]["env"] == {"CARD_TEST_GOOD": "1", "CARD_TEST_GOOD2": "1"}
+    row = comb["rounds"][0]["groups"][0]
+    assert row["confirmed"] and row["metric"]["gain"] < 0.08 + 0.05 + 0.02  # measured, not summed
+    env = (out / "best.env").read_text(encoding="utf-8")
+    assert "export CARD_TEST_GOOD=1" in env and "export CARD_TEST_GOOD2=1" in env
+    assert "CARD_TEST_NOISY" not in env and "CARD_TEST_DIFFERS" not in env
+    assert "kv" in env  # listed as a memory switch, not exported
+    assert "export CARD_TEST_KV" not in env
+
+
+def test_report_rebuilds_from_the_journal(full_run, tmp_path):
+    out, _ = full_run
+    before = results(out)
+    assert (
+        cli.main(
+            [
+                "--root",
+                str(ROOT),
+                "--catalog",
+                str(MINI),
+                "report",
+                "--dry-run",
+                "--fake-profile",
+                str(FAKE),
+                "--out",
+                str(out),
+                "--gpu",
+                "",
+            ]
+        )
+        == 0
+    )  # the experiments of the journal's sessions, not the default tier
+    after = results(out)
+    assert [e["id"] for e in before["experiments"]] == [e["id"] for e in after["experiments"]]
+    assert after["best_env"].split("\n", 2)[2] == before["best_env"].split("\n", 2)[2]
+
+
+def test_resume_after_a_simulated_interruption(tmp_path):
+    out = tmp_path / "r"
+    assert run_cli(out, "--ids", "good,noisy", "--max-new-steps", "7") == 3
+    first = set(json.loads((out / "state.json").read_text(encoding="utf-8"))["steps"])
+    assert len(first) == 7 and results(out)["state"] == "interrupted"
+    stamps = {k: v["finished"] for k, v in json.loads((out / "state.json").read_text())["steps"].items()}
+    assert run_cli(out, "--ids", "good,noisy") == 0
+    steps = json.loads((out / "state.json").read_text(encoding="utf-8"))["steps"]
+    assert all(steps[k]["finished"] == stamps[k] for k in first)  # finished steps are not run again
+    assert results(out)["state"] == "done"
+    assert exp(results(out), "good")["speed"]["metrics"]["tok_s"]["verdict"] == "better"
+
+
+def test_a_time_budget_stops_cleanly_and_lists_what_was_not_measured(tmp_path):
+    out = tmp_path / "b"
+    assert run_cli(out, "--ids", "good", "--budget", "1") == 3
+    res = results(out)
+    assert res["state"] == "budget"
+    assert any("good" == x["id"] for x in res["not_measured"])
+
+
+def test_another_card_and_mixed_modes_are_refused(tmp_path):
+    out = tmp_path / "c"
+    assert run_cli(out, "--ids", "hand") == 0
+    other = tmp_path / "other.toml"
+    other.write_text(FAKE.read_text(encoding="utf-8").replace("GPU-test-card-1", "GPU-test-card-2"), encoding="utf-8")
+    state = json.loads((out / "state.json").read_text())
+    state["steps"]["x"] = {"ok": True, "key": "x", "finished": "t"}
+    (out / "state.json").write_text(json.dumps(state))
+    assert run_cli(out, "--ids", "good", fake=other) == 4
+    assert (
+        cli.main(["--root", str(ROOT), "--catalog", str(MINI), "run", "--out", str(out), "--gpu", "", "--ids", "good"])
+        == 4
+    )
+
+
+def test_ctrl_c_kills_the_children_and_resume_finishes(tmp_path):
+    out = tmp_path / "i"
+    env = {**os.environ, "PYTHONPATH": str(CARD / "src"), "PYTHONDONTWRITEBYTECODE": "1"}
+    cmd = [
+        sys.executable,
+        "-m",
+        "surogate_card",
+        "--root",
+        str(ROOT),
+        "--catalog",
+        str(MINI),
+        "run",
+        "--dry-run",
+        "--fake-profile",
+        str(FAKE),
+        "--out",
+        str(out),
+        "--gpu",
+        "",
+        "--ids",
+        "kv",
+    ]
+    p = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    deadline = time.monotonic() + 60
+    state = out / "state.json"
+    while time.monotonic() < deadline:
+        if state.exists() and len(json.loads(state.read_text() or "{}").get("steps", {})) >= 2:
+            break
+        time.sleep(0.05)
+    os.killpg(p.pid, signal.SIGINT)
+    assert p.wait(timeout=60) == 130
+    time.sleep(0.3)
+    left = subprocess.run(["pgrep", "-f", f"surogate_card.fake surogate serve.*{out}"], capture_output=True, text=True)
+    assert left.stdout.strip() == ""  # no fake server survives the interrupt
+    assert results(out)["state"] == "interrupted"
+    r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=300)
+    assert r.returncode == 0, r.stderr
+    assert exp(results(out), "kv")["speed"]["metrics"]["kv_tokens"]["verdict"] == "better"
+
+
+def test_the_repository_catalog_runs_on_the_fake_tools(tmp_path):
+    """A slice of the real catalog: one experiment per workload kind, with the default fake profile."""
+    out = tmp_path / "real"
+    ids = "T31-0.6b-bf16,T66-q8b-w8,P0-1-l128,T62-q35-9b-q5km,T46-ctest,T68-agentic,Z8,T21"
+    code = cli.main(
+        ["--root", str(ROOT), "run", "--dry-run", "--out", str(out), "--gpu", "", "--repeats", "2", "--ids", ids]
+    )
+    assert code == 0
+    res = results(out)
+    assert res["synthetic"]
+    statuses = {e["id"]: e["correctness"]["status"] for e in res["experiments"]}
+    assert statuses["T21"] == "manual"
+    assert all(s != "fail" for s in statuses.values()), statuses
+    assert exp(res, "T31-0.6b-bf16")["speed"]["metrics"]["tok_s"]["verdict"] == "better"
+    assert "export SUROGATE_FORK_REPLAY_DCE=1" in (out / "best.env").read_text(encoding="utf-8")
+    fake = tomllib.loads((CARD / "fake" / "profile.toml").read_text(encoding="utf-8"))
+    assert fake["gpu_name"].endswith("(synthetic)")
+
+
+# -- the gates of best.env ------------------------------------------------------------------------
+
+GATES = CARD / "tests" / "data" / "gates.toml"
+GATES_FAKE = CARD / "tests" / "data" / "gates-fake.toml"
+
+
+def scenario(tmp_path: Path, experiments: Path, effects: Path) -> tuple[Path, Path]:
+    """mini.toml's header with other experiments, fake.toml with more effects and an exact memory peak."""
+    header = MINI.read_text(encoding="utf-8").split("\n[[experiment]]", 1)[0]
+    cat = tmp_path / "catalog.toml"
+    cat.write_text(header + "\n\n" + experiments.read_text(encoding="utf-8"), encoding="utf-8")
+    fake = tmp_path / "fake.toml"
+    base = FAKE.read_text(encoding="utf-8").replace("exact = [", 'exact = ["peak_mib", ', 1)  # no chance "worse"
+    fake.write_text(base + "\n" + effects.read_text(encoding="utf-8"), encoding="utf-8")
+    return cat, fake
+
+
+@pytest.fixture(scope="module")
+def gates_run(tmp_path_factory):
+    d = tmp_path_factory.mktemp("gates")
+    cat, fake = scenario(d, GATES, GATES_FAKE)
+    out = d / "run"
+    code = run_cli(out, "--max-priority", "9", "--repeats", "2", catalog=cat, fake=fake)
+    return out, code
+
+
+def exported(out: Path) -> dict:
+    env = (out / "best.env").read_text(encoding="utf-8")
+    return dict(re.findall(r"^export (\w+)=(\S+)$", env, re.MULTILINE))
+
+
+def test_gates_best_env_holds_only_what_survived_every_gate(gates_run):
+    out, code = gates_run
+    assert code == 0
+    assert exported(out) == {"CARD_C": "1", "CARD_Y": "1"}
+
+
+def test_a_series_cut_short_by_a_failed_run_decides_nothing(gates_run):
+    out, _ = gates_run
+    f = exp(results(out), "flaky")
+    m = f["speed"]["metrics"]["tok_s"]
+    assert f["speed"]["failed_runs"] == 1 and m["b"]["n"] == 1
+    assert m["verdict"] == "undecided" and "样本不足" in m["why"]
+    assert S.verdict([100.0], [110.0], "higher", 0.01, min_n=3)["verdict"] == "undecided"
+    assert S.verdict([100.0, 100.1, 99.9], [110.0, 110.1, 109.9], "higher", 0.01, min_n=3)["verdict"] == "better"
+
+
+def test_the_same_switch_failing_or_worse_elsewhere_blocks_the_export(gates_run):
+    out, _ = gates_run
+    res = results(out)
+    blocked = {w["id"]: w["against"] for w in res["combined"]["blocked"]}
+    assert exp(res, "fastx")["speed"]["metrics"]["tok_s"]["verdict"] == "better"
+    assert [a["id"] for a in blocked["fastx"]] == ["diffx"]  # failed the identity check on another shape
+    assert exp(res, "worsew")["speed"]["metrics"]["tok_s"]["verdict"] == "worse"
+    assert [a["id"] for a in blocked["fastw"]] == ["worsew"]  # slower on another shape
+    mem = exp(res, "memw")["speed"]["metrics"]
+    assert mem["tok_s"]["verdict"] == "better" and mem["eval_ms"]["verdict"] == "worse"
+    assert [a["id"] for a in blocked["memw"]] == ["memw"] and "eval_ms" in blocked["memw"][0]["why"]
+    env = (out / "best.env").read_text(encoding="utf-8")
+    assert "# 不导出 fastx" in env and "# 不导出 memw" in env
+
+
+def test_a_non_default_baseline_a_conflict_and_an_unrepeatable_baseline_are_not_exported(gates_run):
+    out, _ = gates_run
+    res = results(out)
+    wins = {w["id"] for w in res["combined"]["winners"]}
+    assert exp(res, "aenv")["speed"]["metrics"]["tok_s"]["verdict"] == "better" and "aenv" not in wins
+    assert {"c1", "c2"} <= wins  # both faster; only the larger gain survives the conflict
+    n = exp(res, "nrep")
+    assert n["correctness"]["status"] == "pass_within_baseline" and "nrep" not in wins
+    assert n["speed"]["metrics"]["tok_s"]["verdict"] == "better"
+
+
+def test_a_combination_measured_on_its_own_drops_the_smaller_gain(gates_run):
+    out, _ = gates_run
+    rounds = results(out)["combined"]["rounds"]
+    assert set(rounds[0]["members"]) == {"c1", "cy", "cz"}
+    assert [a["id"] for a in rounds[0]["against"]] == ["cyz"] and not rounds[0]["confirmed"]
+    assert set(rounds[1]["members"]) == {"c1", "cy"} and rounds[1]["confirmed"]
+
+
+def test_new_card_drops_the_old_cards_steps(tmp_path):
+    out = tmp_path / "nc"
+    assert run_cli(out, "--ids", "good", "--max-new-steps", "6") == 3
+    old = json.loads((out / "state.json").read_text(encoding="utf-8"))["steps"]
+    assert old and all(r["card"] == "GPU-test-card-1" for r in old.values())
+    other = tmp_path / "other.toml"
+    other.write_text(FAKE.read_text(encoding="utf-8").replace("GPU-test-card-1", "GPU-test-card-2"), encoding="utf-8")
+    assert run_cli(out, "--ids", "good", "--new-card", fake=other) == 0
+    state = json.loads((out / "state.json").read_text(encoding="utf-8"))
+    assert state["machine"]["gpu"]["uuid"] == "GPU-test-card-2"
+    assert all(r["card"] == "GPU-test-card-2" for r in state["steps"].values())
+    assert state["previous_cards"][0]["uuid"] == "GPU-test-card-1"
+    assert state["previous_cards"][0]["steps_dropped"] == len(old)
+
+
+def test_the_estimate_uses_runs_only(tmp_path):
+    from surogate_card import execute as X
+    from surogate_card import journal as J
+    from surogate_card import session as SS
+
+    cat = C.load(MINI)
+    e = cat.experiment("good")
+    ctx = X.Context(root=ROOT, out=tmp_path, gpu="", dry_run=True, fake_profile=FAKE, inputs={})
+    j = J.Journal(tmp_path)
+    j.steps["check:x:1"] = {"experiment": "good", "wall_s": 5.0, "ok": True}
+    sess = SS.Session(cat, ctx, j, ids=["good"])
+    fallback = sess.estimate(e)
+    assert fallback != 5.0
+    j.steps["capture:good:A"] = {"experiment": "good", "purpose": "capture", "wall_s": 900.0, "ok": True}
+    assert sess.estimate(e) == 900.0

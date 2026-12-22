@@ -18,6 +18,7 @@
 | `fork/tokstudy/tests/` | fork：分词器研究包；`cpu/` 用 `FORK_PY` 运行，在任何主机上都只用 CPU |
 | `fork/native/tests/` | fork：编译进上游测试可执行文件的 C++ 用例；`host/`：由 `fork/patches/tests/native/` 的 pytest 用主机编译器构建的主机程序，不属于任何上游目标 |
 | `fork/native/openmp-contract/` | fork：OpenMP 接线测试，以及 `csrc/CMakeLists.txt` 挂接点的 configure 期检查 |
+| `fork/card/tests/` | fork：卡上实验命令 `fork/dev card`（目录表校验、统计、假可执行文件下的端到端 dry-run） |
 | `fork/tools/tests/` | fork：维护工具（同步脚本、ledger 检查、`fork/dev`、原生挂接点检查、发布检查 `release_guard.py`）的测试 |
 
 运行它们的命令见 [build-and-release.md 的“测试命令”](../build-and-release.md#测试命令)。

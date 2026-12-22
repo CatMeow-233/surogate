@@ -71,7 +71,7 @@ fork 的工具不修改 GitHub 设置，以下各项由仓库所有者完成。
 
    `fork/dev sync --finish` 用 `gh api repos/CatMeow-233/surogate/commits/<sha>/check-runs` 检查同样的四个 job（`fork/tools/sync_upstream.py` 中的 `REQUIRED_CHECKS`）在要推送的那个提交上是否通过，所以设置分支保护之前也能完成同步，而且 `enforce_admins` 为 `false` 时所有者推送的也只能是检查过的提交；修改必需检查时两处一起改。`upstream-cpu-lane` 暂不设为必需：它在工作流中是 `continue-on-error: true`。`fork/tools/known_failures.txt` 是在没有 GPU 的容器中生成的；等 CI 上两次相同的运行确认它（或按 CI 上传的 JUnit 结果重新生成）之后，去掉 `continue-on-error` 并把它加入必需检查。
 
-fork CI（`.github/workflows/fork-ci.yml`）在每个分支的每次推送时运行，各 job 执行的都是 `fork/dev` 命令：`check` 运行 `fork/dev check`（先获取上游 `main`）和 `fork/dev test release`，`experimental` 运行 `fork/dev test experimental` 和 `fork/dev release experimental`（只构建，不发布），`fork-tests` 运行 `fork/dev test patches`、`fork/dev test tlc`、`fork/dev test bilingual`、`fork/dev test corpora`、`fork/dev test tokstudy` 和 `fork/dev test tools`（每个用例最多 120 秒，卡住的用例按名字报告失败，而不是等到 job 超时），`openmp-contract` 运行 `fork/dev test openmp`，`upstream-cpu-lane` 运行 `fork/tools/test_cpu.sh` 并上传 JUnit 结果。
+fork CI（`.github/workflows/fork-ci.yml`）在每个分支的每次推送时运行，各 job 执行的都是 `fork/dev` 命令：`check` 运行 `fork/dev check`（先获取上游 `main`）和 `fork/dev test release`，`experimental` 运行 `fork/dev test experimental` 和 `fork/dev release experimental`（只构建，不发布），`fork-tests` 运行 `fork/dev test patches`、`fork/dev test tlc`、`fork/dev test bilingual`、`fork/dev test corpora`、`fork/dev test tokstudy`、`fork/dev test tools` 和 `fork/dev test card`（每个用例最多 120 秒，卡住的用例按名字报告失败，而不是等到 job 超时），`openmp-contract` 运行 `fork/dev test openmp`，`upstream-cpu-lane` 运行 `fork/tools/test_cpu.sh` 并上传 JUnit 结果。
 
 ## 每次同步做什么
 

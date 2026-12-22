@@ -1,0 +1,66 @@
+# Effects of the gates.toml experiments; the test appends them to fake.toml (synthetic numbers).
+
+[[effect]]
+match = { CARD_F = "1" }
+scale = { tok_s = 1.08 }
+
+[[effect]]
+match = { CARD_RUN_KEY = "speed:flaky:2:B" }
+fail = "run"
+message = "fake out of memory"
+
+[[effect]]
+match = { CARD_X = "1" }
+scale = { tok_s = 1.08 }
+
+[[effect]]
+experiment = "diffx"
+match = { CARD_X = "1" }
+differs = true
+
+[[effect]]
+experiment = "fastw"
+match = { CARD_W = "1" }
+scale = { tok_s = 1.08 }
+
+[[effect]]
+experiment = "worsew"
+match = { CARD_W = "1" }
+scale = { tok_s = 0.85 }
+
+[[effect]]
+match = { CARD_M = "1" }
+scale = { tok_s = 1.08, eval_ms = 1.3 }
+
+[[effect]]
+match = { CARD_AE = "1" }
+scale = { tok_s = 1.08 }
+
+[[effect]]
+match = { CARD_C = "1" }
+scale = { tok_s = 1.08 }
+
+[[effect]]
+match = { CARD_C = "2" }
+scale = { tok_s = 1.04 }
+
+[[effect]]
+match = { CARD_N = "1" }
+scale = { tok_s = 1.08 }
+
+[[effect]]
+match = { CARD_RUN_KEY = "capture:nrep:A2" }
+differs = true
+
+[[effect]]
+match = { CARD_Y = "1" }
+scale = { tok_s = 1.06 }
+
+[[effect]]
+match = { CARD_Z = "1" }
+scale = { tok_s = 1.03 }
+
+[[effect]]
+experiment = "cyz"
+match = { CARD_Y = "1", CARD_Z = "1" }
+differs = true

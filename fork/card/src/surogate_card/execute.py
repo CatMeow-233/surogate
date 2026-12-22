@@ -1,0 +1,492 @@
+"""Run one step on the card: a command, or a server with its clients, under a GPU sampler.
+
+Every child runs in its own process group; an interrupt, a timeout or an error kills the whole group
+(a serve run's server included) before the exception propagates, so nothing keeps the card busy.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from . import catalog as C
+from . import readers
+
+SCRUB_PREFIXES = ("SUROGATE_", "SINFER_", "JEV_", "CARD_")
+UNSET = "@unset"
+REAL_IN_DRY_RUN = ("git",)  # read-only: the page of a dry run still names the checked-out commit
+_LIVE: set[subprocess.Popen] = set()
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def kill_all() -> None:
+    for p in list(_LIVE):
+        _kill(p)
+
+
+def _kill(p: subprocess.Popen, grace: float = 20.0) -> None:
+    if p.poll() is None:
+        try:
+            os.killpg(p.pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            p.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            p.wait()
+    _LIVE.discard(p)
+
+
+@dataclass
+class Context:
+    root: Path
+    out: Path
+    gpu: str
+    dry_run: bool
+    fake_profile: Path | None
+    inputs: dict[str, str]  # input id -> resolved path or hub id
+    keep_env: bool = False
+    port: int = 18080
+    tool_override: dict[str, list[str]] = field(default_factory=dict)
+    scrubbed: list[str] = field(default_factory=list)
+    card_src: Path = Path(__file__).resolve().parents[1]
+
+    def base_env(self) -> dict[str, str]:
+        env = dict(os.environ)
+        if not self.keep_env:
+            for k in list(env):
+                if k.startswith(SCRUB_PREFIXES):
+                    if k not in self.scrubbed:
+                        self.scrubbed.append(k)
+                    del env[k]
+        if self.gpu != "":
+            env["CUDA_VISIBLE_DEVICES"] = self.gpu
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        if self.dry_run:
+            env["CARD_FAKE_PROFILE"] = str(self.fake_profile or "")
+            env["CARD_FAKE_STATE"] = str(self.out / "fake-state")
+            env["PYTHONPATH"] = str(self.card_src) + os.pathsep + env.get("PYTHONPATH", "")
+            (self.out / "fake-state").mkdir(parents=True, exist_ok=True)
+        return env
+
+
+def resolve_tool(ctx: Context, cat: C.Catalog, name: str) -> list[str] | None:
+    """The first candidate whose program exists; None when the tool is missing on this machine."""
+    if ctx.dry_run and name not in REAL_IN_DRY_RUN:
+        return [sys.executable, "-m", "surogate_card.fake", name]
+    if name in ctx.tool_override:
+        return ctx.tool_override[name]
+    for cand in cat.tools.get(name, []):
+        cand = [c.replace("{root}", str(ctx.root)) for c in cand]
+        prog = cand[0]
+        if "/" in prog:
+            p = Path(prog) if Path(prog).is_absolute() else ctx.root / prog
+            if p.exists():
+                return [str(p)] + cand[1:]
+        elif shutil.which(prog):
+            return cand
+    return None
+
+
+def substitute(s: str, mapping: dict[str, str]) -> str:
+    def rep(m):
+        k = m.group(1)
+        if k not in mapping:
+            raise KeyError(f"no value for {{{k}}}")
+        return mapping[k]
+
+    # Two passes so that a variable may refer to another variable or to {root}.
+    for _ in range(3):
+        new = C.PLACEHOLDER.sub(rep, s)
+        if new == s:
+            break
+        s = new
+    return s
+
+
+def argv(
+    template: list[str], mapping: dict[str, str], tools: dict[str, list[str] | None], args: list[str]
+) -> list[str]:
+    out: list[str] = []
+    for item in template:
+        m = re.fullmatch(r"\{tool\.([A-Za-z0-9_\-]+)\}", item)
+        if m:
+            tool = tools.get(m.group(1))
+            if tool is None:
+                raise MissingTool(m.group(1))
+            out.extend(tool)
+        elif item == "{args}":
+            out.extend(substitute(a, mapping) for a in args)
+        else:
+            value = substitute(item, mapping)
+            r = re.fullmatch(r"\{read:(.+)\}", value)
+            out.append(Path(r.group(1)).read_text(encoding="utf-8") if r else value)
+    return out
+
+
+class MissingTool(RuntimeError):
+    pass
+
+
+def yaml_set(text: str, key: str, value: str) -> str:
+    """Set a top-level scalar key of a flat YAML config, as benchmarks/benchmark_sft.sh does with sed."""
+    line = f"{key}: {value}"
+    pat = re.compile(rf"^{re.escape(key)}:.*$", re.MULTILINE)
+    if pat.search(text):
+        return pat.sub(lambda _: line, text, count=1)
+    return text.rstrip("\n") + "\n" + line + "\n"
+
+
+def gpu_used_and_procs(ctx: Context, smi: list[str] | None, env: dict) -> tuple[float | None, list[str]]:
+    if smi is None:
+        return None, []
+    sel = ["-i", ctx.gpu] if ctx.gpu != "" else []
+    used = None
+    procs: list[str] = []
+    try:
+        r = subprocess.run(
+            smi + sel + ["--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        used = float(r.stdout.strip().splitlines()[0])
+        r = subprocess.run(
+            smi + sel + ["--query-compute-apps=pid,process_name,used_memory", "--format=csv,noheader"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        procs = [x.strip() for x in r.stdout.splitlines() if x.strip()]
+    except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
+        pass
+    return used, procs
+
+
+class Sampler:
+    """nvidia-smi in loop mode, one CSV line per sample: memory.used, clocks.sm, power.draw, temperature."""
+
+    def __init__(self, smi: list[str] | None, ctx: Context, path: Path, env: dict):
+        self.proc = None
+        if smi is None:
+            return
+        sel = ["-i", ctx.gpu] if ctx.gpu != "" else []
+        self.fh = open(path, "w", encoding="utf-8")
+        self.proc = subprocess.Popen(
+            smi
+            + sel
+            + [
+                "--query-gpu=memory.used,clocks.sm,power.draw,temperature.gpu",
+                "--format=csv,noheader,nounits",
+                "-lms",
+                "500",
+            ],
+            stdout=self.fh,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            start_new_session=True,
+        )
+        _LIVE.add(self.proc)
+
+    def stop(self) -> None:
+        if self.proc is not None:
+            _kill(self.proc, grace=5)
+            self.fh.close()
+
+
+def port_free(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind(("127.0.0.1", port))
+        except OSError:
+            return False
+    return True
+
+
+def pick_port(start: int) -> int:
+    for p in range(start, start + 200):
+        if port_free(p):
+            return p
+    raise RuntimeError("no free port")
+
+
+def _spawn(cmd: list[str], env: dict, cwd: Path, stdout, stderr) -> subprocess.Popen:
+    p = subprocess.Popen(
+        cmd, env=env, cwd=str(cwd), stdout=stdout, stderr=stderr, stdin=subprocess.DEVNULL, start_new_session=True
+    )
+    _LIVE.add(p)
+    return p
+
+
+def run_command(cmd: list[str], env: dict, cwd: Path, out: Path, err: Path, timeout: float) -> tuple[int, bool]:
+    with open(out, "w", encoding="utf-8") as fo, open(err, "w", encoding="utf-8") as fe:
+        p = _spawn(cmd, env, cwd, fo, fe)
+        try:
+            code = p.wait(timeout=timeout)
+            timed_out = False
+        except subprocess.TimeoutExpired:
+            _kill(p)
+            code, timed_out = -9, True
+        finally:
+            _kill(p)
+    return code, timed_out
+
+
+def wait_ready(url: str, proc: subprocess.Popen, timeout: float) -> tuple[bool, float]:
+    start = time.monotonic()
+    while time.monotonic() - start < timeout:
+        if proc.poll() is not None:
+            return False, time.monotonic() - start
+        try:
+            with OPENER.open(url, timeout=5) as r:
+                if r.status == 200:
+                    return True, time.monotonic() - start
+        except OSError:
+            pass
+        time.sleep(0.2 if time.monotonic() - start < 5 else 1.0)
+    return False, time.monotonic() - start
+
+
+class Runner:
+    def __init__(self, ctx: Context, cat: C.Catalog):
+        self.ctx = ctx
+        self.cat = cat
+        self.tools = {name: resolve_tool(ctx, cat, name) for name in cat.tools}
+        self.smi = self.tools.get("nvidia_smi")
+
+    # -- mapping -------------------------------------------------------------------------------
+    def mapping(self, e: C.Experiment, side: C.Side | None, work: Path, port: int) -> dict[str, str]:
+        m = {"root": str(self.ctx.root), "work": str(work), "port": str(port), "gpu": self.ctx.gpu, "label": e.id}
+        py = self.tools.get("python")
+        m["python"] = py[0] if py else sys.executable
+        for iid, path in self.ctx.inputs.items():
+            m[f"input.{iid}"] = path
+        model = (side.model if side and side.model else None) or e.model
+        if model and model in self.ctx.inputs:
+            m["model"] = self.ctx.inputs[model]
+        for k, v in C.merged_vars(self.cat, e).items():
+            m[k] = v
+        return m
+
+    def env_for(self, e: C.Experiment, side: C.Side | None, extra: dict | None, key: str, side_name: str) -> dict:
+        env = self.ctx.base_env()
+        w = self.cat.workloads.get(e.workload or "", {})
+        layers = [w.get("env", {}), side.env if side else {}, extra or {}]
+        for layer in layers:
+            for k, v in layer.items():
+                if v == UNSET:
+                    env.pop(k, None)
+                else:
+                    env[k] = str(v)
+        env["CARD_RUN_KEY"] = key
+        env["CARD_SIDE"] = side_name
+        env["CARD_EXPERIMENT"] = e.id
+        return env
+
+    # -- one run of a workload -----------------------------------------------------------------
+    def run(
+        self,
+        key: str,
+        e: C.Experiment,
+        side: C.Side,
+        side_name: str,
+        purpose: str,
+        extra_env: dict | None = None,
+        timeout: float | None = None,
+    ) -> dict:
+        w = self.cat.workloads[e.workload]
+        work = self.ctx.out / "runs" / safe(key)
+        if work.exists():
+            shutil.rmtree(work)
+        work.mkdir(parents=True)
+        port = pick_port(self.ctx.port)
+        mp = self.mapping(e, side, work, port)
+        env = self.env_for(e, side, extra_env, key, side_name)
+        rec = {
+            "dir": str(work.relative_to(self.ctx.out)),
+            "side": side_name,
+            "purpose": purpose,
+            "started": time.time(),
+        }
+        env_shown = {k: v for k, v in {**w.get("env", {}), **side.env, **(extra_env or {})}.items()}
+        rec["env"] = env_shown
+        timeout = timeout or float(w.get("timeout_s", self.cat.defaults.get("run_timeout_s", 3600)))
+        used, procs = gpu_used_and_procs(self.ctx, self.smi, env)
+        rec["gpu_used_before_mib"] = used
+        rec["other_processes"] = procs
+        rec["contended"] = bool(procs)
+        try:
+            cfg = w.get("config")
+            if cfg:
+                text = Path(substitute(cfg["from"], mp)).read_text(encoding="utf-8")
+                sets = {**cfg.get("set", {}), **e.raw.get("set", {}), **side.set}
+                for k, v in sets.items():
+                    text = yaml_set(text, k, substitute(str(v), mp))
+                (work / cfg["to"]).write_text(text, encoding="utf-8")
+                rec["config_set"] = {k: substitute(str(v), mp) for k, v in sets.items()}
+            sampler = Sampler(self.smi, self.ctx, work / "gpu.csv", env)
+            t0 = time.monotonic()
+            try:
+                if w["kind"] == "command":
+                    tmpl = w.get("capture_cmd", w["cmd"]) if purpose == "capture" else w["cmd"]
+                    cmd = argv(tmpl, mp, self.tools, e.raw.get("args", []) + side.args)
+                    rec["argv"] = cmd
+                    code, to = run_command(cmd, env, self.ctx.root, work / "stdout.txt", work / "stderr.txt", timeout)
+                    rec.update(exit_code=code, timed_out=to, ready=code == 0)
+                    rec["ok"] = (code == 0 or w.get("allow_exit", False)) and not to
+                    if not rec["ok"]:
+                        rec["error"] = f"退出码 {code}" + ("（超时）" if to else "") + "：" + last_line(work)
+                else:
+                    self._serve(rec, w, e, side, mp, env, work, purpose, timeout)
+            finally:
+                rec["wall_s"] = time.monotonic() - t0
+                sampler.stop()
+        except MissingTool as t:
+            rec.update(ok=False, error=f"缺少工具 {t}")
+        except (OSError, KeyError) as err:
+            rec.update(ok=False, error=f"{type(err).__name__}: {err}")
+        specs = {**w.get("metrics", {}), **w.get("series", {})}
+        specs = {
+            n: {k: (substitute(v, mp) if isinstance(v, str) and k == "file" else v) for k, v in s.items()}
+            for n, s in specs.items()
+        }
+        rec["values"], rec["read_errors"] = readers.read_all(work, specs, rec)
+        (work / "run.json").write_text(json.dumps(rec, ensure_ascii=False, indent=1), encoding="utf-8")
+        return rec
+
+    def _serve(self, rec, w, e, side, mp, env, work, purpose, timeout) -> None:
+        server = argv(w["server"], mp, self.tools, e.raw.get("args", []) + side.args)
+        rec["argv"] = server
+        log = open(work / "server.log", "w", encoding="utf-8")
+        proc = _spawn(server, env, self.ctx.root, log, subprocess.STDOUT)
+        try:
+            ready_to = float(w.get("ready_timeout_s", self.cat.defaults.get("ready_timeout_s", 900)))
+            ready, ready_s = wait_ready(substitute(w["ready"], mp), proc, ready_to)
+            rec.update(ready=ready, ready_s=ready_s)
+            if not ready:
+                rec["exit_code"] = proc.poll()
+                rec["ok"] = bool(w.get("allow_exit")) and proc.poll() is not None
+                if not rec["ok"]:
+                    rec["error"] = (
+                        ("服务没有就绪" if proc.poll() is None else f"服务在就绪前退出（{proc.poll()}）")
+                        + "："
+                        + last_line(work)
+                    )
+                return
+            clients = w.get("capture", []) if purpose == "capture" else w.get("client", [])
+            ok = True
+            for i, tmpl in enumerate(clients):
+                cmd = argv(tmpl, mp, self.tools, [])
+                rec.setdefault("clients", []).append(cmd)
+                code, to = run_command(cmd, env, self.ctx.root, work / "client.out", work / "client.err", timeout)
+                shutil.copyfile(work / "client.out", work / f"client{i}.out")
+                if code != 0 or to:
+                    ok = False
+                    rec["error"] = f"客户端 {i} 退出码 {code}" + ("（超时）" if to else "")
+                    break
+                if proc.poll() is not None:
+                    ok = False
+                    rec["error"] = f"服务在测量中退出（{proc.poll()}）"
+                    break
+            rec["ok"] = ok
+            rec["exit_code"] = 0 if ok else 1
+        finally:
+            _kill(proc, grace=30)
+            log.close()
+
+    # -- checks and comparisons ----------------------------------------------------------------
+    def check(self, key: str, e: C.Experiment, chk: dict) -> dict:
+        work = self.ctx.out / "runs" / safe(key)
+        if work.exists():
+            shutil.rmtree(work)
+        work.mkdir(parents=True)
+        mp = self.mapping(e, None, work, self.ctx.port)
+        env = self.env_for(e, None, chk.get("env", {}), key, "check")
+        rec = {"dir": str(work.relative_to(self.ctx.out)), "name": chk["name"]}
+        try:
+            cmd = argv(chk["cmd"], mp, self.tools, [])
+        except MissingTool as t:
+            return {**rec, "ok": False, "error": f"缺少工具 {t}", "missing_tool": True}
+        except KeyError as err:
+            return {**rec, "ok": False, "error": f"缺少输入 {err}", "missing_input": True}
+        rec["argv"] = cmd
+        t0 = time.monotonic()
+        try:
+            code, to = run_command(
+                cmd, env, self.ctx.root, work / "stdout.txt", work / "stderr.txt", float(chk.get("timeout_s", 3600))
+            )
+        except OSError as err:
+            return {**rec, "ok": False, "error": str(err)}
+        text = (work / "stdout.txt").read_text(errors="replace") + (work / "stderr.txt").read_text(errors="replace")
+        ok = code == 0 and not to
+        why = [] if ok else [f"退出码 {code}" + ("（超时）" if to else "")]
+        if chk.get("expect") and not re.search(chk["expect"], text, re.MULTILINE):
+            ok = False
+            why.append(f"输出中没有 /{chk['expect']}/")
+        if chk.get("reject") and re.search(chk["reject"], text, re.MULTILINE):
+            ok = False
+            why.append(f"输出中出现 /{chk['reject']}/")
+        return {**rec, "ok": ok, "exit_code": code, "wall_s": time.monotonic() - t0, "why": "；".join(why)}
+
+    def compare_command(self, key: str, e: C.Experiment, tmpl: list[str], a_dir: Path, b_dir: Path) -> dict:
+        work = self.ctx.out / "runs" / safe(key)
+        if work.exists():
+            shutil.rmtree(work)
+        work.mkdir(parents=True)
+        mp = self.mapping(e, None, work, self.ctx.port)
+        mp["a"], mp["b"] = str(a_dir), str(b_dir)
+        env = self.env_for(e, None, {}, key, "compare")
+        try:
+            cmd = argv(tmpl, mp, self.tools, [])
+        except MissingTool as t:
+            return {"ok": False, "error": f"缺少工具 {t}"}
+        code, to = run_command(cmd, env, self.ctx.root, work / "stdout.txt", work / "stderr.txt", 1800)
+        tail = (work / "stdout.txt").read_text(errors="replace")[-2000:]
+        return {
+            "ok": code == 0 and not to,
+            "exit_code": code,
+            "argv": cmd,
+            "output_tail": tail,
+            "dir": str(work.relative_to(self.ctx.out)),
+        }
+
+
+def last_line(work: Path) -> str:
+    for name in ("stderr.txt", "server.log", "stdout.txt"):
+        p = work / name
+        if p.exists():
+            lines = [x for x in p.read_text(encoding="utf-8", errors="replace").splitlines() if x.strip()]
+            if lines:
+                return lines[-1][-300:]
+    return ""
+
+
+def safe(key: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.\-]+", "_", key)
+
+
+def logs_text(out: Path, rec: dict) -> str:
+    d = out / rec.get("dir", "")
+    parts = []
+    for n in ("stdout.txt", "stderr.txt", "server.log", "client.out", "client.err"):
+        p = d / n
+        if p.exists():
+            parts.append(p.read_text(encoding="utf-8", errors="replace"))
+    return "\n".join(parts)

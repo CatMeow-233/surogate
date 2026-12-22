@@ -1,0 +1,190 @@
+# A small catalog for the end-to-end dry runs: one case per path the harness can take.
+schema = 1
+
+[defaults]
+repeats = 3
+warmup_runs = 1
+min_noise = 0.01
+combined_rounds = 2
+port = 18580
+ready_timeout_s = 30
+run_timeout_s = 120
+
+[tool.nvidia_smi]
+candidates = [["nvidia-smi"]]
+[tool.surogate]
+candidates = [["surogate"]]
+[tool.ctest]
+candidates = [["ctest"]]
+[tool.http_bench]
+candidates = [["python3", "-m", "surogate.serve.tools.bench.serve_http_bench"]]
+[tool.greedy_diff]
+candidates = [["python3", "fork/patches/bench/serve_greedy_diff.py"]]
+
+[input.small]
+kind = "model"
+desc = "a hub model"
+hub = "Org/Small"
+[input.local-art]
+kind = "artifact"
+desc = "an artifact the owner did not supply"
+local = true
+[input.served]
+kind = "artifact"
+desc = "a served artifact"
+local = true
+
+[workload.sft]
+kind = "command"
+desc = "fake sft"
+cmd = ["{tool.surogate}", "sft", "{work}/config.yaml"]
+config = { from = "{root}/examples/sft/qwen3/qwen3-lora-bf16.yaml", to = "config.yaml", set = { model = "{model}", log_file = "{work}/train-log.json", max_steps = "{steps}" } }
+vars = { steps = "12" }
+compare = { kind = "series", series = ["loss", "norm"], rtol = 0.0, baseline_twice = true }
+warmup_runs = 1
+[workload.sft.metrics]
+tok_s = { reader = "train_log", field = "tok_s", skip = 2, better = "higher", kind = "speed", unit = "tok/s" }
+peak_mib = { reader = "gpu", field = "peak_mib", better = "lower", kind = "memory", unit = "MiB", min_noise = 0.003 }
+[workload.sft.series]
+loss = { reader = "train_log", field = "loss" }
+norm = { reader = "train_log", field = "norm" }
+
+[workload.board]
+kind = "serve"
+desc = "fake serve"
+server = ["{tool.surogate}", "serve", "{model}", "--port", "{port}", "--request-log-jsonl", "{work}/requests.jsonl", "{args}"]
+ready = "http://127.0.0.1:{port}/health"
+client = [["{tool.http_bench}", "--url", "http://127.0.0.1:{port}", "--concurrency", "4"]]
+capture = [["{tool.greedy_diff}", "run", "--url", "http://127.0.0.1:{port}", "--out", "{work}/greedy.jsonl"]]
+compare = { kind = "command", cmd = ["{tool.greedy_diff}", "diff", "{a}/greedy.jsonl", "{b}/greedy.jsonl"] }
+allow_exit = true
+warmup_runs = 0
+[workload.board.metrics]
+decode_tok_s = { reader = "json", source = "client", key = "decode_tok_s", better = "higher", kind = "speed" }
+kv_tokens = { reader = "regex", source = "server", pattern = 'KV capacity \S+ resolved=(\d+)', better = "higher", kind = "capacity", min_noise = 0.0 }
+runtime_mib = { reader = "regex", source = "server", pattern = 'KV capacity .*? runtime=([\d.]+) (MiB|GiB)', unit_group = 2, better = "lower", kind = "memory", min_noise = 0.0 }
+started = { reader = "run", field = "ready", better = "higher", kind = "capacity", min_noise = 0.0 }
+acceptance = { reader = "jsonl", file = "{work}/requests.jsonl", where = { event = "request_done" }, num = "speculative.accepted_tokens", den = "speculative.drafted_tokens", agg = "ratio_of_sums", better = "higher", kind = "quality" }
+
+[[experiment]]
+id = "good"
+topic = "X1"
+title = "identical and clearly faster"
+source = "test"
+workload = "sft"
+model = "small"
+b = { env = { CARD_TEST_GOOD = "1" } }
+primary = "tok_s"
+checks = [{ name = "ctest", cmd = ["{tool.ctest}", "-R", "x"] }]
+priority = 1
+
+[[experiment]]
+id = "good2"
+topic = "X1"
+title = "identical, faster, same baseline as good"
+source = "test"
+workload = "sft"
+model = "small"
+b = { env = { CARD_TEST_GOOD2 = "1" } }
+primary = "tok_s"
+checks = [{ name = "ctest", cmd = ["{tool.ctest}", "-R", "x"] }]
+priority = 1
+
+[[experiment]]
+id = "noisy"
+topic = "X2"
+title = "a gain inside the noise"
+source = "test"
+workload = "sft"
+model = "small"
+b = { env = { CARD_TEST_NOISY = "1" } }
+primary = "tok_s"
+priority = 2
+
+[[experiment]]
+id = "differs"
+topic = "X3"
+title = "claims identity, outputs differ"
+source = "test"
+workload = "sft"
+model = "small"
+b = { env = { CARD_TEST_DIFFERS = "1" } }
+primary = "tok_s"
+priority = 2
+
+[[experiment]]
+id = "crash"
+topic = "X4"
+title = "B crashes"
+source = "test"
+workload = "sft"
+model = "small"
+b = { env = { CARD_TEST_CRASH = "1" } }
+primary = "tok_s"
+priority = 2
+
+[[experiment]]
+id = "ignored"
+topic = "X5"
+title = "the switch is ignored by the build"
+source = "test"
+workload = "sft"
+model = "small"
+b = { env = { CARD_TEST_IGNORED = "1" } }
+b_reject = ["is ignored"]
+primary = "tok_s"
+priority = 2
+
+[[experiment]]
+id = "nomodel"
+topic = "X6"
+title = "the owner has no such artifact"
+source = "test"
+workload = "board"
+model = "local-art"
+b = { env = { CARD_TEST_GOOD = "1" } }
+primary = "decode_tok_s"
+
+[[experiment]]
+id = "nobuild"
+topic = "X7"
+title = "a missing build"
+source = "test"
+workload = "sft"
+model = "small"
+needs = ["csrc/build-serve/never-built"]
+b = { env = { CARD_TEST_GOOD = "1" } }
+primary = "tok_s"
+
+[[experiment]]
+id = "kv"
+topic = "X8"
+title = "serve: more KV, same outputs"
+source = "test"
+workload = "board"
+model = "served"
+b = { env = { CARD_TEST_KV = "1" } }
+primary = "kv_tokens"
+expect = [{ metric = "kv_tokens", min_delta = 1000.0 }]
+priority = 3
+
+[[experiment]]
+id = "refuse"
+topic = "X9"
+title = "serve: the default refuses to start"
+source = "test"
+workload = "board"
+model = "served"
+b = { env = { CARD_TEST_CKPT = "1" } }
+compare = false
+primary = "started"
+expect = [{ metric = "started", b_min = 1.0 }]
+priority = 3
+
+[[experiment]]
+id = "hand"
+topic = "X10"
+title = "manual"
+source = "test"
+mode = "manual"
+manual_reason = "needs a person"

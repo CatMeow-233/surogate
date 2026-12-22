@@ -50,6 +50,7 @@ def run(tree, env, *args, **extra):
         ("corpora", "fork/corpora/tests/cpu"),
         ("tokstudy", "fork/tokstudy/tests/cpu"),
         ("tools", "fork/tools/tests"),
+        ("card", "fork/card/tests"),
     ],
 )
 def test_suites_pass_the_limit_and_extra_arguments(fake_tree, suite, path):

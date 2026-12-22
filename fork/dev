@@ -65,6 +65,8 @@ Commands
                                     needs pyarrow; a local HTTP server stands in for the Hub, no network)
   test tokstudy [pytest args]       CPU tests of the tokenizer-study package fork/tokstudy (FORK_PY, default
                                     .venv/bin/python; imports nothing from surogate)
+  test card [pytest args]           tests of fork/card, the end-to-end dry runs included (FORK_PY; standard
+                                    library and pytest only)
   test tools [pytest args]          tests of the maintenance tools under fork/tools/tests, release_guard.py
                                     included (FORK_PY; the hook-contract cases need cmake and a C++ compiler)
                                     cpu, patches, tlc, bilingual, corpora, tokstudy, tools: a test fails after
@@ -78,6 +80,10 @@ Commands
   release experimental [--tag experimental-vX] [--output-dir DIR]
                                     build the surogate-experimental wheel, sdist and examples zip
   exp-train <config.yaml> [args]    run the experimental trainer from the checkout
+  card run|list|report|check [options]
+                                    one unattended RTX 5090 session: machine record, correctness checks, then
+                                    speed and memory of the switches that passed, results page and best.env
+                                    (fork/card, guide fork/docs/card.md; --dry-run uses fake executables)
   fmt                               clang-format the lines changed since upstream; ruff check --fix and
                                     ruff format fork code (needs ruff and git clang-format)
   check                             ledger, generated maps, doc links and make targets
@@ -181,6 +187,7 @@ test_suite() {
         corpora) fork_pytest fork/corpora/tests/cpu "$@" ;;
         tokstudy) fork_pytest fork/tokstudy/tests/cpu "$@" ;;
         tools) fork_pytest fork/tools/tests "$@" ;;
+        card) fork_pytest fork/card/tests "$@" ;;
         openmp)
             run cmake -S fork/native/openmp-contract -B build/fork-openmp
             run cmake --build build/fork-openmp
@@ -199,7 +206,7 @@ test_suite() {
             run make serve-check
             run make grpo-test
             ;;
-        *) die "usage: fork/dev test cpu|experimental|patches|tlc|bilingual|corpora|tokstudy|tools|openmp|release|native|gpu [pytest args]" ;;
+        *) die "usage: fork/dev test cpu|experimental|patches|tlc|bilingual|corpora|tokstudy|tools|card|openmp|release|native|gpu [pytest args]" ;;
     esac
 }
 
@@ -208,6 +215,13 @@ release() {
     shift
     cd "$CALLER"
     run python3 "$ROOT/fork/experimental/build_release.py" "$@"
+}
+
+# The card command runs from the caller's directory so that --out, --inputs and --catalog paths work as
+# typed; standard library only (python3 >= 3.11 for tomllib).
+card() {
+    cd "$CALLER"
+    run env PYTHONPATH="$ROOT/fork/card/src" PYTHONDONTWRITEBYTECODE=1 python3 -P -m surogate_card --root "$ROOT" "$@"
 }
 
 exp_train() {
@@ -257,6 +271,7 @@ case "$command" in
     test) test_suite "$@" ;;
     release) release "$@" ;;
     exp-train) exp_train "$@" ;;
+    card) card "$@" ;;
     fmt) fmt ;;
     check) check ;;
     map) run python3 -I fork/tools/gen_maps.py --write ;;

@@ -13,10 +13,11 @@
 | 查看全部命令和产物 | `fork/dev help` |
 | 提交前检查 | `fork/dev map`（重新生成地图和 ledger 表格），然后 `fork/dev check`（ledger、地图、文档链接和 make 目标） |
 | 构建训练扩展或服务引擎 | `fork/dev build train`、`fork/dev build serve` |
-| 测试 | `fork/dev test cpu`、`patches`、`experimental`、`tlc`、`bilingual`、`corpora`、`tokstudy`、`tools`、`openmp` 不需要 GPU；`native`、`gpu` 在 GPU 主机上运行。各自的内容和所需环境见 [测试命令](docs/build-and-release.md#测试命令) |
+| 测试 | `fork/dev test cpu`、`patches`、`experimental`、`tlc`、`bilingual`、`corpora`、`tokstudy`、`tools`、`card`、`openmp` 不需要 GPU；`native`、`gpu` 在 GPU 主机上运行。各自的内容和所需环境见 [测试命令](docs/build-and-release.md#测试命令) |
 | 从检出目录运行实验训练器 | `fork/dev exp-train <配置>` |
 | 发布实验版本 | 按 [发布实验版本](docs/build-and-release.md#发布实验版本) 的清单操作 |
 | 发布原生 wheel（RTX 50 系列） | 在 GitHub 上手动运行：Actions → Native Wheel Release → Run workflow，选 `main` 并勾选 `publish`；推送不会发布。见 [发布原生版本](docs/build-and-release.md#发布原生版本) |
+| 在 RTX 5090 上跑全部卡上检查，得到结果页面与 `best.env` | `fork/dev card run`，见 [docs/card.md](docs/card.md) |
 | 同步上游（每周一次） | `fork/dev sync --dry-run` 查看报告，`fork/dev sync` 合并并开 PR，见 [docs/sync.md](docs/sync.md) |
 
 每条命令对应的产物、构建目录和发布方式见 [docs/build-and-release.md](docs/build-and-release.md)。fork CI（`.github/workflows/fork-ci.yml`）在每次推送时运行同样的 `fork/dev` 命令。
@@ -109,6 +110,7 @@ GRPO 补丁（T6–T8、T11、T12、T28）和 T10 的 dispatch-PP 拒绝调用�
 - [docs/thor-grpo.md](docs/thor-grpo.md)：owner 的 THOR 工具推理 GRPO 在单张 RTX 5090 上的原生 co-locate 路线（Qwen2 声明 T74、THOR 环境与逐样本排除 T75）：配置、与 THOR 原方法的差异和显卡上的测量。
 - [docs/performance.md](docs/performance.md)：fork 的性能改动、测量方法和开关，包括 LoRA 融合输入梯度和 GRPO 周期计时指标。
 - [docs/perf-roadmap/README.md](docs/perf-roadmap/README.md)：单张 RTX 5090 的性能路线图（2026 年 10 月无 GPU 的效率研究，train-native、serve、python-rl 三组，各有英文全文）：按收益排序的改进项、先跑的零代码实验、发现的正确性缺陷与已实现的改动在本分支的状态。
+- [docs/card.md](docs/card.md)：`fork/dev card`，一次无人值守的 RTX 5090 会话：机器记录、各开关的正确性检查、通过者的速度与显存（A/A 噪声底、ABBA 交替）、合并运行、结果页面与 `best.env`；实验目录表在 [card/experiments.toml](card/experiments.toml)。
 - [native/README.md](native/README.md)：fork 原生代码（C++ 与 CMake）的目录、`csrc/CMakeLists.txt` 中两行挂接点的约定，以及 OpenMP 接线测试的运行方法。
 - [docs/upstream-errata.md](docs/upstream-errata.md)：上游已知的失效引用、过时配置和测试缺陷；fork 不修改这些上游文件，只记录绕行方法。
 - [tlc/README.md](tlc/README.md)：TLC 包的目录、环境、命令行与 P0 的行；[tlc/docs/](tlc/docs/) 中是模型目录与 checkpoint 契约、初始化与 Mamba-2 数值参照（model.md），语料、去污染、合成绑定任务、tokenizer 与数据 shard（data.md），训练驱动与评测（training.md），RTX 5090 运行手册与 GPU 预算（runbook.md），以及实测记录（measurements.md）。

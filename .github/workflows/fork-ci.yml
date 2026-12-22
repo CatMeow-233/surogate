@@ -83,6 +83,9 @@ jobs:
       - name: Maintenance tool tests (sync, ledger checks, fork/dev, native hook contract, release guard)
         timeout-minutes: 10
         run: FORK_PY=python fork/dev test tools
+      - name: Card harness tests (catalog against the code, dry runs with fake executables)
+        timeout-minutes: 15
+        run: FORK_PY=python fork/dev test card
 
   openmp-contract:
     if: github.repository == 'CatMeow-233/surogate'

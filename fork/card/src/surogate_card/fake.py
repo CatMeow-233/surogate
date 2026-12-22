@@ -1,0 +1,504 @@
+"""Fake executables for `fork/dev card run --dry-run`: every tool of the catalog becomes this module.
+
+    python -m surogate_card.fake <tool name> [the tool's own arguments]
+
+The numbers are synthetic. They come from the fake profile (CARD_FAKE_PROFILE, TOML): base values per
+metric, effects that switch settings (environment variables) have on them, relative noise, and failure
+injection. Noise is drawn from a generator seeded by the run's key (CARD_RUN_KEY), so a dry run repeats
+exactly. Processes that "use the card" write their memory to CARD_FAKE_STATE; the fake nvidia-smi adds
+those of live processes to its base, and those of its own run (CARD_RUN_KEY) even after they exited, so a
+run shorter than the sampling interval still shows its memory. The sampler prints one last sample when it
+is stopped. Without both, the peak of a short fake run depended on process start-up races.
+
+Profile keys:
+  seed, noise (relative sigma), exact = [metrics without noise], base_mib, uuid, gpu_name
+  [base]        metric = value
+  [[effect]]    match = {VAR = "value"} (all must hold), experiment = "glob" (optional),
+                scale = {metric = factor}, add = {metric = delta}, noise = sigma, differs = true,
+                fail = "run" | "start" | "check" | "nonzero", message = "printed to stderr"
+  other_processes = ["pid, name, MiB"] when contended = "<CARD_RUN_KEY glob>"
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import hashlib
+import json
+import math
+import os
+import random
+import re
+import signal
+import sys
+import time
+import tomllib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+
+def profile() -> dict:
+    p = os.environ.get("CARD_FAKE_PROFILE")
+    if not p:
+        return {}
+    return tomllib.loads(Path(p).read_text(encoding="utf-8"))
+
+
+def matching(prof: dict) -> list[dict]:
+    out = []
+    exp = os.environ.get("CARD_EXPERIMENT", "")
+    for eff in prof.get("effect", []):
+        if "experiment" in eff and not fnmatch.fnmatchcase(exp, eff["experiment"]):
+            continue
+        if all(os.environ.get(k) == str(v) for k, v in eff.get("match", {}).items()):
+            out.append(eff)
+    return out
+
+
+def rng(tag: str) -> random.Random:
+    key = f"{profile().get('seed', 1)}|{os.environ.get('CARD_RUN_KEY', '')}|{tag}"
+    return random.Random(int(hashlib.sha256(key.encode()).hexdigest()[:16], 16))
+
+
+def value(name: str, prof: dict | None = None) -> float:
+    prof = prof if prof is not None else profile()
+    base = float(prof.get("base", {}).get(name, 100.0))
+    sigma = float(prof.get("noise", 0.005))
+    for eff in matching(prof):
+        base *= float(eff.get("scale", {}).get(name, 1.0))
+        base += float(eff.get("add", {}).get(name, 0.0))
+        if "noise" in eff:
+            sigma = float(eff["noise"])
+    if name in prof.get("exact", []):
+        return base
+    return base * (1.0 + rng(name).gauss(0.0, sigma))
+
+
+def failing(kind: str) -> str | None:
+    for eff in matching(profile()):
+        if eff.get("fail") == kind:
+            return eff.get("message", f"fake failure ({kind})")
+    return None
+
+
+def messages() -> None:
+    for eff in matching(profile()):
+        if eff.get("message") and not eff.get("fail"):
+            print(eff["message"], file=sys.stderr)
+
+
+def differs() -> bool:
+    return any(eff.get("differs") for eff in matching(profile()))
+
+
+def note_memory(mib: float) -> None:
+    state = os.environ.get("CARD_FAKE_STATE")
+    if state:
+        Path(state).mkdir(parents=True, exist_ok=True)
+        (Path(state) / f"mem_{os.getpid()}").write_text(f"{mib}\n{os.environ.get('CARD_RUN_KEY', '')}")
+
+
+def live_memory() -> float:
+    state = os.environ.get("CARD_FAKE_STATE")
+    total = 0.0
+    if not state or not Path(state).exists():
+        return total
+    own = os.environ.get("CARD_RUN_KEY", "")
+    for f in Path(state).glob("mem_*"):
+        pid = int(f.name[4:])
+        try:
+            mib, _, key = f.read_text().partition("\n")
+        except OSError:
+            continue
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            if not (own and key == own):
+                f.unlink(missing_ok=True)
+                continue
+        total += float(mib or 0)
+    return total
+
+
+class _Stop(Exception):
+    pass
+
+
+def _stop(signum, frame):
+    raise _Stop()
+
+
+def signature() -> str:
+    """What the "model" outputs: the same for both sides unless an effect says the outputs differ."""
+    tag = os.environ.get("CARD_EXPERIMENT", "")
+    if differs():
+        tag += "|different"
+    return hashlib.sha256(tag.encode()).hexdigest()[:16]
+
+
+# -- tools ------------------------------------------------------------------------------------
+
+
+def nvidia_smi(args: list[str]) -> int:
+    prof = profile()
+    q = next((a for a in args if a.startswith("--query-gpu=")), None)
+    apps = next((a for a in args if a.startswith("--query-compute-apps=")), None)
+    if apps:
+        pat = prof.get("contended")
+        if pat and fnmatch.fnmatchcase(os.environ.get("CARD_RUN_KEY", ""), pat):
+            for p in prof.get("other_processes", ["4242, python3, 2048 MiB"]):
+                print(p)
+        return 0
+    if q is None:
+        print("fake nvidia-smi -q: synthetic")
+        return 0
+    fields = q.split("=", 1)[1].split(",")
+    if "-lms" in args:
+
+        def sample():
+            mib = float(prof.get("base_mib", 600)) + live_memory()
+            print(f"{mib:.0f}, {2400 + rng(str(time.time())).randint(-60, 60)}, 395.0, 61", flush=True)
+
+        signal.signal(signal.SIGTERM, _stop)
+        try:
+            while True:
+                sample()
+                time.sleep(0.05)
+        except (_Stop, KeyboardInterrupt):
+            try:
+                print(flush=True)  # end a line the signal may have cut
+                sample()
+            except (BrokenPipeError, ValueError, RuntimeError):
+                pass
+            return 0
+        except BrokenPipeError:
+            return 0
+    known = {
+        "index": "0",
+        "name": prof.get("gpu_name", "Fake RTX 5090 (synthetic)"),
+        "uuid": prof.get("uuid", "GPU-fake-0000"),
+        "pci.bus_id": "00000000:01:00.0",
+        "driver_version": "000.00",
+        "power.limit": "400.00 W",
+        "power.default_limit": "575.00 W",
+        "power.max_limit": "600.00 W",
+        "clocks.sm": "2400 MHz",
+        "clocks.max.sm": "3090 MHz",
+        "clocks.mem": "14001 MHz",
+        "clocks.max.mem": "14001 MHz",
+        "pcie.link.gen.current": "5",
+        "pcie.link.gen.max": "5",
+        "pcie.link.width.current": "16",
+        "pcie.link.width.max": "16",
+        "memory.total": "32607 MiB",
+        "memory.used": f"{float(prof.get('base_mib', 600)) + live_memory():.0f} MiB",
+        "temperature.gpu": "40",
+        "persistence_mode": "Enabled",
+        "clocks_throttle_reasons.active": "0x0000000000000000",
+    }
+    headers = {
+        "power.limit": "power.limit [W]",
+        "power.default_limit": "power.default_limit [W]",
+        "power.max_limit": "power.max_limit [W]",
+        "clocks.sm": "clocks.current.sm [MHz]",
+        "clocks.max.sm": "clocks.max.sm [MHz]",
+        "clocks.mem": "clocks.current.memory [MHz]",
+        "clocks.max.mem": "clocks.max.memory [MHz]",
+        "memory.total": "memory.total [MiB]",
+        "memory.used": "memory.used [MiB]",
+    }
+    nounits = "nounits" in " ".join(args)
+    vals = []
+    for f in fields:
+        v = known.get(f, "N/A")
+        if nounits:
+            v = v.split(" ")[0]
+        elif f in headers:
+            v = v.split(" ")[0]
+        vals.append(v)
+    if "noheader" not in " ".join(args):
+        print(", ".join(headers.get(f, f) for f in fields))
+    print(", ".join(vals))
+    return 0
+
+
+class _Health(BaseHTTPRequestHandler):
+    def do_GET(self):  # noqa: N802
+        body = b'{"status":"ok"}'
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *a):
+        pass
+
+
+def arg(args: list[str], name: str, default=None):
+    if name in args:
+        return args[args.index(name) + 1]
+    return default
+
+
+def serve(args: list[str]) -> int:
+    prof = profile()
+    msg = failing("start")
+    if msg:
+        print(msg, file=sys.stderr)
+        return 1
+    messages()
+    port = int(arg(args, "--port", "8080"))
+    kv = value("kv_tokens", prof)
+    runtime = value("runtime_mib", prof)
+    print(
+        f"KV capacity auto resolved={kv:.0f} tokens pages=1/1 runtime={runtime / 1024:.2f} GiB "
+        f"free-after-weights=1.00 GiB free-after-startup=0.50 GiB headroom=1.00 GiB slack=0.10 GiB "
+        f"graphs={value('graphs_mib', prof):.2f} MiB/64.00 MiB turn-checkpoints=1x76.00 MiB",
+        flush=True,
+    )
+    note_memory(value("peak_mib", prof))
+    log = arg(args, "--request-log-jsonl")
+    if log:
+        acc = value("acceptance", prof)
+        with open(log, "w", encoding="utf-8") as fh:
+            for _ in range(4):
+                fh.write(
+                    json.dumps(
+                        {
+                            "event": "request_done",
+                            "speculative": {"drafted_tokens": 1000, "accepted_tokens": round(1000 * acc)},
+                        }
+                    )
+                    + "\n"
+                )
+    if os.environ.get("SUROGATE_SERVE_ROUND_TIMING") == "1":
+        ms = value("ms_per_token", prof)
+        for _ in range(6):
+            print(f"round-timing: boundary 0ms admit 0ms mixed 0ms/0 decode {ms * 500:.0f}ms/500", flush=True)
+    srv = ThreadingHTTPServer(("127.0.0.1", port), _Health)
+    try:
+        srv.serve_forever(poll_interval=0.05)
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+def train(args: list[str], experimental: bool = False) -> int:
+    msg = failing("run")
+    if msg:
+        print(msg, file=sys.stderr)
+        return 1
+    messages()
+    cfg = Path(args[0]).read_text(encoding="utf-8") if args and Path(args[0]).exists() else ""
+
+    def key(k, d):
+        m = re.search(rf"^{k}:\s*(\S+)", cfg, re.MULTILINE)
+        return m.group(1) if m else d
+
+    steps = int(key("max_steps", "10"))
+    log = key("log_file", "train-log.json")
+    note_memory(value("peak_mib"))
+    tok_s = value("tok_s")
+    base = random.Random(os.environ.get("CARD_EXPERIMENT", ""))
+    lines = []
+    for s in range(steps):
+        loss = 2.0 * math.exp(-s / 20) + base.random() * 0.01
+        if differs() and s >= 3:
+            loss += 1e-3
+        step_tokens = 16384
+        dur = int(1000 * step_tokens / (tok_s * (1 + rng(f"s{s}").gauss(0, 0.002))))
+        lines.append(
+            json.dumps(
+                {
+                    "log": "step",
+                    "step": s,
+                    "step_tokens": step_tokens,
+                    "duration_ms": dur,
+                    "loss": round(loss, 6),
+                    "norm": round(1.0 + base.random(), 6),
+                    "lr": 1e-4,
+                }
+            )
+        )
+        print(f":: step {s} loss {loss:.4f} | {tok_s / 1000:.1f}k tps | {dur} ms")
+    lines.append(
+        json.dumps(
+            {
+                "log": "eval",
+                "step": steps,
+                "eval_tokens": 1000,
+                "duration_ms": int(value("eval_ms")),
+                "loss": round(1.0 + (1e-4 if differs() else 0.0), 6),
+            }
+        )
+    )
+    if experimental:  # fork/experimental writes metrics.jsonl into output_dir
+        out = Path(key("output_dir", "out"))
+        out.mkdir(parents=True, exist_ok=True)
+        with open(out / "metrics.jsonl", "w", encoding="utf-8") as fh:
+            for s in range(steps):
+                sec = 16384 / (tok_s * (1 + rng(f"x{s}").gauss(0, 0.002)))
+                fh.write(
+                    json.dumps(
+                        {
+                            "step": s,
+                            "step_seconds": sec,
+                            "valid_tokens_per_second": 16384 / sec,
+                            "peak_cuda_bytes": int(value("peak_mib") * 2**20),
+                        }
+                    )
+                    + "\n"
+                )
+        return 0
+    Path(log).parent.mkdir(parents=True, exist_ok=True)
+    Path(log).write_text("[\n" + ",\n".join("  " + x for x in lines) + "\n]\n", encoding="utf-8")
+    return 0
+
+
+def grpo(args: list[str]) -> int:
+    msg = failing("run")
+    if msg:
+        print(msg, file=sys.stderr)
+        return 1
+    note_memory(value("peak_mib"))
+    for s in range(8):
+        print(
+            f"step={s} cycle={value('cycle_s') * (1 + rng(f'c{s}').gauss(0, 0.003)):.3f}s publish={value('publish_s'):.3f}s "
+            f"pack={value('pack_s'):.3f}s batch_wait=0.010s receive=0.020s"
+        )
+    return 0
+
+
+def http_bench(args: list[str]) -> int:
+    msg = failing("run")
+    if msg:
+        print(msg, file=sys.stderr)
+        return 1
+    out = {
+        "decode_tok_s": value("decode_tok_s"),
+        "ttft_p50_ms": value("ttft_p50_ms"),
+        "ttft_p99_ms": value("ttft_p99_ms"),
+        "latency_p50_ms": value("latency_p50_ms"),
+        "requests_ok": 50,
+        "requests_failed": 0,
+        "concurrency": int(arg(args, "--concurrency", "1")),
+        "synthetic": True,
+    }
+    print(json.dumps(out, indent=2))
+    return 0
+
+
+def capture(args: list[str]) -> int:
+    """greedy_diff / fusion_client / agentic_bench: `run ... --out F` writes outputs, `diff|compare A B` checks."""
+    if args and args[0] in ("diff", "compare"):
+        a = Path(args[1]).read_text() if Path(args[1]).exists() else None
+        b = Path(args[2]).read_text() if Path(args[2]).exists() else None
+        same = a is not None and a == b
+        print("IDENTICAL" if same else "DIFFERENT")
+        return 0 if same else 1
+    msg = failing("run")
+    if msg:
+        print(msg, file=sys.stderr)
+        return 1
+    out = arg(args, "--out") or arg(args, "--jsonl")
+    if out:
+        Path(out).write_text(json.dumps({"signature": signature()}) + "\n", encoding="utf-8")
+    print(
+        json.dumps(
+            {
+                "decode_tok_s": value("decode_tok_s"),
+                "ttft_p50_ms": value("ttft_p50_ms"),
+                "warm_ttft_p50_ms": value("ttft_p50_ms"),
+            }
+        )
+    )
+    return 0
+
+
+def check_tool(args: list[str]) -> int:
+    msg = failing("check")
+    if msg:
+        print(msg)
+        return 8
+    print("100% tests passed, 0 tests failed (synthetic)")
+    print("PASS ok IDENTICAL")
+    return 0
+
+
+def engine_cli(args: list[str]) -> int:
+    msg = failing("run")
+    if msg:
+        print(msg, file=sys.stderr)
+        return 1
+    messages()
+    print(f"summary     decode speed              {value('decode_tok_s'):.1f} tok/s", file=sys.stderr)
+    print(f"summary     KV capacity               {value('kv_tokens'):.0f}", file=sys.stderr)
+    print("generated ids " + signature(), file=sys.stderr)
+    return 0
+
+
+def bench(args: list[str]) -> int:
+    msg = failing("run")
+    if msg:
+        print(msg, file=sys.stderr)
+        return 1
+    print(f"BENCH op=linear_add n=4096 k=4096 route=fake us={value('kernel_us'):.2f} gbps=1000.0 workspace=0 copies=1")
+    print(f"synthetic value {value('decode_tok_s'):.2f}")
+    return 0
+
+
+def agentic(args: list[str]) -> int:
+    msg = failing("run")
+    if msg:
+        print(msg, file=sys.stderr)
+        return 1
+    print(
+        "SUMMARY "
+        + json.dumps(
+            {
+                "warm_ttft_p50_s": value("ttft_p50_ms") / 1000.0,
+                "warm_cache_misses": 1 if differs() else 0,
+                "synthetic": True,
+            }
+        )
+    )
+    return 0
+
+
+TOOLS = {
+    "nvidia_smi": nvidia_smi,
+    "ctest": check_tool,
+    "http_bench": http_bench,
+    "greedy_diff": capture,
+    "fusion_client": capture,
+    "agentic_bench": agentic,
+    "engine_cli": engine_cli,
+}
+
+
+def main(argv: list[str]) -> int:
+    if not argv:
+        print("usage: python -m surogate_card.fake <tool> [args]", file=sys.stderr)
+        return 2
+    tool, args = argv[0], argv[1:]
+    if tool == "surogate":
+        sub = args[0] if args else ""
+        if sub == "serve":
+            return serve(args[1:])
+        if sub == "sft":
+            return train(args[1:])
+        if sub.startswith("grpo"):
+            return grpo(args[1:])
+        return 0
+    if tool == "exp_train":
+        return train(args[1:] if args and args[0] == "exp-train" else args, experimental=True)
+    if tool in TOOLS:
+        return TOOLS[tool](args)
+    if args[:1] == ["bench"]:
+        return bench(args)
+    if tool.endswith("_test") or tool.startswith("check_"):
+        return check_tool(args)
+    return bench(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

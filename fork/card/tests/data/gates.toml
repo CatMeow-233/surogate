@@ -1,0 +1,164 @@
+# Experiments of the best.env gates. The test appends them to the header of mini.toml (everything
+# before its first [[experiment]]); their effects are in gates-fake.toml.
+
+# sft with a second speed metric, for a switch that is faster on its primary metric and slower on another.
+[workload.sft2]
+kind = "command"
+desc = "fake sft, two speed metrics"
+cmd = ["{tool.surogate}", "sft", "{work}/config.yaml"]
+config = { from = "{root}/examples/sft/qwen3/qwen3-lora-bf16.yaml", to = "config.yaml", set = { model = "{model}", log_file = "{work}/train-log.json", max_steps = "{steps}" } }
+vars = { steps = "12" }
+compare = { kind = "series", series = ["loss", "norm"], rtol = 0.0, baseline_twice = true }
+warmup_runs = 1
+[workload.sft2.metrics]
+tok_s = { reader = "train_log", field = "tok_s", skip = 2, better = "higher", kind = "speed", unit = "tok/s" }
+eval_ms = { reader = "train_log", field = "eval_ms", better = "lower", kind = "speed", unit = "ms" }
+[workload.sft2.series]
+loss = { reader = "train_log", field = "loss" }
+norm = { reader = "train_log", field = "norm" }
+
+[[experiment]]
+id = "flaky"
+topic = "G1"
+title = "faster, but its second B speed run fails"
+source = "test"
+workload = "sft"
+model = "small"
+b = { env = { CARD_F = "1" } }
+primary = "tok_s"
+priority = 1
+
+[[experiment]]
+id = "fastx"
+topic = "G2"
+title = "faster here"
+source = "test"
+workload = "sft"
+model = "small"
+b = { env = { CARD_X = "1" } }
+primary = "tok_s"
+priority = 1
+
+[[experiment]]
+id = "diffx"
+topic = "G2"
+title = "the same switch changes the output on another shape"
+source = "test"
+workload = "sft"
+model = "small"
+vars = { steps = "14" }
+b = { env = { CARD_X = "1" } }
+primary = "tok_s"
+priority = 1
+
+[[experiment]]
+id = "fastw"
+topic = "G3"
+title = "faster here"
+source = "test"
+workload = "sft"
+model = "small"
+b = { env = { CARD_W = "1" } }
+primary = "tok_s"
+priority = 1
+
+[[experiment]]
+id = "worsew"
+topic = "G3"
+title = "the same switch is slower on another shape"
+source = "test"
+workload = "sft"
+model = "small"
+vars = { steps = "16" }
+b = { env = { CARD_W = "1" } }
+primary = "tok_s"
+priority = 1
+
+[[experiment]]
+id = "memw"
+topic = "G4"
+title = "faster, but slower on its second speed metric"
+source = "test"
+workload = "sft2"
+model = "small"
+b = { env = { CARD_M = "1" } }
+primary = "tok_s"
+priority = 1
+
+[[experiment]]
+id = "aenv"
+topic = "G5"
+title = "faster against a baseline that is not the default"
+source = "test"
+workload = "sft"
+model = "small"
+a = { env = { CARD_BASE = "1" } }
+b = { env = { CARD_BASE = "1", CARD_AE = "1" } }
+primary = "tok_s"
+priority = 1
+
+[[experiment]]
+id = "c1"
+topic = "G6"
+title = "one value of a variable, larger gain"
+source = "test"
+workload = "sft"
+model = "small"
+b = { env = { CARD_C = "1" } }
+primary = "tok_s"
+priority = 1
+
+[[experiment]]
+id = "c2"
+topic = "G6"
+title = "another value of the same variable, smaller gain"
+source = "test"
+workload = "sft"
+model = "small"
+b = { env = { CARD_C = "2" } }
+primary = "tok_s"
+priority = 1
+
+[[experiment]]
+id = "nrep"
+topic = "G7"
+title = "faster, but the baseline does not repeat itself"
+source = "test"
+workload = "sft"
+model = "small"
+b = { env = { CARD_N = "1" } }
+primary = "tok_s"
+priority = 1
+
+[[experiment]]
+id = "cy"
+topic = "G8"
+title = "faster alone"
+source = "test"
+workload = "sft"
+model = "small"
+b = { env = { CARD_Y = "1" } }
+primary = "tok_s"
+priority = 1
+
+[[experiment]]
+id = "cz"
+topic = "G8"
+title = "faster alone, smaller gain"
+source = "test"
+workload = "sft"
+model = "small"
+b = { env = { CARD_Z = "1" } }
+primary = "tok_s"
+priority = 1
+
+[[experiment]]
+id = "cyz"
+topic = "G8"
+title = "the two together change the output"
+source = "test"
+workload = "sft"
+model = "small"
+b = { env = { CARD_Y = "1", CARD_Z = "1" } }
+primary = "tok_s"
+priority = 1
