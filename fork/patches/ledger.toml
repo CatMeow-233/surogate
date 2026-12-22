@@ -157,7 +157,7 @@ switch = "always on"
 # edit to the moved lines conflicts with this hunk; port it into the fork function.
 files = ["csrc/src/runtime/ops/moe_grouped_gemm.cpp"]
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # compiles src/moe_weight_grad.cpp into surogate-common (shared with T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68)
+    "fork/native/cmake/fork_native.cmake",   # compiles src/moe_weight_grad.cpp into surogate-common (shared with T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82)
     "fork/native/include/surogate_fork/moe_weight_grad.h",
     "fork/native/include/surogate_fork/moe_weight_grad_policy.h",
     "fork/native/src/moe_weight_grad.cpp",
@@ -384,7 +384,7 @@ files = [
     "surogate/grpo/trainer.py",        # GRPO: the same call (the file is shared with T6–T8)
 ]
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # attaches the C++ test to dsl-run-state-tests (shared with T3, T5, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68)
+    "fork/native/cmake/fork_native.cmake",   # attaches the C++ test to dsl-run-state-tests (shared with T3, T5, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82)
     "fork/native/tests/test-fork-tied-lm-head.cpp",
     "fork/native/src/cpu_adamw_checkpoint.cpp",   # build_layout: the CPU step's tied dedupe since T21 (shared with T21, T38)
     "fork/patches/tests/native/test_tied_lm_head.py",
@@ -551,7 +551,7 @@ files = [
 ]
 fork_files = [
     "fork/native/cmake/cpu_step_kernels.cmake",   # shared with T15, T38
-    "fork/native/cmake/fork_native.cmake",   # adds cpu_step_kernels.cpp to surogate-common (shared with T3, T5, T10, T15–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68)
+    "fork/native/cmake/fork_native.cmake",   # adds cpu_step_kernels.cpp to surogate-common (shared with T3, T5, T10, T15–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82)
     "fork/native/include/surogate_fork/cpu_step_kernels.h",   # shared with T15
     "fork/native/src/cpu_step_kernels.cpp",   # shared with T15
     "fork/native/include/surogate_fork/omp_team.h",   # serial groups (shared with T5, T39)
@@ -604,7 +604,7 @@ switch = "SUROGATE_FORK_CPU_ADAMW_SIMD=1 (default off, read once per process; re
 files = ["csrc/src/runtime/optimizers/cpu_adamw.cpp"]
 fork_files = [
     "fork/native/cmake/cpu_step_kernels.cmake",   # shared with T14, T38
-    "fork/native/cmake/fork_native.cmake",   # compiles cpu_step_kernels.cpp into surogate-common (shared with T3, T5, T10, T14, T16, T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68)
+    "fork/native/cmake/fork_native.cmake",   # compiles cpu_step_kernels.cpp into surogate-common (shared with T3, T5, T10, T14, T16, T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82)
     "fork/native/include/surogate_fork/cpu_step_kernels.h",   # shared with T14
     "fork/native/src/cpu_step_kernels.cpp",   # shared with T14
     "fork/native/openmp-contract/CMakeLists.txt",   # builds cpu-step-contract, its references at -O3 (shared with T5, T13, T14, T38)
@@ -668,7 +668,7 @@ files = [
     "csrc/src/testing/serve/ops/test_gqa_attention.cpp",
 ]
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # _surogate_fork_attach_serve (shared with T3, T5, T10, T14, T15, T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68)
+    "fork/native/cmake/fork_native.cmake",   # _surogate_fork_attach_serve (shared with T3, T5, T10, T14, T15, T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82)
     "fork/native/include/surogate_fork/gqa_fork_shapes.h",
     "fork/native/serve/gqa_attention_decode_gqa128_32q8.cu",
     "fork/native/serve/gqa_attention_decode_gqa128_40q8.cu",
@@ -712,7 +712,7 @@ files = [
 ]
 fork_files = [
     "fork/native/include/surogate_fork/doc_mask_staging.h",       # shared with T18
-    "fork/native/cmake/fork_native.cmake",   # fork include root for _surogate and dsl-run-state-tests, attaches the C++ test (shared with T3, T5, T10, T14–T16, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68)
+    "fork/native/cmake/fork_native.cmake",   # fork include root for _surogate and dsl-run-state-tests, attaches the C++ test (shared with T3, T5, T10, T14–T16, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82)
     "fork/native/tests/test-fork-doc-mask-staging.cpp",
     "fork/patches/tests/native/test_doc_mask_staging.py",         # shared with T18
 ]
@@ -790,7 +790,7 @@ files = [
 ]
 fork_files = [
     "fork/native/include/surogate_fork/full_step_warmup.h",
-    "fork/native/cmake/fork_native.cmake",   # _surogate_fork_attach_binding: fork include root for _surogate (shared with T3, T5, T10, T14–T17, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68)
+    "fork/native/cmake/fork_native.cmake",   # _surogate_fork_attach_binding: fork include root for _surogate (shared with T3, T5, T10, T14–T17, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82)
     "fork/patches/tests/native/test_full_step_warmup.py",
 ]
 tests = ["fork/patches/tests/native/test_full_step_warmup.py"]
@@ -834,12 +834,12 @@ switch = "always on (defect fix): checkpoints hold the moments and a resume read
 # writer; the sources compile for sm_120a; the GPU behaviour is unverified (5090 check in the errata: resume from a
 # copy of an uninterrupted max_steps: 30 run's step-10 checkpoint, with a zero-moment resume as positive control).
 files = [
-    "csrc/src/runtime/optimizers/adamw_8bit_optimizer.cpp",   # shared with T10, T38
+    "csrc/src/runtime/optimizers/adamw_8bit_optimizer.cpp",   # shared with T10, T38, T70
     "csrc/src/runtime/training/checkpoint.cpp",
     "csrc/src/utilities/safetensors.cpp",
 ]
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # compiles src/cpu_adamw_checkpoint.cpp into surogate-common (shared with T3, T5, T10, T14–T17, T20, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68)
+    "fork/native/cmake/fork_native.cmake",   # compiles src/cpu_adamw_checkpoint.cpp into surogate-common (shared with T3, T5, T10, T14–T17, T20, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82)
     "fork/native/include/surogate_fork/cpu_adamw_checkpoint.h",
     "fork/native/include/surogate_fork/pageable_host.h",
     "fork/native/src/cpu_adamw_checkpoint.cpp",
@@ -1003,7 +1003,7 @@ files = [
     "csrc/src/recipes/nvfp4/kernels/quant_nvfp4_cutlass.cu",   # graphs: the standard SR kernels take the generation
 ]
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # compiles src/nvfp4_4o6.cu, attaches the GPU test (shared with T3, T5, T10, T14–T17, T20, T21, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68)
+    "fork/native/cmake/fork_native.cmake",   # compiles src/nvfp4_4o6.cu, attaches the GPU test (shared with T3, T5, T10, T14–T17, T20, T21, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82)
     "fork/native/include/surogate_fork/nvfp4_4o6.h",
     "fork/native/include/surogate_fork/nvfp4_4o6_arith.h",
     "fork/native/include/surogate_fork/sr_graph_generation.cuh",
@@ -1422,7 +1422,7 @@ files = [
     "csrc/src/serve/ops/attn_input_proj/nvfp4/nvfp4_attn_input_plan.cpp",
 ]
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # _surogate_fork_attach_serve: the unit and the GPU test (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T58, T62, T63, T66–T68)
+    "fork/native/cmake/fork_native.cmake",   # _surogate_fork_attach_serve: the unit and the GPU test (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T58, T62, T63, T66–T68, T70, T71, T82)
     "fork/native/include/surogate_fork/nvfp4_generic_gemv_fused.h",
     "fork/native/include/surogate_fork/nvfp4_generic_gemv_outputs.cuh",
     "fork/native/serve/nvfp4_generic_gemv_fused.cu",
@@ -1460,7 +1460,7 @@ switch = "SUROGATE_FORK_SERVE_SKIP_EMBED_PROJECTION=1 (default off: upstream's 1
 # fork/docs/performance.md.
 files = ["csrc/src/serve/targets/registry.cpp"]   # shared with T68
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # _surogate_fork_attach_serve: fork include directory on sinfer_engine (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T67, T68)
+    "fork/native/cmake/fork_native.cmake",   # _surogate_fork_attach_serve: fork include directory on sinfer_engine (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T67, T68, T70, T71, T82)
     "fork/native/include/surogate_fork/serve_derived_projection.h",
     "fork/patches/tests/native/test_serve_derived_projection.py",
     "fork/patches/bench/serve_greedy_diff.py",   # greedy outputs with and without the switch (5090 check)
@@ -1587,12 +1587,12 @@ switch = "SUROGATE_FORK_GGML_FUSED_PROJECTIONS=1 (default off, read once per pro
 # launch counts are GPU-unverified; the 5090 measurement is in fork/docs/performance.md ("GGUF 解码的融合启动").
 files = ["csrc/src/serve/ops/linear/ggml/ggml_dispatch.cpp"]   # shared with T63
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # compiles serve/ggml/ggml_decode_fusion.cu into sinfer_ops, builds the GPU test (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T63, T66–T68)
+    "fork/native/cmake/fork_native.cmake",   # compiles serve/ggml/ggml_decode_fusion.cu into sinfer_ops, builds the GPU test (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T63, T66–T68, T70, T71, T82)
     "fork/native/include/surogate_fork/ggml_decode_fusion.h",   # shared with T63
     "fork/native/include/surogate_fork/ggml_decode_ranges.h",   # admission, launch table, row selection (host-checked)
-    "fork/native/serve/ggml/ggml_decode_fusion.cu",   # shared with T63
+    "fork/native/serve/ggml/ggml_decode_fusion.cu",   # shared with T63, T82
     "fork/native/tests/host/ggml_decode_fusion_check.cpp",   # shared with T63
-    "fork/native/tests/test-fork-ggml-decode-fusion.cpp",   # shared with T63
+    "fork/native/tests/test-fork-ggml-decode-fusion.cpp",   # shared with T63, T82
     "fork/patches/tests/native/test_ggml_decode_fusion.py",   # shared with T63
     "fork/patches/bench/ggml_decode_fusion_client.py",   # one-client load and output capture for the 5090 check (shared with T63)
 ]
@@ -1641,13 +1641,13 @@ files = [
     "csrc/src/serve/family/impl/runtime/text_context_impl.h",
 ]
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # adds the fork include directory to sinfer_engine (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T66–T68)
+    "fork/native/cmake/fork_native.cmake",   # adds the fork include directory to sinfer_engine (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T66–T68, T70, T71, T82)
     "fork/native/include/surogate_fork/ggml_decode_fusion.h",   # shared with T62
     "fork/native/include/surogate_fork/ggml_norm_q8.h",   # window, binding, kernel choice (host-checked)
     "fork/native/include/surogate_fork/ggml_q8_planes_arith.h",
-    "fork/native/serve/ggml/ggml_decode_fusion.cu",   # shared with T62
+    "fork/native/serve/ggml/ggml_decode_fusion.cu",   # shared with T62, T82
     "fork/native/tests/host/ggml_decode_fusion_check.cpp",   # shared with T62
-    "fork/native/tests/test-fork-ggml-decode-fusion.cpp",   # shared with T62
+    "fork/native/tests/test-fork-ggml-decode-fusion.cpp",   # shared with T62, T82
     "fork/patches/tests/native/test_ggml_decode_fusion.py",   # shared with T62
     "fork/patches/bench/ggml_decode_fusion_client.py",   # shared with T62
 ]
@@ -1704,7 +1704,7 @@ fork_files = [
     "fork/native/serve/ggml_columns_kernels.cuh",
     "fork/native/serve/ggml_dense_columns.cu",
     "fork/native/serve/ggml_swiglu_columns.cu",
-    "fork/native/cmake/fork_native.cmake",   # sinfer_ops sources, three ctest entries, the bench target (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T62, T63, T66–T68)
+    "fork/native/cmake/fork_native.cmake",   # sinfer_ops sources, three ctest entries, the bench target (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T62, T63, T66–T68, T70, T71, T82)
     "fork/native/bench/ggml-columns/ggml_columns_bench.cu",
     "fork/native/bench/ggml-columns/run.sh",
     "fork/patches/tests/native/test_ggml_decode_columns.py",
@@ -1900,7 +1900,7 @@ conflict_history = []
 [[topic]]
 id = "T70"
 title = "opt-in stochastic rounding of the BF16 master in the flash 8-bit AdamW"
-commits = []
+commits = ["901f833a"]
 switch = "SUROGATE_FORK_ADAMW8_SR_MASTER=1 (default off, read once per process; off runs upstream's kernel instantiations, whose sm_120a SASS is unchanged); SUROGATE_FORK_ADAMW8_SR_SEED=<uint32> (default 0) seeds the noise; results with the switch on differ from upstream (a quality change: unbiased stochastic rounding instead of round-to-nearest), unmeasured on loss curves"
 # Upstream (282f9901, flash_adamw_8bit.cu unchanged since 2026-04-17) stores the updated parameter with
 # `p[idx] = T(param)`: round to nearest for a BF16 master, which a full fine-tune gets with optimizer adamw_8bit (the
@@ -1931,11 +1931,11 @@ switch = "SUROGATE_FORK_ADAMW8_SR_MASTER=1 (default off, read once per process; 
 # GPU-unverified; the card checks are fork/native/tests/test-fork-adamw8-sr.cu and fork/docs/performance.md.
 files = [
     "csrc/src/runtime/optimizers/flash_adamw_8bit.cu",       # kSrMaster instantiations, dispatch, fork launchers
-    "csrc/src/runtime/optimizers/adamw_8bit_optimizer.cpp",  # BF16 call site passes master_key (shared with T10, T21)
+    "csrc/src/runtime/optimizers/adamw_8bit_optimizer.cpp",  # BF16 call site passes master_key (shared with T10, T21, T38)
     "surogate/core/config/sft_config.py",                    # start-up note
 ]
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # attaches the GPU test (shared with T3, T5, T10, T14-T17, T20, T21, T24, T71)
+    "fork/native/cmake/fork_native.cmake",   # attaches the GPU test (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T71, T82)
     "fork/native/include/surogate_fork/adamw8_sr_master.h",
     "fork/native/include/surogate_fork/bf16_sr_store.cuh",
     "fork/native/tests/host/bf16_sr_store_check.cpp",
@@ -1955,7 +1955,7 @@ conflict_history = [
 [[topic]]
 id = "T71"
 title = "opt-in tail-bucket KL for offline top-K distillation"
-commits = []
+commits = ["901f833a"]
 switch = "SUROGATE_FORK_KD_TAIL_BUCKET=1 (default off, read once per process; off launches upstream's KD kernel instantiations, sm_120a SASS unchanged); SUROGATE_FORK_KD_TAIL_MIN_MASS (default 1e-3, in (0, 0.5]); on: rows with a teacher tail >= min_mass get a different loss (the exact KL of the K+1 coarsening, a lower bound of the full-vocabulary KL), rows without one (K = V, tail below min_mass, masked rows) stay bit-identical to the zero policy on the host probe; needs temperature 1 (refused otherwise); candidate_only ignores it"
 # Upstream (docs/guides/distillation.md, kd_normalize_teacher_topk in fused_classifier.cu) renormalizes the stored
 # top-K teacher logprobs over the K entries ("zero" missing-mass policy). The stored values are full-vocabulary
@@ -2000,7 +2000,7 @@ conflict_history = [
 [[topic]]
 id = "T82"
 title = "serve: one-column GGUF K-quant decode in thread blocks of several weight rows"
-commits = []
+commits = ["17e78166"]
 switch = "SUROGATE_FORK_GGML_DECODE_ROWS=0 (default off, upstream's one-warp blocks) | 2 | 4 | 8 (weight rows a block), with _WARPS=32 (default: at most 64 registers) | 48 (at most 40; a Q6_K block set at 4 or 8 rows asks for 40 warps, 48 registers); read once per process at the first one-column K-quant launch, _WARPS only when the switch is on (an invalid value then throws); every setting gives bit-identical outputs, not yet confirmed on a GPU"
 # Upstream decodes one column of a Q4_K/Q5_K/Q6_K projection with dense_decode_kernel, one 32-thread block per
 # weight row. sm_120 keeps at most 24 blocks an SM (ptxas ignores a minimum of 25 or 32 blocks), so those blocks stop
@@ -2035,7 +2035,7 @@ fork_files = [
     "fork/native/serve/ggml_dense_columns.cu",   # T58's hook hands one column to T82 (shared with T58)
     "fork/native/include/surogate_fork/ggml_decode_columns.h",   # the hook's comment (shared with T58)
     "fork/native/serve/ggml/ggml_decode_fusion.cu",   # T62's grid at one column (shared with T62, T63)
-    "fork/native/cmake/fork_native.cmake",   # sinfer_ops source, seven ctest entries (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T46, T58, T62, T63, T66–T68)
+    "fork/native/cmake/fork_native.cmake",   # sinfer_ops source, seven ctest entries (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71)
     "fork/native/bench/ggml-columns/ggml_columns_bench.cu",   # rows variants and the other formats' shapes (shared with T58)
     "fork/native/bench/ggml-columns/run.sh",   # (shared with T58)
     "fork/native/bench/ggml-columns/occupancy_model.py",

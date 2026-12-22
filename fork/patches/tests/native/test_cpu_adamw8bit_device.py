@@ -140,6 +140,13 @@ struct nv_bfloat16 {  // __float2bfloat16: round to nearest even, NaN -> 0x7fff
         return value;
     }
 };
+// The kernel's T70 branch (kSrMaster, not instantiated here) names these.
+static inline nv_bfloat16 __ushort_as_bfloat16(unsigned short bits) {
+    nv_bfloat16 value;
+    value.bits = bits;
+    return value;
+}
+#include "surogate_fork/bf16_sr_store.cuh"
 """
 
 PROBE_MAIN = r"""
@@ -334,7 +341,11 @@ def probe_source() -> str:
         line_matching(KERNEL, r"^constexpr int FLASH_N_PER_THREAD = [^;]*;"),
         definition(KERNEL, r"__device__ __forceinline__ float softsign_transform\("),
         definition(KERNEL, r"__device__ __forceinline__ float inverse_softsign\("),
-        definition(KERNEL, r"template <typename T>\s*__launch_bounds__\([^)]*\) __global__\s*void kFlashAdamW8bitKernel\("),
+        definition(
+            KERNEL,
+            r"template <typename T, bool kSrMaster = false>\s*__launch_bounds__\([^)]*\) __global__\s*"
+            r"void kFlashAdamW8bitKernel\([^{]*MasterSrKey sr_key = \{\}\)",  # through T70's defaulted last parameter
+        ),
         "}  // namespace optimizers",
         "using optimizers::kFlashAdamW8bitKernel;",
         PROBE_MAIN,
@@ -373,8 +384,20 @@ def run_probe(work: Path, exact: bool) -> dict:
         [compiler, "-std=c++20", "-O3", "-fopenmp", "-fno-math-errno", "-ffp-contract=off", "-I", include]
         + (["-DSUROGATE_FORK_FLASH8_EXACT_DIVISION"] if exact else [])
         + ["-c", str(PORT), "-o", str(port_obj)],
-        [compiler, "-std=c++20", "-O2", "-ffp-contract=off", "-fopenmp", "-pthread", "-I", include, str(source),
-         str(port_obj), "-o", str(work / f"probe-{name}")],
+        [
+            compiler,
+            "-std=c++20",
+            "-O2",
+            "-ffp-contract=off",
+            "-fopenmp",
+            "-pthread",
+            "-I",
+            include,
+            str(source),
+            str(port_obj),
+            "-o",
+            str(work / f"probe-{name}"),
+        ],
     ]
     for cmd in build:
         built = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
