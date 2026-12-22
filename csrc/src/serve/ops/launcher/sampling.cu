@@ -7,6 +7,7 @@
 #include "ops/common/math.h"
 #include "ops/kernel/sampling.cuh"
 #include "core/device.h"
+#include "surogate_fork/sampler_fp32.cuh" // ledger T42
 
 namespace sinfer::ops::detail {
 
@@ -33,7 +34,7 @@ void sample_batch_launch(const Tensor& logits, Tensor& out, std::int32_t token_d
     const SamplingWorkspace scratch = layout.bind(workspace);
     const auto* sorted = sampling_sort_launch(logits, token_domain, configs, nullptr, nullptr,
         1, batch, scratch, static_cast<size_t>(token_domain) * sizeof(unsigned long long), stream);
-    sampling_wide_kernel<<<batch, kSamplerBlock, 0, stream>>>(
+    surogate_fork::sampler::select(sampling_wide_kernel)<<<batch, kSamplerBlock, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(logits.data), sorted, static_cast<int32_t*>(out.data), configs,
         positions, purpose, token_domain, physical_rows);
     CUDA_CHECK(cudaGetLastError());

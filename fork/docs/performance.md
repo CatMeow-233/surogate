@@ -21,6 +21,8 @@
 | [实验训练器：融合的随机舍入更新与 GA 窗口打包](#实验训练器融合的随机舍入更新与-ga-窗口打包) | 无（fork 自有代码 `fork/experimental`） |
 | [服务端启动时的固定显存：嵌入投影、采样表与对话 checkpoint](#服务端启动时的固定显存嵌入投影采样表与对话-checkpoint) | T66、T67、T68 |
 | [GGUF K-quant 多列解码](#gguf-k-quant-多列解码ledger-t58) | T58 |
+| [服务端 nucleus 与宽采样的 FP32 归一化（ledger T42）](#服务端-nucleus-与宽采样的-fp32-归一化ledger-t42) | T42 |
+| [服务端语法掩码的线程池填充与锁页上传（ledger T43）](#服务端语法掩码的线程池填充与锁页上传ledger-t43) | T43 |
 
 尚未实现的改进项、要先在 5090 上跑的零代码实验和研究中发现的缺陷见[性能路线图](perf-roadmap/README.md)（2026 年 10 月无 GPU 的效率研究，按收益排序，标出各项在本分支的状态）。
 
@@ -1181,3 +1183,173 @@ done; done
 - 第 2 步的 `columns.csv`：`bitwise` 列，上游、dense、lean、plain 的每一行都应为 1；mmvq 的这一列回答“mmvq 是否与 `dense_k_dot` 逐位相同”（按代码阅读不会相同：它的 K 划分随列数变化，用的是 `block_q8_1` 的 activation）。`vs_upstream_T1` 是相对于上游 T=1 的时间。证实：lean 或 plain 在 down（5120×17408 Q6_K）和 head（248320×5120 Q6_K）上 T=2 不超过 T=1 的约 1.1 倍，且明显低于同一 T 的上游；在 gate_up 与 gate（17408×5120 Q4_K）上 T=3、4 低于上游的 tile。`dense` 行在 T=3、4 给出这些行数 >4096 的形状上重读路线的时间，与 `upstream`（tile）对照，就是上游自己的分界（T≤2，或行数 ≤4096 时 T≤4）在 27B 形状上的测量，也是 `MIN_ROWS` 默认值的依据。证伪：fork 的行在 T=2–4 不快于上游，或 cold 与 warm 一样快（说明权重本来就由 L2 供给，重读不是瓶颈）。`blocks_per_sm` 与 `waves` 给出 fork kernel 的驻留，按 kind 不同：`linear` 一行一个 block（1 个 warp）应为 24（受每 SM 24 个 block 的上限），四行一个 block（4 个 warp）应为 8；`swiglu` 每行有 gate、up 两个 warp，一行一个 block（2 个 warp）应为 16，四行一个 block（8 个 warp）应为 4。四种情形都是每 SM 32 个 warp；swiglu 的 16 与 4 来自 64 个寄存器的上限（本机 ptxas 显示这些 kernel 都用到 62–64 个），若卡上读到更大的值，说明寄存器更少，不是错误。`ncu.csv`：fork kernel 的 `dram__bytes_read.sum` 应在每个 T 都约等于权重字节，上游的 `dense_decode_kernel` 在 T=2 应约为两倍（除非矩阵留在 L2）。
 - 第 3 步：开关 1 或 2 时 `--draft-tokens 1` 应高于 83.3 tok/s；若 2、3 个草稿超过 1 个草稿，说明验证宽度确实是之前变慢的原因。greedy token 必须与 `--spec none` 完全相同。9B Q5_K_M 的 MTP 1 行（BENCHMARKS.md 221.9 tok/s）做同样的对照。只有这些结果都在同一张卡、同一功耗上限下测得之后，才能讨论改变默认值。
 - 收益的预期只是计算（未测量）：27B GGUF 的 MTP 1 约 +5% 到 +30%，其中确定的部分是 Q6_K 词表头每多一列约 0.58 ms 的重读；UD-Q4_K_M 中的 IQ4_XS 与 Q8_0 对象不受影响。
+
+## 服务端 nucleus 与宽采样的 FP32 归一化（ledger T42）
+
+ledger T42，开关 `SUROGATE_SERVE_SAMPLER_FP32=1`，默认关闭（每个进程读一次）。路线图 serve R6 的第一阶段。
+
+上游的两条全词表采样路线逐个 token 用 FP64 计算概率质量：`sampling_untruncated_exact`（`csrc/src/serve/ops/kernel/sampling_exact.cuh`，不截断的投机验证列）与 `sampling_sorted`（`sampling_sorted.cuh`，`top_k` 未设或大于 20 的 nucleus 行和宽验证列）每个 token 做一次 `exp((double(x) - max) / T)`，在 double 中求和；`sampling_sorted` 之后还由持有 nucleus 边界的那一个线程用 FP64 串行重扫它的连续分段（support / 256 个 token，128,256 词表时约 501 个）。RTX 5090 的 FP64 吞吐是 FP32 的 1/64。受影响的是 Llama 3.x 的默认采样（`top_p` < 1、`top_k` 未设）的每一轮解码与每一次 DFlash/MTP 验证列，以及客户端把 `top_k` 设为 0 或大于 20 的请求；Qwen 的默认 `top_k=20` 走有界候选路线，不受影响。
+
+fork 的改动：两个启动点（`ops/launcher/sampling.cu` 与 `ops/launcher/speculative_round.cu`）各多一行 include，启动行改成 `surogate_fork::sampler::select(<上游 kernel>)<<<...>>>(...)`：开关为 1 时返回 fork 的 kernel（grid、block、参数相同），否则返回上游的 kernel。fork 的 kernel（`fork/native/include/surogate_fork/sampler_fp32.cuh` 与 `sampler_fp32_speculative.cuh`）是上游两个 kernel 的副本，只把两个设备函数换成 `sampling_untruncated_fp32` 与 `sampling_sorted_fp32`：
+
+- 每个 token 的质量项在 FP32 中计算，参数无误差地带进 `exp2f`：`x - max` 用 TwoSum 拆成两个 float，`log2(e) / T` 每行在 double 中算一次再拆成两个 float，乘积的舍入误差由 FMA 精确取回，最后用一次 FMA 乘上 `1 + b_lo·ln2`（`surogate_fork/sampler_fp32.h` 的 `mass_term`）。剩下的只有 `exp2f` 自身的误差（CUDA 文档为 2 ulp）和最后一次 FMA。
+- 每个线程用 Neumaier 补偿求和，把（和，补偿）作为一个 double 交给上游的 256 路 double 归约（`exact_sum`）和 256 项 double 扫描；这些是每个线程几次 double 加法，不是每个 token。
+- nucleus 边界：整个 block 以每次 256 个元素重扫边界所在的分段，用 double 的 block 内前缀和，取第一个累积质量达到 `top_p × total` 的元素；保留上游的回退：舍入使得到分段末尾仍未达到目标时，support 在分段末尾结束，归一化常数是重扫的累积质量。
+- 其余（support 的二分查找与 `min_p` 下限、Gumbel 键、RNG purpose、并列时的顺序、候选判断）与上游逐行相同，由 pin 检查。
+
+结果：采样出的 token 是同一个 support 上同一次 Gumbel-max 抽取，所以只要 nucleus 边界相同就逐位相同；边界只可能在“判决带”内不同，即精确的累积质量与 `top_p × total` 之差在 6e-7 × total 以内时。在边界与精确边界相同（不截断路线和 `top_p` ≥ 1 时总是如此）的前提下，候选概率（投机接受用它与 24 位均匀数比较）与精确值之差不超过 1.1e-6。边界不同时 support 多出或少掉整个 token，归一化常数至少差一项，处在边界上的候选会进入或离开 support（概率从 p 变成 0，或从 0 变成 p），概率之差可以远大于这个界限。因此每列的接受判决不同的概率至多为 1.1e-6 加上这一行的 `top_p × total` 落入判决带的概率。不是逐位相同，速度也没有在卡上量过，所以默认关闭。
+
+不在范围内：路线图 R6 的列并行验证（grid 为 (chunks, k+1, rows) 的归一化 kernel；接受 kernel 仍是每行一个 CTA、逐列串行）和第二阶段（只在第一次拒绝时抽残差，需要新的 RNG purpose）都没有做。R17 的有界 top-128 与证书是另一个改进项。
+
+内存的四个方面：分配不变（没有新的 workspace，没有运行时分配）；存活时间不变；峰值：每个 CTA 的共享内存多 16 字节（`SortedFp32Scratch` 比上游的 scratch 多一个 double 和两个 int）；吞吐见下文的 5090 测量。
+
+### 本机检查
+
+2026-12-22，4 vCPU 虚拟机（与其他会话共用），无 GPU，GCC 13.3、clang 18，nvcc 13.5.79。
+
+- `fork/patches/tests/native/test_sampler_fp32.py`（`fork/dev test patches`）编译并运行 `fork/native/tests/host/sampler_fp32_check.cpp`：kernel 调用的算术（`sampler_fp32.h`）用主机编译器和 `-ffp-contract=off` 编译，逐线程重放两个 fork kernel 和上游 FP64 代码的 block 结构，与 long double 参照（64 位尾数，升序 Kahan 求和）比较。分布：151,936 与 32,000 词表上的平坦、带噪声的平坦、单峰加长尾、σ = 1/3/10 的高斯、Zipf、[-80, 20] 宽范围、大量并列、质量集中在深处、双峰、绝对值约 2000 的 logit，全部舍入为 BF16；温度 0.05、0.6、1.0、1.7；`min_p` 0 与 0.05；`top_p` 取 0.5、0.9、0.95、0.999，另外取恰好落在累积质量台阶上的值（对抗情形）；设备 `exp2f` 按每次调用 −2、0、+2 ulp 和每次调用随机 [−2, 2] ulp 建模。结果（`MEASURED` 行）：
+
+| 量 | fork FP32 | 上游 FP64 | 界限 |
+|---|---|---|---|
+| 单个质量项的最大相对误差 | 3.53e-7 | — | 3.58e-7 |
+| 不截断路线全词表质量的最大相对误差 | 2.38e-7 | 1.5e-14 | 6e-7 |
+| 不截断路线候选概率的最大绝对误差 | 3.66e-7 | 3.0e-8 | 1.1e-6 |
+| nucleus 归一化常数的最大相对误差（边界相同时） | 2.38e-7 | — | 6e-7 |
+| nucleus 候选概率（最可能的 token 与边界 token）的最大绝对误差（边界相同时） | 3.86e-7 | — | 1.1e-6 |
+| `top_p` 取 0.5/0.9/0.95/0.999 时边界与精确边界不同 | 3072 次中 15 次（都来自 ±2 ulp 建模；精确 exp 下与上游 768 次中 0 次不同） | 768 次中 0 次 | 全部在判决带内 |
+| `top_p` 落在累积台阶上时边界与精确边界不同 | 2764 次中 473 次（精确 exp 下与上游 691 次中 29 次不同） | 691 次中 0 次 | 全部在判决带内 |
+| 接受判决，10^6 次 24 位均匀数（12 种分布 × 83,333） | 0 次与精确概率的判决不同 | — | 期望不同次数 + 5σ + 1 |
+
+负对照：同样的路线改用普通的 FP32 `exp((x - m) / T)`（不做无误差参数），在一个构造的两级分布上（深层 logit 8.9375、T = 0.9，商的 FP32 舍入误差 4.75e-7，深层占质量的 87% 以上）总质量相对误差为 5.67e-7，超过单项界限；fork 的是 2.0e-7。这说明界限依赖无误差参数，也说明在常见分布上普通 FP32 的误差与 fork 的同一量级，无误差参数只把最坏情况压低约 3 倍。
+
+- 同一测试还编译并运行 `fork/native/tests/host/sampler_fp32_device_check.cpp`：上面的重放是另写的主机代码，这一项运行源码里的设备函数本身。测试从源码中截取上游的 `sampling_sorted`、`sampling_untruncated_exact` 及它们调用的辅助函数（RNG、Gumbel、排序键、调整后的 logit、`exact_sum`、`exact_max`、`SamplingConfig`）和 fork 的 `sampling_sorted_fp32`、`sampling_untruncated_fp32`，用 256 个主机线程运行一个 block（`__syncthreads` 是 `std::barrier`，`atomicMin` 用 `std::atomic_ref`）。四项检查：
+  1. 在 151,936 与 128,256 词表的近平坦行（以及 `top_k` 70,000）上，用 long double 参照把 `top_p` 放在两个累积质量的正中间，使边界落在线程分段的第 0、1、255、256、257、400、511、512、550 和最后一个元素（分段长 594、501、274，即第一、第二、第三个 256 元素块）。fork 与上游都必须给出恰好的 support，fork 的归一化常数与候选概率在界限内，token 与上游相同；exp2f 按精确、+2、−2 ulp 和随机建模。
+  2. 未达到目标的回退：第一遍的项 +2 ulp、重扫的项 −2 ulp，`top_p` 放在两者之间，support 必须在第一个分段末尾结束，归一化常数等于重扫的累积质量。
+  3. 32,000 与 4,099 词表的普通行（含 `min_p`、`top_k`、`top_p` = 1 带候选）：边界只在判决带内不同，相同时归一化常数、概率与 token 一致。
+  4. 不截断路线（151,936 词表）：token 与上游相同，概率在界限内。
+
+  另有四个变异测试：把重扫中的 `running += scratch.mass[kSamplerBlock - 1];` 删掉、命中时把 support 少算一个、回退时把 support 少算一个、删掉回退分支，每一个都必须让这项检查失败。加这项检查之前，前两个变异在原有的全部测试下都通过（`19 passed`）；现在四个变异都被检出（第一个由第 1、2 项检出，第二个由第 1、3 项检出，后两个由第 2 项检出）。结果（`MEASURED` 行，同一台机器，GCC 13.3）：边界放在正中间的 92 个用例（44 个在第二块，12 个在第三块）全部与精确边界相同，归一化常数最大相对误差 1.50e-7，候选概率最大绝对误差 2.5e-11；普通行 28 个用例边界都与精确边界相同，归一化常数 1.41e-7，概率 2.8e-8；不截断路线 36 个用例概率最大绝对误差 2.1e-11。设备端真实的 `exp2f` 不在其中，卡上的 `sinfer_sampler_fp32_wide_test` 补上这一点（见下文）。
+- 同一测试的 pin：两个启动点只改了 include 和启动行；fork 的两个 kernel 等于上游 kernel 经过所列替换后的文本；fork 改写的三个上游设备函数（`sampling_untruncated_exact`、`exact_sum`、`sampling_sorted`）与 282f9901 的摘要相同（上游改动它们时失败，见 [sync.md](sync.md) 的 T42）；改写后的函数保留上游的筛选、Gumbel 键和候选判断，且不再含 `exp(`。
+- 用真实编译命令的等价参数（`-std=c++20 -O3 --expt-relaxed-constexpr -lineinfo`，`-gencode arch=compute_120a,code=sm_120a`，serve 根目录、vendor 目录与 fork 头文件目录）为 sm_120a 编译了 `ops/launcher/sampling.cu` 与 `ops/launcher/speculative_round.cu`，用 `nvdisasm -g` 按源码行统计 FP64 流水线指令（DFMA、DADD、DMUL、DSETP、F64 转换、MUFU.RCP64H 等，静态条数）：
+
+| kernel | 上游 FP64 指令 | 其中每个 token 的质量循环 | fork FP64 指令 | 其中每个 token 的质量循环 |
+|---|---|---|---|---|
+| `sampling_wide_kernel` / `sampling_wide_fp32_kernel` | 155 | 92（`sampling_sorted` 的分段求和）+ 30（串行重扫） | 57 | 0（重扫中每个元素 1 条 F2F，其余是每线程的扫描与每行一次的 `exp_scale`） |
+| `speculative_accept_wide_kernel` / `speculative_accept_wide_fp32_kernel` | 267 | 30（`sampling_untruncated_exact`）+ 91（`sampling_sorted` 的分段求和）+ 30（串行重扫），另有每列一次的候选概率 40 + 40 | 86 | 0（每列一次的概率除法 22 条） |
+
+这些是静态计数，不是运行时条数，也不说明速度。没有链接，没有在 GPU 上运行。
+
+### RTX 5090 测量
+
+先确认正确性，再测速度；同一构建只切换开关，锁定或记录 SM 时钟，每组至少 3 次。`make serve-test-build` 的构建目录为 `csrc/build-serve`。
+
+```bash
+make serve-test-build
+# 正确性：上游测试（开关未设）与 fork 登记的开关为 1 的条目都应通过；
+# 两者都运行 wide_speculative_distribution_case 等宽路线用例。
+cd csrc/build-serve && ctest -R '^sinfer_speculative_round(_sampler_fp32)?_test$' --output-on-failure && cd -
+# 大词表用例（fork/native/tests/test-fork-sampler-fp32.cu）：上游测试的词表只有 257 与 4099，
+# 到不了多块重扫。这两个条目在 128,256 与 151,936 词表上运行设备函数（边界在分段的第二、第三块），
+# 并在 151,936 词表的全零行上调用公开的 sample()（top_p 0.75，support 恰为前 113,952 个 token）。
+cd csrc/build-serve && ctest -R '^sinfer_sampler_fp32_wide(_on)?_test$' --output-on-failure && cd -
+
+# kernel 时间与运行时 FP64 指令数：引擎在 ncu 下运行，客户端发 Llama 默认采样。
+# 两次只差 SUROGATE_SERVE_SAMPLER_FP32；B 取 1、8、32（--concurrency）。
+for s in 0 1; do
+  SUROGATE_SERVE_SAMPLER_FP32=$s ncu --target-processes all \
+    --kernel-name regex:'sampling_wide|speculative_accept_wide' --launch-skip 200 --launch-count 100 \
+    --metrics gpu__time_duration.sum,sm__inst_executed_pipe_fp64.sum -o sampler_fp32_$s \
+    surogate serve <Llama-3-8B FP8 或 Llama-3.2-1B 目录> --served-model-name bench --no-prefix-reuse \
+    --max-num-seqs 32 &
+  # 服务就绪后：
+  python fork/patches/bench/serve_sampling_http.py --url http://127.0.0.1:8080 --model bench \
+    --concurrency 8 --temperature 0.6 --top-p 0.9 --top-k 0 --max-tokens 256 --seconds 60
+  # 停止服务，然后：
+  ncu -i sampler_fp32_$s.ncu-rep --page raw --csv \
+    --metrics gpu__time_duration.sum,sm__inst_executed_pipe_fp64.sum > sampler_fp32_$s.csv
+done
+
+# 吞吐：不挂 ncu，Llama-3-8B FP8 与 Llama-3.2-1B，--concurrency 1、8、32，开关 0/1 各 3 次。
+SUROGATE_SERVE_SAMPLER_FP32=<0|1> surogate serve <模型> --served-model-name bench --no-prefix-reuse --max-num-seqs 32
+python fork/patches/bench/serve_sampling_http.py --url http://127.0.0.1:8080 --model bench \
+  --concurrency <1|8|32> --temperature 0.6 --top-p 0.9 --top-k 0 --max-tokens 256 --seconds 60
+```
+
+读什么，什么算确认、什么算否定：
+
+- `sinfer_sampler_fp32_wide_test` 与 `_on_test` 的输出：`sorted device-function cases: N (M past the first chunk), 0 failures`、`untruncated device-function cases: 12, 0 failures`、`public sample(): 2048 draws, 0 outside the support of 113952`，最后一行 `OK T42 wide-vocabulary cases`；`_on_test` 的 route 应为 `fork FP32`，另一个为 `upstream FP64`。任何 failures 不为 0、有 token 落在 support 之外，或 route 与开关不符，都是否定，开关保持关闭。
+- `sm__inst_executed_pipe_fp64.sum`：开关 1 时应接近 0（只剩每线程与每行的几条，量级是每行几百到几千条，而开关 0 时每个 token 有数十条：静态 92 条，路线图按 SASS 估计动态约 26 条）。开关 1 仍有每 token 量级的 FP64 指令即否定本机的 SASS 结论。
+- `gpu__time_duration.sum` 的 `sampling_wide_fp32_kernel`：路线图的目标是 B ≤ 32 时每轮 ≤ 50 µs；预计（未测量的估计，路线图）开关 0 时每行约 0.67 ms（128,256 词表）。
+- `output_tok_s` 与 `tpot_p50_ms`：路线图的成功标准是 Llama-3-8B ≥ 1.12 倍 tok/s、Llama-3.2-1B ≥ 1.3 倍（路线图估计 Llama-3-8B FP8 每轮少 0.67–0.8 ms，约 +15–18%，未测量）。低于 1.05 倍说明这条路线不是这些负载的瓶颈，开关保持关闭。
+- 投机解码（MTP 或 DFlash 模型）：同样的客户端，`--top-p 0.9 --top-k 0` 与 `--top-p 1 --top-k 0`（不截断的验证列），记录每轮接受的 token 数（引擎的投机统计）与 tok/s；开关 0/1 的平均接受长度之差应在两次运行的统计误差内。
+- 统计检查（路线图）：固定 logits 下 10^6 次抽样的卡方，FP32 与 FP64 之间 p > 0.01。本机的主机检查对接受判决做了等价的检查（见上表），卡上用同一个 seed 序列重跑即可：同一个 seed 下两种设置产生的 token 序列，在边界不落入判决带时应逐位相同，不同的序列所占比例应与 `top_p` 网格上的边界不同率同一量级。
+
+## 服务端语法掩码的线程池填充与锁页上传（ledger T43）
+
+ledger T43，开关 `SUROGATE_SERVE_CONSTRAINT_THREADS=N`，默认未设（等于 0，上游的串行循环）。引擎绑定采样张量时读取并校验一次（0–64 的十进制整数，其他值让引擎构造失败）。路线图 serve R10 的第一阶段。
+
+上游每一轮解码在逐行的准备循环中通过 `staged_sampling` 调用 `ProgramImplCore::update_constraint`（`csrc/src/serve/family/impl/runtime/program_impl.h`）：受约束的行依次在 worker 线程上让语法匹配器接受新 token、计算下一步的允许 token 位图（JSON schema 用 llguidance，工具调用用 xgrammar），再对这一行的位图（151,936 词表时 4,748 个字、约 19 KB）发一次 pageable 的 `cudaMemcpyAsync`。受约束的轮次 burst 固定为 1，这段主机时间夹在上一轮同步读取结果与下一轮启动之间。
+
+开关 N ≥ 1 时，普通轮、混合轮（只在它的循环会运行时，即 `!speculative_decode`）、MTP 轮与 DFlash 轮的逐行循环之前各调用一次 `stage_constraint_masks(lanes)`：`surogate_fork::constraint::ConstraintMaskStage`（`fork/native/include/surogate_fork/constraint_stage.h`）先等待上一次上传的 event，再在 N 个线程（worker 自己加 N − 1 个线程池线程，用上游的 `sinfer::HostWorkerPool`）上为这一轮所有受约束的行做接受与填充，写进一块与设备位图张量布局相同的锁页内存，然后每段连续的 lane 发一次 `cudaMemcpyAsync`，并按 lane 记下（语法状态，ledger 长度）。`update_constraint` 在空检查之后先查这条记录：匹配时直接取上游本来会算出的设备行指针并返回；任何不匹配（新请求的 `install_sampling`、没有经过准备的 lane）都照常走上游代码。N = 1 时填充仍是串行的，只改变拷贝。
+
+结果逐位相同：每一行的匹配器以相同的顺序接受相同的 token、算出相同的位图，只是线程与时刻不同；采样读到的设备行与上游相同。某一行失败时所有行都会运行，重新抛出的是行号最小的那一行的异常（上游的串行循环最先抛出的也是它），这一轮不上传也不记录任何东西。线程安全依赖于每个请求各有自己的匹配器：llguidance 为每个状态克隆匹配器，并要求它的分词回调线程安全；xgrammar 的匹配器共享一个不可变的已编译语法。默认关闭：结果相同，但唤醒线程有固定开销，下面的主机测量（共用且超载的 4 核主机）中线程池在每一个有效设置下都比串行慢，收益没有被证明。
+
+不在范围内：第二阶段（受约束的轮次拆成“前向到 logits”与“采样尾部”两个 graph，让掩码计算与前向重叠）没有做；MTP/DFlash 轮的投机掩码（`SpeculativeConstraintRound` 在 host callback 中逐行逐列计算）没有改动。
+
+内存的四个方面：分配：一次性分配 lanes × 字数 × 4 字节的锁页内存（`max_concurrency` 为 128、151,936 词表时 2.4 MB），每轮的 pageable 拷贝从每个受约束的行一次变为每段连续 lane 一次；存活时间：锁页区域与引擎同寿命；峰值：主机锁页内存多上述大小，显存不变；吞吐：TPOT，见下文。
+
+### 本机检查与测量
+
+2026-12-22，4 vCPU 虚拟机（Intel Xeon @ 2.10 GHz，与其他会话共用），无 GPU，GCC 13.3、clang 18。
+
+- `fork/patches/tests/native/test_constraint_stage.py`（`fork/dev test patches`；需要 C++20 编译器与 CUDA 头文件，没有时跳过）编译并运行 `fork/native/tests/host/constraint_stage_check.cpp`：两个 fork 头文件按生产代码的方式包含，加上上游的 `core/host_worker_pool.cpp`；CUDA 运行时调用换成记录用的桩（拷贝只在流排空时执行，因此能发现拷贝未完成时改写锁页区的情况）。200 轮随机 lane 集合（4 个线程，64 条 lane，3/4 受约束）中，设备位图行与采样指针都与上游循环的模拟逐位相同；上游 5,905 次拷贝（每个受约束的行一次），fork 3,269 次，恰好是连续 lane 段数，字节数等于受约束的行数 × 19 KB；本轮没有填充的行保持原有字节；还检查了 `consume()` 的匹配规则、失败行的异常与不上传、开关解析和线程池确实使用多个线程。测试的 pin 检查四个调用点、`update_constraint` 中的位置、引擎只在 N ≥ 1 时构造它，以及只有 `sinfer_engine` 编译 `program.h` 且有 fork 头文件目录。
+- 用 g++ `-fsyntax-only` 编译了经过 `program_impl.h` 的 `targets/qwen3/impl/variant.cpp`（包含路径同 `sinfer_engine`），没有错误。
+- 真实语法的主机时间：`fork/native/bench/constraint-fill/run.sh` 用引擎自己的 `runtime/contract/constraint.cpp`、上游固定版本的 llguidance v1.8.0 与 xgrammar v0.2.6（含 `csrc/cmake/patches/xgrammar-muse-atem.patch`）和 Qwen3-8B 的 tokenizer.json（151,936 的 token 域），每行一个请求、四种工具参数 schema（每行的取值不同），轨迹是按语法分词的参数文档（JSON 20–49 个 token，工具调用 34–63 个），对比上游的串行循环与 fork 的线程池（每轮所有行：接受一个 token，再填充）。测量方法：
+  - 各臂按轮交错：每一遍（pass）所有臂从同样的新状态开始，每一轮每个臂各跑一次，顺序随轮次与遍数轮换，主机负载的变化对所有臂相同。线程池臂的比值按轮配对：同一遍同一轮的线程池时间除以串行时间，报告这些比值的中位数（`fraction_of_serial`）与 10、90 百分位。
+  - 零对照：第二个串行臂 `serial_control` 做与串行臂完全相同的工作，它对串行臂的比值就是这次测量的噪声底。零对照的中位数比值在 1 ± 10% 以内时这一行判为 `verdict=VALID`，否则为 `NOISY`，那一行的线程池比值不说明任何事。
+  - JSON 编译器拿到一个编码回调，与生产中 `Frontend::compile_json_constraint` 传入模型分词器的 `encode` 一样（llguidance 于是通过它分词，而不是用自己的近似贪心分词器）。这里的回调是按词表字节串的贪心最长匹配，不是模型的 BPE 合并：它逐字节可还原（llguidance 对回调的要求），但分词结果可能与模型的不同。回调的调用次数被计数，其中在主线程之外（线程池线程上）的次数单独计数。
+  - `TSAN=1` 时另外用 `-fsanitize=thread` 构建并运行一次（16 行、4 个线程）。llguidance 与 xgrammar 没有插桩，它们内部的竞争看不到。
+
+  2026-12-22 在上述主机上运行 `REPEATS=3 PASSES=5`（每个设置每次 100 个 JSON 轮、170 个工具调用轮），运行期间 1 分钟负载 109–138（4 个 vCPU 与其他会话共用，严重超载）。18 个（语法，行数）行全部是 `VALID`，位图全部逐位相同（`MASKS identical`）。三次运行的范围：
+
+| 语法 | 行数 | 串行每轮中位数（ms） | 零对照 | N=1 | N=2 | N=4 |
+|---|---|---|---|---|---|---|
+| JSON schema（llguidance） | 16 | 0.47–0.54 | 0.94–0.95 | 0.92–0.95 | 1.51–5.99 | 1.30–1.56 |
+| | 32 | 0.97–1.19 | 0.95–1.00 | 0.93–1.00 | 1.10–4.43 | 1.09–2.33 |
+| | 64 | 2.04–2.31 | 0.99–1.02 | 0.99–1.07 | 1.12–1.45 | 1.07–1.40 |
+| 工具调用（xgrammar） | 16 | 0.07–0.10 | 0.91–0.94 | 0.93–0.97 | 1.27–2.48 | 1.34–2.17 |
+| | 32 | 0.17–0.22 | 0.94–0.96 | 0.97–0.99 | 1.19–1.38 | 1.17–1.40 |
+| | 64 | 0.43–0.53 | 0.99–1.01 | 0.99–1.05 | 1.19–1.32 | 1.20–1.24 |
+
+  （零对照与 N 列是按轮配对比值的中位数。）读法：在这台超载的主机上，线程池在每一个有效的设置下都比串行慢（N ≥ 2 时 1.07–6.0 倍）；N = 1（没有辅助线程，只多了线程池的包装）与零对照无法区分。llguidance 每行约 29–37 µs（带编码回调），xgrammar 约 4–8 µs，仍比路线图引用的 250 µs–1 ms 低一到两个数量级。编码回调：JSON 的接受与填充平均每行每轮调用它 0.5 次，其中 29–33% 发生在线程池线程上，所以生产中依赖的回调线程安全确实被并发地用到；编译四个 schema 与生成轨迹时另有 960 次。TSAN 运行没有报告（0 条 `WARNING: ThreadSanitizer`），期间有 160 次回调发生在线程池线程上。
+
+  这一节的上一版用旧的测量方法（各臂先后整段运行、没有零对照）在负载约 3 时报告过 64 行 JSON 的 N=4 为串行的 0.49–0.54 倍。同一天用同一个旧程序复测：负载 15–16 时四次运行中 N=4 为串行的 0.56–3.53 倍，而做相同工作的 N=1 为 0.51–1.03 倍；负载 139–149 时三次运行中 N=4 为 1.09–1.36 倍，N=1 为 0.75–1.41 倍。旧方法单是臂与臂之间的漂移就能让比值变化约 2 倍。那些数字因此撤回，不作为线程池有收益的证据。线程池在空闲 CPU 多的主机上是否更快没有测量；路线图第一阶段的成功标准（每轮主机掩码时间 ≤ 串行的 25%）没有达到。开关保持关闭，只应在 worker 线程之外有空闲核、并且在那台主机上用本程序得到 `VALID` 且 `fraction_of_serial` < 1 的结果之后才打开。
+
+### RTX 5090 测量
+
+`max_concurrency` 应 ≥ 测试的并发数；同一构建只切换开关，每组 3 次。主机部分先在那台机器上重跑（它的 CPU 与这里不同）：
+
+```bash
+# 主机时间（不需要 GPU）：在 serve 构建目录中先构建两个语法库。
+cmake --build csrc/build-serve --target surogate_xgrammar surogate_llguidance_build
+fork/native/bench/constraint-fill/run.sh csrc/build-serve <Qwen3-8B 的 tokenizer.json>
+# 先看每个 (语法, rows) 的 verdict 行：只有 VALID（零对照 serial_control 在串行的 1 ± 10% 以内）的行才算数；
+# 再读 VALID 行中各线程池臂的 fraction_of_serial（按轮配对比值的中位数）与 ratio_p10/ratio_p90，
+# 以及 encode_calls 行（off_main_thread > 0 表示回调在线程池线程上运行）；最后一行必须是 MASKS identical。
+# 想减少干扰时用 CPUS=<cpu 列表> 绑核；TSAN=1 另外跑一次 ThreadSanitizer。
+
+# 端到端：Qwen3-8B，JSON schema 与无约束各一组；N 取 0（上游）、1、4、8。
+SUROGATE_SERVE_CONSTRAINT_THREADS=<N> nsys profile --trace=cuda,nvtx,osrt -o constraint_$N \
+  surogate serve <Qwen3-8B 目录> --served-model-name bench --no-prefix-reuse --max-num-seqs 64 &
+python fork/patches/bench/serve_sampling_http.py --url http://127.0.0.1:8080 --model bench \
+  --concurrency <16|32|64> --temperature 0.6 --top-p 0.95 --top-k 20 \
+  --json-schema <schema.json> --max-tokens 512 --seconds 60
+# 对照：同一服务不带 --json-schema（无约束；客户端此时设 ignore_eos）。
+nsys stats --report cuda_api_sum constraint_$N.nsys-rep   # cudaMemcpyAsync 的调用次数
+```
+
+读什么，什么算确认、什么算否定：
+
+- `cuda_api_sum` 中 `cudaMemcpyAsync` 的次数：N ≥ 1 时每个受约束的轮次应从“受约束的行数”次降到“连续 lane 段数”次（lane 连续分配时通常是 1）；不降即否定。
+- `tpot_p50_ms`、`tpot_p99_ms`：受约束相对无约束的 TPOT 差值，在 N = 0 与 N ≥ 1 之间比较。N ≥ 1 时差值缩小即确认；差值不变说明这段主机时间不在关键路径上，开关保持关闭。路线图估计 16–64 用户时每轮遮住 0.4–16 ms 主机时间（+5–30%，未测量）；本机测得的串行掩码时间在 64 行时约 2 ms，因此卡上能看到的收益大约以此为上限，再加上省去的 pageable 拷贝的主机时间（未测量）。
+- nsys 的 worker 线程时间线：第一阶段的目标是每轮主机掩码时间 ≤ 串行的 25%，第二阶段（未实现）的目标是受约束的 TPOT 在无约束的 10% 以内。

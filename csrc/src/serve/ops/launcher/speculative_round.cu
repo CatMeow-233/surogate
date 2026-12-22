@@ -7,6 +7,7 @@
 #include "ops/common/math.h"
 #include "ops/kernel/speculative_round.cuh"
 #include "core/device.h"
+#include "surogate_fork/sampler_fp32_speculative.cuh" // ledger T42
 
 #include <algorithm>
 #include <cstdint>
@@ -62,7 +63,7 @@ void speculative_accept_greedy_drafts_launch(const Tensor& target_tokens, const 
     const auto* sorted = sampling_sort_launch(logits, token_domain, configs,
         static_cast<const int32_t*>(drafts.data), static_cast<const int32_t*>(current_extents.data),
         cols, batch, scratch, layout.bytes, stream);
-    speculative_accept_wide_kernel<<<batch, kSamplerBlock, 0, stream>>>(
+    surogate_fork::sampler::select(speculative_accept_wide_kernel)<<<batch, kSamplerBlock, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(logits.data), static_cast<const int32_t*>(drafts.data),
         static_cast<const int32_t*>(current_extents.data), static_cast<int32_t*>(lengths.data),
         static_cast<int32_t*>(anchors.data), static_cast<int32_t*>(licensed_tokens.data),

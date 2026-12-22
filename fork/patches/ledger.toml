@@ -1714,3 +1714,106 @@ tests = ["fork/patches/tests/native/test_ggml_decode_columns.py"]
 conflict_history = [
     "2026-12-22 patch --dry-run of the T58 hunks on the file versions at 282f9901 and the first-parent commits 14 days (7076a14a) and 30 days (9cde91c4) before it: all hunks apply (the include hunks with fuzz 1); 90 days back (5e6f33f7) the ggml directory does not exist. Upstream last changed ggml_dense_decode.cuh and ggml_swiglu.cu on 2026-09-12, ggml_linear.cu on 2026-10-21",
 ]
+
+[[topic]]
+id = "T42"
+title = "serve: FP32 normalisers for nucleus and wide sampling and for speculative accept"
+commits = []
+switch = "SUROGATE_SERVE_SAMPLER_FP32=1 (default off, read once per process): nucleus and wide rows and wide or untruncated speculative verify rows take the fork's FP32-normaliser kernels; the token is the same Gumbel draw over the same support, the support can differ only inside the stated decision band, candidate probabilities (speculative accept) within 1.1e-6 when the boundary agrees (a differing boundary changes the support and with it p and the accept decision)"
+# Roadmap serve R6, phase 1 (FP32 normalisers and the block-parallel boundary search; not the column-parallel verify,
+# not phase 2). sampling_untruncated_exact (ops/kernel/sampling_exact.cuh) and sampling_sorted
+# (ops/kernel/sampling_sorted.cuh) form every mass term as exp((double(x) - max) / T) and sum in double; sampling_sorted
+# then rescans the nucleus boundary's contiguous segment (support / 256 tokens) serially in FP64 on one thread. FP64
+# runs at 1/64 of the FP32 rate on sm_120. The kernels that call them are sampling_wide_kernel (sample_batch_launch,
+# rows with top_p < 1 or top_k > 20: Llama 3.x defaults) and speculative_accept_wide_kernel
+# (speculative_accept_greedy_drafts_launch, wide or untruncated verify rows). Each launcher has one include and one
+# changed launch line: `surogate_fork::sampler::select(<upstream kernel>)<<<...>>>(...)` returns the fork kernel when
+# the switch is 1 and upstream's otherwise (same grid, block and arguments; signatures must match, so an upstream
+# signature change fails to compile). The fork kernels (fork/native/include/surogate_fork/sampler_fp32.cuh,
+# sampler_fp32_speculative.cuh) are upstream's two kernels with the two device functions swapped for
+# sampling_untruncated_fp32 / sampling_sorted_fp32: FP32 terms with an error-free argument (TwoSum of x - max, FMA
+# product error, exp2f, one FMA correction; surogate_fork/sampler_fp32.h), Neumaier sums per thread, upstream's double
+# block reduction and scan, and a block-parallel double rescan of the boundary segment that keeps upstream's
+# end-of-segment fallback. Header-only, so sinfer_ops needs only the fork include root it has since T16.
+# Bounds (sampler_fp32.h), checked by fork/native/tests/host/sampler_fp32_check.cpp against a long-double oracle with
+# exp2f modelled at +-2 ulp: term 3.6e-7 relative, total 6e-7 relative, probability 1.1e-6 absolute where the nucleus
+# boundary agrees with the exact one (it can differ only inside the decision band; then p can differ by a whole
+# term's share). fork/native/tests/host/sampler_fp32_device_check.cpp runs the device functions themselves, cut out of
+# the sources, on 256 host threads: boundary in the second and third 256-element chunk of its segment at 128,256 and
+# 151,936 tokens, the unreached-target fallback, and mutants of the rescan that must fail it. Compiled for
+# sm_120a (nvcc 13.5) without a GPU; static SASS: no FP64 instruction in either per-token mass loop. Speed, the
+# runtime FP64 count and end-to-end sampling statistics are GPU-unverified (5090 checks in fork/docs/performance.md).
+# fork_native.cmake registers ctest sinfer_speculative_round_sampler_fp32_test: upstream's sinfer_speculative_round_test
+# (whose wide cases reach the kernel, at 257 and 4099 tokens) with the switch 1, and sinfer_sampler_fp32_wide_test /
+# _on_test (fork/native/tests/test-fork-sampler-fp32.cu, switch 0 and 1): the device functions at 128,256 and 151,936
+# tokens with the boundary past the first chunk of its segment, and the public sample() on a 151,936-token row. Observed, not changed: upstream's ops/test_sampling.cpp,
+# which holds the nucleus distribution contracts for sample_batch, is not registered in any CMake file.
+files = [
+    "csrc/src/serve/ops/launcher/sampling.cu",
+    "csrc/src/serve/ops/launcher/speculative_round.cu",
+]
+fork_files = [
+    "fork/native/include/surogate_fork/sampler_fp32.h",
+    "fork/native/include/surogate_fork/sampler_fp32.cuh",
+    "fork/native/include/surogate_fork/sampler_fp32_speculative.cuh",
+    "fork/native/tests/host/sampler_fp32_check.cpp",
+    "fork/native/tests/host/sampler_fp32_device_check.cpp",
+    "fork/native/tests/test-fork-sampler-fp32.cu",
+    "fork/native/cmake/fork_native.cmake",
+    "fork/patches/tests/native/test_sampler_fp32.py",
+    "fork/patches/bench/serve_sampling_http.py",
+]
+tests = ["fork/patches/tests/native/test_sampler_fp32.py"]
+conflict_history = [
+    "2026-12-22 replay of the worktree's sampling.cu and speculative_round.cu onto upstream 90/30/14 days before the 2026-10-23 sync point (f7980a9e, 52349be1, 7076a14a): both files absent 90 days back, 0/0 at 30/14 days",
+]
+
+[[topic]]
+id = "T43"
+title = "serve: grammar masks filled by a thread pool and uploaded from one pinned arena"
+commits = []
+switch = "SUROGATE_SERVE_CONSTRAINT_THREADS=N (default unset = 0, upstream's serial loop; read and validated once, when the engine binds its sampling tensors; N in 1..64: accept and fill of a round's constrained rows on N threads, the worker included, one pinned copy per run of consecutive lanes; N=1 changes only the copies); masks and tokens bit-identical"
+# Roadmap serve R10, phase 1 (not phase 2, the forward/sampler graph split). ProgramImplCore::update_constraint
+# (family/impl/runtime/program_impl.h), reached through staged_sampling from the per-row loops of the ordinary, mixed,
+# MTP and DFlash rounds, runs the row's grammar accept and fill (llguidance or xgrammar) and one pageable
+# cudaMemcpyAsync of its bitmask, row after row on the worker thread. With the switch, stage_constraint_masks(lanes)
+# runs before each of those four loops (the mixed round's under its own `!speculative_decode` condition):
+# surogate_fork::constraint::ConstraintMaskStage (fork/native/include/surogate_fork/constraint_stage.h) waits for its
+# previous upload's event, fills every constrained row on surogate_fork::constraint::RowFillPool
+# (constraint_fill.h, upstream's sinfer::HostWorkerPool for the helpers) into a pinned arena shaped like the device
+# token_bitmask tensor, enqueues one copy per run of consecutive lanes, and records (grammar state, ledger length) per
+# lane. update_constraint's first line after its null check consumes that entry: a match takes the device row
+# upstream would compute and returns; any miss (install_sampling, a lane not staged) runs upstream's code unchanged.
+# program.h: the include, the member and the declaration. Only the targets' impl/variant.cpp compile program.h, all
+# into sinfer_engine, which _surogate_fork_attach_serve now gives the fork include root (PRIVATE). Thread safety
+# rests on per-request matchers (llguidance clones a matcher per state and requires its tokenize callback to be
+# thread-safe; xgrammar matchers share an immutable compiled grammar). A failing row: every row runs, the lowest
+# failing row's exception is rethrown (upstream's serial loop throws the same first), nothing is uploaded or staged.
+# Host-checked with stub CUDA calls (fork/native/tests/host/constraint_stage_check.cpp); program_impl.h syntax-checked
+# with g++ through targets/qwen3/impl/variant.cpp. Host time measured with the real grammar code
+# (fork/native/bench/constraint-fill: arms interleaved round by round, a second serial arm as null control, the JSON
+# compiler given a counted encode callback as production gives it the tokenizer's; llguidance calls it during accept
+# and fill, about a third of the calls on pool threads; one ThreadSanitizer run, grammar libraries uninstrumented,
+# reported nothing). On the shared, overloaded 4-vCPU host the pool was slower than serial in every valid setting; no
+# host gain is shown. GPU copies and TPOT are GPU-unverified (fork/docs/performance.md).
+# Observed, not changed: JsonConstraintCompiler::compile re-serialises the schema through nlohmann::json, which sorts
+# object keys, so the JSON route makes the model emit properties in alphabetical order, not the schema's order.
+files = [
+    "csrc/src/serve/family/impl/runtime/program.h",
+    "csrc/src/serve/family/impl/runtime/program_impl.h",
+]
+fork_files = [
+    "fork/native/include/surogate_fork/constraint_fill.h",
+    "fork/native/include/surogate_fork/constraint_stage.h",
+    "fork/native/tests/host/constraint_stage_check.cpp",
+    "fork/native/cmake/fork_native.cmake",
+    "fork/native/bench/constraint-fill/bench.cpp",
+    "fork/native/bench/constraint-fill/run.sh",
+    "fork/native/bench/constraint-fill/vocab_dump.py",
+    "fork/patches/tests/native/test_constraint_stage.py",
+    "fork/patches/bench/serve_sampling_http.py",
+]
+tests = ["fork/patches/tests/native/test_constraint_stage.py"]
+conflict_history = [
+    "2026-12-22 replay of the worktree's program.h and program_impl.h onto upstream 90/30/14 days before the 2026-10-23 sync point (f7980a9e, 52349be1, 7076a14a): both files absent 90 days back; program.h 0/0, program_impl.h 1/1 (the mixed round's staging line beside the loop header upstream wrote as `!flash && row < lanes.size()` before 282f9901)",
+]

@@ -441,6 +441,12 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
     prefill_hidden                  = plan.persistent.prefill_hidden.bind(backing);
     token_counts                    = plan.persistent.token_counts.bind(backing);
     token_bitmask                   = plan.persistent.token_bitmask.bind(backing);
+    if (const std::uint32_t threads = surogate_fork::constraint::fill_threads();
+        threads > 0) { // ledger T43
+        constraint_stage = std::make_unique<surogate_fork::constraint::ConstraintMaskStage>(
+            threads, static_cast<std::uint32_t>(token_bitmask.ne[1]),
+            static_cast<std::size_t>(token_bitmask.ne[0]));
+    }
     if (draft_window > 0) {
         speculative_constraints = std::make_unique<family::detail::SpeculativeConstraintRound>(
             plan.persistent.speculative_token_bitmask.bind(backing), draft_window + 1,
@@ -2775,6 +2781,14 @@ ops::SamplingConfig ProgramImplCore::staged_sampling(RequestControl& request,
 
 void ProgramImplCore::update_constraint(const SequenceState& sequence, RequestControl& request) const {
     if (!request.constraint) { return; }
+    if (const std::int32_t* staged =
+            constraint_stage
+                ? constraint_stage->consume(sequence.lane, // ledger T43
+                                            request.constraint.get(), sequence.ledger.size())
+                : nullptr) {
+        request.sampling_host.token_bitmask = staged;
+        return;
+    }
     while (request.constraint_frontier < sequence.ledger.size()) {
         request.constraint->accept(sequence.ledger[request.constraint_frontier++]);
     }
@@ -2784,6 +2798,29 @@ void ProgramImplCore::update_constraint(const SequenceState& sequence, RequestCo
     CUDA_CHECK(cudaMemcpyAsync(mask.data, request.token_bitmask_host.data(), mask.bytes(),
                                cudaMemcpyHostToDevice, device.stream));
     request.sampling_host.token_bitmask = static_cast<const std::int32_t*>(mask.data);
+}
+
+// Ledger T43 (SUROGATE_SERVE_CONSTRAINT_THREADS): accept and fill of every constrained row of a
+// round, on the fork's fill pool, before the per-row loop; update_constraint then finds each row
+// staged. See fork/native/include/surogate_fork/constraint_stage.h.
+void ProgramImplCore::stage_constraint_masks(std::span<const std::uint32_t> lanes) {
+    if (!constraint_stage) { return; }
+    constraint_stage->stage(
+        lanes.size(),
+        [&](std::size_t row) -> std::int64_t {
+            return requests[lanes[row]].constraint ? std::int64_t{sequences[lanes[row]].lane} : -1;
+        },
+        [&](std::size_t row) -> const void* { return requests[lanes[row]].constraint.get(); },
+        [&](std::size_t row) { return sequences[lanes[row]].ledger.size(); },
+        [&](std::size_t row, std::span<std::int32_t> mask) {
+            const SequenceState& sequence = sequences[lanes[row]];
+            RequestControl& request       = requests[lanes[row]];
+            while (request.constraint_frontier < sequence.ledger.size()) {
+                request.constraint->accept(sequence.ledger[request.constraint_frontier++]);
+            }
+            request.constraint->fill(mask);
+        },
+        static_cast<std::int32_t*>(token_bitmask.data), device.stream);
 }
 
 void ProgramImplCore::install_sampling(SequenceState& sequence, RequestControl& request,
@@ -3379,6 +3416,7 @@ ProgramImplCore::launch_ordinary_round(std::span<const std::uint32_t> lanes,
             }
         }
 
+        stage_constraint_masks(lanes); // ledger T43
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             SequenceState& sequence            = sequences[lanes[row]];
             RequestControl& request            = requests[lanes[row]];
@@ -3778,6 +3816,7 @@ ProgramImplCore::launch_mixed_round(std::span<const std::uint32_t> prefill_lanes
             }
         }
 
+        if (!speculative_decode) { stage_constraint_masks(lanes); } // ledger T43
         for (std::size_t row = 0; !speculative_decode && row < lanes.size(); ++row) {
             SequenceState& sequence            = sequences[lanes[row]];
             RequestControl& request            = requests[lanes[row]];
@@ -4585,6 +4624,7 @@ ProgramImplCore::launch_mtp_round(std::span<const std::uint32_t> lanes,
         }
 
         speculative_constraints->reset();
+        stage_constraint_masks(lanes); // ledger T43
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             SequenceState& sequence           = sequences[lanes[row]];
             RequestControl& request           = requests[lanes[row]];
@@ -5065,6 +5105,7 @@ ProgramImplCore::launch_dflash_round(std::span<const std::uint32_t> lanes,
         dflash_measurement_started = Clock::now();
         dflash_measurement_mixed = !prefill_lanes.empty();
         speculative_constraints->reset();
+        stage_constraint_masks(lanes); // ledger T43
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             SequenceState& sequence           = sequences[lanes[row]];
             RequestControl& request           = requests[lanes[row]];

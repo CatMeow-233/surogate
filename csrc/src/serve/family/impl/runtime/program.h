@@ -2,6 +2,7 @@
 #include "family/impl/adaptive_dflash.h"
 #include "runtime/contract/constraint.h"
 #include "family/impl/runtime/speculative_constraint.h"
+#include "surogate_fork/constraint_stage.h" // ledger T43
 #include <api/family/text_geometry.h>
 
 #include "runtime/contract/round_lifecycle.h"
@@ -766,6 +767,7 @@ public:
     Tensor logit_bias;
     surogate_fork::sampling_row_pool::Pool sampling_rows; // ledger T67: lane -> column of the two
     Tensor token_bitmask;
+    std::unique_ptr<surogate_fork::constraint::ConstraintMaskStage> constraint_stage; // ledger T43
     std::unique_ptr<family::detail::SpeculativeConstraintRound> speculative_constraints;
     // One stable readout workspace per program, reused by every field/branch.
     DeviceArena candidate_readout_storage{256 * (sizeof(TokenId) + sizeof(float))};
@@ -971,6 +973,7 @@ private:
     [[nodiscard]] ops::SamplingConfig staged_sampling(RequestControl& request,
                                                       const SequenceState& sequence) const;
     void update_constraint(const SequenceState& sequence, RequestControl& request) const;
+    void stage_constraint_masks(std::span<const std::uint32_t> lanes); // ledger T43
     void install_sampling(SequenceState& sequence, RequestControl& request,
                           const ops::SamplingConfig& config);
     void set_device_i32(Tensor& tensor, std::int32_t value);

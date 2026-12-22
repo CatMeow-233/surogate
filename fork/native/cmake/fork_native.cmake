@@ -129,12 +129,46 @@ function(_surogate_fork_attach_serve)
             "${SUROGATE_FORK_NATIVE_DIR}/serve/nvfp4_generic_gemv_fused.cu")
     endif()
     # sinfer_engine compiles the serve files that include fork headers: registry.cpp, the family
-    # runtime headers the variant TUs instantiate and decoder_state.cpp (T66-T68), and
-    # residual_policy.h and text_context_impl.h, which open T63's norm windows.
+    # runtime headers the variant TUs instantiate and decoder_state.cpp (T66-T68; program.h also
+    # includes T43's header-only constraint_stage.h), and residual_policy.h and
+    # text_context_impl.h, which open T63's norm windows. T42's sampler_fp32.cuh and
+    # sampler_fp32_speculative.cuh are included by ops/launcher sources of sinfer_ops, above.
     if(TARGET sinfer_engine)
         target_include_directories(sinfer_engine PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/include")
     endif()
     _surogate_fork_attach_ggml_columns()
+    # T42's GPU case (serve tests only): upstream's speculative-round test, whose wide and nucleus distribution cases
+    # run speculative_accept_wide_kernel, once more with the fork's FP32 kernel (its unset run is upstream's entry).
+    if(TARGET sinfer_speculative_round_test)
+        add_test(NAME sinfer_speculative_round_sampler_fp32_test COMMAND sinfer_speculative_round_test)
+        set_tests_properties(sinfer_speculative_round_sampler_fp32_test PROPERTIES
+            SKIP_RETURN_CODE 77 ENVIRONMENT "SUROGATE_SERVE_SAMPLER_FP32=1")
+        # Upstream's cases stop at 4099 tokens, below the multi-chunk boundary rescan (vocabularies past 65,536).
+        # sinfer_sampler_fp32_wide_test (tests/test-fork-sampler-fp32.cu) runs the device functions at 128,256 and
+        # 151,936 tokens and the public sample() on a 151,936-token row; it copies the upstream test's include
+        # directories, options and libraries, lands beside it and joins serve-tests. ctest runs it with the switch
+        # at 0 and at 1.
+        add_executable(sinfer_sampler_fp32_wide_test EXCLUDE_FROM_ALL
+            "${SUROGATE_FORK_NATIVE_DIR}/tests/test-fork-sampler-fp32.cu")
+        foreach(property INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS LINK_LIBRARIES)
+            get_target_property(value sinfer_speculative_round_test ${property})
+            if(value)
+                set_property(TARGET sinfer_sampler_fp32_wide_test PROPERTY ${property} "${value}")
+            endif()
+        endforeach()
+        target_include_directories(sinfer_sampler_fp32_wide_test PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/include")
+        get_target_property(test_dir sinfer_speculative_round_test BINARY_DIR)
+        set_target_properties(sinfer_sampler_fp32_wide_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${test_dir}")
+        if(TARGET serve-tests)
+            add_dependencies(serve-tests sinfer_sampler_fp32_wide_test)
+        endif()
+        add_test(NAME sinfer_sampler_fp32_wide_test COMMAND sinfer_sampler_fp32_wide_test)
+        add_test(NAME sinfer_sampler_fp32_wide_on_test COMMAND sinfer_sampler_fp32_wide_test)
+        set_tests_properties(sinfer_sampler_fp32_wide_test sinfer_sampler_fp32_wide_on_test PROPERTIES
+            SKIP_RETURN_CODE 77 TIMEOUT 300)
+        set_tests_properties(sinfer_sampler_fp32_wide_test PROPERTIES ENVIRONMENT "SUROGATE_SERVE_SAMPLER_FP32=0")
+        set_tests_properties(sinfer_sampler_fp32_wide_on_test PROPERTIES ENVIRONMENT "SUROGATE_SERVE_SAMPLER_FP32=1")
+    endif()
     # T16's GPU cases (serve tests only). Upstream's test_gqa_attention.cpp reads the fork header
     # (its registration contract exempts the KV pair the fork withholds with the switch off), so
     # sinfer_gqa_attention_test gets the fork include directory first. sinfer_gqa_fork_shapes_test
