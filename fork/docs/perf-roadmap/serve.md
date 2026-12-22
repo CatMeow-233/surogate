@@ -12,6 +12,8 @@
 |---|---|---|---|---|
 | F0 | partly implemented: `_surogate_fork_attach_serve()` in `fork/native/cmake/fork_native.cmake` attaches the sources in `fork/native/serve` and the fork include root to `sinfer_ops` (and the GQA test targets); `sinfer_nvfp4_cutlass`, `sinfer_fp8_block_sm120` and `sinfer_text` are not attached yet | 7a45b4f7 | T16 | [performance.md](../performance.md#服务端-gqa-形状注册) |
 | R1 | implemented, opt-in: `SUROGATE_SERVE_GQA_FORK_SHAPES=1` | 7a45b4f7, 2e5f766b | T16 | [performance.md](../performance.md#服务端-gqa-形状注册) |
+| R2 | implemented, opt-in: `SUROGATE_SERVE_NVFP4_GENERIC_GEMV_FUSED=1` (fused GDN and attention parents and `linear_add`; split exports already decode through `linear`) | not committed yet | T46 | [performance.md](../performance.md#服务端-nvfp4-通用形状的单-token-gemvledger-t46) |
+| R7 | no code: the arm is `SUROGATE_SERVE_FP8_BLOCK_MMA=1 SUROGATE_SERVE_FP8_BLOCK_GEMV_TOKENS=4` (existing switches); the 5090 A/B is written down; the 17-32-token tile is not done | none | none | [performance.md](../performance.md#服务端-block-fp8-的-516-token-用窄-tensor-core-kernel路线图-serve-r7未改代码) |
 
 ## 0. Scope, assumptions and scoring
 
@@ -148,6 +150,8 @@ Dependencies:
 
 ### R2. Generic-K NVFP4 GEMV at T=1 in linear_add, attn_input_proj and gdn_input_proj
 
+**Status: implemented, opt-in with `SUROGATE_SERVE_NVFP4_GENERIC_GEMV_FUSED=1` (ledger T46; default off because the A16 results differ from W4A4; the proposed `..._FUSED=0` disable switch became an enable switch). The call sites are the dispatch functions of the three plans (`nvfp4_attn_input_plan.cpp` rather than `nvfp4_attn_input_w4a4.cu`). Re-checked at HEAD: the premises hold; gate/up already decodes through `linear`, and exports with split GDN or attention weights project through `linear` too, so for them only o and down move. Scope is wider than the Scope bullet below: the switch moves every one-token generic shape with a GEMV K, including shapes under 4096 rows (Qwen3.5-2B down 2048×6144 and GDN parent 8192×2048, Qwen3.5-0.8B down 1024×3584), where upstream's W4A4 route runs cuBLASLt rather than the padded 256-row tile, and Qwen3.5-MoE's NVFP4 attention, GDN and `linear_add` calls; the dense Qwen3, Llama, LFM2 and Qwen3-MoE targets have W8 profiles only and are not reached. The bench and the end-to-end A/B in performance.md therefore cover a sub-4096-row model too. The Measure item 'WikiText PPL window' was replaced: perplexity is scored on prefill chunks (multiples of 128 tokens) and never reaches the T=1 rounds the switch changes, and the engine has no teacher-forced one-token scorer; performance.md uses per-op rel_l2 against float64 and the prefill-scored NLL of each route's greedy continuation instead.**
+
 - **Evidence.**
   - The current T=1 path:
     - `nvfp4_linear_add_plan.cpp` and `nvfp4_gdn_input_plan.cpp` give the T=1 GEMV only to the hidden-2560 family.
@@ -273,6 +277,8 @@ Dependencies:
   - Chi-square p > 0.01.
 
 ### R7. `mma_kernel` on SM120 for 5-16 tokens
+
+**Status: no code. Re-checked at HEAD, the routing is as described; the arm this item asks for is already `SUROGATE_SERVE_FP8_BLOCK_MMA=1 SUROGATE_SERVE_FP8_BLOCK_GEMV_TOKENS=4` (MMA=1 alone also moves 2-4 tokens off the GEMV). A per-arch table would only change the default, which must stay as it is until measured (outputs differ), so the A/B comes first; its commands are in [performance.md](../performance.md#服务端-block-fp8-的-516-token-用窄-tensor-core-kernel路线图-serve-r7未改代码). ptxas for sm_120a: 90-145 registers, 2.3-8.7 KB static shared memory, no spills.**
 
 - **Evidence.**
   - Current routing: `mma_enabled()` is `device_cc()==90` unless `SUROGATE_SERVE_FP8_BLOCK_MMA` is set. Off Hopper the GEMV covers up to 4 tokens, and 5-32 tokens take CUTLASS Narrow-32 with grid n/128, i.e. 32 CTAs on 170 SMs.

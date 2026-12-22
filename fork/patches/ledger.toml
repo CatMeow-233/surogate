@@ -157,7 +157,7 @@ switch = "always on"
 # edit to the moved lines conflicts with this hunk; port it into the fork function.
 files = ["csrc/src/runtime/ops/moe_grouped_gemm.cpp"]
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # compiles src/moe_weight_grad.cpp into surogate-common (shared with T5, T10, T14–T17, T20, T21, T24)
+    "fork/native/cmake/fork_native.cmake",   # compiles src/moe_weight_grad.cpp into surogate-common (shared with T5, T10, T14–T17, T20, T21, T24, T46)
     "fork/native/include/surogate_fork/moe_weight_grad.h",
     "fork/native/include/surogate_fork/moe_weight_grad_policy.h",
     "fork/native/src/moe_weight_grad.cpp",
@@ -384,7 +384,7 @@ files = [
     "surogate/grpo/trainer.py",        # GRPO: the same call (the file is shared with T6-T8)
 ]
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # attaches the C++ test to dsl-run-state-tests (shared with T3, T5, T14–T17, T20, T21, T24)
+    "fork/native/cmake/fork_native.cmake",   # attaches the C++ test to dsl-run-state-tests (shared with T3, T5, T14–T17, T20, T21, T24, T46)
     "fork/native/tests/test-fork-tied-lm-head.cpp",
     "fork/native/src/cpu_adamw_checkpoint.cpp",   # build_layout: the CPU step's tied dedupe since T21 (shared with T21)
     "fork/patches/tests/native/test_tied_lm_head.py",
@@ -551,7 +551,7 @@ files = [
 ]
 fork_files = [
     "fork/native/cmake/cpu_step_kernels.cmake",   # shared with T15
-    "fork/native/cmake/fork_native.cmake",   # adds cpu_step_kernels.cpp to surogate-common (shared with T3, T5, T10, T15–T17, T20, T21, T24)
+    "fork/native/cmake/fork_native.cmake",   # adds cpu_step_kernels.cpp to surogate-common (shared with T3, T5, T10, T15–T17, T20, T21, T24, T46)
     "fork/native/include/surogate_fork/cpu_step_kernels.h",   # shared with T15
     "fork/native/src/cpu_step_kernels.cpp",   # shared with T15
     "fork/native/include/surogate_fork/omp_team.h",   # serial groups (shared with T5)
@@ -604,7 +604,7 @@ switch = "SUROGATE_FORK_CPU_ADAMW_SIMD=1 (default off, read once per process; re
 files = ["csrc/src/runtime/optimizers/cpu_adamw.cpp"]
 fork_files = [
     "fork/native/cmake/cpu_step_kernels.cmake",   # shared with T14
-    "fork/native/cmake/fork_native.cmake",   # compiles cpu_step_kernels.cpp into surogate-common (shared with T3, T5, T10, T14, T16, T17, T20, T21, T24)
+    "fork/native/cmake/fork_native.cmake",   # compiles cpu_step_kernels.cpp into surogate-common (shared with T3, T5, T10, T14, T16, T17, T20, T21, T24, T46)
     "fork/native/include/surogate_fork/cpu_step_kernels.h",   # shared with T14
     "fork/native/src/cpu_step_kernels.cpp",   # shared with T14
     "fork/native/openmp-contract/CMakeLists.txt",   # builds cpu-step-contract, its references at -O3 (shared with T5, T13, T14)
@@ -668,7 +668,7 @@ files = [
     "csrc/src/testing/serve/ops/test_gqa_attention.cpp",
 ]
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # _surogate_fork_attach_serve (shared with T3, T5, T10, T14, T15, T17, T20, T21, T24)
+    "fork/native/cmake/fork_native.cmake",   # _surogate_fork_attach_serve (shared with T3, T5, T10, T14, T15, T17, T20, T21, T24, T46)
     "fork/native/include/surogate_fork/gqa_fork_shapes.h",
     "fork/native/serve/gqa_attention_decode_gqa128_32q8.cu",
     "fork/native/serve/gqa_attention_decode_gqa128_40q8.cu",
@@ -712,7 +712,7 @@ files = [
 ]
 fork_files = [
     "fork/native/include/surogate_fork/doc_mask_staging.h",       # shared with T18
-    "fork/native/cmake/fork_native.cmake",   # fork include root for _surogate and dsl-run-state-tests, attaches the C++ test (shared with T3, T5, T10, T14–T16, T20, T21, T24)
+    "fork/native/cmake/fork_native.cmake",   # fork include root for _surogate and dsl-run-state-tests, attaches the C++ test (shared with T3, T5, T10, T14–T16, T20, T21, T24, T46)
     "fork/native/tests/test-fork-doc-mask-staging.cpp",
     "fork/patches/tests/native/test_doc_mask_staging.py",         # shared with T18
 ]
@@ -790,7 +790,7 @@ files = [
 ]
 fork_files = [
     "fork/native/include/surogate_fork/full_step_warmup.h",
-    "fork/native/cmake/fork_native.cmake",   # _surogate_fork_attach_binding: fork include root for _surogate (shared with T3, T5, T10, T14–T17, T21, T24)
+    "fork/native/cmake/fork_native.cmake",   # _surogate_fork_attach_binding: fork include root for _surogate (shared with T3, T5, T10, T14–T17, T21, T24, T46)
     "fork/patches/tests/native/test_full_step_warmup.py",
 ]
 tests = ["fork/patches/tests/native/test_full_step_warmup.py"]
@@ -839,7 +839,7 @@ files = [
     "csrc/src/utilities/safetensors.cpp",
 ]
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # compiles src/cpu_adamw_checkpoint.cpp into surogate-common (shared with T3, T5, T10, T14–T17, T20, T24)
+    "fork/native/cmake/fork_native.cmake",   # compiles src/cpu_adamw_checkpoint.cpp into surogate-common (shared with T3, T5, T10, T14–T17, T20, T24, T46)
     "fork/native/include/surogate_fork/cpu_adamw_checkpoint.h",
     "fork/native/include/surogate_fork/pageable_host.h",
     "fork/native/src/cpu_adamw_checkpoint.cpp",
@@ -1003,7 +1003,7 @@ files = [
     "csrc/src/recipes/nvfp4/kernels/quant_nvfp4_cutlass.cu",   # graphs: the standard SR kernels take the generation
 ]
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # compiles src/nvfp4_4o6.cu, attaches the GPU test (shared with T3, T5, T10, T14–T17, T20, T21)
+    "fork/native/cmake/fork_native.cmake",   # compiles src/nvfp4_4o6.cu, attaches the GPU test (shared with T3, T5, T10, T14–T17, T20, T21, T46)
     "fork/native/include/surogate_fork/nvfp4_4o6.h",
     "fork/native/include/surogate_fork/nvfp4_4o6_arith.h",
     "fork/native/include/surogate_fork/sr_graph_generation.cuh",
@@ -1389,3 +1389,51 @@ fork_files = [
 ]
 tests = ["fork/patches/tests/native/test_packed_eval.py"]
 conflict_history = []
+
+[[topic]]
+id = "T46"
+title = "serve: one-token NVFP4 GEMV for generic shapes in linear_add, attn_input_proj and gdn_input_proj"
+commits = []   # not committed yet: the maintainer adds the hash
+switch = "SUROGATE_SERVE_NVFP4_GENERIC_GEMV_FUSED=1 (default off: results differ from the W4A4 route, the GEMV reads BF16 activations; unset, 0 or any other value is upstream's route; SUROGATE_NVFP4_GENERIC_GEMV=0 also keeps upstream's route; both read once per process)"
+# Roadmap serve R2. At one token a generic NVFP4 shape (is_nvfp4_generic_problem, outside the hidden-2560 family's
+# Nvfp4GemvOnlyProblem geometries) takes upstream's generic-K GEMV in `linear` (nvfp4_dispatch.cpp, on by default),
+# but linear_add, attn_input_proj and gdn_input_proj quantize the activation and run nvfp4_cublaslt_gemm, which
+# for 4096 rows and more picks the 256x128 CUTLASS tile (nvfp4_cutlass_tile_for): on Qwen3.5-9B that is o and down
+# (linear_add 4096x4096, 4096x12288), the fused q|k|gate|v parent (10240x4096) and the fused qkv|z parent
+# (12288x4096); gate/up already decodes through `linear`, and split GDN/attention exports project through `linear`
+# too. With the switch on, the three plans send exactly one token of such a shape whose K the generic GEMV is built
+# for (nvfp4_generic_gemv_k) to fork/native/serve/nvfp4_generic_gemv_fused.cu, which launches upstream's
+# nvfp4_gemv_kernel with the generic-K geometry and schedule (as nvfp4_gemv.cu launch_generic) and two output
+# forms: upstream's Nvfp4AddResidualEpilogue with Nvfp4ContiguousOutput (in place, one rounding) and the fork's
+# Nvfp4GemvSegmentOutput (up to four consecutive row segments, each into its own output; constant indices only, so
+# the parameter struct stays off the stack). Hunks: one fork include per file; nvfp4_linear_add_plan.cpp
+# resolve_route answers A16 for the served case (so the workspace plan is 0 for a [1, 1] interval) and
+# nvfp4_linear_add_dispatch calls the fork launcher first; nvfp4_gdn_input_plan.cpp's capacity returns 0 for a
+# served [1, 1] interval and nvfp4_gdn_input_dispatch calls the segment launcher (qkv, z) after the 2560 GEMV;
+# nvfp4_attn_input_plan.cpp's dispatch calls it (q, k, gate, v, the generic W4A4 route's order) after the 2560 GEMV
+# (its plan keeps reserving the generic scratch for every route, upstream's rule). Numerics: the GEMV's are the A16
+# numerics `linear` already serves at one token; the segment outputs equal `ops::linear` on the same parent bit for
+# bit (the GPU test checks it). Compiled for sm_120a here (40 kernels, no spills, 122-127 registers at K=4096);
+# kernel behaviour and speed are GPU-unverified (5090 checks in fork/docs/performance.md, "服务端 NVFP4 通用形状的单
+# token GEMV"). Not a defect fix.
+files = [
+    "csrc/src/serve/ops/linear_add/nvfp4/nvfp4_linear_add_plan.cpp",
+    "csrc/src/serve/ops/gdn_input_proj/nvfp4/nvfp4_gdn_input_plan.cpp",
+    "csrc/src/serve/ops/attn_input_proj/nvfp4/nvfp4_attn_input_plan.cpp",
+]
+fork_files = [
+    "fork/native/cmake/fork_native.cmake",   # _surogate_fork_attach_serve: the unit and the GPU test (shared with T3, T5, T10, T14–T17, T20, T21, T24)
+    "fork/native/include/surogate_fork/nvfp4_generic_gemv_fused.h",
+    "fork/native/include/surogate_fork/nvfp4_generic_gemv_outputs.cuh",
+    "fork/native/serve/nvfp4_generic_gemv_fused.cu",
+    "fork/native/tests/test-fork-nvfp4-generic-gemv.cpp",
+    "fork/patches/tests/native/test_nvfp4_generic_gemv_fused.py",
+    "fork/patches/tests/native/test_gqa_fork_shapes.py",   # its fork/native/serve checks look at T16's decode units only
+]
+tests = [
+    "fork/patches/tests/native/test_nvfp4_generic_gemv_fused.py",
+    "fork/native/tests/test-fork-nvfp4-generic-gemv.cpp",   # sinfer_nvfp4_generic_gemv_fused_test, ctest with the switch 0 and 1
+]
+conflict_history = [
+    "2026-12-22 reverse replay of the T46 hunks from 282f9901, conflict blocks at 90/30/14 days: all three files absent 90 days back; nvfp4_linear_add_plan.cpp 0/0, nvfp4_gdn_input_plan.cpp 0/0, nvfp4_attn_input_plan.cpp 0/0",
+]

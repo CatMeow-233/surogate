@@ -58,12 +58,12 @@
 | 项 | 内容 | 预期收益（5090，负载） | 置信度 | 工作量 | 本分支 |
 |---|---|---|---|---|---|
 | R1 | 注册 128 宽的 GQA 32q/8kv、40q/8kv 与 MHA 32q/32kv | Qwen3-8B GRPO rollout 解码（16 lane × 4K，BF16 KV）：注意力每步 7–14 ms 降到约 5.5–6 ms，解码 1.1–1.6 倍；30K 历史上 40 token 的一轮 30–180 ms 降到 3–5 ms | H | S | 已实现，默认关闭（T16） |
-| R2 | T=1 的通用 K NVFP4 GEMV 接入 linear_add、attn_input、gdn_input | Qwen3.5-9B NVFP4，1 用户，MTP 关：线性层每 token 约 6.3 ms 降到约 2.5 ms，约 1.5–2 倍 tok/s | M | S | 未做 |
+| R2 | T=1 的通用 K NVFP4 GEMV 接入 linear_add、attn_input、gdn_input | Qwen3.5-9B NVFP4，1 用户，MTP 关：线性层每 token 约 6.3 ms 降到约 2.5 ms，约 1.5–2 倍 tok/s | M | S | 已实现，默认关闭（T46） |
 | R3 | GDN 解码状态按 BF16 存储的精度审计（门槛） | 不直接提速；论文在 Qwen3.5-9B 上测得 AIME −15.8，若确认需改回 FP32（让出 #57 的 +10–13%） | M | S | 未做 |
 | R4 | 用现有 tile 给 5090 定 NVFP4 的尺寸规则 | Qwen3.5-9B / Gemma 3 12B NVFP4，2–16 用户与 MTP 验证：解码 +20–40%（GB10 上的类比实测 +32%） | M | S | 未做（先做零代码 A/B） |
 | R5 | SM120 的 MMA、累加器与 FP64 微基准（门槛） | 不直接提速；决定 R6、R7、R15、R24 | H | S | 未做 |
 | R6 | nucleus/宽采样和投机接受改用补偿的 FP32 归一化 | Llama-3-8B FP8 默认采样（T 0.6、top_p 0.9）：每轮 −0.67–0.8 ms，约 +15–18% tok/s；Llama-3.2-1B/3B +30–100% | H | S-M | 未做 |
-| R7 | SM120 上 5–16 token 的 block-FP8 用 `mma_kernel` | Qwen3-8B-FP8，5–16 用户与验证轮：o/down 快 1.5–1.8 倍，每轮 +10–20% | M | S | 未做（先做零代码 A/B） |
+| R7 | SM120 上 5–16 token 的 block-FP8 用 `mma_kernel` | Qwen3-8B-FP8，5–16 用户与验证轮：o/down 快 1.5–1.8 倍，每轮 +10–20% | M | S | 未改代码：零代码 A/B（`SUROGATE_SERVE_FP8_BLOCK_MMA=1 SUROGATE_SERVE_FP8_BLOCK_GEMV_TOKENS=4`）的命令已写好 |
 | R8 | 打包训练的 varlen 分块 GDN，SFT 重新打开 graph | Qwen3.5-0.8B 打包 LoRA SFT 示例 +7–13% tok/s；GRPO 打包 +2–5% | H | M | 未做 |
 | R9 | SM120 用细粒度的解码分区（D≤256 加两槽 ring） | Gemma 4 12B，BF16 KV，1 用户，32K：全局层约 185 µs 降到约 40 µs，约 1.25–1.5 倍 tok/s | M | S | 未做 |
 | R10 | 语法掩码改由线程池填充，一次锁页 H2D | Qwen3-8B 的 JSON schema 与工具调用，16–64 用户：每轮遮住 0.4–16 ms 主机时间（+5–30%） | M | S | 未做 |
@@ -155,7 +155,7 @@ serve 组另有两个应同时启动的门槛实验，它们需要少量新代�
 
 ## 本分支实现的快速改进
 
-默认开启的只有四项，它们只去掉可证明是冗余或重复、结果不变的工作，每项都有恢复上游的开关：T11 的 `final`（对给定的 token 序列，每个请求的响应与上游相同；`SUROGATE_GRPO_DETOK=per_token` 恢复上游的循环）、T13（`SUROGATE_FORK_HOST_GRAD_MEMSET=1`）、T20（`SUROGATE_FORK_FORCE_GRAPH_WARMUP=1`）与 T29（`SUROGATE_SHARED_SLEEP_KEEP_KV=1`）。其余默认关闭，不设开关时与上游相同：T11 的 `incremental`、T12、T14 的两个开关、T15、T16、T30、T31 与 T34–T37。全部没有在 GPU 上运行过，下表的 5090 检查都未做；完整的设计、CPU 测量和检查步骤见 [performance.md](../performance.md) 中链接的一节。
+默认开启的只有四项，它们只去掉可证明是冗余或重复、结果不变的工作，每项都有恢复上游的开关：T11 的 `final`（对给定的 token 序列，每个请求的响应与上游相同；`SUROGATE_GRPO_DETOK=per_token` 恢复上游的循环）、T13（`SUROGATE_FORK_HOST_GRAD_MEMSET=1`）、T20（`SUROGATE_FORK_FORCE_GRAPH_WARMUP=1`）与 T29（`SUROGATE_SHARED_SLEEP_KEEP_KV=1`）。其余默认关闭，不设开关时与上游相同：T11 的 `incremental`、T12、T14 的两个开关、T15、T16、T30、T31、T34–T37 与 T46。全部没有在 GPU 上运行过，下表的 5090 检查都未做；完整的设计、CPU 测量和检查步骤见 [performance.md](../performance.md) 中链接的一节。
 
 | 改动 | 来源 | ledger | 开关 | 提交 | 5090 检查 |
 |---|---|---|---|---|---|
@@ -173,6 +173,7 @@ serve 组另有两个应同时启动的门槛实验，它们需要少量新代�
 | [实验训练器的融合随机舍入更新](../performance.md#融合的随机舍入更新optimizer_kernels-tritonpython-rl-r1) | python-rl R1 | 无（fork 自有） | `optimizer_kernels: triton`，默认 `reference`；结果不逐位相同（另一条舍入随机流，求和顺序不同），进入 resume 契约 | 本次改动 | `fork/experimental/bench/optimizer_step.py --check` 全部 ok；`--model qwen3-8b --kernels both` 中 triton 一步 ≤ 60 ms、≤ 5000 个 kernel；W-EXP-OIB-8B 步至少快 2.3 倍，峰值不升高 |
 | [实验训练器的 GA 窗口打包](../performance.md#ga-窗口打包packing-windowpython-rl-r7) | python-rl R7 | 无（fork 自有） | `packing: window`，默认 `none`；与不打包只差浮点求和顺序，进入 resume 契约；滑动窗口、softcapping 等它会改变的注意力被拒绝 | 本次改动 | `5090-lora.yaml` 打包与不打包各 60 步 × 3：平均 ≤ 600 token 的数据上 tok/s 至少 1.3 倍，`peak_cuda_bytes` 不高于不打包整行（`max_sequence_length` 个 token）的 microbatch，loss 在 BF16 噪声内 |
 | [服务端注册 128 宽的 GQA 32q8、40q8 与 MHA 32q32](../performance.md#服务端-gqa-形状注册) | serve R1 | T16 | `SUROGATE_SERVE_GQA_FORK_SHAPES=1`，默认关闭（关闭时 MHA 与注册前一样被拒绝）；int8 KV 始终走通用 kernel | 7a45b4f7、2e5f766b | `make serve-test-build` 后在服务构建目录运行 `ctest -R '^sinfer_gqa_(attention|fork_shapes)'`，四个条目都通过；同一构建只切换开关跑 `sinfer_causal_softmax_attention_bench`；成功标准：16×4K BF16 解码至少 1.15 倍，30K 历史上 40 token 一轮不超过 10 ms，int8 KV 仍可服务 |
+| [服务端 NVFP4 通用形状的单 token GEMV](../performance.md#服务端-nvfp4-通用形状的单-token-gemvledger-t46) | serve R2 | T46 | `SUROGATE_SERVE_NVFP4_GENERIC_GEMV_FUSED=1`，默认关闭（结果与 W4A4 路线不同）；上游 `SUROGATE_NVFP4_GENERIC_GEMV=0` 也让它关闭 | 未提交 | `make serve-test-build` 后在服务构建目录运行 `ctest -R '^sinfer_nvfp4_generic_gemv_fused'`，两个条目都通过；`sinfer_nvfp4_generic_gemv_fused_test bench` 开关 0/1：o 不超过 8 µs、down 至少约 1250 GB/s；Qwen3.5-9B NVFP4 单用户 512/512、MTP 关：解码 tok/s 至少 1.4 倍 |
 
 另外两项性能相关的改动属于缺陷修复，已列在上一节：T28 的 FIFO 排队（python-rl R22，CPU 模拟中一批从 155.6 s 降到 74.1 s），以及 T19 在回放中少跑的统计 kernel。T13–T15 的 CPU 测量来自 `fork/native/bench/cpu-optimizer/step.sh`：它用构建目录中 `compile_commands.json` 记录的命令编译真实的 `cpu_adamw.cpp` 与 `cpu_step_kernels.cpp`，再按 ISA 做逐位检查，复现方法见 [performance.md](../performance.md#复现)。部分做了但未完成的：train-native #7 中的逐层 GPU 范数（只在 GA=1 时成立）推迟；python-rl R2 第二步（K 个暂存槽加专用累加线程）推迟；serve 的 F0 挂接点已有（`fork/native/cmake/fork_native.cmake` 的 `_surogate_fork_attach_serve()`），但目前只挂到 `sinfer_ops` 和 GQA 测试目标。
 

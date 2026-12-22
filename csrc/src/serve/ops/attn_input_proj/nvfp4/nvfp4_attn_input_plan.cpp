@@ -1,6 +1,7 @@
 #include "ops/attn_input_proj/nvfp4/nvfp4_attn_input_plan.h"
 
 #include "ops/linear/nvfp4/nvfp4_config.h"
+#include "surogate_fork/nvfp4_generic_gemv_fused.h" // fork (ledger T46)
 #include "ops/linear/nvfp4/nvfp4_w4a4_plan.h"
 
 #include <algorithm>
@@ -81,6 +82,14 @@ void nvfp4_attn_input_dispatch(const Tensor& x, const Weight& weight, Tensor& q,
     if (x.ne[1] == 1 && is_nvfp4_gemv_only_problem(weight.n, weight.k) &&
         q.ne[0] == 4096 && k.ne[0] == 1024) {
         nvfp4_attn_input_decode_launch(x, weight, q, gate, k, v, stream);
+        return;
+    }
+    // Fork (ledger T46): SUROGATE_SERVE_NVFP4_GENERIC_GEMV_FUSED=1, one token of another generic
+    // shape on the fork's GEMV, the parent's q|k|gate|v rows as four segments of one launch (the
+    // order the generic W4A4 route slices them in).
+    if (surogate_fork::nvfp4_generic_gemv_fused_serves(weight.n, weight.k, x.ne[1])) {
+        Tensor* const outputs[] = {&q, &k, &gate, &v};
+        surogate_fork::nvfp4_generic_gemv_segments(x, weight, outputs, 4, stream);
         return;
     }
     if (weight.n == 14336 && weight.k == 5120 && q.ne[0] == 6144 && k.ne[0] == 1024 &&

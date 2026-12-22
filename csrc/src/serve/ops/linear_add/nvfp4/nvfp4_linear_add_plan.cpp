@@ -1,6 +1,7 @@
 #include "ops/linear_add/nvfp4/nvfp4_linear_add_plan.h"
 
 #include "ops/linear/nvfp4/nvfp4_config.h"
+#include "surogate_fork/nvfp4_generic_gemv_fused.h" // fork (ledger T46)
 
 #include <algorithm>
 #include <cstdint>
@@ -20,6 +21,11 @@ Nvfp4LinearAddRoute resolve_route(std::int32_t output_rows, std::int32_t input_r
     // Generic shapes have no A16 ladder: they always run W4A4 through cuBLASLt (#84).
     // ... except at one token on the hidden-2560 family, which has the decode GEMV.
     if (tokens == 1 && is_nvfp4_gemv_only_problem(output_rows, input_rows)) {
+        return Nvfp4LinearAddRoute::A16;
+    }
+    // Fork (ledger T46): SUROGATE_SERVE_NVFP4_GENERIC_GEMV_FUSED=1, one token of another generic
+    // shape on the fork's GEMV (nvfp4_linear_add_dispatch).
+    if (surogate_fork::nvfp4_generic_gemv_fused_serves(output_rows, input_rows, tokens)) {
         return Nvfp4LinearAddRoute::A16;
     }
     if (is_nvfp4_generic_problem(output_rows, input_rows)) { return Nvfp4LinearAddRoute::W4A4; }
@@ -70,6 +76,10 @@ std::size_t nvfp4_linear_add_workspace_capacity_bytes(std::int32_t output_rows,
 void nvfp4_linear_add_dispatch(const Tensor& x, const Weight& weight, Tensor& residual,
                                LinearPolicy policy, WorkspaceArena& workspace,
                                cudaStream_t stream) {
+    if (surogate_fork::nvfp4_generic_gemv_fused_serves(weight.n, weight.k, x.ne[1])) { // fork (T46)
+        surogate_fork::nvfp4_generic_gemv_add_residual(x, weight, residual, stream);
+        return;
+    }
     if (resolve_route(weight.n, weight.k, policy, x.ne[1]) == Nvfp4LinearAddRoute::A16) {
         launch_a16(x, weight, residual, stream);
         return;

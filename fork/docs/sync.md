@@ -318,6 +318,13 @@ git log --oneline HEAD..MERGE_HEAD -- <文件>                # 上游改了什�
 - 解决：以上游为准，再把这几行放回 `run_evaluation` 开头。模块依赖的前提由测试 pin 检查：评估集按每行一个样本补齐写出；`DslModel::validate` 从传入的位置取文档几何；`execute_eval` 用 all-reduce 后的有效 token 数除 loss；`MultiGPUPyTrainer::validate` 按 `host_batch_row_for_local_rank` 选行块（`engine_rows` 照它计数）；T18 的精确几何；`RowPacker` 的 `add_batch`/`build` 与 `PackedStep` 的字段；`run_evaluation` 对 loader 的 `set_state`/`has_next`/`load_batch` 调用方式。上游改动其中任何一点时按新代码调整 `packed_eval.py`。上游自己打包评估或改成按 token 加权时，比较两种做法，再决定是否删去 T50。
 - 测试：`fork/patches/tests/native/test_packed_eval.py`（`fork/dev test patches`，不需要 GPU）；速度与 GPU 上的 loss 一致性见第 11 步。
 
+### T46 服务端 NVFP4 通用形状的单 token GEMV（`SUROGATE_SERVE_NVFP4_GENERIC_GEMV_FUSED=1`，默认关闭）
+
+- 文件：`csrc/src/serve/ops/linear_add/nvfp4/nvfp4_linear_add_plan.cpp`（include `surogate_fork/nvfp4_generic_gemv_fused.h`；`resolve_route` 在 hidden-2560 的 GEMV 判断之后对 fork 路线答 `A16`；`nvfp4_linear_add_dispatch` 开头调用 `nvfp4_generic_gemv_add_residual`）；`csrc/src/serve/ops/gdn_input_proj/nvfp4/nvfp4_gdn_input_plan.cpp`（include；`nvfp4_gdn_input_workspace_capacity_bytes` 的通用形状分支在 fork 路线时返回 0；`nvfp4_gdn_input_dispatch` 在 2560 的 GEMV 之后以 qkv、z 两段调用 `nvfp4_generic_gemv_segments`）；`csrc/src/serve/ops/attn_input_proj/nvfp4/nvfp4_attn_input_plan.cpp`（include；`nvfp4_attn_input_dispatch` 在 2560 的 GEMV 之后以 q、k、gate、v 四段调用它）。fork 自有：`fork/native/include/surogate_fork/nvfp4_generic_gemv_fused.h`、`nvfp4_generic_gemv_outputs.cuh`、`fork/native/serve/nvfp4_generic_gemv_fused.cu`，以及 `fork_native.cmake` 的 `_surogate_fork_attach_serve()` 中的一行源文件与 GPU 测试的接线。原因与 5090 检查见 [performance.md](performance.md#服务端-nvfp4-通用形状的单-token-gemvledger-t46)。
+- 反向回放：90 天前这三个文件都不存在；30 天与 14 天前 0/0。
+- 解决：以上游为准，再把上面各处放回，位置都在 hidden-2560 的 GEMV 判断之后、通用形状的 W4A4 路线之前。fork 单元按上游 `nvfp4_gemv.cu` 的 `launch_generic` 启动同一个 kernel（`Nvfp4GemvKGeometry`、`Nvfp4GenericDecodeSchedule`、grid 为 `weight.n / kRowsPerCta`），只换输出形式；上游改动 `launch_generic`、`nvfp4_gemv_kernel` 的行映射或 store、`Nvfp4AddResidualEpilogue`、`nvfp4_generic_gemv_k` 或通用 W4A4 路线切分注意力父矩阵的顺序时，`test_nvfp4_generic_gemv_fused.py` 的 pin 或探针失败，按新代码调整 fork 单元。上游自己让这三个 op 在一个 token 时走通用 GEMV 时，比较两种做法，再决定是否删去 T46。
+- 测试：`fork/dev test patches`（`fork/patches/tests/native/test_nvfp4_generic_gemv_fused.py`：用截取的三个 plan 的路由函数编译的路由探针、用截取的 kernel 行映射编译的输出探针、源码 pin，不需要 GPU）；GPU 主机上 `make serve-test-build` 后在 `csrc/build-serve` 中运行 `ctest -R '^sinfer_nvfp4_generic_gemv_fused'`。
+
 ### 移动过的上游笔记与删除的文件
 
 - 上游修改已移动的笔记：没有冲突，修改合入 `docs/upstream-notes/` 中的文件。

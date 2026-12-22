@@ -767,3 +767,126 @@ nsys stats --report cuda_gpu_kern_sum d8-t34.nsys-rep | grep -E \
 2. 真实负载 W-EXP-LoRA：`fork/experimental/examples/5090-lora.yaml` 复制两份，一份加 `packing: window`，`train_jsonl` 指向同一份数据，各跑 60 步、3 次；读 `metrics.jsonl` 第 3 步起的 `valid_tokens_per_second` 中位数、`microbatches` 与 `peak_cuda_bytes`。成立：平均长度 ≤ 600 token 的数据上至少 1.3 倍（路线图估计 1.3–2 倍，为估计值）；`peak_cuda_bytes` 不高于整行峰值的 1.05 倍（整行峰值：同一份 LoRA 配置不打包、`train_jsonl` 换成第 1 步的 `full2048/documents.jsonl`，跑 5 步的最大 `peak_cuda_bytes`）；每步 loss 在 BF16 噪声内（两次不打包运行之间的差作噪声带）；长文档数据上应约为 1 倍。预期（估计，未测）：短文档数据上打包的峰值高于不打包时，因为一个 microbatch 的峰值随它的 token 数增长（主要是 `[token, 151936]` 的 logits 和它的 FP32 副本：Qwen3-4B、2048 token 的一行约 1.24 GB，300 token 的不打包 microbatch 约 0.18 GB）；打包把它推到整行的水平，不会更高。所以"不高于不打包"不是判据。
 3. `nsys profile` 两种模式各一步：`nsys stats -r cuda_api_sum` 中每步的 `cudaStreamSynchronize` 次数应随 microbatch 数下降，microbatch 之间的 SM 空闲应缩短。
 4. 按节点运行 `test_window_packing.py::test_cuda_varlen_kernel_matches_per_document_sdpa`（varlen kernel 与逐文档 SDPA 的前向与梯度，BF16 容差），命令见 R1 的第 1 步；结果必须是 `passed`，`-rs` 列出的 skipped 说明环境不对（第 0 步）。GQA：`varlen_attention.py` 在调用 varlen kernel 前复制 key/value 头。另做一次把复制去掉的本地试验（FA2 本身支持 GQA，但 `varlen_attn` 是否接受较少的 key/value 头未验证），比较输出与梯度后再决定是否去掉；去掉能省的只有这次复制。
+
+## 服务端 NVFP4 通用形状的单 token GEMV（ledger T46）
+
+ledger T46，开关 `SUROGATE_SERVE_NVFP4_GENERIC_GEMV_FUSED=1`，默认关闭；路线图 serve R2。
+
+通用 NVFP4 形状（不在五个注册几何和 hidden-2560 家族之内的形状，`nvfp4_config.h` 的 `is_nvfp4_generic_problem`）没有自己的 A16 kernel。上游的 `linear` 在一个 token 时已经让它们走通用 K 的解码 GEMV（`nvfp4_dispatch.cpp`，上游开关 `SUROGATE_NVFP4_GENERIC_GEMV`，默认开启），但三个融合 op 不走：`linear_add`（o 与 down，带残差加法）、`attn_input_proj`（一个 q|k|gate|v 父矩阵）和 `gdn_input_proj`（一个 qkv|z 父矩阵）先把激活量化为 NVFP4，再经 `nvfp4_cublaslt_gemm` 做 W4A4 GEMM；4096 行及以上时它选 256×128 的 CUTLASS tile（`nvfp4_cutlass_tile_for`），一个 token 占一个 256 行的 tile，4096 行的权重只有 16 个 CTA。在 Qwen3.5-9B 上受影响的是 o（4096×4096）、down（4096×12288）、注意力父矩阵（10240×4096）与 GDN 父矩阵（12288×4096）；gate/up 在一个 token 时本来就经 `linear` 走 GEMV，GDN 与注意力按两个矩阵分开导出（split/pair payload）的 artifact 也经 `linear` 投影，不受影响。
+
+开关是进程级的，不按模型区分：它改变每一个一个 token 的通用 NVFP4 形状，不只是 9B 的。以 NVFP4 权重调用这三个 op 的 target 是 `qwen3_5`（各尺寸的 Qwen3.5 稠密模型）和 `qwen3_5_moe`（Qwen3.5-MoE 的注意力、GDN 与 `linear_add`）；`qwen3`、`llama`、`lfm2`、`qwen3_moe` 只有 W8 的导出 profile，NVFP4 到不了这里，Gemma 系列不调用这三个 op。受影响的还有 4096 行以下的形状，例如 Qwen3.5-2B 的 down（2048×6144）与 GDN 父矩阵（8192×2048）、Qwen3.5-0.8B 的 down（1024×3584）：在这些形状上上游的 W4A4 路线走 cuBLASLt，而不是 256 行的 CUTLASS tile（`nvfp4_cutlass_tile_for` 只对 4096 行及以上选它），所以路线图“去掉填充 tile”的收益论证对它们不成立，是否更快只能实测。hidden-2560 家族（Qwen3.5-4B）不受影响。
+
+开关打开时，三个 plan 把恰好一个 token 的这类形状（且 K 是通用 GEMV 实例化过的，`nvfp4_generic_gemv_k`）交给 `fork/native/serve/nvfp4_generic_gemv_fused.cu`。它按上游 `nvfp4_gemv.cu` 的 `launch_generic` 启动同一个 `nvfp4_gemv_kernel`（`Nvfp4GemvKGeometry`、`Nvfp4GenericDecodeSchedule`），只换输出形式：残差加法用上游的 `Nvfp4AddResidualEpilogue` 原地写回；父矩阵的连续行段用 fork 的 `Nvfp4GemvSegmentOutput`（`fork/native/include/surogate_fork/nvfp4_generic_gemv_outputs.cuh`），一次 launch 读一遍权重，写进 2 或 4 个输出。hidden-2560 家族的五个几何不受影响，仍走各自的精确几何 GEMV；K=2112 仍走 cuBLASLt；两个 token 及以上的轮次不变。
+
+- 数值：与 W4A4 路线不同。GEMV 读 BF16 激活，W4A4 读按权重的 input divisor 量化成 NVFP4 的激活；GEMV 的数值就是 `linear` 在一个 token 时已经服务的 A16 数值。行段输出与同一父矩阵上 `ops::linear` 的输出逐位相同（同一个 kernel，GPU 测试检查）。残差加法与 W4A4 路线一样只在最后舍入一次到 BF16。因为结果不同、速度未测，开关默认关闭。
+- 开关：`SUROGATE_SERVE_NVFP4_GENERIC_GEMV_FUSED=1` 打开；未设置、`0` 或其他值都是上游路线；上游的 `SUROGATE_NVFP4_GENERIC_GEMV=0` 同样让这三个 op 留在 cuBLASLt。两个开关每个进程只读一次，workspace 规划、之后的每次 dispatch 与捕获的解码 graph 看到同一条路线。
+
+预期收益来自路线图的建模（未在 GPU 上测量）：Qwen3.5-9B NVFP4、1 个用户、MTP 关闭时，线性层每 token 约 6.3 ms 降到约 2.5 ms，约 1.5–2 倍 tok/s；o 在一个 token 时约 27 µs 降到接近 5.3 µs 的带宽下限，down 约 82 µs 降到接近约 16 µs。这些是估计。
+
+内存与 launch 的几个方面（代码计数，未在 GPU 上核对）：
+
+- launch：每个受影响的 op 在一个 token 时由“量化 + GEMM”（注意力父矩阵是量化 + 4 个 GEMM，GDN 父矩阵是量化 + 2 个 GEMM）变成一个 GEMV。Qwen3.5-9B 每层 3 个受影响的 op（注意力层：attn_input、o、down；GDN 层：gdn_input、out、down），32 层每 token 少 96 次量化 launch，GEMM 的 launch 数由 4·8 + 2·24 + 2·32 = 144 降到 96。
+- 分配：运行时没有新的分配调用。一个 token 时这三个 op 不再取 W4A4 的激活 scratch。`linear_add` 与 `gdn_input_proj` 的 plan 对 [1, 1] 的区间规划 0 字节；区间更宽时 plan 仍按最宽的轮次预留，不变。`attn_input_proj` 的 plan 与上游一样对所有路线预留通用 W4A4 scratch，不变。
+- 存活时间、峰值：引擎的 workspace 在启动时按区间规划，区间包含多 token 轮次时不变。
+- 吞吐：单用户解码 tok/s，见下文。
+
+### 验证
+
+无 GPU 时：`fork/dev test patches` 中的 `fork/patches/tests/native/test_nvfp4_generic_gemv_fused.py`。
+
+- 路由探针：从三个 plan 的源码截取 `resolve_route`、`launch_a16`、workspace 容量函数与 dispatch 的原文，与真实的 `nvfp4_config.h`、`core/tensor.h` 和 fork 头文件一起用主机编译器编译，launcher 与 W4A4 workspace 换成记录调用的替身，在开关未设置、`0`、空串、`true`、`on`、`10`、`1 `、` 1`、`01`、`1`，以及 `1` 加上游 `SUROGATE_NVFP4_GENERIC_GEMV=0` 或 `0x` 时运行 82 个形状与宽度的组合（每个两种 policy）。开关关闭时每个组合都走上游的 launcher，一个 token 的通用形状走 W4A4 且 plan 与 dispatch 的 scratch 相等；打开时只有一个 token、通用、K 可用的组合改走 fork launcher，行段按权重顺序（注意力 q、k、gate、v，GDN qkv、z），`linear_add` 与 GDN 的 plan 为 0 且与 dispatch 相等；hidden-2560 家族、注册形状、K=2112 和所有多 token 组合两种设置下完全相同。
+- 输出探针：截取 `nvfp4_gemv_kernel` 中 CTA、warp 与行到父矩阵行的映射原文，按通用 schedule（来自真实头文件）遍历 fork launcher 的整个 grid，经 fork 的行段输出和上游的残差 epilogue（主机编译）写出：每个行段的每个元素恰好写一次、值为该行的值，输出两侧的保护区不变，残差和只舍入一次。覆盖 K=4096、12288、3840（每 lane 8 个值的 schedule）、6144、2560、5376、2048、1024 与 2、3、4 段的切分。
+- 参数检查探针：从 fork 单元截取 `one_column_bf16`、`require_problem` 与两个 launcher 的原文，`launch_by_k` 换成记录行段终点的替身，在主机上运行：行数之和不等于父矩阵行数（少一段或多一段）、超过四个或没有输出、非 BF16 或多列的输出、注册形状、行数不对或两个 token 的残差都在 launch 之前抛出 `std::invalid_argument`；恰好覆盖的切分以累计行终点 launch。
+- 源码 pin：fork 单元与上游 `launch_generic` 用同样的 geometry、schedule、grid 与 divisor；三个 plan 各有一处 include 与调用；通用 W4A4 路线切分注意力父矩阵的顺序；上游开关的读法；`fork_native.cmake` 的接线；ledger 与本节。
+
+本机编译检查（2026-12-22，4 vCPU，无 GPU，nvcc 13.5，GCC 13，与其他会话共用机器；按 CMake 的选项手工组成命令，`--generate-code=arch=compute_120a,code=[compute_120a,sm_120a]`，`-O3 -std=c++20 --expt-relaxed-constexpr --expt-extended-lambda`）：`fork/native/serve/nvfp4_generic_gemv_fused.cu` 编译通过，共 40 个 kernel 实例（20 个 K × 两种输出形式），没有 spill，也没有栈帧；K=4096 时残差形式 127 个寄存器，行段形式 122 个，上游 `linear` 的同一 kernel（`nvfp4_gemv.cu`）为 122 个，launch bound（256 线程、每 SM 2 个 CTA）允许 128 个；静态共享内存与上游相同（K=4096 时 4096 B）。三个改动的 plan（g++ `-Wall -Wextra`，无警告）与 GPU 测试源文件（语法检查）也编译通过。没有链接，也没有在 GPU 上运行。
+
+RTX 5090 上（`make serve-test-build` 的构建目录 `csrc/build-serve`，`SERVE_TEST_CUDA_ARCH=120a`）：
+
+```bash
+make serve-test-build
+# 正确性：两个条目都应通过（开关 0 是上游的 W4A4 路线，按 A4 的界限；开关 1 是 fork 的 GEMV，按 A16 的界限，
+# 并检查行段与 ops::linear 逐位相同、plan 与 dispatch 的 workspace 相等）。
+cd csrc/build-serve && ctest -R '^sinfer_nvfp4_generic_gemv_fused' --output-on-failure && cd -
+# 误差：两种路线对 float64 参考的 rel_l2 并排打印（OP_ERROR_STATS 行）。
+T=csrc/build-serve/serve_tests/sinfer_nvfp4_generic_gemv_fused_test
+for s in 0 1; do SINFER_OP_REPORT_STATS=1 SUROGATE_SERVE_NVFP4_GENERIC_GEMV_FUSED=$s $T; done
+
+# kernel 速度：同一构建只切换开关；锁定或记录 SM 时钟（nvidia-smi --query-gpu=clocks.sm --format=csv），每组 3 次。
+for r in 1 2 3; do for s in 0 1; do
+  SUROGATE_SERVE_NVFP4_GENERIC_GEMV_FUSED=$s $T bench | grep '^BENCH' | tee -a t46_bench.txt
+done; done
+
+# 端到端：Qwen3.5-9B NVFP4 的 artifact（GDN 与注意力输入为融合父矩阵的导出），1 个用户，MTP 关闭（不加 --spec），
+# 约 512 token 的 prompt，512 个新 token，greedy；每种设置 3 次，交替进行。开关对所有模型生效，所以再用一个
+# 4096 行以下形状的模型（Qwen3.5-2B 或 0.8B 的 NVFP4 artifact，有 Qwen3.5-MoE 的 NVFP4 artifact 时也跑它）重复一遍。
+M=<Qwen3.5-9B NVFP4 的 .sinfer>
+M2=<Qwen3.5-2B 或 0.8B NVFP4 的 .sinfer>
+for m in 9b:$M small:$M2; do tag=${m%%:*}; art=${m#*:}
+for r in 1 2 3; do for s in 0 1; do
+  SUROGATE_SERVE_RAW_PROMPT=1 SUROGATE_SERVE_NVFP4_GENERIC_GEMV_FUSED=$s csrc/build-serve/surogate-engine-cli $art \
+    --raw-output --prompt "$(cat prompt512.txt)" --max-new 512 --greedy --print-token-ids \
+    > t46_out_${tag}_${s}_$r.txt 2> t46_e2e_${tag}_${s}_$r.log
+done; done; done
+grep -H 'decode speed' t46_e2e_*.log
+# 解码路线的质量（替代路线图的 WikiText PPL 窗口，见下文“精度”）：把每种设置生成的续写接在 prompt 后面，
+# 用预填充（不受开关影响，两次都用开关 0）打分，比较续写部分的平均 NLL。prompt512.txt 取 WikiText-2 test 的一段。
+for tag in 9b small; do art=$M; [ $tag = small ] && art=$M2
+for s in 0 1; do
+  rm -f t46_nll_${tag}_$s.txt
+  SUROGATE_SERVE_NLL_DUMP=t46_nll_${tag}_$s.txt SUROGATE_SERVE_RAW_PROMPT=1 SUROGATE_SERVE_PREFILL_GRAPH=0 \
+    SUROGATE_SERVE_NO_MIXED_GRAPH=1 SUROGATE_SERVE_NVFP4_GENERIC_GEMV_FUSED=0 \
+    csrc/build-serve/surogate-engine-cli $art --raw-output --max-new 1 --greedy \
+    --prompt "$(cat prompt512.txt t46_out_${tag}_${s}_1.txt)" > /dev/null 2>&1
+  # 只算最后 480 个有后继的位置（续写的大部分，避开 prompt 与续写的交界）。
+  grep -v '^#' t46_nll_${tag}_$s.txt | grep -v ' nan ' | tail -n 480 \
+    | awk -v t="$tag" -v s="$s" '{n++; x+=$3} END {printf "NLL %s switch=%s mean=%.4f n=%d\n", t, s, x/n, n}'
+done; done
+# kernel 的构成：每种设置一次。
+for s in 0 1; do
+  SUROGATE_SERVE_NVFP4_GENERIC_GEMV_FUSED=$s nsys profile -o t46_$s --cuda-graph-trace=node \
+    csrc/build-serve/surogate-engine-cli $M --prompt "$(cat prompt512.txt)" --max-new 128 --greedy
+  nsys stats --report cuda_gpu_kern_sum t46_$s.nsys-rep > t46_kern_$s.txt
+done
+```
+
+怎么读：
+
+- `BENCH` 行给每次调用的微秒数（CUDA graph 中 50 次调用的中位数，权重轮换，L2 冷）和权重流的 GB/s。确认：开关 1 时 o（`linear_add n=4096 k=4096`）不超过 8 µs，down（`n=4096 k=12288`）的 `gbps` 至少约 1250（1.79 TB/s 的 70%）；两个父矩阵同样比开关 0 快。否定：开关 1 的某一行不快于开关 0。若某一行变慢，记录它，这一开关不应打开。
+- 4096 行以下的三行（`n=2048 k=6144`、`n=1024 k=3584`、GDN `n=8192 k=2048`）单独判断：上游在这里走 cuBLASLt，收益没有建模依据。任一行开关 1 不快于开关 0，这一开关就不应整体打开；那时需要先给路由加行数下限（新的改动，另开 ledger topic），而不是只看 9B 的结果就打开。
+- 端到端：`decode speed`（tok/s），开关 1 的三次中位数除以开关 0 的，9B 与小模型分别算。路线图的成功标准是 ≥ 1.4 倍；在 1.05 倍以内算没有收益。`t46_kern_1.txt` 中 NVFP4 激活量化 kernel 的实例数每 token 应少 96 个（每层 3 个），`nvfp4_gemv_kernel` 的实例数相应增加。
+- 精度：`t46_e2e_<模型>_0_*.log` 与 `t46_e2e_<模型>_1_*.log` 中 `generated ids` 行的 token id 序列（`--print-token-ids` 写到 stderr；stdout 的 `t46_out_*` 是续写的文本）从第一处分歧起就不同，这是预期的（两种路线的数值不同）；记录第一处分歧的位置。路线图要求的 WikiText PPL 窗口在这里测不到改动：`perplexity.py` 与 `SUROGATE_SERVE_NLL_DUMP` 只在预填充上打分，预填充按至少 128 token 的块执行（`--prefill-chunk` 必须是 128 的倍数），从不经过开关改变的一个 token 的轮次；引擎没有逐 token 强制输入（teacher forcing）的打分方式。所以用两个替代指标：上面的 `OP_ERROR_STATS` 行给两种路线对 float64 的 rel_l2，开关 1 的应不大于开关 0 的；`NLL` 行给各自 greedy 续写在同一预填充打分下的平均 NLL，开关 1 的不应比开关 0 的高出 0.02 nat 以上（这个界限是估计，没有测量依据；一次 greedy 续写的方差未知，超出时每种设置多换几个 prompt 再比）。续写 NLL 衡量的是模型对自己输出的置信度，不是对参考文本的困惑度，只能发现明显的退化。
+- 开关打开后，若 `ctest` 的开关 1 条目或端到端运行报 “fork GEMV” 的 `std::invalid_argument`，说明某个调用方的输出不是 [rows, 1] 的连续 BF16，记下调用栈。
+
+## 服务端 block-FP8 的 5–16 token 用窄 tensor-core kernel（路线图 serve R7，未改代码）
+
+路线图 serve R7 建议在 SM120 上让 5–16 token 的 block-FP8 轮次走 `fp8_block.cu` 的 `mma_kernel`，现在它只在 Hopper 上默认开启（`mma_enabled()` 是 `device_cc() == 90`，除非设置 `SUROGATE_SERVE_FP8_BLOCK_MMA`）。按当前代码重新核对：在 5090 上，没有设置开关时 `gemv_always_tokens()` 为 4，1–4 token 走 GEMV；5–32 token 先把激活量化成 FP8，再走 sm_12x CUTLASS 的 Narrow-32 tile（`fp8_block_sm120_gemm.cu` 的 `choose_tile`），每 128 行一个 CTA，4096 行的权重只有 32 个 CTA。这些与路线图一致。
+
+本分支没有为它改代码，原因是这个实验已经在一个设置之外：
+
+- `SUROGATE_SERVE_FP8_BLOCK_MMA=1 SUROGATE_SERVE_FP8_BLOCK_GEMV_TOKENS=4` 正好是路线图要的组合：1–4 token 仍走 GEMV（`gemv_serves` 先看 `gemv_always_tokens()`），5–16 token 走 `mma_kernel`（`mma_serves`），17 token 起仍是 CUTLASS。只设 `SUROGATE_SERVE_FP8_BLOCK_MMA=1` 时 `gemv_always_tokens()` 变成 1，2–4 token 也会改走 `mma_kernel`，那是另一个实验。
+- 路线图要的代码改动（按架构的 token 表取代 `device_cc() == 90`）只改变默认值；`mma_kernel` 读精确的 BF16 激活，结果与量化后的 tile 不同，在测量之前默认值必须保持不变，所以这个表在测量之前与上面的环境变量组合等价。测量证明它更快之后，再在 `fp8_block.cu` 中加按架构的范围（一个新的 ledger topic），默认打开前还要确认数值差异可以接受。
+- 17–32 token 的 swapped 128×16 CUTLASS tile（路线图 R7 的第二部分）需要把 fork 的单元挂到 `sinfer_fp8_block_sm120`，且只能在 GPU 上验证，没有做。
+
+本机编译检查（同上一节的机器与命令）：`csrc/src/serve/ops/linear/fp8_block/fp8_block.cu` 为 sm_120a 编译通过；ptxas 给 `mma_kernel` 的 16 个实例 90–145 个寄存器、静态共享内存 2304–8704 B、没有 spill（56 B 栈帧，所有实例相同）。路线图说它的共享内存只有几 KB、99 KB 的上限不起作用，这一点成立；8 warp 与 4 warp 的选择由 `launch_mma_split` 按 `cudaOccupancyMaxActiveBlocksPerMultiprocessor` 在运行时决定，寄存器数决定每 SM 的 CTA 数，要在卡上看实际选了哪一个（nsys 中 kernel 名的第二个模板参数）。
+
+RTX 5090 上：
+
+```bash
+make serve-test-build
+# 正确性：上游已登记 MMA 开关 0/1 两个条目；再加上路线图的组合。
+cd csrc/build-serve && ctest -R '^sinfer_linear_fp8_block' --output-on-failure && cd -
+SUROGATE_SERVE_FP8_BLOCK_MMA=1 SUROGATE_SERVE_FP8_BLOCK_GEMV_TOKENS=4 \
+  csrc/build-serve/serve_tests/sinfer_linear_fp8_block_test
+# kernel 速度：Qwen3-8B 的 o、down、gate/up 形状，5–32 token；三种设置，同一构建，各 3 次。
+B=csrc/build-serve/serve_tests/sinfer_fp8_block_linear_bench
+ARGS="4096 4096 5 4096 4096 8 4096 4096 16 4096 12288 5 4096 12288 8 4096 12288 16 24576 4096 8 24576 4096 16 4096 4096 32"
+for r in 1 2 3; do
+  $B $ARGS > r7_default_$r.txt
+  SUROGATE_SERVE_FP8_BLOCK_MMA=1 SUROGATE_SERVE_FP8_BLOCK_GEMV_TOKENS=4 $B $ARGS > r7_mma_$r.txt
+  SUROGATE_SERVE_FP8_BLOCK_SM120_TILE=p32 $B $ARGS > r7_p32_$r.txt
+done
+# 端到端：Qwen3-8B-FP8（block 128×128），4、8、16 个并发用户，默认与组合各一次，记录解码 tok/s 与 nsys 每轮的 GEMM 时间。
+```
+
+`sinfer_fp8_block_linear_bench` 的路径以 `ninja -C csrc/build-serve -t targets all | grep fp8_block_linear_bench` 为准。怎么读：组合一行的 o、down 在 5–16 token 应不超过流式下限的 1.3 倍（FP8 权重在 1.79 TB/s 下的下限：o 约 9.4 µs、down 约 28 µs，按字节数算的估计），8–16 个用户的解码 tok/s 至少 +8% 才算有收益（路线图的成功标准）。端到端时注意：在 5–16 token 上，组合让 `quantizes_activations` 为假，`linear_swiglu_down_add` 的融合 SwiGLU-down 路线因此不再接这些轮次，down 改为单独的 SwiGLU 加 `linear_add`；端到端比较的是整条路线。logprob 与默认设置不同是预期的（激活是精确的 BF16）。

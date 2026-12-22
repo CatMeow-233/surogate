@@ -66,7 +66,9 @@ cmake_language(DEFER DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" CALL _surogate_fork
 # csrc/src/serve/ops/kernel/gqa_attention_geometry.cuh join sinfer_ops beside upstream's, and the
 # fork include root gives its wrapper and prompt launcher surogate_fork/gqa_fork_shapes.h. Without
 # them a serve build fails: the registry declares each unit extern (an undefined reference at link)
-# and the two sources include the header.
+# and the two sources include the header. T46: the NVFP4 plans of linear_add, attn_input_proj and
+# gdn_input_proj include surogate_fork/nvfp4_generic_gemv_fused.h and call the launchers of
+# serve/nvfp4_generic_gemv_fused.cu, which joins sinfer_ops the same way.
 function(_surogate_fork_attach_serve)
     if(TARGET sinfer_ops)
         target_include_directories(sinfer_ops PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/include")
@@ -75,6 +77,11 @@ function(_surogate_fork_attach_serve)
             "${SUROGATE_FORK_NATIVE_DIR}/serve/gqa_attention_decode_gqa128_40q8.cu"
             "${SUROGATE_FORK_NATIVE_DIR}/serve/gqa_attention_decode_gqa128_32q32.cu"
         )
+        # T46: the one-token NVFP4 GEMV that the linear_add, attn_input_proj and gdn_input_proj
+        # plans call for generic shapes under SUROGATE_SERVE_NVFP4_GENERIC_GEMV_FUSED=1 (an
+        # undefined reference at link without it).
+        target_sources(sinfer_ops PRIVATE
+            "${SUROGATE_FORK_NATIVE_DIR}/serve/nvfp4_generic_gemv_fused.cu")
     endif()
     # T16's GPU cases (serve tests only). Upstream's test_gqa_attention.cpp reads the fork header
     # (its registration contract exempts the KV pair the fork withholds with the switch off), so
@@ -108,6 +115,38 @@ function(_surogate_fork_attach_serve)
             ENVIRONMENT "SUROGATE_SERVE_GQA_FORK_SHAPES=0")
         set_tests_properties(sinfer_gqa_fork_shapes_on_test sinfer_gqa_attention_fork_shapes_on_test
             PROPERTIES ENVIRONMENT "SUROGATE_SERVE_GQA_FORK_SHAPES=1")
+    endif()
+    # T46's GPU check and bench (serve tests only): tests/test-fork-nvfp4-generic-gemv.cpp runs
+    # linear_add, attn_input_proj and gdn_input_proj at one token on generic NVFP4 shapes through the
+    # public ops. It copies upstream's sinfer_linear_add_nvfp4_test's include directories, options and
+    # libraries, adds the fork include root, lands beside it and joins serve-tests. ctest runs it with
+    # SUROGATE_SERVE_NVFP4_GENERIC_GEMV_FUSED=0 (upstream's W4A4 route) and =1 (the fork GEMV);
+    # `sinfer_nvfp4_generic_gemv_fused_test bench` also times the four 9B projections and three
+    # shapes under 4096 rows (Qwen3.5-2B and 0.8B).
+    if(TARGET sinfer_linear_add_nvfp4_test)
+        add_executable(sinfer_nvfp4_generic_gemv_fused_test EXCLUDE_FROM_ALL
+            "${SUROGATE_FORK_NATIVE_DIR}/tests/test-fork-nvfp4-generic-gemv.cpp")
+        foreach(property INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS LINK_LIBRARIES)
+            get_target_property(value sinfer_linear_add_nvfp4_test ${property})
+            if(value)
+                set_property(TARGET sinfer_nvfp4_generic_gemv_fused_test PROPERTY ${property} "${value}")
+            endif()
+        endforeach()
+        target_include_directories(sinfer_nvfp4_generic_gemv_fused_test PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/include")
+        get_target_property(test_dir sinfer_linear_add_nvfp4_test BINARY_DIR)
+        set_target_properties(sinfer_nvfp4_generic_gemv_fused_test PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY "${test_dir}")
+        if(TARGET serve-tests)
+            add_dependencies(serve-tests sinfer_nvfp4_generic_gemv_fused_test)
+        endif()
+        add_test(NAME sinfer_nvfp4_generic_gemv_fused_test COMMAND sinfer_nvfp4_generic_gemv_fused_test)
+        add_test(NAME sinfer_nvfp4_generic_gemv_fused_on_test COMMAND sinfer_nvfp4_generic_gemv_fused_test)
+        set_tests_properties(sinfer_nvfp4_generic_gemv_fused_test sinfer_nvfp4_generic_gemv_fused_on_test
+            PROPERTIES SKIP_RETURN_CODE 77)
+        set_tests_properties(sinfer_nvfp4_generic_gemv_fused_test PROPERTIES
+            ENVIRONMENT "SUROGATE_SERVE_NVFP4_GENERIC_GEMV_FUSED=0")
+        set_tests_properties(sinfer_nvfp4_generic_gemv_fused_on_test PROPERTIES
+            ENVIRONMENT "SUROGATE_SERVE_NVFP4_GENERIC_GEMV_FUSED=1")
     endif()
 endfunction()
 cmake_language(DEFER DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" CALL _surogate_fork_attach_serve)

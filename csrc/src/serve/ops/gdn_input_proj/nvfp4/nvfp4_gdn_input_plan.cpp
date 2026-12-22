@@ -1,6 +1,7 @@
 #include "ops/gdn_input_proj/nvfp4/nvfp4_gdn_input_plan.h"
 
 #include "ops/linear/nvfp4/nvfp4_config.h"
+#include "surogate_fork/nvfp4_generic_gemv_fused.h" // fork (ledger T46)
 
 #include <algorithm>
 #include <cstdint>
@@ -58,6 +59,10 @@ std::size_t nvfp4_gdn_input_workspace_capacity_bytes(LinearPolicy policy, std::i
     (void)resolve_route(policy, min_tokens);
     // Generic shapes have no A16 ladder: they always run W4A4 through cuBLASLt (#84).
     if (is_nvfp4_generic_problem(output_rows, input_rows)) {
+        // Fork (ledger T46): a one-token plan on the fork's GEMV needs no scratch.
+        if (surogate_fork::nvfp4_generic_gemv_fused_serves(output_rows, input_rows, max_tokens)) {
+            return 0;
+        }
         return nvfp4_w4a4_workspace_capacity_bytes(max_tokens, input_rows);
     }
     return resolve_route(policy, max_tokens) == Nvfp4GdnInputRoute::W4A4
@@ -71,6 +76,13 @@ void nvfp4_gdn_input_dispatch(const Tensor& x, const Weight& weight, Tensor& qkv
     // other width of a generic shape stays on cuBLASLt.
     if (x.ne[1] == 1 && is_nvfp4_gemv_only_problem(weight.n, weight.k)) {
         nvfp4_gdn_input_decode_launch(x, weight, qkv, z, stream);
+        return;
+    }
+    // Fork (ledger T46): SUROGATE_SERVE_NVFP4_GENERIC_GEMV_FUSED=1, one token of another generic
+    // shape on the fork's GEMV, qkv and z as two segments of one launch.
+    if (surogate_fork::nvfp4_generic_gemv_fused_serves(weight.n, weight.k, x.ne[1])) {
+        Tensor* const outputs[] = {&qkv, &z};
+        surogate_fork::nvfp4_generic_gemv_segments(x, weight, outputs, 2, stream);
         return;
     }
     if (!is_nvfp4_generic_problem(weight.n, weight.k) &&
