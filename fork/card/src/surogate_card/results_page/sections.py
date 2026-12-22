@@ -36,11 +36,25 @@ def synthetic_strip(res: dict) -> str:
 
 def field(res: dict, hv: dict) -> str:
     c = V.counts(res)
+    ao = V.all_on(res)
     tone = "gain" if hv["source"] == "combined" else "none"
+    if ao["rows"]:
+        tone = "gain" if any(r["state"] == "better" for r in ao["rows"]) else "none"
     if V.state_notes(res) and tone != "gain":
         tone = "open"
     meta = " · ".join(esc(p) for p in V.machine_line(res))
     tally = []
+    if ao["rows"]:
+        n = {
+            k: sum(1 for r in ao["rows"] if r["state"] == k)
+            for k in ("better", "undecided", "worse", "fail", "baseline")
+        }
+        done = n["better"] + n["undecided"] + n["worse"]
+        tally.append(
+            f"全部开关一起：{len(ao['rows'])} 行，{done} 行测完（{n['better']} 更好 · {n['undecided']} 未定 · {n['worse']} 更差）"
+            + (f"，{n['fail']} 行正确性未通过" if n["fail"] else "")
+            + (f"，{n['baseline']} 行默认设置失败" if n["baseline"] else "")
+        )
     if c["ab"]:
         tally.append(f"{c['ab']} 个 A/B 测完主指标：{c['better']} 更好 · {c['undecided']} 未定 · {c['worse']} 更差")
     if c["fail"]:
@@ -53,7 +67,7 @@ def field(res: dict, hv: dict) -> str:
     out = [
         f'<header class="field tone-{tone}"><div class="wrap">',
         f'<div class="meta"><span>{meta}</span><button id="theme" type="button" aria-label="切换配色">配色：自动</button></div>',
-        f"<h1>{nowrap(V.headline(res, hv), V.tokens(res))}</h1>",
+        f"<h1>{nowrap(V.all_on_headline(res, ao) if ao['rows'] else V.headline(res, hv), V.tokens(res))}</h1>",
     ]
     if c["fail"]:
         out.append(
@@ -63,7 +77,7 @@ def field(res: dict, hv: dict) -> str:
         out.append(f'<p class="tally">{esc("；".join(tally))}</p>')
     if notes:
         out.append(f'<ul class="open">{notes}</ul>')
-    figures = V.family_figures(res, hv) if c["ab"] else []
+    figures = V.all_on_figures(res, ao) if ao["rows"] else V.family_figures(res, hv) if c["ab"] else []
     out.append('<div class="figs">' if figures else "")
     for f in figures:
         syn = '<em class="syn">合成</em>' if res.get("synthetic") and f["state"] == "gain" else ""
@@ -108,6 +122,124 @@ def nothing_yet(res: dict) -> str:
         '<section class="sec" id="nothing"><h2>还没有数字</h2>'
         f'<p class="lede">{esc(what)}<code>fork/dev card list</code> 也会逐个列出能否运行。</p></section>'
     )
+
+
+def all_on(res: dict) -> str:
+    """The first chart of a session with all-on rows: default against every switch of the row together."""
+    ao = V.all_on(res)
+    if not ao["rows"] and not ao["manual"]:
+        return ""
+    out = [
+        '<section class="sec" id="allon"><h2>全部开关一起打开</h2>',
+        '<p class="lede">每个负载一行：A 是默认设置，B 一起打开这个负载适用的全部“逐位相同”开关（设置来自 '
+        "<code>fork/card/profiles/*.env</code>，展开每行看是哪些、不含哪些、为什么）。先比较输出，只有逐位相同的行才测速度；"
+        f"每侧 {esc(res.get('repeats') or 2)} 次、按 A B B A 交替，噪声底取 A 侧自身的离散（快速会话不做 A/A）。"
+        f"这是单行测量，不是合并运行，不进入 best.env。{esc(CONVENTION)}</p>",
+    ]
+    for blk in ao["blocks"]:
+
+        def label(r):
+            main = esc(r["model"] or r["id"])
+            sub = f"{esc(r['id'])} · {esc(r['label'])} · {esc(r['switches'])} 个开关"
+            return main, sub
+
+        unit = " · ".join(v for v in (V.FAMILY_ZH.get(blk["family"], ""), blk["unit"]) if v)
+        out.append(CH.paired_bars(blk["rows"], blk["max"], unit, blk["better"], "默认", "全部开", label))
+    if ao["blocks"]:
+        out.append(
+            '<p class="legend"><span><i class="key a"></i>默认设置</span>'
+            '<span><i class="key b"></i>全部开关一起：实心蓝色是超出噪声地更好，</span>'
+            '<span><i class="key u"></i>空心灰色是未定，橙色是更差</span>'
+            '<span><i class="key w"></i>细线：各次运行的最小到最大</span></p>'
+        )
+    others = [r for r in ao["rows"] if not r["bar"]]
+    if others:
+        word = {
+            "fail": "正确性未通过",
+            "baseline": "默认设置失败",
+            "pending": "还没有测完",
+            "missing": "没有测量",
+            "worse": "更差",
+            "undecided": "未定",
+        }
+        out.append('<ul class="ao-other">')
+        for r in others:
+            out.append(
+                f'<li class="st-{esc(r["state"])}"><b>{esc(r["id"])}</b> {esc(word.get(r["state"], r["state"]))}'
+                f"<small>{esc(r['note'])}</small></li>"
+            )
+        out.append("</ul>")
+    nexts = [(r, V.bisect_view(r)) for r in ao["rows"]]
+    nexts = [(r, bv) for r, bv in nexts if bv]
+    if nexts:
+        out.append(
+            '<h3 id="bisect">下一步：二分</h3><p class="hint">没有通过或不更好的行，按开关对半拆开再测（先查正确性，再测速度），'
+            "直到单个开关；两半各自通过、只有一起才不通过时，再找出相互作用的一对。每一步对同一个默认设置。</p>"
+        )
+    for r, bv in nexts:
+        out.append(
+            f'<div class="ao-next {"bad" if bv["tone"] == "bad" else ""}"><h4>{esc(r["id"])}：{esc(bv["title"])}</h4>'
+            f"<p>{esc(bv['next'])}</p>"
+        )
+        if bv["steps"]:
+            out.append('<table class="mt"><thead><tr><th>步骤</th><th>打开的开关</th><th>结果</th></tr></thead><tbody>')
+            for st in bv["steps"]:
+                out.append(
+                    f'<tr><td data-l="步骤">{esc(st["role"])}（{esc(st["n"])} 个）</td>'
+                    f'<td data-l="开关">{esc(st["switches"])}</td>'
+                    f'<td data-l="结果" class="{CH.VCLASS.get(st["verdict"], "v-undecided")}"><b>{esc(st["result"])}</b>'
+                    + ("<small>这一半有问题：继续拆</small>" if st["bad"] else "")
+                    + "</td></tr>"
+                )
+            out.append("</tbody></table>")
+        out.append("</div>")
+    for r in ao["rows"]:
+        out.append(_all_on_switches(r))
+    for m in ao["manual"]:
+        out.append(
+            f'<details class="block"><summary><h3>{esc(m["id"])}</h3><span>没有这一行</span></summary>'
+            f'<p>{esc(m["title"])}</p><p class="hint">{esc(m["why"])}</p></details>'
+        )
+    out.append("</section>")
+    return "".join(out)
+
+
+def _all_on_switches(r: dict) -> str:
+    state = {
+        "better": "更好",
+        "worse": "更差",
+        "undecided": "未定",
+        "fail": "正确性未通过",
+        "baseline": "默认设置失败",
+        "pending": "还没有测完",
+        "missing": "没有测量",
+    }.get(r["state"], r["state"])
+    out = [
+        f'<details class="block"><summary><h3>{esc(r["id"])}</h3><span>{len(r["switches"])} 个开关 · {esc(state)}</span></summary>',
+        f"<p>{esc(r['title'])}</p>",
+        '<table class="mt"><thead><tr><th>变量</th><th>topic</th><th>作用</th></tr></thead><tbody>',
+    ]
+    for v in r["switches"]:
+        out.append(
+            f'<tr><td data-l="变量"><code>{esc(v.get("name"))}={esc(v.get("value"))}</code></td>'
+            f'<td data-l="topic">{esc(v.get("topic"))}</td><td data-l="作用">{esc(v.get("desc"))}</td></tr>'
+        )
+    out.append("</tbody></table>")
+    files = "、".join(f"fork/card/profiles/{p}.env" for p in r["profiles"])
+    if files:
+        out.append(
+            f'<p class="hint">来源：<code>{esc(files)}</code>；手动使用：<code>set -a; . &lt;文件&gt;; set +a</code>。</p>'
+        )
+    if r["excluded"]:
+        out.append(
+            '<h4>不在这一行的开关</h4><ul class="ao-ex">'
+            + "".join(f"<li>{esc(e)}</li>" for e in r["excluded"])
+            + "</ul>"
+        )
+    if r["pass"]:
+        out.append(f'<p class="hint">判据：{esc(r["pass"])}</p>')
+    out.append("</details>")
+    return "".join(out)
 
 
 def hero_chart(res: dict, hv: dict) -> str:
@@ -287,15 +419,17 @@ def details(res: dict) -> str:
             combined(res),
             best_env(res),
             not_measured(res),
-            rules(),
+            rules(res),
             machine(res),
             "</section>",
         ]
     )
 
 
-def _summary_state(x: dict) -> tuple[str, str]:
+def _summary_state(x: dict, baseline_failed: frozenset = frozenset()) -> tuple[str, str]:
     st = (x.get("correctness") or {}).get("status")
+    if x.get("id") in baseline_failed:
+        return "默认设置失败", "v-fail"
     if st == "fail":
         return "正确性未通过", "v-fail"
     if x.get("mode") == "manual" or st in V.NOT_RUN:
@@ -314,7 +448,7 @@ def _summary_state(x: dict) -> tuple[str, str]:
 
 
 def full_table(res: dict) -> str:
-    xs = V.experiments(res)
+    xs = V.all_experiments(res)
     out = [
         '<details class="block" id="all" open><summary><h3>完整结果</h3><span>',
         f"{len(xs)} 个实验；点开一行看全部指标</span></summary>",
@@ -327,25 +461,27 @@ def full_table(res: dict) -> str:
         '<button type="button" id="expand">全部展开</button></div>'
     )
     final = set(V.exported(res))
+    # all-on rows whose default (A) failed: the switches were never compared
+    base = frozenset(b.get("row") for b in res.get("bisections") or [] if b.get("kind") == "baseline")
     for fam, title in V.FAMILIES:
         fx = [x for x in xs if V.family(x) == fam]
         if not fx:
             continue
         out.append(f'<h4 class="fam">{esc(title)}<span>{len(fx)} 个</span></h4>')
         for x in fx:
-            state, cls = _summary_state(x)
+            state, cls = _summary_state(x, base)
             search = " ".join(str(v) for v in (x["id"], x.get("title"), x.get("model"), state, x.get("topic")) if v)
             star = '<em class="tag best">best.env</em>' if x["id"] in final else ""
             out.append(
                 f'<details class="exp" data-search="{esc(search.lower())}"><summary>'
                 f'<b>{esc(x["id"])}</b>{star}<span class="t">{esc(x.get("title", ""))}</span>'
-                f'<span class="s {cls}">{esc(state)}</span></summary><div class="exp-body">{_exp_body(x)}</div></details>'
+                f'<span class="s {cls}">{esc(state)}</span></summary><div class="exp-body">{_exp_body(x, x["id"] in base)}</div></details>'
             )
     out.append('<p class="none-left" hidden>没有符合筛选的实验。</p></details>')
     return "".join(out)
 
 
-def _exp_body(x: dict) -> str:
+def _exp_body(x: dict, baseline_failed: bool = False) -> str:
     c = x.get("correctness") or {}
     sp = x.get("speed") or {}
     facts = [
@@ -355,7 +491,12 @@ def _exp_body(x: dict) -> str:
         ("类别", V.CLASS_ZH.get(x.get("class"), x.get("class") or "—")),
         (
             "正确性",
-            V.STATUS_ZH.get(c.get("status"), c.get("status") or "—") + (f"：{c['why']}" if c.get("why") else ""),
+            (
+                "默认设置失败，开关没有比较"
+                if baseline_failed
+                else V.STATUS_ZH.get(c.get("status"), c.get("status") or "—")
+            )
+            + (f"：{c['why']}" if c.get("why") else ""),
         ),
     ]
     if c.get("detail"):
@@ -592,7 +733,9 @@ def not_measured(res: dict) -> str:
     return "".join(out)
 
 
-def rules() -> str:
+def rules(res: dict | None = None) -> str:
+    if (res or {}).get("quick"):
+        return quick_rules(res)
     return (
         '<details class="block"><summary><h3>怎么判定</h3><span>噪声、更好与 best.env 的规则</span></summary><div class="prose">'
         "<p>每个开关的两侧交替运行（A B B A A B），每侧的值是几次运行的中位数，范围是最小到最大。</p>"
@@ -603,6 +746,28 @@ def rules() -> str:
         "<p>正确性先于速度：输出比较没有通过的开关不测速度。“逐位相同”的开关才可能进入 best.env；"
         "还要求只改环境变量、对照组是默认设置、主指标是速度且更快，并且同一开关的其他实验没有反对（失败、没测完、输出不同、某个指标变差）。"
         "最后所有入选的开关一起打开，在每个受影响的负载上对基线再测一次，因为收益不能相加；没有确认时去掉单项收益最小的开关再测。</p>"
+        "</div></details>"
+    )
+
+
+def quick_rules(res: dict) -> str:
+    """The rules of a quick session (--quick): fewer repeats, no A/A, no combined run, nothing in best.env."""
+    n = esc(res.get("repeats") or 2)
+    return (
+        '<details class="block"><summary><h3>怎么判定</h3><span>快速会话的噪声、更好与二分规则</span></summary><div class="prose">'
+        f"<p>这是快速会话（<code>--quick</code>）：只测 ALL-* 行。每行的两侧各运行 {n} 次，按 A B B A 交替，没有预热；"
+        "每侧的值是这几次的中位数，范围是最小到最大。</p>"
+        "<p>快速会话不做 A/A：噪声底取 A 侧自身的离散，即最小噪声（通常 1%，确定性的计数如 KV 容量为 0）"
+        "与 A 侧相对范围的一半中较大的一个。次数少，所以噪声底比完整会话粗。</p>"
+        "<p>B 相对 A 的变化不超过噪声底时是“未定”。超过时，只有 B 的每一次都好于 A 的每一次才是“更好”，"
+        "每一次都差于才是“更差”；样本重叠仍是“未定”。少于规定次数的一串一律是“未定”。噪声内的差异从不算收益。</p>"
+        "<p>正确性先于速度：B 的输出与 A 不逐位相同的行不测速度。没有合并运行，best.env 不导出任何开关；"
+        "要导出开关，跑一次完整会话（<code>fork/dev card run</code>）。</p>"
+        "<p>二分：正确性不通过，或者主指标不是“更好”（未定、更差、否定规则成立、B 的速度运行失败）的行，"
+        "把开关按 profile 文件的顺序对半拆开，每一半对同一个 A 先查正确性、（不更快时）再测速度；有问题的一半继续拆到单个开关。"
+        "两半各自通过、只有一起才不通过时，再找相互作用的一对：前一半加上后一半逐个增加的前缀，找出补上失败的那个开关，"
+        "再用前一半的前缀找出它的搭档，最后单独查这一对。最后去掉找到的原因（一对里去掉后加上的那个）再测一次其余的开关。"
+        "A 侧（默认）自己失败的行不二分。</p>"
         "</div></details>"
     )
 

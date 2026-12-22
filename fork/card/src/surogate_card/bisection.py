@@ -1,0 +1,289 @@
+"""Bisection of an all-on row (ALL-*) that failed its correctness or was not better than the default.
+
+The trigger: the row's correctness failed (B's outputs differ from A's, or a B run failed), or its correctness
+passed and its speed series is complete but its primary metric is not judged better, a refute rule holds or a
+speed run failed. A row whose A side (the default) failed is not bisected: the baseline has to work first.
+
+The search halves the row's switches (in the order of the profile files):
+  - a node is a subset of the switches, run against the row's own A: correctness first (one capture of B,
+    compared with the row's A capture, or with A and A2 for training series), then, when the row was not
+    better, its speed series (A B B A, the row's repeats);
+  - a node is bad when its correctness fails, or when (speed) a run fails, its primary metric is worse or a
+    refute rule holds;
+  - both halves of a bad set are evaluated and every bad half is halved again, down to single switches: the
+    culprits. When neither half is bad:
+      correctness: the switches fail only together, and a pair search follows (see pair()): the first half
+      plus a growing prefix of the second names the switch x that completes the failure, then a growing
+      prefix of the first half plus that prefix names its partner y, and {y, x} alone is checked. A pair that
+      fails alone is recorded in `pairs`; otherwise the set stays in `unexplained` (more than two switches act
+      together) with the switches found in `involved`. Either way x is dropped from the set to try next;
+      speed: no half is measurably slower, so no single switch explains it; the set is recorded as unexplained;
+  - last, the row's switches without the culprits and the dropped switches are measured once more
+    (correctness and speed): the set to try next.
+
+Every node's steps are ordinary journal steps (capture:bisect-..., compare:..., speed:...), so a bisection
+resumes, and the report recomputes it from the journal (run=False) without running anything. A step that
+does not fit the time budget stops it; the result says what is still open.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import replace
+
+from . import catalog as C
+
+STATES = ("not_needed", "waiting", "baseline", "running", "done")
+
+
+def node_id(row: C.Experiment, names: list[str]) -> str:
+    h = hashlib.sha1(json.dumps(sorted(names)).encode()).hexdigest()[:8]
+    return f"bisect-{row.id}-{h}"
+
+
+def node(row: C.Experiment, subset: list) -> C.Experiment:
+    """The row with only `subset` of its profile switches on its B side (anything else of B kept)."""
+    names = {v.name for v in row.profile_vars}
+    env = {k: v for k, v in row.b.env.items() if k not in names}
+    env.update({v.name: v.value for v in subset})
+    return replace(
+        row,
+        id=node_id(row, [v.name for v in subset]),
+        b=C.Side(env=env, args=list(row.b.args), set=dict(row.b.set), model=row.b.model),
+        checks=[],
+        check_env_b={},
+        b_expect=[],
+        b_reject=[],
+        profile_vars=list(subset),
+    )
+
+
+def trigger(sess, row: C.Experiment) -> tuple[str | None, str]:
+    """("correctness" | "speed" | "baseline" | "waiting" | None, why)."""
+    if row.mode != "ab" or not row.profile_vars:
+        return None, ""
+    c = sess.correct(row)
+    a = sess.j.done(f"capture:{row.id}:A")
+    if c["status"] == "fail":
+        if a is not None and not a.get("ok"):
+            return "baseline", c.get("why", "")
+        return "correctness", c.get("why", "")
+    if not c["gate"]:
+        return ("waiting", "") if c["status"] == "pending" else (None, "")
+    an = sess.analyse(row)
+    if an["failed_runs"]:
+        a_failed = any(
+            r.get("side") == "A" and not r.get("ok")
+            for k, r in sess.j.steps.items()
+            if k.startswith(f"speed:{row.id}:")
+        )
+        if a_failed:
+            return "baseline", f"A 侧（默认）的速度运行失败 {an['failed_runs']} 次"
+        return "speed", f"B 侧的速度运行失败 {an['failed_runs']} 次"
+    if an["runs"] < 2 * sess.repeats:
+        return "waiting", ""
+    pm = an["metrics"].get(row.primary) or {}
+    if an["outcome"] == "refuted":
+        return "speed", "否定规则成立"
+    if pm.get("verdict") != "better":
+        word = {"worse": "更差", "undecided": "未定"}.get(pm.get("verdict"), "未定")
+        return "speed", f"主指标（{pm.get('label', row.primary)}）{word}：{pm.get('why', '')}".rstrip("：")
+    return None, ""
+
+
+def _correct(sess, row: C.Experiment, n: C.Experiment, run: bool) -> dict:
+    """The node's correctness against the row's A capture (and A2 for series)."""
+    a = sess.j.done(f"capture:{row.id}:A")
+    if a is None or not a.get("ok"):
+        return {"gate": False, "status": "pending", "why": "A 侧的对照运行没有完成"}
+    key = f"capture:{n.id}:B"
+    if run:
+        sess.step(key, lambda: sess.runner.run(key, n, n.b, "B", "capture", None), sess.estimate(row), n)
+    b = sess.j.done(key)
+    if b is None:
+        return {"gate": False, "status": "pending", "why": "对照运行未完成"}
+    if not b.get("ok"):
+        return {"gate": False, "status": "fail", "why": f"B 侧运行失败：{b.get('error', '')}"}
+    cmp = sess.compare_spec(row)
+    if cmp is None:
+        return {"gate": True, "status": "unproven", "identical": None, "why": "没有输出比较"}
+    if cmp.get("kind") == "command":
+        k2 = f"compare:{n.id}"
+        if run:
+            sess.step(
+                k2,
+                lambda: sess.runner.compare_command(
+                    k2, n, cmp["cmd"], sess.ctx.out / a["dir"], sess.ctx.out / b["dir"]
+                ),
+                300,
+                n,
+            )
+        r = sess.j.done(k2)
+        if r is None:
+            return {"gate": False, "status": "pending", "why": "输出比较未运行"}
+        identical, detail = bool(r.get("ok")), (r.get("output_tail") or "")[-400:]
+    else:
+        identical, detail, _ = sess.series_compare(row, cmp, a, b)
+    if identical is False and row.cls != "different":
+        return {"gate": False, "status": "fail", "why": "输出与默认不同", "detail": detail}
+    return {"gate": True, "status": "pass", "identical": identical, "why": "", "detail": detail}
+
+
+def _evaluate(sess, row: C.Experiment, subset: list, speed: bool, run: bool, role: str) -> dict:
+    n = node(row, subset)
+    out = {
+        "id": n.id,
+        "role": role,
+        "vars": [v.name for v in subset],
+        "topics": [v.topic for v in subset],
+        "state": "done",
+        "bad": False,
+        "reason": "",
+        "metric": None,
+    }
+    c = _correct(sess, row, n, run)
+    out["correct"] = {k: c.get(k) for k in ("gate", "status", "why", "identical")}
+    if c["status"] == "pending":
+        out["state"] = "pending"
+        return out
+    if not c["gate"]:
+        out.update(bad=True, reason="correctness")
+        return out
+    if not speed:
+        return out
+    if run:
+        sess.speed(n)
+    an = sess.analyse(n)
+    pm = an["metrics"].get(row.primary)
+    out["metric"] = pm
+    out["runs"], out["failed_runs"], out["outcome"] = an["runs"], an["failed_runs"], an["outcome"]
+    if an["failed_runs"]:
+        out.update(bad=True, reason="failed_runs")
+    elif an["runs"] < 2 * sess.repeats:
+        out["state"] = "pending"
+    elif an["outcome"] == "refuted" or (pm or {}).get("verdict") == "worse":
+        out.update(bad=True, reason="worse")
+    return out
+
+
+def pair(sess, row: C.Experiment, s: list, halves: list, run: bool, steps: list) -> dict | None:
+    """The pair search in a set s that fails correctness while both of its halves pass (None: a step is
+    pending). Sets known to fail (s itself) are not run again."""
+    h1, h2 = halves
+
+    def check(subset: list) -> dict | None:
+        r = _evaluate(sess, row, subset, False, run, "pair")
+        r["parent"] = [v.name for v in s]
+        steps.append(r)
+        return None if r["state"] == "pending" else r
+
+    k = len(h2)
+    for i in range(1, len(h2)):
+        r = check(h1 + h2[:i])
+        if r is None:
+            return None
+        if r["bad"]:
+            k = i
+            break
+    x = h2[k - 1]
+    j = len(h1)
+    for i in range(1, len(h1)):
+        r = check(h1[:i] + h2[:k])
+        if r is None:
+            return None
+        if r["bad"]:
+            j = i
+            break
+    y = h1[j - 1]
+    involved = [v.name for v in h1[:j] + h2[:k]]
+    confirmed = len(involved) == 2  # {y, x} is the failing set itself
+    if not confirmed:
+        r = check([y, x])
+        if r is None:
+            return None
+        confirmed = r["bad"]
+    return {"pair": [y.name, x.name], "confirmed": confirmed, "involved": involved, "drop": x.name}
+
+
+def bisect(sess, row: C.Experiment, run: bool) -> dict:
+    """The bisection of one all-on row; with run=True the missing steps are run (within the budget)."""
+    from .session import BudgetExceeded  # session imports this module
+
+    kind, why = trigger(sess, row)
+    out = {
+        "row": row.id,
+        "kind": kind,
+        "why": why,
+        "state": "not_needed" if kind is None else kind if kind in ("waiting", "baseline") else "running",
+        "steps": [],
+        "culprits": [],
+        "unexplained": [],
+        "pairs": [],
+        "involved": [],
+        "dropped": [],
+        "final": None,
+        "best": None,
+        "switches": len(row.profile_vars),
+    }
+    if kind not in ("correctness", "speed"):
+        return out
+    speed = kind == "speed"
+    names = {v.name: v for v in row.profile_vars}
+    try:
+        frontier = [list(row.profile_vars)]
+        complete = True
+        while frontier:
+            s = frontier.pop(0)
+            if len(s) == 1:
+                out["culprits"].append(s[0].name)
+                continue
+            halves = [s[: len(s) // 2], s[len(s) // 2 :]]
+            results = []
+            for h in halves:
+                r = _evaluate(sess, row, h, speed, run, "half")
+                r["parent"] = [v.name for v in s]
+                results.append(r)
+                out["steps"].append(r)
+                if r["state"] == "pending":
+                    break
+            if any(r["state"] == "pending" for r in results):
+                complete = False
+                break
+            bad = [h for h, r in zip(halves, results) if r["bad"]]
+            if not bad and not speed:
+                found = pair(sess, row, s, halves, run, out["steps"])
+                if found is None:
+                    complete = False
+                    break
+                out["dropped"].append(found["drop"])
+                if found["confirmed"]:
+                    out["pairs"].append(found["pair"])
+                else:
+                    out["unexplained"].append([v.name for v in s])
+                    out["involved"].append(found["involved"])
+                continue
+            if not bad:
+                out["unexplained"].append([v.name for v in s])
+                continue
+            frontier.extend(bad)
+        if complete:
+            out_ = set(out["culprits"]) | set(out["dropped"])
+            rest = [v for v in row.profile_vars if v.name not in out_]
+            if out_ and rest:
+                r = _evaluate(sess, row, rest, True, run, "final")
+                out["final"] = r
+                complete = r["state"] == "done"
+        out["state"] = "done" if complete else "running"
+    except BudgetExceeded:
+        out["state"] = "running"
+    measured = [r for r in out["steps"] + ([out["final"]] if out["final"] else []) if r.get("metric")]
+    good = [
+        r for r in measured if r["state"] == "done" and not r["bad"] and (r["metric"] or {}).get("verdict") == "better"
+    ]
+    if good:
+        best = max(good, key=lambda r: r["metric"].get("gain") or 0.0)
+        out["best"] = {"id": best["id"], "vars": best["vars"], "topics": best["topics"], "metric": best["metric"]}
+    out["culprit_topics"] = [names[c].topic for c in out["culprits"]]
+    out["pair_topics"] = [[names[n].topic for n in p] for p in out["pairs"]]
+    return out

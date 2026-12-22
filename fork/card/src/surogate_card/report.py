@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from . import bisection as B
 from . import catalog as C
 from . import journal as J
 from .results_page import render as page
@@ -58,6 +59,8 @@ def build(session, state: str) -> dict:
         reason = None
         if e.mode == "manual":
             reason = "需手动：" + e.manual_reason
+        elif not c["gate"] and e.all_on and not (session.j.done(f"capture:{e.id}:A") or {"ok": True}).get("ok"):
+            reason = f"默认设置失败，开关没有比较：{c.get('why', '')}"
         elif not c["gate"]:
             reason = f"{STATUS_ZH.get(c['status'], c['status'])}：{c.get('why', '')}"
         elif e.mode == "ab" and (item["speed"]["runs"] - item["speed"]["failed_runs"]) < 2 * session.repeats:
@@ -69,14 +72,19 @@ def build(session, state: str) -> dict:
                     else ""
                 )
                 + "；"
-                + ("时间预算用完或被中断" if state != "done" else "运行失败")
+                + {"done": "运行失败", "running": "会话还在进行"}.get(state, "时间预算用完或被中断")
             )
         if reason:
             not_measured.append({"id": e.id, "reason": reason})
         if e.reads_text:
             item["manual_reads"] = e.reads_text
+        if e.all_on:
+            item["switches"] = [v.as_dict() for v in e.profile_vars]
+            item["excluded"] = list(e.excluded)
+            item["profiles"] = [str(n) for n in e.raw.get("profiles", [])]
         exps.append(item)
     comb = session.combined_summary()
+    all_on = [B.bisect(session, e, run=False) for e in session.selected if e.all_on and e.mode == "ab"]
     m = session.j.data.get("machine") or {}
     res = {
         "schema": 1,
@@ -93,6 +101,8 @@ def build(session, state: str) -> dict:
         "experiments": exps,
         "combined": comb,
         "not_measured": not_measured,
+        "quick": bool(getattr(session, "quick", False)),
+        "bisections": all_on,
     }
     res["best_env"] = best_env(res)
     return res
@@ -154,6 +164,11 @@ def best_env(res: dict) -> str:
         f"功率上限 {m.get('power.limit [W]', m.get('power.limit', '?'))}"
     )
     lines.append("# 只含在这张卡上证明结果逐位相同且更快、并在合并运行中再次对基线确认过的开关。")
+    if res.get("quick"):
+        lines.append(
+            "# 快速会话（--quick）：ALL-* 行只回答“全部开关一起打开”的总效果，不做单项与合并运行，所以这里不导出任何开关；"
+            "手动使用的设置在 fork/card/profiles/*.env，一次完整会话（fork/dev card run）的 best.env 取代它们。"
+        )
     comb = res["combined"]
     final = comb.get("final")
     if final:

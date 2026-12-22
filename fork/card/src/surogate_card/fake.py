@@ -127,9 +127,17 @@ def _stop(signum, frame):
     raise _Stop()
 
 
+def model_key() -> str:
+    """Whose outputs a run produces: its experiment, or for a bisection node (bisect-<row>-<hash>) its row's,
+    because a node runs the row's workload and model with part of the row's switches."""
+    exp = os.environ.get("CARD_EXPERIMENT", "")
+    m = re.fullmatch(r"bisect-(.+)-[0-9a-f]{8}", exp)
+    return m.group(1) if m else exp
+
+
 def signature() -> str:
     """What the "model" outputs: the same for both sides unless an effect says the outputs differ."""
-    tag = os.environ.get("CARD_EXPERIMENT", "")
+    tag = model_key()
     if differs():
         tag += "|different"
     return hashlib.sha256(tag.encode()).hexdigest()[:16]
@@ -298,7 +306,7 @@ def train(args: list[str], experimental: bool = False) -> int:
     log = key("log_file", "train-log.json")
     note_memory(value("peak_mib"))
     tok_s = value("tok_s")
-    base = random.Random(os.environ.get("CARD_EXPERIMENT", ""))
+    base = random.Random(model_key())
     lines = []
     for s in range(steps):
         loss = 2.0 * math.exp(-s / 20) + base.random() * 0.01

@@ -61,6 +61,12 @@ message = "[fork fp8 frozen weights] amax=1 tiers=0 resolve_skip=0 direct=0"
 match = { SUROGATE_FORK_SERVE_SKIP_EMBED_PROJECTION = "1" }
 add = { kv_tokens = 6700.0, runtime_mib = -940.0 }
 
+# T66's control: the nvfp4-all vocabulary is not W8, so the switch changes nothing (cancels the effect above).
+[[effect]]
+experiment = "T66-s27b-nvfp4"
+match = { SUROGATE_FORK_SERVE_SKIP_EMBED_PROJECTION = "1" }
+add = { kv_tokens = -6700.0, runtime_mib = 940.0 }
+
 [[effect]]
 match = { SUROGATE_FORK_SERVE_SAMPLING_ROW_POOL = "8" }
 add = { kv_tokens = 1500.0, runtime_mib = -139.0 }
@@ -107,7 +113,30 @@ message = "minimum Engine runtime reservation requires 12.4 GiB, 2.9 GiB availab
 match = { SUROGATE_SERVE_CONVERSATION_CHECKPOINTS = "1" }
 add = { kv_tokens = 150000.0, runtime_mib = -9500.0 }
 
+# T68 by cell: the default refuses at 128 lanes; at 64 and 48 lanes with a fixed --kv-capacity the KV stays and
+# runtime= falls by the (lanes - 1) x 76 MiB of checkpoint slots; the agentic and eager rows see more KV.
 [[effect]]
+experiment = "T68-l128"
+match = { CARD_SIDE = "A" }
+fail = "start"
+message = "minimum Engine runtime reservation requires 12.4 GiB, 2.9 GiB available"
+
+[[effect]]
+experiment = "T68-l*"
+add = { runtime_mib = 12000.0 }
+
+[[effect]]
+experiment = "T68-l64"
+match = { SUROGATE_FORK_SERVE_ELASTIC_CHECKPOINTS = "1" }
+add = { runtime_mib = -4788.0 }
+
+[[effect]]
+experiment = "T68-l48"
+match = { SUROGATE_FORK_SERVE_ELASTIC_CHECKPOINTS = "1" }
+add = { runtime_mib = -3572.0 }
+
+[[effect]]
+experiment = "T68-[!l]*"
 match = { SUROGATE_FORK_SERVE_ELASTIC_CHECKPOINTS = "1" }
 add = { kv_tokens = 150000.0, runtime_mib = -9600.0 }
 
@@ -177,3 +206,11 @@ match = { CARD_SIDE = "B" }
 scale = { tok_s = 1.2 }
 add = { peak_mib = 6000.0 }
 message = "[recompute: auto] recompute=false: 9000 MiB stayed free, margin 2048 MiB"
+
+# -- the all-on rows of `fork/dev card run --quick` (synthetic) -------------------------------------
+# T89 slows the NVFP4 row down, so its bisection has a speed culprit to find (the GGUF rows stay faster);
+# the crash of SUROGATE_FORK_HOST_GRAD_ACCUM above gives the cpu_training row a correctness culprit.
+[[effect]]
+experiment = "*ALL-nvfp4-*"
+match = { SUROGATE_FORK_SERVE_DECODE_PDL = "1" }
+scale = { decode_tok_s = 0.9 }

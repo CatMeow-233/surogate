@@ -151,6 +151,7 @@ def test_the_rule_counts_a_topic_without_an_experiment(tmp_path):
     assert len(kept) < len(blocks)
     cut = tmp_path / "experiments.toml"
     cut.write_text("\n[[experiment]]\n".join(kept), encoding="utf-8")
+    (tmp_path / "profiles").symlink_to(CARD / "profiles")  # the all-on rows read their switches there
     topics = {e.topic for e in C.load(cut).experiments}
     with_switch = {t["id"] for t in ledger_topics() if SWITCH_NAME.search(t.get("switch", ""))}
     assert "T39" in with_switch - topics - set(SWITCH_TOPICS_WITHOUT_EXPERIMENT)
@@ -256,7 +257,7 @@ def test_a_row_judged_only_by_a_refute_rule_cannot_confirm_on_its_primary_alone(
 def test_priority_one_is_the_first_session_in_the_documented_order():
     """Priority 1 runs in catalog order: the 27B one-user rows, then serving memory at 128 lanes, then training."""
     cat = C.load(CARD / "experiments.toml")
-    first = [e.id for e in cat.experiments if e.priority == 1]
+    first = [e.id for e in cat.experiments if e.priority == 1 and not e.all_on]  # ALL-*: the quick session
     card_md = (ROOT / "fork/docs/card.md").read_text(encoding="utf-8")
     section = card_md.split("## 第一次会话", 1)[1].split("\n## ", 1)[0]
     assert re.findall(r"^\| `([^`]+)`", section, re.MULTILINE) == first, "card.md's first-session table is stale"
@@ -553,6 +554,67 @@ def test_the_repository_catalog_runs_on_the_fake_tools(tmp_path):
     assert "export SUROGATE_FORK_REPLAY_DCE=1" in (out / "best.env").read_text(encoding="utf-8")
     fake = tomllib.loads((CARD / "fake" / "profile.toml").read_text(encoding="utf-8"))
     assert fake["gpu_name"].endswith("(synthetic)")
+
+
+def a_free_rule(rule: dict) -> bool:
+    """A rule apply_rule can decide on B alone."""
+    return not ({"min_ratio", "max_ratio", "min_delta", "max_delta", "verdict"} & set(rule))
+
+
+def test_startup_memory_rules_can_hold():
+    """Startup-memory cells judged on what they can show (a review of T67/T68, not a GPU result).
+
+    runtime= includes the KV pages, so under --kv-capacity auto a smaller fixed reservation becomes KV and runtime=
+    hardly moves: a runtime_mib bound needs an explicit --kv-capacity, and it cannot be larger than what T68 saves,
+    (lanes - 1) x 76 MiB (performance.md T68). Where the fake profile refuses A (the default at 128 lanes), A has no
+    numbers and every rule that compares with A stays undecided, so those cells judge B alone.
+    """
+    cat = C.load(CARD / "experiments.toml")
+    fake = tomllib.loads((CARD / "fake" / "profile.toml").read_text(encoding="utf-8"))
+    refused_a = {
+        f["experiment"] for f in fake["effect"] if f.get("fail") == "start" and f.get("match") == {"CARD_SIDE": "A"}
+    }
+    assert {"P0-1-l128", "T68-l128"} <= refused_a
+    for e in cat.experiments:
+        if e.id in refused_a:
+            assert e.expect and all(a_free_rule(r) for r in e.expect), e.id
+        runtime = [r for r in e.expect if r["metric"] == "runtime_mib" and "max_delta" in r]
+        if not runtime:
+            continue
+        assert C.merged_vars(cat, e).get("kv", "auto") != "auto", f"{e.id}: runtime= under --kv-capacity auto"
+        if e.id.startswith("T68-l"):
+            lanes = int(C.merged_vars(cat, e)["lanes"])
+            assert runtime[0]["max_delta"] >= -(lanes - 1) * 76, f"{e.id}: asks for more than T68 can save"
+
+
+def test_replay_dce_is_not_expected_to_act_under_fp8_hybrid():
+    """fp8-hybrid always creates the FP8 delayed-scaling state, and T31's hook skips nothing then."""
+    cat = C.load(CARD / "experiments.toml")
+    seen = 0
+    for e in cat.experiments:
+        if e.b.env.get("SUROGATE_FORK_REPLAY_DCE") != "1" or e.a.env.get("SUROGATE_FORK_REPLAY_DCE") == "1":
+            continue
+        base = C.merged_vars(cat, e).get("base_yaml")
+        if not base:
+            continue
+        recipe = re.search(r"^recipe:\s*(\S+)", (ROOT / base).read_text(encoding="utf-8"), re.MULTILINE)
+        seen += 1
+        assert recipe is None or recipe.group(1) not in ("fp8-hybrid", "fp8_hybrid"), (
+            f"{e.id}: turns on T31 on an fp8-hybrid config ({base}), where it is inert"
+        )
+    assert seen >= 3
+
+
+def test_memory_cells_decide_on_the_fake_tools(tmp_path):
+    out = tmp_path / "mem"
+    ids = "P0-1-l128,T68-l128,T68-l64,T68-l48,T67-q8b-w8,T66-s27b-nvfp4"
+    code = cli.main(
+        ["--root", str(ROOT), "run", "--dry-run", "--out", str(out), "--gpu", "", "--repeats", "2", "--ids", ids]
+    )
+    assert code == 0
+    res = results(out)
+    outcomes = {i: exp(res, i)["speed"]["outcome"] for i in ids.split(",")}
+    assert set(outcomes.values()) == {"confirmed"}, outcomes
 
 
 # -- the gates of best.env ------------------------------------------------------------------------

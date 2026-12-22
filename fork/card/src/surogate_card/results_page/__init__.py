@@ -43,11 +43,20 @@ def render(res: dict) -> str:
         f"<title>{esc(title)}</title><script>{THEME_BOOT}</script><style>{asset('page.css')}</style></head><body>"
     )
     measured = V.counts(res)
-    charts = (
-        [S.hero_chart(res, hv), S.effects(res), S.memory(res), S.speculative(res)]
-        if measured["ab"] or measured["fail"]
-        else [S.nothing_yet(res)]
-    )
+    ao = V.all_on(res)
+    if ao["rows"] or ao["manual"]:
+        # a session with all-on rows leads with them; the single switches follow when there are any
+        charts = [S.all_on(res)] + (
+            [S.hero_chart(res, hv), S.effects(res), S.memory(res), S.speculative(res)]
+            if measured["ab"] or measured["fail"]
+            else []
+        )
+    else:
+        charts = (
+            [S.hero_chart(res, hv), S.effects(res), S.memory(res), S.speculative(res)]
+            if measured["ab"] or measured["fail"]
+            else [S.nothing_yet(res)]
+        )
     body = [
         S.synthetic_strip(res),
         S.field(res, hv),

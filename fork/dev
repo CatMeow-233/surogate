@@ -84,6 +84,8 @@ Commands
                                     one unattended RTX 5090 session: machine record, correctness checks, then
                                     speed and memory of the switches that passed, results page and best.env
                                     (fork/card, guide fork/docs/card.md; --dry-run uses fake executables)
+                                    run --quick: every switch of a workload together against the default
+                                    (rows ALL-*, settings in fork/card/profiles), failing rows bisected
   fmt                               clang-format the lines changed since upstream; ruff check --fix and
                                     ruff format fork code (needs ruff and git clang-format)
   check                             ledger, generated maps, doc links and make targets

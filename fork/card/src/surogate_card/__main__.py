@@ -2,6 +2,9 @@
 
     fork/dev card run    [--out DIR] [--ids ID,...|--max-priority N] [--budget 8h] [--inputs FILE] [--gpu N] [--repeats N]
                          [--dry-run [--fake-profile FILE]] [--retry-failed] [--keep-env] [--tool NAME=CMD]
+    fork/dev card run --quick [--budget 5h] ...               the all-on rows (ALL-*): every switch of a workload
+                                                              together against the default, then a bisection
+                                                              of the rows that fail or are not better
     fork/dev card list   [--ids ID,...] [--inputs FILE]       what would run, and what is missing
     fork/dev card report --out DIR                            rebuild results.json, index.html, best.env
     fork/dev card check                                       validate the catalog
@@ -114,7 +117,12 @@ def current_uuid(runner: X.Runner, env: dict) -> str | None:
 def build(args) -> tuple[C.Catalog, X.Context, J.Journal, dict]:
     root = Path(args.root).resolve()
     cat = C.load(Path(args.catalog))
-    out = Path(args.out or (root / "build" / "card" / ("dry-run" if args.dry_run else "run"))).resolve()
+    leaf = (
+        ("quick-dry-run" if args.dry_run else "quick")
+        if getattr(args, "quick", False)
+        else ("dry-run" if args.dry_run else "run")
+    )
+    out = Path(args.out or (root / "build" / "card" / leaf)).resolve()
     out.mkdir(parents=True, exist_ok=True)
     fake = {}
     fake_path = None
@@ -165,7 +173,18 @@ def cmd_run(args) -> int:
         max_new_steps=args.max_new_steps,
         retry_failed=args.retry_failed,
         fake_profile_data=fake,
+        quick=args.quick,
+        on_progress=(lambda sx: R.write(ctx.out, R.build(sx, "running"))) if args.quick else None,
     )
+    if args.quick and journal.data.get("sessions") and not journal.data["sessions"][-1].get("quick"):
+        print(
+            "fork/dev card: 这个输出目录里是完整会话的结果，快速会话换一个 --out（默认 build/card/quick）。",
+            file=sys.stderr,
+        )
+        return 4
+    if not args.quick and journal.data.get("sessions") and journal.data["sessions"][-1].get("quick"):
+        print("fork/dev card: 这个输出目录里是快速会话（--quick）的结果，完整会话换一个 --out。", file=sys.stderr)
+        return 4
     old = S.M.fingerprint(journal.data.get("machine"))
     if old:
         now = current_uuid(sess.runner, ctx.base_env())
@@ -225,6 +244,7 @@ def cmd_list(args) -> int:
         max_priority=args.max_priority,
         repeats=args.repeats,
         fake_profile_data=fake,
+        quick=args.quick,
     )
     total, groups = 0.0, set()
     r = sess.repeats
@@ -239,15 +259,16 @@ def cmd_list(args) -> int:
             if e.mode == "ab":
                 cmp = sess.compare_spec(e)
                 runs = 2 + (1 if isinstance(cmp, dict) and cmp.get("baseline_twice") else 0)
-                runs += int(w.get("warmup_runs", cat.defaults.get("warmup_runs", 1))) + 2 * r
+                runs += (0 if args.quick else int(w.get("warmup_runs", cat.defaults.get("warmup_runs", 1)))) + 2 * r
                 g = S.group_key(cat, e)
-                if g not in groups:
+                if g not in groups and not args.quick:
                     groups.add(g)
                     runs += 2 * int(cat.defaults.get("noise_repeats", r))
             est = runs * one + 60 * len(e.checks)
             total += est
         print(f"{e.id:30s} {e.topic:12s} {e.mode:6s} {e.cls:10s} {est / 3600:5.1f} h  {st}")
-    print(f"可运行的实验合计约 {total / 3600:.1f} 小时（按目录表的 est_s 估计，不含合并运行；不是测量）")
+    extra = "不含二分" if args.quick else "不含合并运行"
+    print(f"可运行的实验合计约 {total / 3600:.1f} 小时（按目录表的 est_s 估计，{extra}；不是测量）")
     return 0
 
 
@@ -261,6 +282,7 @@ def cmd_report(args) -> int:
         max_priority=args.max_priority,
         repeats=args.repeats or (journal.data["sessions"][-1].get("repeats") if journal.data.get("sessions") else None),
         fake_profile_data=fake,
+        quick=args.quick or bool(journal.data.get("sessions") and journal.data["sessions"][-1].get("quick")),
     )
     if journal.data.get("sessions") and not args.ids:
         seen = {i for sx in journal.data["sessions"] for i in sx["ids"]}
@@ -296,6 +318,11 @@ def main(argv=None) -> int:
         s.add_argument("--port")
         s.add_argument("--tool", action="append")
         s.add_argument("--repeats", type=int)
+        s.add_argument(
+            "--quick",
+            action="store_true",
+            help="the all-on rows ALL-* (every switch of a workload against the default; default out build/card/quick)",
+        )
         s.add_argument(
             "--max-priority",
             type=int,

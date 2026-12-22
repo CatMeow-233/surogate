@@ -38,7 +38,8 @@ VERDICT_WORDS = {
 }
 OUTCOME_ZH = {"confirmed": "证实", "refuted": "否定", "undecided": "未定"}
 CLASS_ZH = {"identical": "逐位相同", "tolerance": "容差内", "different": "结果不同"}
-STATE_ZH = {"done": "完成", "interrupted": "被中断（可续跑）", "budget": "时间预算用完（可续跑）"}
+STATE_ZH = {"done": "完成", "interrupted": "被中断（可续跑）", "budget": "时间预算用完（可续跑）", "running": "进行中"}
+ALL_PREFIX = "ALL-"
 
 
 # -- small accessors -----------------------------------------------------------------------------
@@ -177,7 +178,17 @@ def not_comparable_because(x: dict, name: str) -> str:
     return f"{'、'.join(sides)} 侧没有每次都启动，不可比"
 
 
+def is_all_on(x: dict) -> bool:
+    """An all-on row (ALL-*): every switch of a workload against the default; drawn in its own section."""
+    return str(x.get("id", "")).startswith(ALL_PREFIX)
+
+
 def experiments(res: dict) -> list[dict]:
+    """The single-switch experiments; the all-on rows are left to all_on() (and the full table)."""
+    return [x for x in res.get("experiments") or [] if not is_all_on(x)]
+
+
+def all_experiments(res: dict) -> list[dict]:
     return list(res.get("experiments") or [])
 
 
@@ -227,7 +238,9 @@ def state_notes(res: dict) -> list[str]:
     rounds = (res.get("combined") or {}).get("rounds") or []
     combined_open = bool(rounds) and not rounds[-1].get("complete", True)
     notes = []
-    if state != "done":
+    if state == "running":
+        notes.append("会话进行中：这一页在每一行测完之后重写，结束时再写一次。")
+    elif state != "done":
         notes.append(f"会话{STATE_ZH.get(state, state)}：用同样的命令再运行一次即可续跑，已完成的步骤保留。")
     if pending:
         notes.append(
@@ -610,7 +623,7 @@ def _who(r: dict) -> str:
 def tokens(res: dict) -> list[str]:
     """Ids and model names that the headline must not break at their hyphens."""
     out = set()
-    for x in experiments(res):
+    for x in all_experiments(res):
         out.update(v for v in (x.get("id"), x.get("model")) if v)
     return sorted(out, key=len, reverse=True)
 
@@ -1031,3 +1044,274 @@ def machine_line(res: dict) -> list[str]:
     if gen:
         parts.append(gen[:10])
     return parts
+
+
+# -- the all-on rows (fork/dev card run --quick) ------------------------------------------------------
+
+BISECT_KIND_ZH = {"correctness": "正确性", "speed": "速度"}
+
+
+def all_on(res: dict) -> dict:
+    """The all-on rows (ALL-*): one per workload, every switch of one class against the default.
+
+    Each row: its switches (from the profile files), what it leaves out, its state (better, worse,
+    undecided, fail, pending, missing), the bar of its primary metric when both sides are numbers, and its
+    bisection. blocks groups the bars by family, unit and direction as the first chart draws them.
+    """
+    bis = {b.get("row"): b for b in res.get("bisections") or []}
+    reasons = {n.get("id"): n.get("reason", "") for n in res.get("not_measured") or []}
+    rows, manual = [], []
+    repeats = int(res.get("repeats") or 2)
+    for x in all_experiments(res):
+        if not is_all_on(x):
+            continue
+        if x.get("mode") == "manual":
+            manual.append({"id": x["id"], "title": x.get("title", ""), "why": reasons.get(x["id"], "")})
+            continue
+        c = x.get("correctness") or {}
+        st = c.get("status")
+        m = primary(x)
+        drawable = bool(m) and comparable(m) and _drawable(m) and not unstarted(x)
+        if drawable:
+            state, note = verdict(m), ""
+        elif st == "fail":
+            state, note = "fail", c.get("why", "")
+        elif st == "pending" or (c.get("gate") and not is_ab(x)):
+            state, note = "pending", "还没有测"
+        elif st in NOT_RUN:
+            state, note = "missing", reasons.get(x["id"]) or STATUS_ZH.get(st, st)
+        elif is_ab(x) and count(x["speed"].get("runs")) - count(x["speed"].get("failed_runs")) < 2 * repeats:
+            state, note = (
+                ("worse" if count(x["speed"].get("failed_runs")) else "pending"),
+                (
+                    f"速度运行失败 {count(x['speed']['failed_runs'])} 次"
+                    if count(x["speed"].get("failed_runs"))
+                    else "速度没有测完"
+                ),
+            )
+        else:
+            state, note = "undecided", why_not_comparable(m)
+        if (bis.get(x["id"]) or {}).get("kind") == "baseline":
+            # the default itself failed: nothing is known about the switches yet
+            state, note = "baseline", (bis[x["id"]].get("why") or "") or note
+        rows.append(
+            {
+                "id": x["id"],
+                "title": x.get("title", ""),
+                "model": x.get("model") or "",
+                "family": family(x),
+                "class": x.get("class", ""),
+                "switches": list(x.get("switches") or []),
+                "excluded": list(x.get("excluded") or []),
+                "profiles": list(x.get("profiles") or []),
+                "status": st,
+                "metric": m,
+                "drawable": drawable,
+                "state": state,
+                "note": note,
+                "bar": _hero_row(x, m, "all", None, combined=True) if drawable else None,
+                "bisect": bis.get(x["id"]),
+                "pass": x.get("pass", ""),
+            }
+        )
+    units: dict[tuple, list] = {}
+    order = {f: i for i, (f, _) in enumerate(FAMILIES)}
+    for r in sorted((r for r in rows if r["bar"]), key=lambda r: order.get(r["family"], 9)):
+        b = r["bar"]
+        units.setdefault((r["family"], b["unit"], b["better"]), []).append({**b, "switches": len(r["switches"])})
+    blocks = []
+    for (fam, unit, better), rs in units.items():
+        top = max(max(s["max"] for s in (q["a"], q["b"]) if s) for q in rs)
+        blocks.append({"family": fam, "unit": unit, "better": better, "rows": rs, "max": top})
+    return {
+        "rows": rows,
+        "manual": manual,
+        "blocks": blocks,
+        "switches": len({v.get("name") for r in rows for v in r["switches"]}),
+    }
+
+
+def all_on_headline(res: dict, ao: dict) -> str:
+    rows = ao["rows"]
+    lead = f"全部开关一起打开（{len(rows)} 个负载、共 {ao['switches']} 个开关，对默认设置）"
+    done = [r for r in rows if r["drawable"]]
+    better = sorted((r for r in done if r["state"] == "better"), key=lambda r: -(r["bar"]["gain"] or 0))
+    bad = [r for r in rows if r["state"] in ("fail", "worse", "undecided")]
+    base = [r for r in rows if r["state"] == "baseline"]
+    if not done and not bad and not base:
+        return lead + "：还没有一行测完。"
+    models = [r["model"] for r in rows]
+
+    def who(r):  # the model, or the row's id when two rows serve or train the same model
+        return r["id"] if not r["model"] or models.count(r["model"]) > 1 else r["model"]
+
+    parts = [
+        f"{who(r)} {_spaced(_short_label(r['bar']['label']))}{_plain(r['bar']['word'])} {pct(r['bar']['gain'], sign=False)}"
+        for r in better[:2]
+    ]
+    text = lead + (
+        "：" + "，".join(parts)
+        if parts
+        else f"：测完的 {len(done)} 行没有一行超出噪声地更好"
+        if done
+        else "：没有一行测完"
+    )
+    if len(better) > 2:
+        text += f"，另有 {len(better) - 2} 行更好"
+    if bad:
+        open_ = any((r["bisect"] or {}).get("state") in ("running", "waiting") for r in bad)
+        text += f"；{len(bad)} 行正确性未通过或不更好，" + ("二分还在进行，进展在下面" if open_ else "二分的结果在下面")
+    if base:
+        text += f"；{len(base)} 行默认设置自己失败，这些开关还没有比较"
+    return text + "。"
+
+
+def all_on_figures(res: dict, ao: dict) -> list[dict]:
+    """The three large figures of the field for a session with all-on rows: serving and training speed,
+    then memory or capacity, each the largest gain of an all-on row of that family."""
+    out = []
+    specs = (
+        ("serve", "服务", lambda r: r["family"] == "serve" and r["bar"]["kind"] == "speed"),
+        ("train", "训练", lambda r: r["family"] == "train" and r["bar"]["kind"] == "speed"),
+        ("memory", "显存与容量", lambda r: r["bar"]["kind"] in SPACE),
+    )
+    for fam, title, pick in specs:
+        cands = [r for r in ao["rows"] if r["bar"] and pick(r)]
+        fig = {"family": fam, "title": title, "measured": len(cands)}
+        good = [r for r in cands if r["state"] == "better" and finite(r["bar"]["gain"])]
+        if good:
+            r = max(good, key=lambda r: r["bar"]["gain"])
+            b = r["bar"]
+            fig.update(
+                state="gain",
+                big=pct(b["gain"]),
+                word=b["word"],
+                what=b["label"],
+                ab=_ab(b["a"], b["b"], b["unit"]),
+                where=" · ".join(v for v in (r["model"], r["id"]) if v),
+                qualifier=f"全部 {len(r['switches'])} 个开关一起，对默认；单行测量，不在 best.env 中",
+            )
+        elif cands:
+            fig.update(
+                state="none",
+                big="无",
+                word="",
+                what=f"测了 {len(cands)} 行，没有超出噪声的收益",
+                where="",
+                qualifier="",
+            )
+        else:
+            fig.update(state="absent", big="—", word="", what="这次没有测", where="", qualifier="")
+        out.append(fig)
+    return out
+
+
+def _switch_names(row: dict, names: list[str]) -> str:
+    by = {v.get("name"): v for v in row["switches"]}
+    return "、".join(f"{by[n]['topic']} {n}={by[n]['value']}" if n in by else n for n in names)
+
+
+def _metric_text(m: dict | None) -> str:
+    if not m or not finite(m.get("gain")):
+        return "没有可比较的读数"
+    return f"{_spaced(_short_label(m.get('label', '')))}{verdict_word(m)} {pct(m['gain'])}"
+
+
+def bisect_view(row: dict) -> dict | None:
+    """What the page says about the bisection of one all-on row: the cause, the next step, the steps."""
+    b = row.get("bisect")
+    if not b or b.get("kind") in (None, "waiting"):
+        return None
+    kind = b.get("kind")
+    if kind == "baseline":
+        return {
+            "title": "没有二分：默认设置自己没有跑通",
+            "next": f"A 侧（默认）失败：{b.get('why', '')}。先让默认配置在这张卡上跑通，再看这些开关。",
+            "tone": "bad",
+            "steps": [],
+            "why": b.get("why", ""),
+        }
+    culprits = b.get("culprits") or []
+    pairs = b.get("pairs") or []
+    dropped = b.get("dropped") or []
+    final = b.get("final")
+    lines = []
+    if b.get("state") != "done":
+        lines.append("二分还没有做完（时间预算用完、被中断或还在进行）；用同样的命令续跑会接着做。")
+    if culprits:
+        what = {"correctness": "一起打开时不通过", "speed": "让这一行变差"}[kind]
+        lines.append(f"{what}的是 {_switch_names(row, culprits)}。")
+        lines.append("下一步：先不打开它，用单项的条目（fork/dev card run --ids <topic>）查原因。")
+    for pr in pairs:
+        lines.append(
+            f"{_switch_names(row, pr)} 各自通过、两个一起打开才不通过：这一对开关有相互作用"
+            "（单项的条目各自只开一个，查不出来）。下一步：先不打开后一个；查原因要把这两个一起打开，对照默认设置。"
+        )
+    unexplained = b.get("unexplained") or []
+    involved = b.get("involved") or []
+    for i, s in enumerate(unexplained):
+        if kind == "correctness":
+            inv = involved[i] if i < len(involved) else s
+            lines.append(
+                f"{_switch_names(row, s)} 两半各自都通过、只有一起打开才不通过，而且找到的那一对单独打开时通过："
+                f"相互作用涉及两个以上的开关（{_switch_names(row, inv)} 一起打开时不通过）。"
+                "下一步：把这些开关两两、三三组合，对照默认设置查原因；单项的条目各自只开一个，查不出来。"
+            )
+        else:
+            lines.append(
+                f"{_switch_names(row, s)} 的两半都没有超出噪声地变差：不更快是因为这些开关在这个负载上的收益在噪声内，"
+                "不是某一个开关拖慢了它。"
+            )
+    if dropped and kind == "correctness":
+        lines.append(f"下一次可以一起打开的组合不含 {_switch_names(row, dropped)}（相互作用里后加上的那个）。")
+    if final and (culprits or dropped):
+        rest = len(final.get("vars") or [])
+        fc = final.get("correct") or {}
+        if final.get("state") != "done":
+            lines.append(f"去掉之后其余 {rest} 个开关的复测还没有做完。")
+        elif not fc.get("gate"):
+            lines.append(f"去掉之后其余 {rest} 个开关仍不通过（{fc.get('why', '')}）：还有别的原因或相互作用。")
+        else:
+            lines.append(f"去掉之后其余 {rest} 个开关：正确性通过，{_metric_text(final.get('metric'))}。")
+    elif culprits and len(set(culprits) | set(dropped)) == len(row["switches"]):
+        lines.append("这一行的开关都被判为原因，没有剩下可以一起打开的。")
+    best = b.get("best")
+    if best and set(best.get("vars") or []) != {v.get("name") for v in row["switches"]}:
+        lines.append(f"测过的组合里最好的是 {_switch_names(row, best['vars'])}：{_metric_text(best.get('metric'))}。")
+    if b.get("state") == "done" and not culprits and not pairs and not unexplained:
+        lines.append("二分没有找到原因。")
+    steps, seen = [], {s.get("id") for s in b.get("steps") or []}
+    for s in (b.get("steps") or []) + ([final] if final else []):
+        c = s.get("correct") or {}
+        m = s.get("metric")
+        if s.get("state") != "done":
+            res_text, v = "未完成", "undecided"
+        elif not c.get("gate"):
+            res_text, v = "不通过：" + (c.get("why") or ""), "worse"
+        elif m is None:
+            res_text, v = "通过（这一步只查正确性）", "undecided"
+        else:
+            res_text, v = _metric_text(m), verdict(m)
+        steps.append(
+            {
+                "role": (
+                    ("去掉原因后复测" + ("（同上面一步，结果复用）" if s.get("id") in seen else ""))
+                    if s.get("role") == "final"
+                    else "找相互作用"
+                    if s.get("role") == "pair"
+                    else "一半"
+                ),
+                "switches": _switch_names(row, s.get("vars") or []),
+                "n": len(s.get("vars") or []),
+                "result": res_text,
+                "verdict": v,
+                "bad": bool(s.get("bad")) and s.get("role") == "half",
+            }
+        )
+    return {
+        "title": f"二分（{BISECT_KIND_ZH.get(kind, kind)}）：{b.get('why', '')}",
+        "next": "".join(lines),
+        "tone": "bad" if culprits or pairs or unexplained or b.get("state") != "done" else "ok",
+        "steps": steps,
+        "why": b.get("why", ""),
+    }

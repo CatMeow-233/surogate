@@ -11,6 +11,11 @@ The catalog is data. A later package adds an [[experiment]] (and, when it needs 
 
 An argv element that is exactly "{tool.<name>}" or "{args}" is replaced by several elements: the
 tool's command, or the side's extra arguments. Unknown placeholders are errors at load time.
+
+The all-on rows (ids ALL-*, topic "ALL") take their B environment from switch profiles
+(fork/card/profiles/<name>.env next to the catalog, see profiles.py): `profiles = ["serve-gguf"]`. They list
+what they leave out and why in `excluded`. `fork/dev card run --quick` runs them; other sessions only when
+--ids names them.
 """
 
 from __future__ import annotations
@@ -23,6 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import SCHEMA
+from . import profiles as P
 
 CLASSES = ("identical", "tolerance", "different")
 MODES = ("ab", "record", "manual")
@@ -31,6 +37,7 @@ BETTER = ("higher", "lower", "none")
 READERS = ("json", "regex", "train_log", "jsonl", "gpu", "run")
 SOURCES = ("client", "server", "stdout", "stderr", "log")
 AGGS = ("last", "first", "median", "max", "min", "sum", "count", "ratio_of_sums", "list")
+ALL_PREFIX = "ALL-"
 RULE_KEYS = ("metric", "min_ratio", "max_ratio", "min_delta", "max_delta", "b_min", "b_max", "verdict", "text")
 
 PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_.\-]*)\}")
@@ -83,10 +90,16 @@ class Experiment:
     manual_reason: str
     combines: str
     raw: dict
+    profile_vars: list = field(default_factory=list)  # profiles.Var of an all-on row, in file order
+    excluded: list = field(default_factory=list)  # what an all-on row leaves out, and why
 
     @property
     def index_key(self) -> str:
         return self.id
+
+    @property
+    def all_on(self) -> bool:
+        return self.id.startswith(ALL_PREFIX)
 
 
 @dataclass
@@ -178,7 +191,7 @@ def _rules(value, where: str) -> list[dict]:
     return rules
 
 
-def _experiment(raw: dict, catalog_defaults: dict) -> Experiment:
+def _experiment(raw: dict, catalog_defaults: dict, profile_dir: Path | None = None) -> Experiment:
     where = f"experiment {raw.get('id', '?')}"
     known = {
         "id",
@@ -212,6 +225,8 @@ def _experiment(raw: dict, catalog_defaults: dict) -> Experiment:
         "set",
         "args",
         "repeats",
+        "profiles",
+        "excluded",
     }
     unknown = set(raw) - known
     if unknown:
@@ -239,9 +254,25 @@ def _experiment(raw: dict, catalog_defaults: dict) -> Experiment:
     compare = raw.get("compare", "inherit")
     if compare is False:
         compare = None
-    for key in ("b_expect", "b_reject", "reads", "needs"):
+    for key in ("b_expect", "b_reject", "reads", "needs", "profiles", "excluded"):
         if not isinstance(raw.get(key, []), list):
             raise CatalogError(f"{where}: {key} must be a list")
+    b = _side(raw.get("b"), where + ".b")
+    pvars: list = []
+    if raw["id"].startswith(ALL_PREFIX):
+        if raw["topic"] != "ALL" or (mode != "manual" and not raw.get("profiles")):
+            raise CatalogError(f'{where}: an all-on row needs topic = "ALL" and (unless manual) profiles = [...]')
+        if mode != "manual":
+            try:
+                pvars = P.load(profile_dir or Path("."), [str(n) for n in raw["profiles"]])
+            except (P.ProfileError, OSError) as err:
+                raise CatalogError(f"{where}: {err}") from None
+            bad = [v.name for v in pvars if v.cls != cls]
+            if bad:
+                raise CatalogError(f"{where}: a row of the class {cls} sets switches of another class: {bad}")
+            b = Side(env={**{v.name: v.value for v in pvars}, **b.env}, args=b.args, set=b.set, model=b.model)
+    elif raw.get("profiles"):
+        raise CatalogError(f"{where}: only all-on rows ({ALL_PREFIX}*) read profiles")
     return Experiment(
         id=raw["id"],
         topic=raw["topic"],
@@ -253,7 +284,7 @@ def _experiment(raw: dict, catalog_defaults: dict) -> Experiment:
         model=raw.get("model"),
         vars={k: str(v) for k, v in raw.get("vars", {}).items()},
         a=_side(raw.get("a"), where + ".a"),
-        b=_side(raw.get("b"), where + ".b"),
+        b=b,
         check_env_b=_str_dict(raw.get("check_env_b"), where + ".check_env_b"),
         checks=checks,
         b_expect=[str(x) for x in raw.get("b_expect", [])],
@@ -272,6 +303,8 @@ def _experiment(raw: dict, catalog_defaults: dict) -> Experiment:
         manual_reason=raw.get("manual_reason", ""),
         combines=raw.get("combines", ""),
         raw=raw,
+        profile_vars=pvars,
+        excluded=[str(x) for x in raw.get("excluded", [])],
     )
 
 
@@ -361,7 +394,7 @@ def load(path: Path) -> Catalog:
     experiments: list[Experiment] = []
     for raw in data.get("experiment", []):
         for entry in expand_matrix(raw):
-            experiments.append(_experiment(entry, defaults))
+            experiments.append(_experiment(entry, defaults, Path(path).parent / "profiles"))
     cat = Catalog(
         path=Path(path), defaults=defaults, tools=tools, inputs=inputs, workloads=workloads, experiments=experiments
     )

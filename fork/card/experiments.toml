@@ -707,6 +707,185 @@ noisy_rows = { reader = "regex", pattern = 'rows=\d+ null_control=[\d.]+ verdict
 pool4_rows64 = { reader = "regex", pattern = 'rows=64 arm=pool threads=4 .*?fraction_of_serial=([\d.]+)', agg = "max", better = "lower", kind = "info", label = "64 行、4 线程：线程池对串行的比值（两种语法中较大的；只在两行都 VALID 时有意义）" }
 masks_identical = { reader = "regex", pattern = '^MASKS identical$', agg = "count", better = "none", kind = "info", label = "MASKS identical（应为 1）" }
 
+# -- 快速路径：全部开关一起打开（fork/dev card run --quick）--------------------------------------------
+# 每个负载一行（id ALL-*，topic "ALL"）：A 是默认设置，B 打开 ledger 中这个负载适用的全部“逐位相同”开关。B 的
+# 环境变量不写在这里，而是从 fork/card/profiles/<名字>.env 读入（profiles = [...]），所有者手动服务与训练用的是
+# 同一个文件。excluded 写出不放进这一行的开关与原因（不适用、类别不是逐位相同，或与别的开关互斥）。只有 --quick
+# （或 --ids 点名）会运行这些行；它们不进入合并运行与 best.env。每一行单独一个优先级，所以一行测完（正确性与
+# 速度）才开始下一行，页面在每一行之后更新。容差类的第二行没有写：容差类的开关（T42、T86、T93）在这些负载上都
+# 不起作用，见各行的 excluded。时长都是 est_s 的估计。
+
+[[experiment]]
+id = "ALL-gguf-27b-mtp1"
+topic = "ALL"
+title = "全部逐位相同的开关一起：27B UD-Q4_K_M GGUF、1 用户、MTP 1 个草稿"
+source = "fork/docs/card.md#快速路径全部开关一起打开"
+workload = "serve-board"
+model = "q38-27b-udq4km"
+class = "identical"
+profiles = ["serve-gguf"]
+vars = { lanes = "1", users = "1", greedy_conc = "1", window_s = "45" }
+args = ["--spec", "mtp", "--draft-tokens", "1"]
+primary = "decode_tok_s"
+reads = ["decode_tok_s", "acceptance", "ttft_p50_ms", "latency_p50_ms", "peak_mib"]
+expect = [{ metric = "decode_tok_s", verdict = "better" }]
+refute = [{ metric = "decode_tok_s", verdict = "worse" }]
+pass = "greedy 输出逐字相同（serve_greedy_diff diff）；生成 tok/s 在噪声之外高于默认。公开的对照行：surogate/serve/BENCHMARKS.md “Earlier comparisons”的 Board of record、Qwen3.8-27B 表，unsloth/Qwen3.8-27B-GGUF UD-Q4_K_M、1 用户、--spec mtp --draft-tokens 1 为 83.3 tok/s（2026-09-04 22:03，GPU 0，RTX 5090，512/128）。那一行写明的只有模型文件、1 用户与 --spec mtp --draft-tokens 1；--max-num-seqs、--max-model-len 与 KV 精度它没有写：这里的 lanes = 1、--max-model-len 4096（serve-board 的值）是本目录表的选择，KV 精度用默认的 auto（同一文件 2026-09-04 的说明：GDN 3:1 的层组选 e4m3，所以那一行大概也是 fp8，这是推断）。A 与 83.3 的差说明这次的卡、构建、时钟或这些设置与那次不同。"
+excluded = [
+    "T67（采样表列池）：1 个 lane 时 min(K, lanes) = 1 列，与上游的一列相同，没有作用；它在 ALL-kv-q8b-w8 一行",
+    "T66（嵌入投影）：只作用于 W8 artifact 的 token embedding，GGUF 模型没有",
+    "T42（FP32 采样归一化，容差类）：只作用于 nucleus、宽采样与宽的投机验证行；这里的客户端是贪心的",
+    "T43（语法掩码线程池）：只作用于受约束的请求，这个负载没有",
+    "T86（MTP 打包 prefill，容差类）：只在空闲引擎上有两个以上同时到达的 prompt 时打包，一个用户时不会发生，所以没有容差的第二行",
+    "T85（MTP 图预留，目录归为结果不同类）：只在容量超过 4096 token 的计划上起作用，这里 --max-model-len 是 4096",
+    "T46、T16、T68：目录归为结果不同类，不放进逐位相同的一行（T46 也只作用于 NVFP4）",
+]
+priority = 1
+est_s = 240
+
+[[experiment]]
+id = "ALL-gguf-9b-mtp1"
+topic = "ALL"
+title = "全部逐位相同的开关一起：Qwen3.5-9B Q5_K_M GGUF、1 用户、MTP 1 个草稿"
+source = "fork/docs/card.md#快速路径全部开关一起打开"
+workload = "serve-board"
+model = "q35-9b-q5km"
+class = "identical"
+profiles = ["serve-gguf"]
+vars = { lanes = "1", users = "1", greedy_conc = "1", window_s = "45" }
+args = ["--spec", "mtp", "--draft-tokens", "1"]
+primary = "decode_tok_s"
+reads = ["decode_tok_s", "acceptance", "ttft_p50_ms", "latency_p50_ms", "peak_mib"]
+expect = [{ metric = "decode_tok_s", verdict = "better" }]
+refute = [{ metric = "decode_tok_s", verdict = "worse" }]
+pass = "greedy 输出逐字相同；生成 tok/s 在噪声之外高于默认。公开的对照行：surogate/serve/BENCHMARKS.md “Local models”（2026-09-11，RTX 5090，400 W 功率上限，512/128）的 Generation 表，Qwen3.5-9B Q5_K_M、Resident, MTP 1、1 个客户端为 221.9 tok/s。那一节写明 MTP 一行是一个活动序列、--spec mtp --draft-tokens 1、KV 精度 auto（Qwen 为 FP8）；它的 --max-model-len 没有写（同一节的基线行是 2048），这里的 4096 是本目录表的选择。"
+excluded = [
+    "T67（采样表列池）：1 个 lane 时没有作用；它在 ALL-kv-q8b-w8 一行",
+    "T66（嵌入投影）：只作用于 W8 artifact 的 token embedding，GGUF 模型没有",
+    "T42（容差类）与 T43：这里是贪心、不受约束的请求，两者都不起作用",
+    "T86（容差类）：一个用户时不会打包，所以没有容差的第二行",
+    "T85（目录归为结果不同类）：只在容量超过 4096 token 的计划上起作用",
+    "T46、T16、T68：目录归为结果不同类",
+]
+priority = 2
+est_s = 180
+
+[[experiment]]
+id = "ALL-nvfp4-27b-mtp1"
+topic = "ALL"
+title = "全部逐位相同的开关一起：27B nvfp4-all、1 用户、MTP 1 个草稿"
+source = "fork/docs/card.md#快速路径全部开关一起打开"
+workload = "serve-board"
+model = "s27b-nvfp4"
+class = "identical"
+profiles = ["serve-nvfp4"]
+vars = { lanes = "1", users = "1", greedy_conc = "1", window_s = "45" }
+args = ["--spec", "mtp", "--draft-tokens", "1", "--kv-cache-dtype", "fp8"]
+primary = "decode_tok_s"
+reads = ["decode_tok_s", "acceptance", "ttft_p50_ms", "latency_p50_ms", "peak_mib"]
+expect = [{ metric = "decode_tok_s", verdict = "better" }]
+refute = [{ metric = "decode_tok_s", verdict = "worse" }]
+pass = "greedy 输出逐字相同；生成 tok/s 在噪声之外高于默认。公开的对照行：surogate/serve/BENCHMARKS.md “Earlier comparisons”的 Board of record、Qwen3.8-27B 表，qwen3_8_27b_nvfp4_all.sinfer（nvfp4-all）、--spec mtp --draft-tokens 1、--max-num-seqs 1、512/128 为 107.3 tok/s（2026-09-07 15:56，GPU 5，RTX 5090；同一文件的 Local models 一节写明之前的测量也是 400 W 功率上限）。A 侧用那一行写明的设置（--max-num-seqs 1 即 lanes = 1）；那一行没有写 KV 精度：fp8 是推断（同一文件 2026-09-04 起默认 auto，对 GDN 3:1 的层组选 e4m3），这里用 --kv-cache-dtype fp8 把它固定；--max-model-len 4096 也是本目录表的选择，那一行没有写。"
+excluded = [
+    "T58、T62、T63、T82：只作用于 GGUF K-quant 矩阵；非 GGUF 模型上 T63 只多写一次 q8_1 平面（代价由 T63-nongguf 测），其余不起作用",
+    "T66（嵌入投影）：nvfp4-all 没有 W8 token embedding，不变（T66-s27b-nvfp4 的判据）",
+    "T67（采样表列池）：1 个 lane 时没有作用；它在 ALL-kv-q8b-w8 一行",
+    "T42（容差类）与 T43：这里是贪心、不受约束的请求，两者都不起作用",
+    "T86（容差类）：一个用户时不会打包，所以没有容差的第二行",
+    "T85（目录归为结果不同类）：只在容量超过 4096 token 的计划上起作用，board 的 --max-model-len 是 4096",
+    "T46（NVFP4 通用形状的融合 GEMV）：目录与 ledger 都是结果不同类（GEMV 读 BF16 激活）",
+    "T16、T68：目录归为结果不同类",
+]
+priority = 3
+est_s = 240
+
+[[experiment]]
+id = "ALL-kv-q8b-w8"
+topic = "ALL"
+title = "启动时的 KV 容量：Qwen3-8B W8、128 lane，逐位相同的显存开关一起"
+source = "fork/docs/card.md#快速路径全部开关一起打开"
+workload = "serve-board"
+model = "q8b-w8"
+class = "identical"
+profiles = ["serve-memory"]
+vars = { lanes = "128", max_len = "2304", users = "32", window_s = "30" }
+primary = "kv_tokens"
+reads = ["kv_tokens", "runtime_mib", "decode_tok_s", "ttft_p50_ms", "peak_mib"]
+expect = [{ metric = "kv_tokens", verdict = "better" }]
+refute = [{ metric = "kv_tokens", verdict = "worse" }, { metric = "decode_tok_s", verdict = "worse" }]
+pass = "greedy 输出逐字相同（并发 32，请求里有 bias 与 penalty）；KV 容量（启动日志的 resolved=）大于默认：T66 约 0.92 GiB 的 embedding 投影、T67 约 139 MiB 的采样表（计算，performance.md）；--kv-capacity auto 下省下的固定预留变成 KV，runtime= 基本不变，所以只判 resolved=；decode tok/s 不变差。"
+excluded = [
+    "T68（对话 checkpoint 按使用计费）：ledger 与目录都是结果不同类（本来会从 checkpoint 恢复的一轮改为重新 prefill）；128 lane 时约少 9.4 GiB（计算），单独测在 T68-l128",
+    "T85（MTP 图预留）：只作用于 MTP 计划且容量超过 4096 token，这一行没有草稿头；目录归为结果不同类（KV 变大改变显存压力下的准入）",
+    "P0-1（SUROGATE_SERVE_CONVERSATION_CHECKPOINTS=1）：上游的设置，不是 ledger 中的 fork 开关",
+    "T16：目录归为结果不同类",
+]
+priority = 4
+est_s = 240
+
+[[experiment]]
+id = "ALL-cpu-8b"
+topic = "ALL"
+title = "cpu_training：全部逐位相同的开关一起（Qwen3-8B 全参，优化器与主机梯度在 CPU 上）"
+source = "fork/docs/card.md#快速路径全部开关一起打开"
+workload = "sft"
+model = "qwen3-8b"
+class = "identical"
+profiles = ["train-cpu"]
+vars = { base_yaml = "examples/training/cpu-offload.yaml", steps = "8" }
+primary = "step_ms"
+reads = ["step_ms", "tok_s", "peak_mib"]
+expect = [{ metric = "step_ms", verdict = "better" }]
+refute = [{ metric = "step_ms", verdict = "worse" }]
+pass = "每步 loss 与梯度范数逐位相同（基线先跑两次确认可复现）；第 6 步起的步时间在噪声之外短于默认。默认已含 T13 与 T92（默认开启）。日志里有 SUROGATE_FORK_CPU_ADAMW_SIMD=1 is ignored 时 T15 没有作用（构建的基线 ISA 有 FMA），不算失败。"
+excluded = [
+    "T38（8-bit CPU AdamW 状态）：结果不同类（矩被量化）",
+    "T31（回放跳过不读的 op）：它的检查与估计只写了 bf16 与 nvfp4 的 LoRA 配方（performance.md），cpu_training 的全参回放没有核查过；fp8-hybrid 下它不起作用，所以也不在 ALL-lora-fp8-8b 一行",
+    "T30（MoE 中间张量）与 T20（MoE 整步预热）：只作用于 MoE；T30 还要求不开 saved-tensor offload，这个配置开着",
+    "T34–T37（冻结权重的 FP8 操作数）：只作用于 fp8-hybrid 配方的冻结权重，这个配置是 bf16 全参",
+    "T93（recompute: auto，容差类）：开了 offload_saved_tensors 与 offload_residual 时 auto 不探测、直接选 true，与默认相同",
+    "T50（评估打包）：packed 与默认相比是结果不同类（按 token 加权的 loss）",
+]
+priority = 5
+est_s = 600
+
+[[experiment]]
+id = "ALL-lora-fp8-8b"
+topic = "ALL"
+title = "fp8-hybrid LoRA：全部逐位相同的开关一起（Qwen3-8B）"
+source = "fork/docs/card.md#快速路径全部开关一起打开"
+workload = "sft"
+model = "qwen3-8b"
+class = "identical"
+profiles = ["train-lora-fp8"]
+vars = { base_yaml = "examples/sft/qwen3/qwen3-lora-fp8.yaml", steps = "30" }
+primary = "step_ms"
+reads = ["step_ms", "tok_s", "peak_mib"]
+expect = [{ metric = "step_ms", verdict = "better" }]
+refute = [{ metric = "step_ms", verdict = "worse" }]
+pass = "30 步 loss 与梯度范数逐位相同；步时间在噪声之外短于默认（估计：T34 每 micro-step 至少 −25 ms、T35 至少 −50 ms，都未测量）。T35 把空闲显存变成常驻的 FP8 图像，显存峰值变大是预期的，不算失败。"
+excluded = [
+    "T36、T37（QLoRA 跳过反量化、直接转 E4M3）：只作用于 QLoRA 的存储格式，这个配方是 LoRA",
+    "T31（回放跳过不读的 op）：fp8-hybrid 总是建 FP8 delayed scaling 的状态，T31 在这个配方下一个 op 也不跳（只在 bf16 与 nvfp4 下生效，见 T31-0.6b-bf16 与 T31-0.6b-fp4）",
+    "T93（recompute: auto，容差类）：fp8-hybrid LoRA 加 fp8_weight_cache auto 时 auto 不探测、直接选 true，与默认相同",
+    "T50（评估打包）：packed 与默认相比是结果不同类",
+    "T70、T71：结果不同类，也不作用于这个配方（8-bit AdamW 的 master、蒸馏损失）",
+    "T13–T15、T39、T92：只作用于 cpu_training，在 ALL-cpu-8b 一行",
+    "T20、T30：只作用于 MoE",
+    "T2（LoRA 融合输入梯度，SUROGATE_FUSE_LORA_DX）：一次合并的 GEMM 改变 dX 的求和顺序，结果不是逐位相同；ledger 没有写类别，目录表里也没有它的条目，所以不放进逐位相同的一行",
+]
+priority = 6
+est_s = 450
+
+[[experiment]]
+id = "ALL-grpo"
+topic = "ALL"
+title = "GRPO：没有可以一起打开的逐位相同开关"
+source = "fork/docs/card.md#快速路径全部开关一起打开"
+mode = "manual"
+manual_reason = "作用于 GRPO 的 fork 开关里，只去掉冗余工作、结果不变的两个已默认开启（T11 的 final、T29 的睡眠前释放 KV），T28 的 fifo 与中止是默认开启的缺陷修复；默认关闭的 T12（按存活 session 分轮）与 T94（按空闲显存定 rollout 并发）在目录表里是结果不同类（轮次组成与 rollout 的顺序改变），T75 改变训练结果。所以没有“全部逐位相同的开关对默认”的 GRPO 一行；各自的条目是 T11、T11-T12、T29-*、T94-*。"
+priority = 7
+
 # -- 第一次会话（优先级 1，约 14 小时的估计）------------------------------------------------------
 # 同一优先级内按本文件的顺序运行（先全部正确性检查，再速度与显存），所以这里的顺序就是回答问题的顺序：一张卡上
 # 预期收益最大的问题先回答。(1) 27B、1 个用户、1–3 个草稿：GGUF（unsloth/Qwen3.8-27B-GGUF UD-Q4_K_M）上的 T58
@@ -813,9 +992,10 @@ args = ["--kv-cache-dtype", "fp8"]
 b = { env = { SUROGATE_SERVE_CONVERSATION_CHECKPOINTS = "1" } }
 primary = "kv_tokens"
 reads = ["started", "kv_tokens", "runtime_mib", "refused", "peak_mib"]
-expect = [{ metric = "started", b_min = 1.0 }, { metric = "runtime_mib", max_delta = -1000.0 }]
+# A（上游默认）在 128 lane 预计拒绝启动，没有 runtime= 与 resolved=：与 A 比较的规则只会是“未定”，所以只判 B。
+expect = [{ metric = "started", b_min = 1.0 }, { metric = "kv_tokens", b_min = 1.0 }]
 refute = [{ metric = "kv_tokens", verdict = "worse" }]
-pass = "128 lane：默认是否以 minimum Engine runtime reservation requires 拒绝；=1 时能启动。64/48 lane：KV 容量明显增加（计算：64 lane 约 152k → 307k token），runtime 约少 (N-1) × 76 MiB。对比 BENCHMARKS.md 的 104,384 token。"
+pass = "128 lane：默认是否以 minimum Engine runtime reservation requires 拒绝；=1 时能启动并打印 KV capacity 一行。64/48 lane：KV 容量明显增加（计算：64 lane 约 152k → 307k token）；auto 下 runtime= 基本不变，(N-1) × 76 MiB 的固定预留变成了 KV（两侧都已到每 lane 的上限时才看得到 runtime= 变小）。对比 BENCHMARKS.md 的 104,384 token。"
 refute_text = "=1 时 runtime 不变或 KV 容量不变：checkpoint 不是启动时扣掉的那部分。"
 reads_text = "多轮 agent 服务的代价（warm-turn 重新 prefill）由 T68 的 agentic 实验测。"
 priority = 1
@@ -833,10 +1013,12 @@ matrix = { lanes = [128] }
 id_format = "T68-l{lanes}"
 args = ["--kv-cache-dtype", "fp8"]
 b = { env = { SUROGATE_FORK_SERVE_ELASTIC_CHECKPOINTS = "1" } }
-primary = "runtime_mib"
+primary = "started"
 reads = ["started", "kv_tokens", "runtime_mib", "refused", "peak_mib"]
-expect = [{ metric = "runtime_mib", max_delta = -9000.0 }]
-pass = "128 lane 能启动，runtime= 比默认少约 9.4 GiB（计算）；与 P0-1 的同一格对照。"
+# A（上游默认）在 128 lane 预计拒绝启动（performance.md T68：约 9.5 GiB 的 checkpoint），没有 runtime=，
+# 与 A 比较的规则只会是“未定”；所以只判 B 能否启动、有没有 KV 容量。省下的固定预留由 T68-l64、T68-l48 测。
+expect = [{ metric = "started", b_min = 1.0 }, { metric = "kv_tokens", b_min = 1.0 }]
+pass = "默认以 minimum Engine runtime reservation requires 拒绝、打开时 128 lane 能启动（计算：省 127 × 76 MiB ≈ 9.4 GiB）；与 P0-1 的同一格对照。"
 priority = 1
 est_s = 240
 
@@ -889,9 +1071,10 @@ args = ["--kv-cache-dtype", "fp8"]
 b = { env = { SUROGATE_SERVE_CONVERSATION_CHECKPOINTS = "1" } }
 primary = "kv_tokens"
 reads = ["started", "kv_tokens", "runtime_mib", "refused", "peak_mib"]
-expect = [{ metric = "started", b_min = 1.0 }, { metric = "runtime_mib", max_delta = -1000.0 }]
+# --kv-capacity auto：runtime= 含 KV 页，省下的 checkpoint 预留变成 KV，runtime= 几乎不动，所以判 resolved=。
+expect = [{ metric = "started", b_min = 1.0 }, { metric = "kv_tokens", verdict = "better" }]
 refute = [{ metric = "kv_tokens", verdict = "worse" }]
-pass = "128 lane：默认是否以 minimum Engine runtime reservation requires 拒绝；=1 时能启动。64/48 lane：KV 容量明显增加（计算：64 lane 约 152k → 307k token），runtime 约少 (N-1) × 76 MiB。对比 BENCHMARKS.md 的 104,384 token。"
+pass = "128 lane：默认是否以 minimum Engine runtime reservation requires 拒绝；=1 时能启动。64/48 lane：KV 容量明显增加（计算：64 lane 约 152k → 307k token）；auto 下 runtime= 基本不变，(N-1) × 76 MiB 的固定预留变成了 KV（两侧都已到每 lane 的上限时才看得到 runtime= 变小）。对比 BENCHMARKS.md 的 104,384 token。"
 refute_text = "=1 时 runtime 不变或 KV 容量不变：checkpoint 不是启动时扣掉的那部分。"
 reads_text = "多轮 agent 服务的代价（warm-turn 重新 prefill）由 T68 的 agentic 实验测。"
 priority = 2
@@ -1132,7 +1315,10 @@ source = "fork/docs/performance.md#回放只运行反向会读的-opt31"
 workload = "sft"
 model = "qwen3-0_6b"
 class = "identical"
-matrix = { r = ["bf16", "fp8", "fp4", "qfp8"] }
+# 只有 bf16 与 fp4（nvfp4）：fp8-hybrid 配方（fp8、qfp8）总是建 FP8 delayed scaling 的状态，T31 在那里一个 op
+# 也不跳（compiled_ops_execute.cpp 的 T31 挂接点），B 侧不会打印 skipped=2，失败的 b_expect 又会让 evidence()
+# 挡住 bf16 的胜者。
+matrix = { r = ["bf16", "fp4"] }
 id_format = "T31-0.6b-{r}"
 vars = { base_yaml = "examples/sft/qwen3/qwen3-lora-{r}.yaml", steps = "50" }
 b = { env = { SUROGATE_FORK_REPLAY_DCE = "1" } }
@@ -1828,7 +2014,7 @@ source = "fork/docs/performance.md#派生平面的投影不算只做-gather-的-
 workload = "serve-board"
 model = "{m}"
 class = "identical"
-matrix = { m = ["q8b-w8", "s27b-w8vocab", "s27b-nvfp4"] }
+matrix = { m = ["q8b-w8", "s27b-w8vocab"] }
 id_format = "T66-{m}"
 vars = { lanes = "32", max_len = "4096", users = "32" }
 b = { env = { SUROGATE_FORK_SERVE_SKIP_EMBED_PROJECTION = "1" } }
@@ -1836,8 +2022,26 @@ primary = "kv_tokens"
 reads = ["kv_tokens", "runtime_mib", "decode_tok_s", "ttft_p50_ms", "peak_mib"]
 expect = [{ metric = "kv_tokens", verdict = "better" }]
 refute = [{ metric = "decode_tok_s", verdict = "worse" }]
-pass = "resolved= 增加约 1.5 × embedding 字节（8B 约 0.92 GiB、27B W8 词表约 1.89 GiB；计算），nvfp4-all 不变；serve_greedy_diff diff 退出码 0；满并发没有显存不足。"
+pass = "resolved= 增加约 1.5 × embedding 字节（8B 约 0.92 GiB、27B W8 词表约 1.89 GiB；计算；nvfp4-all 是对照 T66-s27b-nvfp4）；serve_greedy_diff diff 退出码 0；满并发没有显存不足。"
 reads_text = "mem-trace 的 derived planes w8 X MiB, marlin Y MiB（X+Y 不超过投影）：用 SUROGATE_SERVE_MEM_TRACE=1 人工读；expert 放置（--host-moe-layers auto）另跑 T66-moe。"
+priority = 2
+
+[[experiment]]
+id = "T66-s27b-nvfp4"
+topic = "T66"
+title = "T66 的对照：nvfp4-all 的词表不是 W8，开关不改变 KV 容量"
+source = "fork/docs/performance.md#派生平面的投影不算只做-gather-的-w8-token-embeddingt66"
+workload = "serve-board"
+model = "s27b-nvfp4"
+class = "identical"
+vars = { lanes = "32", max_len = "4096", users = "32" }
+b = { env = { SUROGATE_FORK_SERVE_SKIP_EMBED_PROJECTION = "1" } }
+primary = "kv_tokens"
+reads = ["kv_tokens", "runtime_mib", "decode_tok_s", "peak_mib"]
+# 词表是 FP8/NVFP4，projected_derived_residency_bytes 不算 W8 embedding：resolved= 应在几个 KV 页组之内不变。
+expect = [{ metric = "kv_tokens", min_delta = -2048.0, max_delta = 2048.0 }]
+refute = [{ metric = "decode_tok_s", verdict = "worse" }]
+pass = "对照：resolved= 不变（两侧之差不超过 2048 token）；serve_greedy_diff diff 退出码 0。resolved= 明显增加说明投影里算到了别的平面，记录下来。"
 priority = 2
 
 [[experiment]]
@@ -1859,42 +2063,88 @@ priority = 6
 est_s = 300
 
 [[experiment]]
-id = "T67-{m}"
+id = "T67-q8b-w8"
 topic = "T67"
-title = "采样表改为按需分配的列池（K=8）"
+title = "采样表改为按需分配的列池（K=8，Qwen3-8B W8）"
 source = "fork/docs/performance.md#采样表改为按需分配的列池t67"
 workload = "serve-board"
-model = "{m}"
+model = "q8b-w8"
 class = "identical"
-matrix = { m = ["s27b-nvfp4", "q8b-w8"] }
-id_format = "T67-{m}"
 vars = { lanes = "128", max_len = "2304", users = "32" }
 b = { env = { SUROGATE_FORK_SERVE_SAMPLING_ROW_POOL = "8" } }
 b_expect = ["sampling row pool"]
 primary = "kv_tokens"
 reads = ["kv_tokens", "runtime_mib", "decode_tok_s", "peak_mib"]
-expect = [{ metric = "runtime_mib", max_delta = -100.0 }]
+# --kv-capacity auto：runtime= 含 KV 页，省下的固定预留变成 KV，runtime= 几乎不动；所以判 resolved=（kv_tokens）。
+expect = [{ metric = "kv_tokens", verdict = "better" }]
 refute = [{ metric = "decode_tok_s", verdict = "worse" }]
-pass = "runtime= 少约 227 MiB（27B）或 139 MiB（8B）（计算），resolved= 相应增加；启动日志有 sampling row pool 一行；greedy 对照逐字相同（serve_greedy_diff 的请求里有 bias 与 penalty，并发 32 ≥ K 时会排队）。"
+pass = "resolved= 增加约 139 MiB 的 KV（计算；BF16 KV 每 token 144 KiB 时约 1k token，按页组取整），runtime= 基本不变；启动日志有 sampling row pool 一行；greedy 对照逐字相同（serve_greedy_diff 的请求里有 bias 与 penalty，并发 32 ≥ K 时会排队）。"
 reads_text = "K=1 的上游 logit_bias 测试与队首阻塞的两组（performance.md T67）：人工。"
 priority = 2
 
 [[experiment]]
-id = "T68-l{lanes}"
+id = "T67-s27b-nvfp4"
+topic = "T67"
+title = "采样表改为按需分配的列池（K=8，27B nvfp4-all，两侧对话 checkpoint 降到 1 个）"
+source = "fork/docs/performance.md#采样表改为按需分配的列池t67"
+workload = "serve-board"
+model = "s27b-nvfp4"
+class = "identical"
+vars = { lanes = "128", max_len = "2304", users = "32" }
+# 27B 128 lane 在默认设置下预计拒绝启动（performance.md T68 的计算），T67 省的 227 MiB 不够；两侧都设
+# SUROGATE_SERVE_CONVERSATION_CHECKPOINTS=1 才能得到数字。
+args = ["--kv-cache-dtype", "fp8"]
+a = { env = { SUROGATE_SERVE_CONVERSATION_CHECKPOINTS = "1" } }
+b = { env = { SUROGATE_SERVE_CONVERSATION_CHECKPOINTS = "1", SUROGATE_FORK_SERVE_SAMPLING_ROW_POOL = "8" } }
+b_expect = ["sampling row pool"]
+primary = "kv_tokens"
+reads = ["kv_tokens", "runtime_mib", "decode_tok_s", "peak_mib"]
+expect = [{ metric = "kv_tokens", verdict = "better" }]
+refute = [{ metric = "decode_tok_s", verdict = "worse" }]
+pass = "两侧都能启动；resolved= 增加约 227 MiB 的 KV（计算），runtime= 基本不变；启动日志有 sampling row pool 一行；greedy 对照逐字相同。"
+priority = 2
+
+[[experiment]]
+id = "T68-l64"
 topic = "T68"
-title = "对话 checkpoint 按使用计费（启动）"
+title = "对话 checkpoint 按使用计费（启动，64 lane，固定 KV 容量）"
 source = "fork/docs/performance.md#对话-checkpoint-按使用计费t68"
 workload = "serve-startup"
 model = "s27b-nvfp4"
 class = "different"
-matrix = { lanes = [64, 48] }
-id_format = "T68-l{lanes}"
+# --kv-capacity 固定为 65536 token：auto 下 runtime= 含 KV 页，T68 省下的固定预留会变成 KV，runtime= 几乎不动
+# （performance.md T67 的判定说明）。两侧 KV 页数相同时 runtime= 之差就是固定预留之差：
+# 计算 −(64 − 1) × 76 = −4788 MiB，规则取它的 90%。
+vars = { lanes = "64", kv = "65536" }
 args = ["--kv-cache-dtype", "fp8"]
 b = { env = { SUROGATE_FORK_SERVE_ELASTIC_CHECKPOINTS = "1" } }
 primary = "runtime_mib"
 reads = ["started", "kv_tokens", "runtime_mib", "refused", "peak_mib"]
-expect = [{ metric = "runtime_mib", max_delta = -9000.0 }]
-pass = "128 lane 能启动，runtime= 比默认少约 9.4 GiB（计算）；与 P0-1 的同一格对照。"
+expect = [{ metric = "started", b_min = 1.0 }, { metric = "runtime_mib", max_delta = -4300.0 }]
+refute = [{ metric = "kv_tokens", verdict = "worse" }]
+pass = "两侧都以 65536 token 启动；runtime= 少约 4788 MiB（(64 − 1) × 76 MiB，计算），至少 4300 MiB。auto 下的 KV 增量（performance.md 的计算）不在这里判。"
+priority = 2
+est_s = 240
+
+[[experiment]]
+id = "T68-l48"
+topic = "T68"
+title = "对话 checkpoint 按使用计费（启动，48 lane，固定 KV 容量）"
+source = "fork/docs/performance.md#对话-checkpoint-按使用计费t68"
+workload = "serve-startup"
+model = "s27b-nvfp4"
+class = "different"
+# --kv-capacity 固定为 65536 token：auto 下 runtime= 含 KV 页，T68 省下的固定预留会变成 KV，runtime= 几乎不动
+# （performance.md T67 的判定说明）。两侧 KV 页数相同时 runtime= 之差就是固定预留之差：
+# 计算 −(48 − 1) × 76 = −3572 MiB，规则取它的 90%。
+vars = { lanes = "48", kv = "65536" }
+args = ["--kv-cache-dtype", "fp8"]
+b = { env = { SUROGATE_FORK_SERVE_ELASTIC_CHECKPOINTS = "1" } }
+primary = "runtime_mib"
+reads = ["started", "kv_tokens", "runtime_mib", "refused", "peak_mib"]
+expect = [{ metric = "started", b_min = 1.0 }, { metric = "runtime_mib", max_delta = -3200.0 }]
+refute = [{ metric = "kv_tokens", verdict = "worse" }]
+pass = "两侧都以 65536 token 启动；runtime= 少约 3572 MiB（(48 − 1) × 76 MiB，计算），至少 3200 MiB。auto 下的 KV 增量（performance.md 的计算）不在这里判。"
 priority = 2
 est_s = 240
 
@@ -2771,8 +3021,26 @@ id_format = "T85-graphs-d{d}-l{lanes}"
 vars = { max_len = "32768" }
 args = ["--spec", "mtp", "--draft-tokens", "{d}", "--spec-max-lanes", "all"]
 reads = ["started", "graphs_mib", "runtime_mib", "kv_tokens", "peak_mib"]
-pass = "graphs 的实测值除以 lane 数就是每条 lane 的字节；上游按每条 lane 82 MiB 预留。SUROGATE_FORK_SERVE_MTP_GRAPH_MIB 的取值是 1.5 × 六格里最大的一个，向上取整。"
+pass = "graphs 的实测值除以 lane 数就是每条 lane 的字节；上游按每条 lane 82 MiB 预留。SUROGATE_FORK_SERVE_MTP_GRAPH_MIB 的取值是 1.5 × 六格里最大的一个，向上取整；这个值只用于 nvfp4-all 一类的模型，GGUF 的值由 T85-graphs-gguf 的六格决定（N 按权重格式分开取）。"
 refute_text = "每条 lane 超过约 55 MiB：预留能省下的不到三分之一，T85 不值得打开。"
+priority = 2
+est_s = 240
+
+[[experiment]]
+id = "T85-graphs-gguf-d{d}-l{lanes}"
+topic = "T85"
+title = "MTP 图每条 lane 实际占多少显存（32k 上下文，27B UD-Q4_K_M GGUF，不设开关）"
+source = "fork/docs/performance.md#rtx-5090-测量未验证"
+mode = "record"
+workload = "serve-startup"
+model = "q38-27b-udq4km"
+matrix = { d = [1, 2, 3], lanes = [32, 64] }
+id_format = "T85-graphs-gguf-d{d}-l{lanes}"
+vars = { max_len = "32768" }
+args = ["--spec", "mtp", "--draft-tokens", "{d}", "--spec-max-lanes", "all"]
+reads = ["started", "graphs_mib", "runtime_mib", "kv_tokens", "peak_mib"]
+pass = "SUROGATE_FORK_SERVE_MTP_GRAPH_MIB 是一个进程一个值，要按权重格式分开取：GGUF（GroupwiseInt）路线的普通图每 lane 约 18 MiB（qwen3_5/impl/variant.h 记的测量），比其他格式大。graphs 的实测值除以 lane 数，N 取这六格里最大的一个的 1.5 倍，向上取整；只用于 GGUF 的模型。"
+refute_text = "每条 lane 超过约 55 MiB：这个格式上预留能省下的不到三分之一。"
 priority = 2
 est_s = 240
 

@@ -7,6 +7,9 @@ then interleaved A B B A repeats; (4) the combined run of every switch that prov
 and that no other selected experiment of the same switch argues against (evidence()), against the
 baseline once more, because gains do not add up; (5) results.json, the page and best.env.
 Every step records the UUID of the card it ran on; a step from another card is never reused.
+A quick session (--quick) runs only the all-on rows (ALL-*): every switch of one class that applies to a
+workload, against the default, one row a tier; no A/A noise run, no warm-up, no combined run. A row that fails
+its correctness or is not better on its primary metric is then bisected over its switches (bisect.py).
 Steps (2) and (3) run per priority tier (all correctness of a tier, then its speed and memory), so a
 time budget ends after measured tiers. Missing inputs, builds or tools and failing steps are recorded and
 skipped; nothing is fatal.
@@ -21,6 +24,7 @@ import time
 from dataclasses import replace
 from pathlib import Path
 
+from . import bisection as B
 from . import catalog as C
 from . import execute as X
 from . import journal as J
@@ -36,10 +40,18 @@ class BudgetExceeded(Exception):
     pass
 
 
-def select(cat: C.Catalog, ids: list[str] | None, max_priority: int | None = None) -> list[C.Experiment]:
-    """Explicit ids (exact, topic or glob) win; otherwise every experiment up to max_priority."""
+def select(
+    cat: C.Catalog, ids: list[str] | None, max_priority: int | None = None, quick: bool = False
+) -> list[C.Experiment]:
+    """Explicit ids (exact, topic or glob) win; otherwise every experiment up to max_priority.
+
+    The all-on rows (ALL-*) are the quick session: without ids, --quick selects all of them and a normal
+    session none of them.
+    """
     if not ids:
-        return [e for e in cat.experiments if max_priority is None or e.priority <= max_priority]
+        if quick:
+            return [e for e in cat.experiments if e.all_on]
+        return [e for e in cat.experiments if not e.all_on and (max_priority is None or e.priority <= max_priority)]
     out = []
     for e in cat.experiments:
         if any(e.id == i or e.topic == i or fnmatch.fnmatchcase(e.id, i) for i in ids):
@@ -99,13 +111,18 @@ class Session:
         max_new_steps=None,
         retry_failed=False,
         fake_profile_data=None,
+        quick=False,
+        on_progress=None,
     ):
         self.cat = cat
         self.ctx = ctx
         self.j = journal
-        self.selected = select(cat, ids, max_priority)
+        self.quick = quick
+        self.on_progress = on_progress  # called after every tier (a quick session writes its page each time)
+        self.selected = select(cat, ids, max_priority, quick)
         self.budget_s = budget_s
-        self.repeats = repeats or int(cat.defaults.get("repeats", 3))
+        default_repeats = cat.defaults.get("quick_repeats", 2) if quick else cat.defaults.get("repeats", 3)
+        self.repeats = repeats or int(default_repeats)
         self.max_new_steps = max_new_steps
         self.retry_failed = retry_failed
         self.new_steps = 0
@@ -213,12 +230,23 @@ class Session:
                 for e in ordered:
                     if self.correct(e)["gate"]:
                         self.guard(self.speed, e)
-            self.guard(self.combined, None)
+                self.progress()
+            if self.quick:
+                for e in self.selected:
+                    if e.all_on:
+                        self.guard(lambda e: B.bisect(self, e, run=True), e)
+                        self.progress()
+            else:
+                self.guard(self.combined, None)
         except Interrupted:
             state = "interrupted"
         if any(v == "超出时间预算" for v in self.skipped.values()):
             state = "budget" if state == "done" else state
         return state
+
+    def progress(self) -> None:
+        if self.on_progress is not None:
+            self.on_progress(self)
 
     def guard(self, fn, e):
         try:
@@ -239,6 +267,7 @@ class Session:
             "budget_s": self.budget_s,
             "ids": [e.id for e in self.selected],
             "repeats": self.repeats,
+            "quick": self.quick,
         }
         self.j.data["sessions"].append(session)
         self.j.data["dry_run"] = self.j.data.get("dry_run", False) or self.ctx.dry_run
@@ -405,7 +434,7 @@ class Session:
             return
         g = group_key(self.cat, e)
         n = self.repeats
-        n_noise = int(self.cat.defaults.get("noise_repeats", n))
+        n_noise = 0 if self.quick else int(self.cat.defaults.get("noise_repeats", n))
         for i, side in enumerate(S.abba(n_noise)):
             key = f"noise:{g}:{i}"
             r = self.step(
@@ -420,7 +449,7 @@ class Session:
             )
             if r and not r.get("ok"):
                 break
-        for i in range(int(w.get("warmup_runs", self.cat.defaults.get("warmup_runs", 1)))):
+        for i in range(0 if self.quick else int(w.get("warmup_runs", self.cat.defaults.get("warmup_runs", 1)))):
             key = f"warm:{e.id}:{i}"
             self.step(key, lambda key=key: self.runner.run(key, e, e.a, "A", "warmup"), est, e)
         for i, side in enumerate(S.abba(n)):
@@ -521,7 +550,7 @@ class Session:
         """
         against, unmeasured = [], []
         for s in self.selected:
-            if s.mode != "ab" or not within(switched_on(s), env):
+            if s.all_on or s.mode != "ab" or not within(switched_on(s), env):
                 continue
             c = self.correct(s)
             if c["status"] in ("manual", "missing_input", "missing_build", "missing_tool"):
@@ -564,7 +593,7 @@ class Session:
         """
         out, blocked = [], []
         for e in self.selected:
-            if e.mode != "ab" or e.cls != "identical":
+            if e.all_on or e.mode != "ab" or e.cls != "identical":
                 continue
             c = self.correct(e)
             if not (c["gate"] and c["status"] == "pass" and c.get("identical")):
@@ -642,7 +671,8 @@ class Session:
                 groups.setdefault(w["group"], (w["id"], "winner"))
             for s in self.selected:
                 if not (
-                    s.mode == "ab"
+                    not s.all_on
+                    and s.mode == "ab"
                     and s.cls == "identical"
                     and not s.a.env
                     and s.a.is_env_only()

@@ -1608,7 +1608,7 @@ conflict_history = [
 [[topic]]
 id = "T63"
 title = "serve: the decode rmsnorm writes the q8_1 planes its GGUF projections read"
-commits = ["ac7b9191"]
+commits = ["ac7b9191", "8f6d8c42"]
 switch = "SUROGATE_FORK_GGML_NORM_Q8=1 (default off, read once per process); outputs bit-identical by construction, not yet confirmed on a GPU"
 # GGUF decode quantises the rmsnorm output again in front of its projections (quantize_q8_1_planes_kernel, one
 # launch for q/k/v and one for gate/up). With the switch on, residual_policy.h's default attention_norm and
@@ -2384,7 +2384,7 @@ conflict_history = []
 [[topic]]
 id = "T94"
 title = "native co-located GRPO: opt-in rollout lanes sized from the memory left after the trainer"
-commits = ["db5b37fc"]
+commits = ["db5b37fc", "8f6d8c42"]
 switch = "SUROGATE_FORK_COLOCATE_CONCURRENCY=auto (default unset: upstream's infer.max_num_seqs or min(16, orch.batch_size)); an explicit infer.max_num_seqs always wins; lanes = (min mem_free - reserve - FP8 cache) // (context x KV bytes per token + 8 x vocab + 1 MiB + graphs), the SharedServer's ordinary graph allowance graphs = 2 x 12 MiB a lane for the first 128 lanes on the 'serve' path (always armed for adapters, so base rounds double it), FP8 cache = 2 B x the dense projection elements when recipe fp8-hybrid with LoRA and fp8_weight_cache not off (it is allocated while the server sleeps; unknown for MoE/MLA, which then keep upstream's lanes), clamped to [upstream's lanes, min(orch.batch_size, orch.max_inflight_rollouts, SUROGATE_FORK_COLOCATE_MAX_SEQS=256)], reserve SUROGATE_FORK_COLOCATE_RESERVE_MIB or max(4 GiB, 12% of the card); kv_capacity = context x lanes; on the 'training' execution path (resident training model answers rollouts) the lanes are also bounded by the decode page pool, infer.decode_cache_bytes or free/4 when 0, divided by the context rounded up to 128-row pages x KV bytes per token, because a session past the pool fails its rollout with DecodeCapacityError; architectures without plain KV attention (linear-attention hybrids, MLA) keep upstream's lanes; read when the run starts; results differ (other rollout batching and order), hence off"
 # python-rl R6 first half. native_colocate.py keeps two hunks: fork_explicit_seqs = infer_config.max_num_seqs before
 # upstream's default, and resize_concurrency(..., execution=execution, train_config=train_config) right after
