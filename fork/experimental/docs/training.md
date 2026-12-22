@@ -74,6 +74,10 @@ examples archive describes that release, which behaves differently:
   noise and basis.
 - 0.1.0a3 rejects only the `packed`, `segments` and `position_ids` record keys,
   accepts any other key, and ignores `attention_mask` values.
+- 0.1.0a3 has no `optimizer_kernels` or `packing` and rejects both keys as
+  unknown; their defaults (`reference`, `none`) are its behavior.
+- `metrics.jsonl` rows gain `microbatches`, the number of forward and backward
+  passes in the step.
 
 ## Experiments
 
@@ -171,6 +175,105 @@ peak: rounding and moment temporaries can coexist. The initial stochastic path
 requires contiguous BF16 parameters/gradients. Values beyond BF16's finite range
 saturate, where unbiased rounding is impossible. Chunking also adds Python loops
 and kernel launches; it is not a measured GPU throughput optimization.
+
+### Fused stochastic-rounding kernels
+
+`optimizer_kernels: triton` (default `reference`) runs the stochastic-rounding
+update of `rank_scaled` in fused Triton kernels instead of the chunked PyTorch
+path. It changes only BF16 parameters with `stochastic_rounding: true`; every
+other parameter, and every run with FP32 weights (all CPU runs), takes the
+reference path bit for bit. Per parameter and step:
+
+| Parameter | `reference` | `triton` |
+| --- | --- | --- |
+| Vector, or matrix with `projection_rank` at least its smaller dimension | about a dozen PyTorch operations per 2**20-element chunk and a new `torch.Generator` | one kernel: Adam moments, bias correction, decay, rounded store |
+| Projected matrix (each expert of a batched MoE parameter included) | chunked sketch, chunked support sums, sketch Adam, norms, and about a dozen operations per update chunk | three kernels: sketch plus support sums (split-K partials), sketch Adam plus the scale factor (one program per matrix), rounded update |
+
+On the Qwen3-8B parameter shapes that is 907 launches per optimizer step and no
+PyTorch arithmetic on the host side (`fork/experimental/bench/optimizer_step.py`
+counts both). No step reads a device value on the host. The extra memory is the
+split-K partial sketches and a few sums per matrix, kilobytes to a few megabytes;
+the reference path's FP32 chunk temporaries are gone.
+
+Results are not bitwise those of `reference`:
+
+- The rounding noise comes from a counter-based Philox4x32-10 stream keyed by
+  the parameter's seed and counted by its update step and each element's flat
+  index, not from `torch.Generator`. The rounding rule is unchanged: away from
+  zero with probability equal to the discarded fraction, exact values exact,
+  saturation at the BF16 maximum, nonfinite classes kept. The draws do not
+  depend on block sizes, chunking or launch geometry, so a resume continues the
+  same stream.
+- The arithmetic is the same FP32 formula with correctly rounded division and
+  square root, but the sketch, the norms and the support sums are added in a
+  different order: the moments and the scale factor agree to FP32 rounding
+  (CPU tests, with split sketches on both sides: relative 1e-5 against a
+  float64 evaluation, plus the error bound of an FP32 sum where the sketch sum
+  cancels; the factor to relative 2e-5), and a compiled kernel may contract a
+  multiply and an add into one FMA.
+
+`optimizer_kernels` is part of the resume contract: a checkpoint resumes only
+with the value that wrote it. The optimizer state format is the same in both
+modes. The kernels support projection ranks up to 32, need the `triton` package
+that CUDA builds of PyTorch include, and run on CUDA parameters only, each on its
+parameter's device. Configuration validation refuses `triton` with `device: cpu`,
+with `projection_rank` above 32, and without `dtype: bfloat16` and
+`stochastic_rounding: true` (where it would change nothing but the resume
+contract). Their speed
+on an RTX 5090 has not been measured; the measurement is in
+[performance.md](../../docs/performance.md#实验训练器融合的随机舍入更新与-ga-窗口打包).
+
+### Window packing
+
+`packing: window` (default `none`) packs each optimizer step's documents before
+the forward passes. The trainer reads the same `gradient_accumulation_steps`
+batches of `batch_size` documents as without packing, so the data stream, its
+resume cursor and the supervised tokens per step are unchanged. It then:
+
+1. bins the window's documents first-fit decreasing (longest first, ties in
+   stream order) into bins of at most `max_sequence_length` tokens;
+2. joins every `batch_size` consecutive bins into one microbatch row without
+   padding: at most `batch_size * max_sequence_length` tokens, the size of one
+   unpacked microbatch;
+3. restarts `position_ids` at each document and attends only within each
+   document through the variable-length attention implementation
+   `surogate_varlen` (PyTorch's FlashAttention varlen kernel on CUDA in BF16,
+   one causal SDPA call per document on the CPU and with FP32 weights);
+4. drops the label of each document's first token, which under the causal shift
+   would be predicted from the previous document. Unpacked, a document's first
+   token is never a target either, so the loss is the same sum over the same
+   (context, target) pairs divided by the same token count.
+
+Packed and unpacked windows give the same loss and gradients up to the order of
+floating-point sums: CPU tests on tiny Llama (grouped-query attention) and
+Qwen3 (q/k norms) models compare each document's loss and every gradient in
+FP32, and the trainer's per-step losses agree to relative 1e-5. Fewer and
+fuller microbatches mean fewer launches and fewer host synchronizations per
+step; packed rows also skip the padding mask and copy from pinned memory without
+blocking. `metrics.jsonl` reports `microbatches` per step. The price is memory
+on short documents: a packed row holds up to `batch_size * max_sequence_length`
+tokens, so the activation and logits peak of a step rises from that of the
+longest unpacked microbatch to about that of one microbatch of full-length
+documents (it never exceeds what unpacked training already needs for such data).
+
+`packing` is part of the resume contract. It replaces `attention_implementation`
+for the run (the model is built with `surogate_varlen`), cannot be combined with
+`compile_model`, and assumes models whose attention modules take
+transformers' `cu_seq_lens_q` and `max_length_q` keyword arguments (tested on
+Llama and Qwen3). `surogate_varlen` implements plain causal attention within
+each document and nothing else, so packing refuses, when the model is built and
+again at every attention call, models whose attention it would change: a
+sliding window narrower than `max_sequence_length` (Mistral with
+`sliding_window`, Qwen2/Qwen3 with `use_sliding_window`, Gemma2/Gemma3 sliding
+layers), attention logit softcapping (Gemma2), attention sinks, position bias,
+non-causal attention, attention types other than full and sliding, and nonzero
+`attention_dropout`. Without the refusal such a model would train silently on
+a different objective (tiny FP32 models: relative loss difference about 2e-3).
+A sliding window at least `max_sequence_length` wide masks nothing and is
+accepted; final logit softcapping acts per token and is unaffected.
+Grouped-query attention repeats the key and value heads before the CUDA kernel. Throughput on an RTX
+5090 has not been measured; see
+[performance.md](../../docs/performance.md#实验训练器融合的随机舍入更新与-ga-窗口打包).
 
 ### LISA-style layer sampling
 
@@ -397,10 +500,12 @@ IDs, incompatible lengths, and sequences with no supervised target after the
 causal shift. Attention masks always come from real lengths and padding, not
 from supervision masks: prompts remain visible to attention.
 
-No sample packing is implemented. Packed/segment/position-reset metadata
-(`segment_ids`, `position_ids`, `cu_seqlens`, `seq_lengths`, `document_ids`, and
-any other key) is rejected rather than silently permitting cross-document
-attention. Long examples fail by default; `truncation: right` enables an
+Records are never packed by the data loader. Packed/segment/position-reset
+metadata (`segment_ids`, `position_ids`, `cu_seqlens`, `seq_lengths`,
+`document_ids`, and any other key) is rejected rather than silently permitting
+cross-document attention. The trainer itself can pack the documents of one
+optimizer step with per-document attention, `packing: window`
+([Window packing](#window-packing)). Long examples fail by default; `truncation: right` enables an
 explicit right cut. Check that the remaining sequence still contains a
 supervised target.
 
@@ -481,6 +586,10 @@ checkpoints retain the base state needed for their own resume.
 CPU tests exercise actual tiny Transformers and PEFT training, sketch mathematics
 and state budgets, stochastic rounding, selection state ownership, token-weighted
 loss, early gradient release, and uninterrupted versus checkpoint/resume behavior.
+The fused optimizer kernels run on CPU tensors in Triton's interpreter, where
+they reproduce the counter-rounding oracle bit for bit (skipped when `triton` is
+not installed, as with the CPU-only PyTorch wheels); packed windows are compared
+with unpacked ones in FP32.
 Each `5090-*.yaml` example also trains for two steps with its own settings on a
 tiny Qwen3 stand-in that ties its embeddings like Qwen3-4B.
 The installed wheel also runs the offline smoke CLI outside the checkout.

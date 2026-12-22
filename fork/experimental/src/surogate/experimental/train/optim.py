@@ -33,6 +33,7 @@ _REFRESH_SEED_STRIDE = 0xD1B54A32D192ED03
 _ROUNDING_SEED_STRIDE = 0x94D049BB133111EB
 _FLOAT_STATE_KEYS = ("exp_avg", "exp_avg_sq", "projector")
 _SCALE_RULES = ("rms", "constant")
+KERNELS = ("reference", "triton")
 _BF16_UPDATE_CHUNK_SIZE = 1 << 20
 
 
@@ -127,7 +128,8 @@ def _apply_bfloat16_chunk(param: Tensor, direction: Tensor, group: dict[str, Any
     # Combine decay and update before the one BF16 rounding. No persistent master
     # or full-size FP32 parameter/update buffer is constructed.
     updated = param.to(dtype=torch.float32)
-    updated.mul_(1 - group["lr"] * group["weight_decay"])
+    if group["weight_decay"]:  # x * 1.0 == x in FP32, so skipping it for zero decay is bitwise neutral
+        updated.mul_(1 - group["lr"] * group["weight_decay"])
     updated.add_(direction, alpha=-group["lr"])
     param.copy_(_stochastic_round_bfloat16(updated, generator))
 
@@ -219,6 +221,20 @@ class RankScaledAdamW(Optimizer):
     path requires contiguous BF16 parameters and gradients on CPU or CUDA;
     other parameter dtypes retain their usual update. Its RNG is per parameter
     and step and is independent of the projection and global generators.
+
+    ``kernels`` selects how that stochastic-rounding path runs. ``"reference"``
+    (default) is the chunked PyTorch path above, with a ``torch.Generator`` per
+    parameter and step. ``"triton"`` runs the same update in fused kernels
+    (``triton_optim``): one launch per unprojected parameter, three per
+    projected parameter, no FP32 chunk temporaries, and rounding noise from the
+    counter-based Philox stream of ``counter_rounding`` (keyed by the
+    parameter seed, counted by step and element index). The noise therefore
+    differs from the reference's and so do the rounded weights; the arithmetic
+    is the same FP32 formula, summed in a different order. It requires CUDA
+    parameters (CPU only under ``TRITON_INTERPRET=1``, for tests) and ranks up
+    to ``triton_optim.MAX_RANK``. Parameters without stochastic rounding take
+    the reference path in both modes. The state format is shared, so the
+    choice is recorded by the trainer's resume contract, not in the state.
     """
 
     def __init__(
@@ -234,7 +250,11 @@ class RankScaledAdamW(Optimizer):
         seed: int = 42,
         stochastic_rounding: bool = False,
         scale_rule: str = "rms",
+        kernels: str = "reference",
     ) -> None:
+        if kernels not in KERNELS:
+            raise ValueError(f"kernels must be one of {', '.join(KERNELS)}")
+        self.kernels = kernels
         defaults = dict(
             lr=lr,
             betas=betas,
@@ -347,8 +367,19 @@ class RankScaledAdamW(Optimizer):
             raise ValueError("stochastic rounding requires contiguous BF16 parameters and gradients")
         if stochastic and param.device.type not in {"cpu", "cuda"}:
             raise ValueError("stochastic BF16 rounding supports CPU and CUDA parameters")
+        fused = stochastic and self.kernels == "triton"
+        if fused:
+            from surogate.experimental.train import triton_optim
+
+            triton_optim.check_device(param)
+            projected = param.ndim >= 2 and group["rank"] < min(param.shape[-2:])
+            if projected and group["rank"] > triton_optim.MAX_RANK:
+                raise ValueError(f"optimizer_kernels: triton supports projection ranks up to {triton_optim.MAX_RANK}")
         state = self._initialize_state(param, group)
         state["step"] += 1
+        if fused:
+            self._step_fused(param, gradient, state, group)
+            return
         generator = None
         if stochastic:
             generator = torch.Generator(device=param.device)
@@ -417,6 +448,19 @@ class RankScaledAdamW(Optimizer):
         if group["weight_decay"]:
             param.mul_(1 - group["lr"] * group["weight_decay"])
         param.add_(update, alpha=-group["lr"])
+
+    def _step_fused(self, param: Tensor, gradient: Tensor, state: dict[str, Any], group: dict[str, Any]) -> None:
+        """The stochastic-rounding update of ``_step_parameter`` in fused kernels (``kernels="triton"``)."""
+        from surogate.experimental.train import triton_optim
+
+        if not state["projected"]:
+            state["moment_step"] += 1
+            triton_optim.adamw_sr_step(param, gradient, state, group)
+            return
+        if "projector" not in state or (state["step"] - 1) % group["update_interval"] == 0:
+            self._refresh_projection(param, state, group["rank"])
+        state["moment_step"] += 1
+        triton_optim.projected_sr_step(param, gradient, state, group)
 
     def reset_parameter_state(self, param: Tensor) -> None:
         """Release one parameter's moments and projector, keeping its clocks.

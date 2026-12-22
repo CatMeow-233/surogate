@@ -49,6 +49,14 @@ def test_paths_and_lists_round_trip_relative_to_configuration(tmp_path):
         {"seed": 2**63},
         {"projection_interval": 0},
         {"projection_scale_rule": "sqrt"},
+        {"optimizer_kernels": "cuda"},
+        {"optimizer_kernels": "triton", "optimizer": "adamw", "device": "cuda", "dtype": "bfloat16"},
+        {"optimizer_kernels": "triton", "dtype": "bfloat16"},
+        {"optimizer_kernels": "triton", "device": "cuda"},
+        {"optimizer_kernels": "triton", "device": "cuda", "dtype": "bfloat16", "stochastic_rounding": False},
+        {"optimizer_kernels": "triton", "device": "cuda", "dtype": "bfloat16", "projection_rank": 33},
+        {"packing": "greedy"},
+        {"packing": "window", "compile_model": True},
         {"max_sequence_length": 1},
         {"learning_rate": float("nan")},
         {"eps": 0},
@@ -78,6 +86,11 @@ def test_independent_modes_and_resume_contract():
     assert ordinary.projection_scale_rule == "rms"
     constant = TrainConfig(**_values(projection_scale_rule="constant"))
     assert constant.resume_contract() != TrainConfig(**_values()).resume_contract()
+    # Both new switches change results (another rounding stream; another summation order), so resume compares them.
+    assert ordinary.optimizer_kernels == "reference" and ordinary.packing == "none"
+    triton = {"optimizer_kernels": "triton", "device": "cuda", "dtype": "bfloat16", "projection_rank": 32}
+    for changed in (triton, {"packing": "window"}):
+        assert TrainConfig(**_values(**changed)).resume_contract() != TrainConfig(**_values()).resume_contract()
     resumed = TrainConfig(**{**lisa.to_dict(), "max_steps": 500, "save_every": 0, "output_dir": "new"})
     assert resumed.resume_contract() == lisa.resume_contract()
 

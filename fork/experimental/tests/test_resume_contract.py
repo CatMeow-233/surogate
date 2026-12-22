@@ -96,6 +96,8 @@ def test_baseline_keys_are_the_format_3_fields_and_legacy_values_are_frozen():
         "lora_input_cast": "peft_default",
         "fused_kernels": (),
         "fused_kernel_backend": "torch",
+        "optimizer_kernels": "reference",
+        "packing": "none",
     }
     assert contract.PERFORMANCE_KEYS == {"device", "gradient_checkpointing"}
     # Part of the version-2 rule, like the classes above.

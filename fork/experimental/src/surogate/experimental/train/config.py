@@ -46,6 +46,7 @@ class TrainConfig:
     projection_scale: float = 1.0
     projection_scale_rule: str = "rms"
     stochastic_rounding: bool = True
+    optimizer_kernels: str = "reference"
     seed: int = 42
     lisa_layers: int = 0
     lisa_interval: int = 20
@@ -67,6 +68,7 @@ class TrainConfig:
     save_every: int = 50
     shuffle: bool = True
     warmup_steps: int = 0
+    packing: str = "none"
 
     def __post_init__(self) -> None:
         self.validate()
@@ -107,6 +109,26 @@ class TrainConfig:
             raise ValueError(f"fused_kernel_backend must be one of {', '.join(FUSED_KERNEL_BACKENDS)}")
         if self.projection_scale_rule not in {"rms", "constant"}:
             raise ValueError("projection_scale_rule must be rms or constant")
+        if self.optimizer_kernels not in {"reference", "triton"}:
+            raise ValueError("optimizer_kernels must be reference or triton")
+        if self.optimizer_kernels == "triton":
+            # Refused here rather than at the first optimizer step, after the model load and a full
+            # forward and backward pass. 32 is triton_optim.MAX_RANK (not imported: it imports triton).
+            if self.optimizer != "rank_scaled":
+                raise ValueError("optimizer_kernels: triton applies to optimizer: rank_scaled only")
+            if self.device == "cpu":
+                raise ValueError("optimizer_kernels: triton runs on CUDA devices only")
+            if not self.stochastic_rounding or self.dtype != "bfloat16":
+                raise ValueError(
+                    "optimizer_kernels: triton replaces only the BF16 stochastic-rounding update; it needs "
+                    "dtype: bfloat16 and stochastic_rounding: true (otherwise it would do nothing)"
+                )
+            if isinstance(self.projection_rank, int) and self.projection_rank > 32:
+                raise ValueError("optimizer_kernels: triton supports projection_rank up to 32")
+        if self.packing not in {"none", "window"}:
+            raise ValueError("packing must be none or window")
+        if self.packing == "window" and self.compile_model:
+            raise ValueError("packing: window cannot be combined with compile_model (every window has new lengths)")
         for name in (
             "max_sequence_length",
             "batch_size",

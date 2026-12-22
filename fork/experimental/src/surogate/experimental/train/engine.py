@@ -136,6 +136,11 @@ def _build_model(config: TrainConfig, device: torch.device, dtype: torch.dtype, 
     from transformers import AutoConfig, AutoModelForCausalLM
 
     architecture = saved_config if saved_config is not None else config.model_config
+    attention = config.attention_implementation
+    if config.packing == "window":
+        from surogate.experimental.train import varlen_attention
+
+        attention = varlen_attention.register()
     if architecture is not None:
         values = dict(architecture)
         model_type = values.pop("model_type")
@@ -151,7 +156,7 @@ def _build_model(config: TrainConfig, device: torch.device, dtype: torch.dtype, 
         model = AutoModelForCausalLM.from_config(
             hf_config,
             trust_remote_code=config.trust_remote_code,
-            attn_implementation=config.attention_implementation,
+            attn_implementation=attention,
             dtype=dtype,
         )
     else:
@@ -159,9 +164,11 @@ def _build_model(config: TrainConfig, device: torch.device, dtype: torch.dtype, 
             config.model,
             revision=config.model_revision,
             trust_remote_code=config.trust_remote_code,
-            attn_implementation=config.attention_implementation,
+            attn_implementation=attention,
             dtype=dtype,
         )
+    if config.packing == "window":
+        varlen_attention.check_model_config(model.config, config.max_sequence_length)
     model.config.use_cache = False
     architecture = model.config.to_dict()
     model.to(device=device, dtype=dtype)
@@ -270,11 +277,42 @@ def _prepare_output(output: Path, resumed: dict[str, Any] | None, requested: dic
     return metrics
 
 
+def _microbatch_inputs(batch: Any, device: torch.device) -> tuple[dict[str, Any], torch.Tensor]:
+    """Forward keyword arguments and labels of one microbatch, on ``device``.
+
+    A ``PackedMicrobatch`` (``packing: window``) is copied from pinned memory
+    without blocking and carries its document boundaries for ``varlen_attention``;
+    a collated batch keeps its padding mask and the blocking copies.
+    """
+    from surogate.experimental.train.packing import PackedMicrobatch
+
+    if not isinstance(batch, PackedMicrobatch):
+        batch = {name: tensor.to(device) for name, tensor in batch.items()}
+        return {"input_ids": batch["input_ids"], "attention_mask": batch["attention_mask"]}, batch["labels"]
+
+    def move(tensor: torch.Tensor) -> torch.Tensor:
+        if device.type != "cuda":
+            return tensor
+        return tensor.pin_memory().to(device, non_blocking=True)
+
+    cu_seqlens = move(batch.cu_seqlens)
+    inputs = {
+        "input_ids": move(batch.input_ids),
+        "position_ids": move(batch.position_ids),
+        "cu_seq_lens_q": cu_seqlens,
+        "cu_seq_lens_k": cu_seqlens,
+        "max_length_q": batch.max_seqlen,
+        "max_length_k": batch.max_seqlen,
+    }
+    return inputs, move(batch.labels)
+
+
 def run_training(config: TrainConfig, *, resume_from: str | None = None) -> dict[str, Any]:
     """Train a separate experimental model and save a completed-step resume artifact."""
     from surogate.experimental.train.data import BatchStream, JSONLDataset
     from surogate.experimental.train.layers import LayerSampler, freeze_outside_layers
     from surogate.experimental.train.optim import RankScaledAdamW
+    from surogate.experimental.train.packing import pack_window
 
     config.validate()
     _check_single_process()
@@ -334,6 +372,7 @@ def run_training(config: TrainConfig, *, resume_from: str | None = None) -> dict
             scale_rule=config.projection_scale_rule,
             seed=config.seed,
             stochastic_rounding=config.stochastic_rounding,
+            kernels=config.optimizer_kernels,
         )
     else:
         optimizer = torch.optim.AdamW(
@@ -461,22 +500,25 @@ def run_training(config: TrainConfig, *, resume_from: str | None = None) -> dict
                 valid_tokens = sum(int((batch["labels"][:, 1:] != -100).sum()) for batch in microbatches)
                 if valid_tokens == 0:
                     raise ValueError("the accumulation window has no supervised causal target tokens")
+                if config.packing == "window":
+                    microbatches = pack_window(microbatches, config.max_sequence_length, config.batch_size)
+                    packed_tokens = sum(int((batch.labels[:, 1:] != -100).sum()) for batch in microbatches)
+                    if packed_tokens != valid_tokens:
+                        raise RuntimeError("packing changed the window's supervised targets")
                 summed_loss = torch.zeros((), dtype=torch.float32, device=device)
                 for batch in microbatches:
-                    batch = {name: tensor.to(device) for name, tensor in batch.items()}
+                    inputs, labels = _microbatch_inputs(batch, device)
                     context = (
                         torch.autocast("cuda", dtype=dtype)
                         if device.type == "cuda" and dtype == torch.bfloat16
                         else nullcontext()
                     )
                     with context:
-                        outputs = forward_model(
-                            input_ids=batch["input_ids"], attention_mask=batch["attention_mask"], use_cache=False
-                        )
+                        outputs = forward_model(**inputs, use_cache=False)
                         logits = outputs.logits[:, :-1, :].float()
                         loss_sum = F.cross_entropy(
                             logits.reshape(-1, logits.shape[-1]),
-                            batch["labels"][:, 1:].reshape(-1),
+                            labels[:, 1:].reshape(-1),
                             ignore_index=-100,
                             reduction="sum",
                         )
@@ -487,7 +529,7 @@ def run_training(config: TrainConfig, *, resume_from: str | None = None) -> dict
                     # gradients, rather than keeping these large outputs alive.
                     del outputs, logits
                     loss.backward()
-                    del loss_sum, loss, batch
+                    del loss_sum, loss, batch, inputs, labels
                 if fused is not None:
                     fused.check_called()
                 mean_loss = float((summed_loss / valid_tokens).item())
@@ -509,6 +551,7 @@ def run_training(config: TrainConfig, *, resume_from: str | None = None) -> dict
                     "step": step,
                     "loss": mean_loss,
                     "valid_tokens": valid_tokens,
+                    "microbatches": len(microbatches),
                     "step_seconds": elapsed,
                     "valid_tokens_per_second": valid_tokens / elapsed,
                     "learning_rate": lr,

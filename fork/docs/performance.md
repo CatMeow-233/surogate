@@ -18,6 +18,7 @@
 | [冻结权重的 FP8 操作数](#冻结权重的-fp8-操作数) | T34、T35、T36、T37 |
 | [原生 SFT 的打包评估](#原生-sft-的打包评估ledger-t50) | T50 |
 | [实验训练器的速度与显存开关](#实验训练器的速度与显存开关) | 无（fork 自有代码 `fork/experimental`） |
+| [实验训练器：融合的随机舍入更新与 GA 窗口打包](#实验训练器融合的随机舍入更新与-ga-窗口打包) | 无（fork 自有代码 `fork/experimental`） |
 
 尚未实现的改进项、要先在 5090 上跑的零代码实验和研究中发现的缺陷见[性能路线图](perf-roadmap/README.md)（2026 年 10 月无 GPU 的效率研究，按收益排序，标出各项在本分支的状态）。
 
@@ -725,3 +726,44 @@ nsys stats --report cuda_gpu_kern_sum d8-t34.nsys-rep | grep -E \
 - 所有项：DSL stack 高水位与 allocator 峰值不应变大（T34/T37 的 dgrad 只占一个临时张量，上游占两个），T35 除外。
 
 本机（无 GPU）做过的：受影响的翻译单元按 `surogate-common` 的编译参数编译通过（`matmul.cpp`、`graph_executor_weight_cache.cpp`、`fp8_hybrid_recipe.cpp`、三个 fork 源文件，`.cu` 用 nvcc 13.5 的 sm_120a），`fork/dev test patches` 中的 `test_fp8_frozen_weights.py` 通过。这个测试也覆盖 `fp8_frozen_dispatch.cpp` 收集决策输入的部分：输入怎样组合（`forward_facts` / `dgrad_facts`，在策略头文件中）由主机检查 `facts_forward`、`facts_dgrad` 对照上游条件穷举检查，每一处读取由 `test_the_dispatch_reads_are_pinned` 逐行 pin 住；把“不可训练”改成“总是冻结”、去掉方阵判断或去掉 matmul.cpp 中的方阵保护，都有检查失败。
+
+## 实验训练器：融合的随机舍入更新与 GA 窗口打包
+
+两项都在 fork 自有的实验训练器 `fork/experimental` 中，不改上游文件，没有 ledger topic；用法与数值约定见 [experimental/docs/training.md](../experimental/docs/training.md#fused-stochastic-rounding-kernels)。两个开关都是 `TrainConfig` 的字段、都进入 resume 契约（`contract.py` 的 `LEGACY_VALUES`，旧值 `reference` 与 `none`，旧 checkpoint 的指纹不变），默认关闭：结果与旧行为不逐位相同，速度也还没有在显卡上测过。
+
+### 融合的随机舍入更新（`optimizer_kernels: triton`，python-rl R1）
+
+`rank_scaled` 在 BF16 参数、`stochastic_rounding: true` 时，参考路径每个 2^20 元素的块发十几个 PyTorch 操作，每个参数每步新建一个 `torch.Generator`。`optimizer_kernels: triton` 用 `fork/experimental/src/surogate/experimental/train/triton_optim.py` 的 Triton kernel 做同一个更新：向量（以及 rank 不小于较小维的矩阵）每个参数 1 次 launch；投影矩阵（批量 MoE 参数中的每个专家都算）每个参数 3 次：读一遍梯度同时得到 split-K 的部分 sketch 和有效支撑需要的三个和，每个矩阵一个 program 做 sketch 的 Adam 并把缩放因子写进设备缓冲，最后一次做 `p ← SR(decay·p − lr·factor·G)`。主机端只有缓冲分配（每个矩阵 5 次 `torch.empty`），没有 `.item()`。其他参数（FP32、关闭随机舍入）两种模式都走参考路径，逐位相同。
+
+数值：不逐位相同，原因有两个。（1）舍入噪声来自 `counter_rounding.py` 的计数器式 Philox4x32-10（key 是参数种子，计数器是更新步与元素的扁平下标，每次调用给 4 个元素各 16 位），不再来自 `torch.Generator`；舍入规则不变。（2）sketch、范数与支撑和的求和顺序不同，编译后的 kernel 还可能把乘加合成 FMA：矩与缩放因子在 FP32 舍入范围内一致。CPU 测试（`fork/experimental/tests/test_counter_rounding.py`、`test_fused_optimizer.py`，`fork/dev test experimental`；后者在没有 `triton` 包时跳过）的结论：Philox 与 Random123 的三组已知答案一致；kernel 在 Triton 解释器中与 PyTorch 写的同一随机流逐位相同（含 2^32 以上的计数器字、NaN/无穷/饱和），给定 kernel 的因子时更新后的权重也逐位相同；矩与 float64 公式的相对误差在 1e-5 以内（加上 FP32 求和的误差界，sketch 和接近抵消的元素用它判断），缩放因子在 2e-5 以内，右侧与左侧都有 split-K 的形状（右侧 3、9、4 个 split，左侧 10 个；Qwen3 的 q/k/v/o 与 down 投影走右侧 split-K）；向上舍入的概率等于被丢弃的分数（5 个标准差的二项检验，两种符号、5 个分数），均值无偏；相邻元素、相邻步、相邻参数之间的舍入相关在 5/√n 以内；改 block 大小与 split 数不改变噪声；checkpoint 恢复后继续同一随机流。把右侧 split-K 的列起点或支撑和的槽位写错的两个变异体都会让这些测试失败。kernel 在参数所在的设备上 launch（Triton 用当前设备与当前流，`triton_optim` 先把参数的设备设为当前设备）。配置校验在加载模型之前拒绝 `triton` 与 `device: cpu`、`projection_rank` 大于 32、以及缺少 `dtype: bfloat16` 或 `stochastic_rounding: true`（那时开关什么也不改，只改 resume 指纹）的组合。
+
+参考路径的一处小改动（没有开关）：`weight_decay` 为 0 时不再对每个 FP32 块做 `mul_(1.0)`。FP32 中 x × 1.0 = x，结果逐位相同（`test_counter_rounding.py` 连同 ±0、无穷、NaN、饱和值逐位比较新旧写法，并确认少了这次 `aten.mul_`），每个 2^20 元素的块少一次逐元素 kernel，不可能变慢，所以直接生效。
+
+本机测量（4 核 CPU 虚拟机，torch 2.11.0+cpu，Triton 3.6.0 解释器；不是 GPU 结果）：`OMP_NUM_THREADS=1 python fork/experimental/bench/optimizer_step.py --model qwen3-8b --shrink 64 --kernels both --device cpu --steps 1` 对 Qwen3-8B 的参数结构（399 个张量：145 个向量、254 个矩阵）数出 triton 模式每步 907 次 launch（145 × 1 + 254 × 3），PyTorch 计算操作 0 个；同一缩小结构上参考路径是 19,917 个计算操作。完整尺寸（`OMP_NUM_THREADS=2 python fork/experimental/bench/optimizer_step.py --model qwen3-8b --kernels reference --device cpu --steps 0`，8,190,735,360 个参数）的参考路径每步分派 342,817 个 PyTorch 操作，其中 236,003 个是计算操作（不计分配与视图；最多的是 `add_` 47,996、`_to_copy` 47,742、`mul` 16,531、`linalg_vector_norm` 16,132），两个 151,936 × 4096 的矩阵各占 17,261 个。分派数不等于 CUDA kernel 数（路线图按 kernel 估计的是约 16.4 万），显卡上的 kernel 数由下面第 2 步的 `kernels` 给出。CPU 上的耗时没有意义（解释器），不作为加速依据。没有 GPU 也能做的编译检查：`python fork/experimental/bench/optimizer_step.py --compile-sm120`（`test_fused_optimizer.py` 也跑它）用 Triton 3.6 为 sm_120 编译 Qwen3 形状会选到的全部 18 个变体，本机全部通过；CUDA 13.5 的 `cuobjdump` 显示每个变体 38–128 个寄存器、没有 stack 与 local 内存（第一版 rank 1 的左 sketch 用 64×64 的块时有 8 字节 stack，已缩小为 32×64）。
+
+5090 检查（未做）：
+
+0. 环境（R1 与 R7 的所有检查都用它）。`fork/dev` 默认装 CPU 版 torch（`torch==2.11.0+cpu`），`requirements-ci.txt` 也没有 `triton`，在那样的环境里融合 kernel 的测试整体跳过、CUDA 测试也跳过，"没有失败"不说明任何事。在显卡主机上先删掉 `fork/.venv-experimental`，之后每次调用 `fork/dev` 都带 `FORK_TORCH_INDEX=pypi`（PyPI 的 Linux 版 torch 2.11.0 带 CUDA 并依赖 `triton`）：已有的 `2.11.0+cpu` 满足 `==2.11.0`，uv 不会替换它；反过来，不带这个变量调用 `fork/dev` 会把 CUDA 版换回 CPU 版。建好后确认：`fork/.venv-experimental/bin/python -c "import torch, triton; print(torch.version.cuda, torch.cuda.is_available(), torch.cuda.get_arch_list(), triton.__version__)"` 显示 `True` 且列表里有 `sm_120`。下面的 `python` 都指 `fork/.venv-experimental/bin/python`，`fork/dev exp-train` 用的也是它。
+1. 编译后的 kernel 与独立公式一致：`python fork/experimental/bench/optimizer_step.py --check`。每个形状一行，跑两步；每行要有 `"ok": true`，退出码 0。每行比较三件事：FP32 矩与 float64 公式（`moment_excess` ≤ 0：相对 1e-5 加上 FP32 sketch 和的误差界）、每个矩阵的缩放因子与 float64 公式（`factor_excess` ≤ 0：相对 1e-4；向量为 null）、给定 kernel 的因子时 BF16 权重与计数器舍入预言机（`max_bf16_steps` 至多 1、`fraction_differing` 小于 1e-3：FMA 只可能让个别元素差一个 BF16 步）。形状包括 Qwen3 的 k/v 投影 1024 × 4096（右侧 split-K，rank 1 与 rank 8）、它的转置 4096 × 1024（左侧 split-K）和 rank 32 的 512 × 2048；每行的 `side` 与 `splits` 说明走的是哪条路径，标为 split-K 的形状没有被切分时该行也判失败。再按节点运行 GPU 上的三项测试并要求都是 `passed`（不是 skipped）：`cd fork/experimental && ../.venv-experimental/bin/python -m pytest -rs -v tests/test_fused_optimizer.py::test_cuda_kernels_reproduce_the_oracle tests/test_counter_rounding.py::test_triton_is_installed_where_cuda_is tests/test_window_packing.py::test_cuda_varlen_kernel_matches_per_document_sdpa`。
+2. 微基准：`python fork/experimental/bench/optimizer_step.py --model qwen3-8b --kernels both --steps 10 --json r1-8b.json`，再用 `--model qwen3-4b` 跑一次。读每个模式的 `kernels`（torch.profiler 数到的 CUDA kernel 与内存操作）、`seconds`（CUDA event，整模型一步）、`peak_extra_bytes`、`allocated_bytes`。成立：8B 上 triton 的 `seconds` ≤ 0.060、`kernels` ≤ 5000、`peak_extra_bytes` 不高于 reference、`allocated_bytes` 远小于 reference；不成立：`reference_seconds_over_triton_seconds` < 2。
+3. 端到端 W-EXP-OIB-8B：把 `fork/experimental/examples/5090-oib.yaml` 复制两份，`model` 改为不 tie 的 Qwen3-8B，`max_sequence_length: 1024`，一份加 `optimizer_kernels: triton`；每份 `fork/dev exp-train <配置>` 跑 60 步、3 次。读 `metrics.jsonl` 第 11 步起 `step_seconds` 与 `valid_tokens_per_second` 的中位数，以及 `peak_cuda_bytes`。成立：步时间至少快 2.3 倍（路线图估计 2.7–3.7 倍，为估计值），峰值不升高。`nsys profile` 一步：反向期间的 GPU 空闲间隙应基本消失。
+4. 收敛：两份配置各跑 200 步，再用 reference 换一个 `seed` 跑一次作为噪声带；triton 的 loss 曲线应落在两条 reference 曲线之间的差异范围内。结果作为记录，不作为阻断条件。
+
+### GA 窗口打包（`packing: window`，python-rl R7）
+
+不打包时每个 microbatch 行是一个补齐的文档，短文档的数据每个优化器步要跑 `gradient_accumulation_steps × ⌈1/batch_size⌉` 次小的前向与反向，每次还有三次阻塞的 pageable 拷贝和 transformers 掩码检查里的一次主机读。`packing: window` 用 `fork/experimental/src/surogate/experimental/train/packing.py` 在一个累积窗口内做 first-fit decreasing 装箱（箱容量 `max_sequence_length`），每 `batch_size` 个箱拼成一行、不补齐，`position_ids` 按文档重置，`varlen_attention.py` 注册的 `surogate_varlen` 只在文档内做因果注意力（CUDA 的 BF16 下是 PyTorch 的 FlashAttention varlen kernel，CPU 上与 FP32 权重时逐文档调用 SDPA），每个文档首 token 的标签设为 −100。读到的文档、resume 游标与每步的监督 token 数都不变（引擎检查后者）；打包行从锁页内存非阻塞拷贝，不传注意力掩码。
+
+`surogate_varlen` 只实现文档内的普通因果注意力。会被它改掉的注意力在建模型时和每次注意力调用时都会被拒绝，而不是悄悄丢掉：比 `max_sequence_length` 窄的滑动窗口（Mistral 的 `sliding_window`、Qwen2/Qwen3 的 `use_sliding_window`、Gemma2/Gemma3 的滑动层）、注意力 logit softcapping（Gemma2）、attention sink、position bias、非因果注意力、full 与 sliding 以外的注意力类型、非零的 `attention_dropout`。不拒绝时这类模型会悄悄训练另一个目标（tiny FP32 模型上 loss 相对差约 2e-3）。不窄于 `max_sequence_length` 的滑动窗口什么也不遮，照常接受；最终 logit 的 softcapping 逐 token 作用，与打包无关。
+
+数值：与不打包相比只差浮点求和顺序（microbatch 数、注意力 kernel 不同），不逐位相同。CPU 测试 `fork/experimental/tests/test_window_packing.py`：tiny Llama（GQA）与 tiny Qwen3（q/k norm）上，FP32 中每个文档的 loss（rtol 1e-5）与每个梯度（rtol 1e-4、atol 1e-6）与不打包的窗口一致；transformers 没有为打包行构造掩码；训练器每步 loss 的相对差在 1e-5 以内、监督 token 数相同。把注意力换成整行因果（跨文档泄漏）时该测试失败。
+
+本机测量（同一台 CPU 虚拟机，不是 GPU 结果）：`OMP_NUM_THREADS=1 python fork/experimental/bench/window_packing.py --mean 300 --documents 600 --seq 1024 --batch 1 --ga 8 --steps 12`（两层 tiny Qwen3，FP32）每步 microbatch 从 8 降到平均 3.17，最后一步 loss 6.250979 与 6.250978；CPU 上打包反而慢（`window_over_none_tokens_per_second` 0.80：CPU 不受 launch 限制，CPU 的注意力是逐文档的 Python 循环）。这只说明流程与数值，不说明显卡上的速度。
+
+5090 检查（未做）：
+
+环境同上面 R1 的第 0 步。
+
+1. 先看数据：`python fork/experimental/bench/window_packing.py --data <token JSONL> --model <Qwen3-4B 目录> --device cuda --dtype bfloat16 --seq 2048 --batch 1 --ga 8 --steps 30 --gradient-checkpointing` 的第一行给出长度分位数和短文档的 token 占比；随后两行是两种模式的 `valid_tokens_per_second_median`、`microbatches_mean` 与 `peak_cuda_bytes_max`。峰值的参照另跑一次：同样的命令把 `--data <token JSONL>` 换成 `--mean 2048 --spread 0 --documents 400 --out full2048`（每个文档正好 2048 token，一个 microbatch 就是一整行；数据留在 `full2048/documents.jsonl`），读 `none` 行的 `peak_cuda_bytes_max`，这是这个 bench 配置的整行峰值；打包行的 `peak_cuda_bytes_max` 不应高于它的 1.05 倍。
+2. 真实负载 W-EXP-LoRA：`fork/experimental/examples/5090-lora.yaml` 复制两份，一份加 `packing: window`，`train_jsonl` 指向同一份数据，各跑 60 步、3 次；读 `metrics.jsonl` 第 3 步起的 `valid_tokens_per_second` 中位数、`microbatches` 与 `peak_cuda_bytes`。成立：平均长度 ≤ 600 token 的数据上至少 1.3 倍（路线图估计 1.3–2 倍，为估计值）；`peak_cuda_bytes` 不高于整行峰值的 1.05 倍（整行峰值：同一份 LoRA 配置不打包、`train_jsonl` 换成第 1 步的 `full2048/documents.jsonl`，跑 5 步的最大 `peak_cuda_bytes`）；每步 loss 在 BF16 噪声内（两次不打包运行之间的差作噪声带）；长文档数据上应约为 1 倍。预期（估计，未测）：短文档数据上打包的峰值高于不打包时，因为一个 microbatch 的峰值随它的 token 数增长（主要是 `[token, 151936]` 的 logits 和它的 FP32 副本：Qwen3-4B、2048 token 的一行约 1.24 GB，300 token 的不打包 microbatch 约 0.18 GB）；打包把它推到整行的水平，不会更高。所以"不高于不打包"不是判据。
+3. `nsys profile` 两种模式各一步：`nsys stats -r cuda_api_sum` 中每步的 `cudaStreamSynchronize` 次数应随 microbatch 数下降，microbatch 之间的 SM 空闲应缩短。
+4. 按节点运行 `test_window_packing.py::test_cuda_varlen_kernel_matches_per_document_sdpa`（varlen kernel 与逐文档 SDPA 的前向与梯度，BF16 容差），命令见 R1 的第 1 步；结果必须是 `passed`，`-rs` 列出的 skipped 说明环境不对（第 0 步）。GQA：`varlen_attention.py` 在调用 varlen kernel 前复制 key/value 头。另做一次把复制去掉的本地试验（FA2 本身支持 GQA，但 `varlen_attn` 是否接受较少的 key/value 头未验证），比较输出与梯度后再决定是否去掉；去掉能省的只有这次复制。

@@ -131,6 +131,12 @@ LEGACY_VALUES: Mapping[str, Any] = MappingProxyType(
         # every model ran the Hugging Face RMSNorm, RoPE and SwiGLU code.
         "fused_kernels": (),
         "fused_kernel_backend": "torch",
+        # The fused kernels draw their rounding noise from another stream, so the
+        # rounded weights differ: compared, never a performance key.
+        "optimizer_kernels": "reference",
+        # Packing changes the attention kernels, the microbatch count and the
+        # order of floating-point sums; results agree only to rounding.
+        "packing": "none",
     }
 )
 
