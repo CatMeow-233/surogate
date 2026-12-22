@@ -1672,3 +1672,106 @@ python fork/patches/bench/ggml_decode_fusion_client.py compare rows_0.json rows_
 - 第 2 步的 `columns.csv`：所有行 `bitwise` 为 1。`blocks_per_sm`：`dense` 在 T=1 应为 24（block 上限）；`rows2/4/8` 在 Q4_K 上应为 20/10/5（40 个 warp，48 个寄存器）、Q5_K 上 18/9/4（36/36/32 个 warp，55–56 个寄存器）、Q6_K 上 16/8/4（32 个 warp）；`rows4w48`、`rows8w48` 在 Q4_K、Q5_K 上应为 12、6，Q6_K 上为 10、5（数值按上面的驻留规则从本机 ptxas 的寄存器算出，见 `occupancy_model.py` 的 `t82_occupancy_warps`）。卡上读到的值不同说明卡上的寄存器与本机 ptxas 不同（更大的值是寄存器更少，不是错误；比 launch bounds 的 16/8/4、12/6、10/5 更小才是错误），记下来并按读到的值重跑模型。证实：`rows*` 在 down（5120×17408）、o（5120×6144）、`down_q5`、`ssm_out_q5`、`down_9b`、`o_8b` 上的 `vs_upstream_T1` 明显小于 1，在 head 与 gate 上约为 1。证伪：所有形状都在 1 的 ±2 % 内（说明尾波不是瓶颈），或者变慢（48 warp 的版本若在 Q6_K 上变慢，就是 load 提前得少的代价）。`ncu.csv` 的 `sm__warps_active` 与 `launch__waves_per_multiprocessor` 应显示多行版本的驻留更高、波数小于 1（5120 行）。其他格式：`down_iq4xs` 等在 T=2–4 的 `dram__bytes_read.sum` 约等于 T=1 的，`bitwise` 为 1，即已经只读一次。
 - 第 3 步：ms/token（`round-timing` 行的 decode ms 之和除以 rounds 之和，丢掉前两行）在 3 次运行的离散之外下降才算证实；比较全部 IDENTICAL。模型给出的范围（4 行、32 warp：27B 0–12.1 %、9B 0–18 %、8B 0–36 %、0.8B 0–2.7 % 的权重时间）只是估计。
 - 只有所有文件都不变慢、某个几何在所有文件上最快时，才讨论把它设为默认。
+
+## MTP 轮的查找草稿（ledger T78）
+
+开关 `SUROGATE_FORK_SERVE_LOOKUP_DRAFT=1`，默认不设（关闭）。只影响 `--spec mtp` 的宽验证轮（一个 lane 的 MTP 轮在 `--spec-max-lanes` 之内时）：每一行要验证的草稿 token 先从这个序列自己已有的文字（prompt 加已生成的输出）里找，找不到才用 MTP head 的提议。窄轮、`--spec dflash`、`--spec none` 和流水线的各 stage 不受影响。
+
+| 变量 | 取值 | 输出 |
+|---|---|---|
+| `SUROGATE_FORK_SERVE_LOOKUP_DRAFT` | 不设或不是 `1`：head 的草稿（上游行为，默认）；`1`：查找草稿 | 温度 0：greedy token 与关闭时相同（按构造；待 5090 确认）；温度 > 0：同一分布的另一份样本；接受率与速度不同，未测量 |
+| `..._MIN_MATCH` | 1–64，默认 3：能提出草稿的最短后缀 | 同上 |
+| `..._LONG_MATCH` | 0 或大于 `_MIN_MATCH`，至多 64，默认 8：先查的较长后缀；0 只用一张表 | 同上 |
+| `..._TABLE_LOG2` | 10–24，默认 18：每张表的槽数 | 同上 |
+| `..._LANES` | 1–1024，默认 4：同时保留索引的 lane 数；所有 lane 的表合计不超过 256 MiB，超过时自动减少 lane 数（启动日志注明）。宽轮中的 lane 多于这个数时，多出的 lane 用 head 的草稿（见“资源”） | 同上 |
+| `..._TRACE` | `1`：每 256 轮和进程退出时在 stderr 打印计数 | 不影响输出 |
+
+六个变量在进程中第一次构造 program 时读取一次；非法值回到默认值。开关打开时启动日志有一行 `lookup draft (ledger T78): on; ...`。
+
+### 依据与核查
+
+服务端此前没有查找（prompt / suffix n-gram）草稿；路线图只在 GRPO rollout 上否定过 n-gram 草稿（[serve.md](perf-roadmap/serve.md)、[python-rl.md](perf-roadmap/python-rl.md)），没有否定单用户服务。需要确认的前提是：host 替换草稿之后，head 的 KV 与下一轮提议仍与原来一致。按代码逐项核对（`fork/patches/tests/native/test_lookup_draft.py` 的 pin 检查这些前提）：
+
+- 目标模型的验证与接受：`speculative_accept_greedy_drafts_kernel` 在温度 0 只接受与目标 argmax 相同的草稿；温度 > 0 以 p(d) 接受、拒绝时从去掉 d 的 p 重新抽样，对任何只依赖历史的确定性草稿都是精确的。测试用 fp64 枚举检查这条接受规则（教科书形式，词表 3、7 个输出 token、草稿数 1–4，用索引给出的草稿，输出分布与直接抽样相差 < 1e-12）；这对任何只依赖历史的草稿都成立，不论草稿对错，所以它检查的是接受规则，不是查找本身；CUDA kernel 的规则只由源码 pin 与它对应。查找给出的草稿是否正确由索引测试（与 Python 暴力搜索逐一对照）和 greedy 玩具模型（查找轮的草稿必须全部被接受）检查。查找草稿只依赖已提交的 token，所以精确性的条件成立。
+- MTP head：`mtp_decode_batch_body` 只在 `speculative_prepare_verify_inputs` 和接受这两处读本轮的草稿。接受之后 head 在被许可的列上重新对齐：`mtp_prepare_next_round_kernel` 的对齐 id 是 `j < a ? verify_ids[j + 1] : next_anchors`，也就是被许可的 token，配上目标模型在这些列的 hidden，再由 `mtp_forward_decode_batch` 写 head 的 KV；下一轮的提议从这个对齐后的状态出发。所以 head 的 KV 与下一轮提议与“谁提出了本轮草稿”无关，这和 head 自己的草稿被拒绝时已经依赖的机制相同。head 的自回归提议步写在新前沿之后的位置，下一轮对齐会先覆盖它们。
+- 线性注意力（GDN）：验证轮记录每列状态，只折叠被接受的列（ReplaySSM 记录，延后折叠也只计接受数），与草稿来源无关。
+- 语法约束：`SpeculativeConstraintRound::enqueue` 从本轮实际验证的草稿填 mask；违反语法的查找草稿只会被拒绝。
+- 惩罚与 logit_bias：接受 kernel 对第 i 列叠加前 i 个草稿的计数，与来源无关。停止字符串、预算与上下文上限在 host 处理，extent 仍按原来的 `max_by_budget` 与 `capacity` 截断。
+- ingress：`current_drafts` 是任意 token id；查找只给出 ledger 里已有、并且在 `[0, token_domain)` 之内的 token。
+- 流水线：没有 head 的 stage 按自己的 host 状态建 ingress，看不到替换，所以开关在 `pipeline_stage()` 上不起作用。
+- 没有 MTP head 的模型：现有的验证轮只有 MTP 与 DFlash 两种（`launch_mtp_round` 要求 MTP backend 和 head 的 cache），没有只用目标模型的验证轮，所以这些模型用不了查找草稿。要支持它们，需要一个新的轮次：目标模型验证 + 接受 + GDN 记录与折叠，没有 head 的对齐与提议，并有自己的 graph 族；这超出本项“最小钩子”的范围，没有做。
+
+### 做法
+
+- `fork/native/include/surogate_fork/lookup_draft.h`（只有头文件，`sinfer_engine` 已有 fork include 目录，CMake 不变）：每个 lane 两张哈希表，键是以位置 t 结尾的 n 个 token 的哈希（n = `_LONG_MATCH` 与 `_MIN_MATCH`），值是 t + 1；每个 token 插入一次（每 token 常数工作），最近的出现覆盖旧的；查找时先核对 token 再信任槽位，所以哈希碰撞只会少一个草稿，不会给出错的。ledger 本身就是 token 存储，表里只有位置。ledger 变短、最后插入的 token 变了、或前 16 个 token 的哈希变了（回退、lane 换给别的序列、前缀缓存的 fork），就重建索引。
+- 每轮的选择：没有匹配就用 head 的草稿（回退；head 也没有草稿时是普通的一列轮）；head 没有草稿就用查找的；两者在共同前缀上一致时取较长的；第一次不同的列上，取这个 lane 最近“在不同处是被许可 token”的比率较高的一方（指数平均，权重 1/8，相同时取查找）。验证后被许可 token 能告诉两方谁对，所以两边的比率每次都能学到。
+- 草稿数不裁短：这个引擎的验证宽度由 `--draft-tokens` 固定（graph 总是跑 `--draft-tokens + 1` 列，head 的提议步也总是跑）。温度 0 时少放草稿不省时间，只会少接受。温度 > 0 时不同：`speculative_sampling_partial_topk_kernel` 与 `speculative_sampling_group_finalize_kernel` 跳过超出该行 extent 的列，全词表的采样工作与 extent 成正比，所以那里少放草稿能省采样时间；按最近接受率裁短没有实现，要先在卡上量过才值得做。所谓“按最近接受率调整”在这里落在来源选择上；回放工具里的“lookup”策略给出了可变宽度时的每轮 token 数。
+- 传给 `choose` 的草稿上限就是该行最终的上限（`draft_window`、预算 `max_by_budget`、上下文 `capacity - execution_frontier - 1` 三者取小），所以选择按验证真正携带的草稿做，trace 里的草稿数也是被验证的数，不是提议的数；开关打开时 extent 的 `std::min` 结果就是 `choose` 的返回值。
+- 钩子：`program.h` 一个成员与 include；`program_impl.h` 的 `launch_mtp_round` 行循环里一段（关闭时 `drafts` 就是 `sequence.mtp_drafts` 的拷贝，`proposed` 就是 `mtp_draft_count`，ingress 与上游相同），`consume_mtp_round` 有 head 的路径里一处 `observe`。
+
+### CPU 回放（第一步的测量）
+
+```bash
+python3 -I fork/native/bench/lookup-draft/replay.py --tokenizer <tokenizer.json> --json rows.jsonl
+```
+
+它用本仓库的历史（只读的 git 命令）造四类 token 流：一次提交前后的整个文件（edit-rewrite），只输出改动的 hunk 加三行上下文（edit-hunks），markdown 文档的标题各接其下第一句（extract，抽取式摘要的代理），源文件的前一半作 prompt、后面作输出（continuation，几乎没有可复制的对照）。这些是代理，不是 owner 的负载：输出取仓库里真实的文字，当作模型会写出的文字，真实模型的输出不同；没有工具调用的记录，所以没有覆盖。回放把引擎的 `Drafter` 编进 `lookup_replay.cpp`，按 `launch_mtp_round`/`consume_mtp_round` 的流程逐轮运行（温度 0）。CPU 上没有 head，它的草稿按列建模：前面各列都对时以 alpha 的概率对（alpha = 0.768，27B 在 1 个草稿时实测的接受率，`csrc/src/serve/PATCHES.md` #85，RTX 5090），在查找续写恰好是输出的列上改用 alpha_copy；每个流、位置与列抽一次，三种策略共用。
+
+2026-12-22，本机（无 GPU），修订 `5425ca66`，Qwen3 tokenizer（词表 151669；27B 的词表是 248k，切分不同），min 3 / long 8，每类约 24 个流（edit 两类各 24 个，共约 13 万 prompt token、8.4 万与 1.7 万输出 token；extract 22 个；continuation 24 个），约 18 秒。每轮 token 数（head / 查找 + head / 只用查找）与查找 + head 相对 head 的变化：
+
+| 流 | 草稿 1 | 草稿 2 | 草稿 3 |
+|---|---|---|---|
+| alpha_copy = alpha（head 在复制处不更好：查找收益的上界） | | | |
+| edit-rewrite | 1.77 / 1.94 / 1.91（+9.8%） | 2.36 / 2.84 / 2.76（+20.7%） | 2.81 / 3.70 / 3.54（+31.8%） |
+| edit-hunks | 1.77 / 1.90 / 1.70（+7.1%） | 2.36 / 2.71 / 2.22（+15.1%） | 2.82 / 3.44 / 2.62（+21.8%） |
+| extract | 1.77 / 1.93 / 1.83（+9.0%） | 2.35 / 2.78 / 2.52（+18.5%） | 2.80 / 3.58 / 3.12（+27.9%） |
+| continuation | 1.77 / 1.76 / 1.13（−0.1%） | 2.36 / 2.35 / 1.18（−0.2%） | 2.82 / 2.81 / 1.21（−0.1%） |
+| alpha_copy = 0.979（head 在复制处的接受率取重复 greedy 散文的 97.9%，BENCHMARKS.md，DGX Spark） | | | |
+| edit-rewrite | 1.96 / 1.96 / 1.91（−0.1%） | 2.89 / 2.88 / 2.76（−0.1%） | 3.76 / 3.76 / 3.54（0.0%） |
+| edit-hunks | 1.93 / 1.93 / 1.70（−0.1%） | 2.81 / 2.80 / 2.22（−0.1%） | 3.61 / 3.61 / 2.62（0.0%） |
+| extract | 1.95 / 1.95 / 1.83（−0.2%） | 2.86 / 2.86 / 2.52（0.0%） | 3.69 / 3.67 / 3.12（−0.5%） |
+| continuation | 1.80 / 1.80 / 1.13（−0.1%） | 2.45 / 2.45 / 1.18（−0.1%） | 2.96 / 2.96 / 1.21（−0.1%） |
+
+读法：在这个引擎里同一草稿数的一轮成本不变，所以“查找 + head 相对 head”就是同一 `--draft-tokens` 下的建模速度比。它完全取决于 head 在可复制的位置上本来就能对多少：head 在那里与别处一样（上表上半）时，编辑与摘要类 +7% 到 +32%；head 本来就复制得很好（下半）时约为 0，最坏 −0.5%。真实情形在两者之间，只能在卡上量；`_TRACE=1` 打印的“at the difference lookup right X, head right Y”正是决定它的数（回放里 edit-rewrite 草稿 3：13173 次不同处，查找对 11003 次、head 对 1657 次；continuation：3362 次，查找对 981 次、head 对 1799 次）。后缀长度：只用 3-gram 一张表（`_LONG_MATCH=0`）时编辑类的收益降到 +2% 到 +12%，`_LONG_MATCH=16` 与 8 相差 1.5% 以内，`_MIN_MATCH` 取 2 或 4 相差 1% 以内。工具也打印按 BENCHMARKS.md 27B 行推出的轮成本（nvfp4-all 1 个草稿 1.155 个基础步；GGUF 2、3 个草稿是 1 个草稿的 1.445 与 1.895 倍，都用 alpha 0.768 的几何接受推出，且早于 T58，是计算不是测量），以及据此算的 GGUF 不同草稿数之间的比较。
+
+### 与已有开关的组合
+
+- T58、T62、T63（GGUF 解码）：它们逐位不改变列的结果，与本开关独立；T58 若降低多列验证的成本，2、3 个草稿更便宜，查找的收益在那里最大（估计）。
+- T66–T68（服务显存）：独立。T67 的采样表列池：惩罚的计数由接受 kernel 按列叠加，与草稿来源无关。
+- `--spec-max-lanes` 与窄轮、`SUROGATE_SERVE_MTP_FORCE_NARROW=1`：窄轮不查找，开关不起作用。
+- 语法约束、logit_bias、惩罚、停止字符串、温度 > 0、多个 lane、保留的对话：都按上面的核查工作；每个 lane 有自己的索引与比率（比率在同一 lane 的下一个序列沿用）。
+- 正在别处实现的 FP32 采样与语法填充：它们改的是 kernel 内的数值或 mask 的填法，本开关只改 ingress 中的 token，两者应可叠加，未一起测试。
+
+### 资源与本机检查
+
+- host 内存：每个有索引的 lane 2 × 4 × 2^`_TABLE_LOG2` 字节（默认 2 MiB），最多 `_LANES` 个（默认 8 MiB），合计上限 256 MiB（`_TABLE_LOG2=24` 时每 lane 128 MiB，lane 数降为 2）；表在 lane 第一次拿到槽位时分配，分配失败时该 lane 用 head 的草稿，不抛出；没有显存。
+- lane 池：lane 拿空槽，或拿“整整上一轮都没有运行”的 lane 的槽（序列结束或空闲）；拿到槽时按 ledger 长度建一次索引。所有槽都属于上一轮或本轮运行过的 lane 时，这个 lane 本轮用 head 的草稿（trace 的 `no slot`），不驱逐。所以宽轮中的 lane 多于 `_LANES` 时，池里保持一组固定的 lane，其余 lane 没有查找，不会每轮重建。
+- 每轮 host 工作：新 token 各插入两张表，一次查找核对至多 8 个 token；建索引只在 lane 拿到槽、换序列、回退时按 ledger 长度一次（trace 的 `index builds`）。本机（4 vCPU、无 GPU、机器很忙）用头文件写的 host 基准：32k token 的 ledger、每轮每 lane 追加 2 个 token，1、4、5、8 个 lane 的稳态每轮（所有 lane 合计）都约 0.001 ms，`index builds` 分别为 1、4、4、4；若改成按最久未用驱逐，5 与 8 个 lane 每轮每个 lane 都要重建，同一基准是每轮 6.0 与 9.0 ms。100k token 的 ledger 第一次建索引 5.8–14 ms（三次，含 2 MiB 表的缺页）。这些是本机 CPU 的数，不是卡上的测量。
+- 编译：`qwen3_5` 的 variant TU 用 g++ 13 `-O3 -DNDEBUG -std=c++20` 编出目标文件（约 40 秒，含 `launch_mtp_round`、`consume_mtp_round` 与 `Drafter<int>::choose`），`llama`、`qwen3`、`qwen3_5_moe`、`gemma4_e`、`qwen4exp` 做了语法检查；没有新的 CUDA kernel。
+- 测试（`fork/dev test patches`，不需要 GPU）：索引与 Python 暴力搜索逐一相同（四组参数，每组 1500 个位置），小表时每个草稿都是核对过的续写；回退与换 ledger 后与新建索引相同；选择规则与比率学习；用确定性的玩具模型验证温度 0 时逐轮结果与普通 greedy 完全相同（草稿数 1–5）；温度 > 0 的 fp64 精确分布；回放驱动在纯复制流与无复制流上的结果；钩子与前提的 pin。改坏头文件的五种方式（去掉 token 核对、短后缀先查、一致时总取 head、不重建、token domain 的比较差一）都会让测试失败；另外十四种也会：`head right` 计成“不等于查找 token”、去掉前 16 个 token 的哈希检查、lane 上限加 100、比率权重改成 0.9、驱逐时比率不复位、查找草稿全错、去掉或放宽 lane 池的空闲条件、不计轮次、去掉内存上限、不计 `no slot`、驱逐不计 `index builds`、没有槽位时仍查找、草稿数多计。lane 池的测试：5 个 lane、2 个槽，三种行序交替 40 轮，`index builds` 保持 2，`no slot` 为 3 × 40；离开的 lane 在整整空闲一轮之后让出槽位。
+
+### RTX 5090 上的测量
+
+同一张卡、同一构建、同一功耗上限，`--max-num-seqs 1`。模型取 BENCHMARKS.md 的两个 27B 文件（`qwen3_8_27b_nvfp4_all.sinfer` 与 `unsloth/Qwen3.8-27B-GGUF` UD-Q4_K_M）。
+
+```bash
+# 1. 每种设置起一次服务：开关关/开 × 草稿数 1/2/3（GGUF 也要 1/2/3；nvfp4-all 至少 1 与 2）。
+for lk in 0 1; do for d in 1 2 3; do
+  SUROGATE_FORK_SERVE_LOOKUP_DRAFT=$lk SUROGATE_FORK_SERVE_LOOKUP_DRAFT_TRACE=1 \
+    surogate serve <model> --spec mtp --draft-tokens $d --max-num-seqs 1 2> serve_${lk}_${d}.log &
+  # 等服务就绪后：
+  python3 -I fork/patches/bench/serve_lookup_draft.py run --url http://127.0.0.1:8080 --model <name> \
+    --out lk${lk}_d${d}.jsonl
+  kill %1; wait
+done; done
+# 2. greedy 输出必须相同（每个草稿数一对）：
+for d in 1 2 3; do python3 -I fork/patches/bench/serve_greedy_diff.py diff lk0_d$d.jsonl lk1_d$d.jsonl; done
+# 3. 温度 > 0 只看速度与分布是否合理：同样两次运行加 --temperature 0.7。
+```
+
+怎么读：
+
+- 第 2 步必须打印 `0 differ`。不同说明某处在替换草稿后不再精确（例如 head 或 GDN 状态），这是缺陷，不能放宽；先用 `--spec none` 的输出确认关闭时本来就与无草稿相同。
+- 第 1 步的 `serve_lookup_draft.py` 摘要按类给出首 token 之后的 decode tok/s；`serve_1_*.log` 最后一行 `lookup draft (ledger T78) final: ...` 给出各来源的轮数、草稿接受数与“不同处谁对”的计数。证实：rewrite 与 extract 类在同一草稿数下 tok/s 高于关闭时，`lookup right` 明显多于 `head right`；若某个草稿数（2 或 3）开着查找超过了关闭时最好的草稿数，说明查找让更宽的验证划算。证伪：rewrite/extract 的 tok/s 与关闭时相差在重复误差（BENCHMARKS.md：同一构建同一张卡约 0.6%）之内，或 `head right` 与 `lookup right` 相当（head 本来就会复制）。prose 类应与关闭时相差在误差之内；明显变慢说明 host 端的工作（索引、选择）进入了关键路径，用 `SUROGATE_SERVE_ROUND_TIMING=1` 对照轮时间。
+- 多个 lane（可选）：`--max-num-seqs 8 --spec-max-lanes 8`，8 个并发的长上下文 rewrite 请求，开关打开、`_TRACE=1`。读 `serve_1_*.log` 的 `index builds` 与 `no slot`：`index builds` 应约等于请求数（每个请求的 lane 建一次），不随轮数增长；`no slot` 约为（并发 lane 数 − `_LANES`）× 轮数。`index builds` 随轮数增长说明 lane 池在抖动，是缺陷。
+- 只有这些在卡上测得之后才能讨论默认值；目前默认关闭，因为结果虽在温度 0 时应逐位相同，速度可能变慢（不同处选错时），且没有测量。

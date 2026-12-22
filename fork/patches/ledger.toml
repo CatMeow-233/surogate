@@ -2047,3 +2047,47 @@ tests = [
     "fork/patches/tests/native/test_ggml_decode_rows.py",
     "fork/native/tests/host/ggml_decode_rows_check.cpp",
 ]
+
+[[topic]]
+id = "T78"
+title = "serve: lookup drafting for the MTP round (drafts copied from the sequence's own text)"
+commits = []
+switch = "SUROGATE_FORK_SERVE_LOOKUP_DRAFT=1 (default unset: the MTP head's drafts, as upstream); tuning, read only when on: _MIN_MATCH (1..64, default 3), _LONG_MATCH (0 or above _MIN_MATCH, up to 64; default 8; 0 = one table), _TABLE_LOG2 (10..24, default 18), _LANES (1..1024, default 4; lowered so that all lanes' tables stay within 256 MiB), _TRACE=1 (counters on stderr every 256 rounds and at exit); malformed values fall back to the defaults; read once per process. Temperature 0: greedy tokens identical to the switch off (by construction: the target licenses only its own argmax; to be confirmed on the card, fork/docs/performance.md); temperature > 0: a different sample from the same distribution (exact speculative sampling of a draft that depends on the history only); speed and acceptance different, unmeasured"
+# launch_mtp_round fills each wide row's current_drafts and current_extents in the round's host ingress from the
+# head's previous proposal (SequenceState::mtp_drafts, mtp_draft_count). With the switch on and the program not a
+# pipeline stage, surogate_fork::lookup_draft::Drafter::choose writes the row's drafts instead: a continuation copied
+# from the lane's ledger (prompt plus output) after the most recent earlier occurrence of its last _LONG_MATCH, else
+# _MIN_MATCH, tokens, truncated at the token domain; no match leaves the head's drafts; the two agreeing on their
+# common prefix gives the longer; at the first difference the source with the higher recent rate of being the
+# licensed token there, which consume_mtp_round's Drafter::observe learns from every such round. The extent is
+# still clamped by budget and context as before. The graph, its width (--draft-tokens + 1) and the device code are
+# unchanged, so a round costs what it cost; only the tokens in the verify columns change.
+# Consistency (read in the code, pinned by the test): the MTP body reads the drafts only for the verify inputs and
+# the accept (mtp_impl.h); the head is re-aligned over the licensed columns from (target hidden, licensed token)
+# pairs (mtp_prepare_next_round's alignment ids) and proposes from there, so its KV and next proposal do not depend
+# on who drafted; grammar masks are filled from the round's drafts; GDN records fold only accepted columns; the
+# accept kernel is exact for any history-only draft. Pipeline stages are excluded because the stages without the
+# head build their own ingress. Models without an MTP head cannot use it: no target-only verify round exists.
+# Memory: 2 * 4 * 2^_TABLE_LOG2 bytes of host memory per indexed lane (2 MiB at 18), at most _LANES lanes (8 MiB),
+# 256 MiB in all; no device memory. Lane pool: a lane takes a free slot or that of a lane idle for the whole previous
+# round; otherwise it keeps the head's drafts for the round (trace: no slot) and evicts nobody, so more wide lanes
+# than _LANES never rebuild an index per round. choose() gets the row's final draft limit (window, budget, context). CPU replay (fork/native/bench/lookup-draft/replay.py, the engine's Drafter on streams from this
+# repository's history, Qwen3 tokenizer, head acceptance modelled): accepted tokens per round at the same draft
+# count +7-32 % on edit and extract streams when the head is no better on copies, about 0 when it copies at 97.9 %,
+# -0.1 to -0.5 % on plain continuation; all modelled, not measured. Compiled: the qwen3_5 variant TU (g++ 13 -O3)
+# and the llama, qwen3, qwen3_5_moe, gemma4_e, qwen4exp variant TUs (syntax), without a GPU.
+files = [
+    "csrc/src/serve/family/impl/runtime/program.h",        # shared with T67
+    "csrc/src/serve/family/impl/runtime/program_impl.h",   # shared with T67
+]
+fork_files = [
+    "fork/native/include/surogate_fork/lookup_draft.h",
+    "fork/native/bench/lookup-draft/lookup_replay.cpp",
+    "fork/native/bench/lookup-draft/replay.py",
+    "fork/patches/bench/serve_lookup_draft.py",   # copy-heavy chat requests and the greedy diff (5090 check)
+    "fork/patches/tests/native/test_lookup_draft.py",
+]
+tests = ["fork/patches/tests/native/test_lookup_draft.py"]
+conflict_history = [
+    "2026-12-22 patch --dry-run of the T78 hunks on the file versions at 282f9901 and 14 days (7076a14a) and 30 days (52349be1) before it: program_impl.h's two launch_mtp_round hunks apply at all three; the consume_mtp_round hunk applies at 282f9901 and fails at 14 and 30 days (upstream rewrote the row loop around validate_licensed_tokens since); program.h's member applies with fuzz 1, its include hunk sits after T67's fork include and so has no upstream context",
+]

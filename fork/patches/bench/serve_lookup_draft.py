@@ -1,0 +1,168 @@
+"""Copy-heavy chat requests for the lookup-drafting switch (ledger T78), one user, with decode timing.
+
+    python3 -I fork/patches/bench/serve_lookup_draft.py run --url http://127.0.0.1:8080 --model NAME --out A.jsonl
+    python3 -I fork/patches/bench/serve_greedy_diff.py diff A.jsonl B.jsonl
+
+`run` builds its requests from files of this checkout (so two runs at one revision send the same text): a rename
+in a source file with the whole file as the answer (rewrite), copying one section of a document verbatim (extract),
+and a control with nothing to copy (prose). It streams each reply at --temperature (default 0), one at a time by
+default, and writes one JSON line per request: the text, the completion tokens, the time to the first content and
+the decode rate after it. The summary prints the decode rate per kind. The lines have the fields
+serve_greedy_diff.py's `diff` compares (key, variant, text). Standard library only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+import time
+import urllib.request
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[3]
+
+# The server under test is reached directly: proxy variables in the environment are ignored.
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+PROSE = [
+    "Write a short story, about 300 words, about a lighthouse keeper who finds a map.",
+    "Explain, in about 300 words, why the sky is blue at noon and red at sunset.",
+    "Describe a walk through a market town in autumn, in about 300 words.",
+]
+
+
+def sources(limit: int):
+    files = [p for p in sorted(REPO.glob("fork/**/*.py")) if 3000 <= p.stat().st_size <= 9000]
+    return files[:limit]
+
+
+def rewrite_requests(limit: int):
+    for p in sources(limit):
+        text = p.read_text(encoding="utf-8")
+        names = Counter(re.findall(r"\b[a-z][a-z0-9]*_[a-z0-9_]+\b", text))
+        name = next((n for n, c in names.most_common() if c >= 3), None)
+        if name is None:
+            continue
+        ask = (
+            f"Rename `{name}` to `{name}_v2` everywhere in this file. Reply with the complete new file in one "
+            f"code block and nothing else.\n\n```python\n{text}```"
+        )
+        yield f"rewrite:{p.relative_to(REPO)}", ask
+
+
+def extract_requests(limit: int):
+    docs = [p for p in sorted(REPO.glob("fork/**/*.md")) if 4000 <= p.stat().st_size <= 16000][:limit]
+    for p in docs:
+        text = p.read_text(encoding="utf-8")
+        heads = [h for h in re.findall(r"^#{2,3} .+$", text, flags=re.M)]
+        if not heads:
+            continue
+        head = heads[len(heads) // 2]
+        ask = (
+            f"Copy the section that starts with the heading `{head}` verbatim, up to the next heading of the "
+            f"same level, and nothing else.\n\n{text}"
+        )
+        yield f"extract:{p.relative_to(REPO)}", ask
+
+
+def all_requests(per_kind: int):
+    yield from rewrite_requests(per_kind)
+    yield from extract_requests(per_kind)
+    for i, prompt in enumerate(PROSE[:per_kind]):
+        yield f"prose:{i}", prompt
+
+
+def post(url: str, model: str, max_tokens: int, temperature: float, key: str, prompt: str) -> dict:
+    body = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    if temperature > 0:
+        body["seed"] = 1234
+    request = urllib.request.Request(
+        url.rstrip("/") + "/v1/chat/completions",
+        data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    started = time.perf_counter()
+    first = last = None
+    parts, tokens, finish = [], None, None
+    with OPENER.open(request, timeout=1800) as response:
+        for raw in response:
+            line = raw.decode("utf-8").strip()
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                break
+            chunk = json.loads(data)
+            if chunk.get("usage"):
+                tokens = chunk["usage"].get("completion_tokens")
+            for choice in chunk.get("choices", []):
+                piece = (choice.get("delta") or {}).get("content")
+                if piece:
+                    now = time.perf_counter()
+                    first = first if first is not None else now
+                    last = now
+                    parts.append(piece)
+                finish = choice.get("finish_reason") or finish
+    ttft = (first - started) if first is not None else None
+    rate = None
+    if tokens and first is not None and last > first:
+        rate = (tokens - 1) / (last - first)
+    return {
+        "key": key,
+        "variant": {"temperature": temperature},
+        "text": "".join(parts),
+        "finish": finish,
+        "tokens": tokens,
+        "ttft_s": ttft,
+        "decode_tok_s": rate,
+    }
+
+
+def run(args) -> int:
+    jobs = list(all_requests(args.per_kind))
+    with ThreadPoolExecutor(args.concurrency) as pool:
+        results = list(pool.map(lambda job: post(args.url, args.model, args.max_tokens, args.temperature, *job), jobs))
+    with open(args.out, "w", encoding="utf-8") as out:
+        for row in results:
+            out.write(json.dumps(row, sort_keys=True) + "\n")
+    by_kind: dict[str, list[dict]] = {}
+    for row in results:
+        by_kind.setdefault(row["key"].split(":", 1)[0], []).append(row)
+    for kind, rows in by_kind.items():
+        timed = [r for r in rows if r["decode_tok_s"]]
+        tokens = sum(r["tokens"] - 1 for r in timed)
+        seconds = sum((r["tokens"] - 1) / r["decode_tok_s"] for r in timed)
+        rate = tokens / seconds if seconds else float("nan")
+        print(f"{kind}: {len(rows)} requests, {tokens} decode tokens, {rate:.1f} tok/s after the first token")
+    print(f"{len(results)} requests written to {args.out}")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+    r = sub.add_parser("run")
+    r.add_argument("--url", required=True)
+    r.add_argument("--model", required=True)
+    r.add_argument("--out", required=True)
+    r.add_argument("--concurrency", type=int, default=1)
+    r.add_argument("--max-tokens", type=int, default=2048)
+    r.add_argument("--temperature", type=float, default=0.0)
+    r.add_argument("--per-kind", type=int, default=8)
+    args = parser.parse_args()
+    return run(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

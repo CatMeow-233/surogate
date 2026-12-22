@@ -29,6 +29,7 @@
 #include "family/impl/runtime/vision_context.h"
 #include "family/impl/runtime/vision_prefill.h"
 #include "surogate_fork/sampling_row_pool.h"
+#include "surogate_fork/lookup_draft.h" // ledger T78
 
 #include <cstddef>
 #include <cstdlib>
@@ -769,6 +770,7 @@ public:
     Tensor token_bitmask;
     std::unique_ptr<surogate_fork::constraint::ConstraintMaskStage> constraint_stage; // ledger T43
     std::unique_ptr<family::detail::SpeculativeConstraintRound> speculative_constraints;
+    surogate_fork::lookup_draft::Drafter<TokenId> lookup_drafter; // ledger T78: MTP drafts from the ledger
     // One stable readout workspace per program, reused by every field/branch.
     DeviceArena candidate_readout_storage{256 * (sizeof(TokenId) + sizeof(float))};
     std::array<float, 256> candidate_readout_host{};

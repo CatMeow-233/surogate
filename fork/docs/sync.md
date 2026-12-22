@@ -407,6 +407,13 @@ git log --oneline HEAD..MERGE_HEAD -- <文件>                # 上游改了什�
 - 解决：T58 的钩子冲突时按 T58 一节处理，T82 随之恢复。上游改了 `dense_decode_kernel` 的函数体时（`test_ggml_decode_rows.py` 与 T62 的测试固定同一个摘要），把新的函数体抄进 `dense_decode_rows_kernel`；上游自己改了一列 decode 的 block 形状（例如一个 block 多行）时，比较两者再决定是否删去 T82。函数体或 nvcc 改变了寄存器数、因而改变了驻留时，有 nvcc 的 pytest 会失败：按 ptxas 的新值更新 `occupancy_model.py` 的 `T82_REGISTERS`、performance.md 资源表的驻留列和卡上 `blocks_per_sm` 的预期值。
 - 测试：`fork/patches/tests/native/test_ggml_decode_rows.py`（`fork/dev test patches`，不需要 GPU；找到 nvcc 时比较 SASS 的浮点指令数与寄存器）；GPU 主机上 `ctest -R '^sinfer_linear_ggml_k_rows|^sinfer_fork_ggml_decode_fusion_rows4_test$'`（`make serve-test-build` 之后，在 `csrc/build-serve` 中）。
 
+### T78 MTP 轮的查找草稿（`SUROGATE_FORK_SERVE_LOOKUP_DRAFT=1`，默认关闭）
+
+- 文件：`csrc/src/serve/family/impl/runtime/program.h`（`lookup_drafter` 成员与 `surogate_fork/lookup_draft.h` 的 include，紧跟 T67 的 include）；`csrc/src/serve/family/impl/runtime/program_impl.h`：`launch_mtp_round` 的行循环里 `drafts`/`proposed` 两个局部量与 `lookup_drafter.choose`（只在非窄轮、开关打开、不是流水线 stage 时；参数里有行号 `row`，以及 `draft_window`、`max_by_budget`、`capacity - execution_frontier - 1` 三者的最小值），extent 的 `std::min` 用 `proposed`，`current_drafts` 从 `drafts[j]` 填；`consume_mtp_round` 有 head 的路径里 `validate_licensed_tokens(row_tokens)` 之后的 `lookup_drafter.observe`。两个文件与 T67 共用。原因与 5090 检查见 [performance.md](performance.md#mtp-轮的查找草稿ledger-t78)。
+- 反向回放：用 `patch --dry-run` 把改动放到 `282f9901` 及其前 14 天（`7076a14a`）、30 天（`52349be1`）的版本上：`launch_mtp_round` 的两处三个版本都能应用；`consume_mtp_round` 的一处在 `282f9901` 能应用，14 天与 30 天前失败（上游后来改写了 `validate_licensed_tokens` 周围的行循环）；`program.h` 的成员带 fuzz 1 可以应用，include 紧跟 fork 自己的 T67 include，没有上游上下文。
+- 解决：以上游为准，再把各处放回。前提由 pin 检查：MTP 轮的主体只在验证输入与接受两处读本轮草稿、head 的对齐 id 是被许可的 token、接受 kernel 的温度 0 与温度 > 0 规则、语法 mask 由本轮草稿填写。上游让 head 读本轮草稿（例如让 head 在草稿列上对齐）、改动接受规则，或新增别的 MTP 轮入口时，`test_premises_the_head_never_reads_the_drafts` 或 `test_hooks_in_the_round` 失败：重新核对一致性再放回钩子。上游自己做了查找草稿或只用目标模型的验证轮时，比较两者再决定是否删去 T78。
+- 测试：`fork/patches/tests/native/test_lookup_draft.py`（`fork/dev test patches`，不需要 GPU）；GPU 上的 greedy 对照见 performance.md 的“RTX 5090 上的测量”。
+
 ### 移动过的上游笔记与删除的文件
 
 - 上游修改已移动的笔记：没有冲突，修改合入 `docs/upstream-notes/` 中的文件。

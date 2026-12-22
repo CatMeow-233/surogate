@@ -4632,9 +4632,23 @@ ProgramImplCore::launch_mtp_round(std::span<const std::uint32_t> lanes,
             const std::uint32_t max_by_budget = budgets[row].generated_tokens_remaining > 1
                                                     ? budgets[row].generated_tokens_remaining - 1
                                                     : 0;
+            // Ledger T78 (surogate_fork/lookup_draft.h): drafts from the sequence's own text before
+            // the head's; the head's own state never reads them. Off, the head's drafts as before.
+            static_assert(family::kMtpDecodeMaximumDrafts <=
+                          surogate_fork::lookup_draft::kMaxDrafts);
+            std::array<TokenId, family::kMtpDecodeMaximumDrafts> drafts = sequence.mtp_drafts;
+            std::uint32_t proposed                                      = sequence.mtp_draft_count;
+            if (!narrow && lookup_drafter.enabled() && !pipeline_stage()) {
+                proposed = lookup_drafter.choose(
+                    lanes[row], row, sequence.ledger,
+                    {sequence.mtp_drafts.data(), std::min(sequence.mtp_draft_count, draft_window)},
+                    std::min(
+                        {draft_window, max_by_budget, capacity - sequence.execution_frontier - 1}),
+                    cfg.token_domain, drafts.data());
+            }
             const std::uint32_t extent =
                 narrow ? 0U
-                       : std::min({sequence.mtp_draft_count, draft_window, max_by_budget,
+                       : std::min({proposed, draft_window, max_by_budget,
                                    capacity - sequence.execution_frontier - 1});
             mtp_host_ingress->anchors[row]        = sequence.ledger.back();
             mtp_host_ingress->base_frontiers[row] = checked_i32(frontier, "MTP batch frontier");
@@ -4644,7 +4658,7 @@ ProgramImplCore::launch_mtp_round(std::span<const std::uint32_t> lanes,
             mtp_host_ingress->target_valid_columns[row] = static_cast<std::int32_t>(extent + 1);
             for (std::uint32_t j = 0; j < draft_window; ++j) {
                 mtp_host_ingress->current_drafts[row * draft_window + j] =
-                    j < extent ? sequence.mtp_drafts[j] : sequence.ledger.back();
+                    j < extent ? drafts[j] : sequence.ledger.back();
             }
             if (narrow) {
                 // The narrow body reads the rope positions as [1, B]: stride one.
@@ -4788,6 +4802,9 @@ runtime::BatchedGeneratedRound ProgramImplCore::consume_mtp_round(runtime::Round
                                                           row * stride,
                                                       static_cast<std::size_t>(count_i));
             validate_licensed_tokens(row_tokens);
+            if (!narrow && lookup_drafter.enabled()) {
+                lookup_drafter.observe(lanes[row], row_tokens, accepted_i);
+            } // ledger T78
             if (routing_capture_enabled) {
                 // The anchor (base_E) and the count_i - 1 drafts it accepted are the sequence's
                 // tokens now; the rejected drafts' columns are dropped, and the token sampled
