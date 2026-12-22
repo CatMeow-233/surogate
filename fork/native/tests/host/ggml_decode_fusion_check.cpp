@@ -39,6 +39,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <limits>
@@ -454,6 +455,36 @@ void ranges_admission_is_run_dense() {
     }
 }
 
+// T58 before T62: with its switch on, every batch a column kernel takes must fall out of the fused
+// launch, and no other; with it off the fused launch keeps everything it admits.
+void columns_go_first() {
+    using surogate_fork::parse_ggml_decode_columns_policy;
+    int tag = 0, out = 0;
+    struct Setting { const char* mode; const char* max; const char* min_rows; };
+    for (const Setting s : {Setting{nullptr, nullptr, nullptr}, Setting{"0", "8", "0"}, Setting{"1", nullptr, nullptr},
+                            Setting{"2", "2", nullptr}, Setting{"1", "8", "0"}, Setting{"2", "4", "1024"}}) {
+        const auto policy = parse_ggml_decode_columns_policy(s.mode, s.max, s.min_rows, nullptr);
+        const bool on     = s.mode != nullptr && s.mode[0] != '0';
+        const int max     = s.max == nullptr ? 4 : s.max[0] - '0';
+        const int floor   = s.min_rows == nullptr ? 4096 : std::atoi(s.min_rows);
+        for (int tokens = 1; tokens <= 9; ++tokens) {
+            for (const int a : {512, 1024, 1025, 4096, 4097, 17408}) {
+                for (const int b : {512, 4096, 5120}) {
+                    const auto takes = [&](int rows) {
+                        return on && tokens >= 2 && tokens <= max && (tokens == 2 || rows > floor);
+                    };
+                    const Spec specs[2] = {{ranges::kQ4K, a, &tag, &out}, {ranges::kQ6K, b, &tag, &out}};
+                    if (ranges::columns_own(policy, specs, 2, tokens) != (takes(a) || takes(b))) {
+                        fail("columns_go_first", "wrong owner at tokens " + std::to_string(tokens) + ", rows " +
+                                                     std::to_string(a) + " and " + std::to_string(b));
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ------------------------------------------------------------------------------------------ norm
 
 // The fused kernels' own preconditions, for every routed shape: the CTA kernel's register
@@ -560,6 +591,7 @@ int main(int argc, char** argv) {
         {"ranges_pick_covers_every_row_once", ranges_pick_covers_every_row_once},
         {"ranges_build_refusals", ranges_build_refusals},
         {"ranges_admission_is_run_dense", ranges_admission_is_run_dense},
+        {"columns_go_first", columns_go_first},
         {"norm_route_stays_in_kernel_shapes", norm_route_stays_in_kernel_shapes},
         {"norm_window_scopes_the_binding", norm_window_scopes_the_binding},
     };

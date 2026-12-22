@@ -322,6 +322,8 @@ bool dense_decode_ranges_launch(const ProjectionRange* projections, int count, s
         const ProjectionRange& p = projections[i];
         specs[i] = RangeSpec{range_codec(p.type), p.rows, p.blocks, p.out};
     }
+    // T58 reads each weight once for all columns; it goes first when its switch routes these.
+    if (ranges::columns_own(ggml_decode_columns_policy(), specs, count, tokens)) { return false; }
     RangeArgs args{};
     if (!ranges::build(specs, count, k, tokens, args)) { return false; }
     auto* codes = static_cast<const std::int8_t*>(planes);

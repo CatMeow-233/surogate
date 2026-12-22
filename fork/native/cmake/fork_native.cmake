@@ -61,6 +61,46 @@ function(_surogate_fork_attach_binding)
 endfunction()
 cmake_language(DEFER DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" CALL _surogate_fork_attach_binding)
 
+# T58's GPU checks and bench (serve tests and benches only). Upstream's sinfer_linear_ggml_k_test
+# compares every decode width of a K-quant projection with one 300-column launch bit for bit and
+# the fused SwiGLU with the unfused projections; ctest runs it again with the column kernels taking
+# every K-quant batch of 2..8 columns at every row count, once per kernel, and once more with four
+# rows to a block. sinfer_ggml_columns_bench (bench/ggml-columns, run.sh there) copies
+# sinfer_ggml_qkv_quant_bench's include directories, options and libraries and lands beside it.
+function(_surogate_fork_attach_ggml_columns)
+    if(TARGET sinfer_linear_ggml_k_test)
+        set(_all "SUROGATE_SERVE_GGML_DECODE_COLUMNS_MAX=8;SUROGATE_SERVE_GGML_DECODE_COLUMNS_MIN_ROWS=0")
+        add_test(NAME sinfer_linear_ggml_k_columns_lean_test COMMAND sinfer_linear_ggml_k_test)
+        add_test(NAME sinfer_linear_ggml_k_columns_plain_test COMMAND sinfer_linear_ggml_k_test)
+        add_test(NAME sinfer_linear_ggml_k_columns_lean_rows4_test COMMAND sinfer_linear_ggml_k_test)
+        set_tests_properties(sinfer_linear_ggml_k_columns_lean_test sinfer_linear_ggml_k_columns_plain_test
+            sinfer_linear_ggml_k_columns_lean_rows4_test PROPERTIES SKIP_RETURN_CODE 77
+            # Without gen_fixture.py's files only the zero-weight cases run, whose outputs are zero
+            # whatever column a lane computes: such a run must fail, not pass.
+            FAIL_REGULAR_EXPRESSION "Only built-in zero-weight cases ran")
+        set_tests_properties(sinfer_linear_ggml_k_columns_lean_test PROPERTIES
+            ENVIRONMENT "SUROGATE_SERVE_GGML_DECODE_COLUMNS=1;${_all}")
+        set_tests_properties(sinfer_linear_ggml_k_columns_plain_test PROPERTIES
+            ENVIRONMENT "SUROGATE_SERVE_GGML_DECODE_COLUMNS=2;${_all}")
+        set_tests_properties(sinfer_linear_ggml_k_columns_lean_rows4_test PROPERTIES
+            ENVIRONMENT "SUROGATE_SERVE_GGML_DECODE_COLUMNS=1;SUROGATE_SERVE_GGML_DECODE_COLUMNS_ROWS_PER_BLOCK=4;${_all}")
+    endif()
+    if(TARGET sinfer_ggml_qkv_quant_bench)
+        add_executable(sinfer_ggml_columns_bench EXCLUDE_FROM_ALL
+            "${SUROGATE_FORK_NATIVE_DIR}/bench/ggml-columns/ggml_columns_bench.cu")
+        foreach(property INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS LINK_LIBRARIES
+                         CUDA_ARCHITECTURES)
+            get_target_property(value sinfer_ggml_qkv_quant_bench ${property})
+            if(value)
+                set_property(TARGET sinfer_ggml_columns_bench PROPERTY ${property} "${value}")
+            endif()
+        endforeach()
+        target_include_directories(sinfer_ggml_columns_bench PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/include")
+        get_target_property(bench_dir sinfer_ggml_qkv_quant_bench BINARY_DIR)
+        set_target_properties(sinfer_ggml_columns_bench PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${bench_dir}")
+    endif()
+endfunction()
+
 # The serve engine's op library is defined after the hook too, inside if(SUROGATE_BUILD_SERVE), and
 # exists only in a serve build. T16: the small-T decode units of the GQA shapes the fork registers in
 # csrc/src/serve/ops/kernel/gqa_attention_geometry.cuh join sinfer_ops beside upstream's, and the
@@ -78,6 +118,9 @@ function(_surogate_fork_attach_serve)
             "${SUROGATE_FORK_NATIVE_DIR}/serve/gqa_attention_decode_gqa128_32q32.cu"
             # T62, T63: GGUF decode launch fusion; ggml_dispatch.cpp and ggml_swiglu.cu call it.
             "${SUROGATE_FORK_NATIVE_DIR}/serve/ggml/ggml_decode_fusion.cu"
+            # T58: the weight-once K-quant column kernels that ggml_linear.cu and ggml_swiglu.cu call.
+            "${SUROGATE_FORK_NATIVE_DIR}/serve/ggml_dense_columns.cu"
+            "${SUROGATE_FORK_NATIVE_DIR}/serve/ggml_swiglu_columns.cu"
         )
         # T46: the one-token NVFP4 GEMV that the linear_add, attn_input_proj and gdn_input_proj
         # plans call for generic shapes under SUROGATE_SERVE_NVFP4_GENERIC_GEMV_FUSED=1 (an
@@ -85,16 +128,13 @@ function(_surogate_fork_attach_serve)
         target_sources(sinfer_ops PRIVATE
             "${SUROGATE_FORK_NATIVE_DIR}/serve/nvfp4_generic_gemv_fused.cu")
     endif()
-    # T66-T68: registry.cpp, the family runtime headers the variant TUs instantiate and
-    # decoder_state.cpp include fork headers; all of them compile into sinfer_engine.
+    # sinfer_engine compiles the serve files that include fork headers: registry.cpp, the family
+    # runtime headers the variant TUs instantiate and decoder_state.cpp (T66-T68), and
+    # residual_policy.h and text_context_impl.h, which open T63's norm windows.
     if(TARGET sinfer_engine)
         target_include_directories(sinfer_engine PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/include")
     endif()
-    # T63: the family runtime (residual_policy.h, text_context_impl.h), compiled into
-    # sinfer_engine, opens the norm windows and calls the fused norm.
-    if(TARGET sinfer_engine)
-        target_include_directories(sinfer_engine PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/include")
-    endif()
+    _surogate_fork_attach_ggml_columns()
     # T16's GPU cases (serve tests only). Upstream's test_gqa_attention.cpp reads the fork header
     # (its registration contract exempts the KV pair the fork withholds with the switch off), so
     # sinfer_gqa_attention_test gets the fork include directory first. sinfer_gqa_fork_shapes_test

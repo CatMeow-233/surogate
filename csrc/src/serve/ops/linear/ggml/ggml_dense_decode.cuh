@@ -19,7 +19,7 @@ dense_k_dots(const typename Codec::Block* __restrict__ w, const std::int8_t* __r
     const int lane      = threadIdx.x & 31;
     const int group     = lane / lanes;
     const int offset    = (lane % lanes) * 8;
-    static_assert(Columns == 1 || Columns == 2);
+    static_assert(Columns >= 1 && Columns <= 8); // fork T58: the column kernels take 2..8
 #pragma unroll
     for (int c = 0; c < Columns; ++c) { acc[c] = 0.0f; }
 #pragma unroll 2

@@ -68,6 +68,7 @@ HOST_CASES = [
     "ranges_pick_covers_every_row_once",
     "ranges_build_refusals",
     "ranges_admission_is_run_dense",
+    "columns_go_first",
     "norm_route_stays_in_kernel_shapes",
     "norm_window_scopes_the_binding",
 ]
@@ -75,7 +76,8 @@ HOST_CASES = [
 #: Digests of the upstream bodies the fork copies or mirrors (comments dropped, whitespace collapsed), at 282f9901.
 UPSTREAM_DIGESTS = {
     "dense_decode_kernel": (GGML / "ggml_dense_decode.cuh", r"void\s+dense_decode_kernel\(", "390b81e6816d56f5"),
-    "dense_k_dots": (GGML / "ggml_dense_decode.cuh", r"dense_k_dots\(const typename", "5636b0dba97d4989"),
+    # With T58's widened static_assert (Columns 1..8); upstream's own text, 1 or 2 columns, is 5636b0dba97d4989.
+    "dense_k_dots": (GGML / "ggml_dense_decode.cuh", r"dense_k_dots\(const typename", "b1a292738912dcaf"),
     "quantize_q8_1_planes_kernel": (GGML / "ggml_q8_1.cu", r"void quantize_q8_1_planes_kernel\(", "83a626197e88b40d"),
     "rmsnorm_cta_bf16x2_kernel": (SERVE / "ops/kernel/rmsnorm.cuh", r"void rmsnorm_cta_bf16x2_kernel\(", "c270d9200a8c9370"),
     "rmsnorm_d2048_bf16x2_kernel": (SERVE / "ops/kernel/rmsnorm.cuh", r"void rmsnorm_d2048_bf16x2_kernel\(", "dff5120429baf729"),
@@ -205,6 +207,9 @@ def test_row_kernel_condition_is_mirrored():
     launch = definition(FORK_CU, r"bool dense_decode_ranges_launch\(")
     assert "ranges::build(specs, count, k, tokens, args)" in launch
     assert "switch (args.codecs) {" in launch
+    # T58's column kernels go first: the fused launch declines a group they would take.
+    first = "if (ranges::columns_own(ggml_decode_columns_policy(), specs, count, tokens)) { return false; }"
+    assert launch.index(first) < launch.index("ranges::build(")
     assert "static_assert(ranges::kSuperblock == gg::QK_K);" in FORK_CU.read_text(encoding="utf-8")
 
 

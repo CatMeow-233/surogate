@@ -1,4 +1,5 @@
 #include "ops/linear/ggml/ggml_linear.h"
+#include "surogate_fork/ggml_decode_columns.h" // fork T58
 
 #include "core/device.h"
 #include "ops/kernel/func_attribute.cuh"
@@ -123,6 +124,12 @@ void run_dense(GgmlType type, const void* blocks, std::int32_t rows, std::int32_
         auto* codes = static_cast<std::int8_t*>(scratch);
         auto* ds = reinterpret_cast<__half2*>(codes + static_cast<std::size_t>(tokens) * k);
         if (quantize) { quantize_q8_1_planes_launch(x, k, tokens, codes, ds, stream); }
+        // fork T58: weight-once multi-column decode, SUROGATE_SERVE_GGML_DECODE_COLUMNS (default off)
+        if (surogate_fork::ggml_decode_columns_linear(type, blocks, rows, k, codes, ds, tokens, out,
+                                                      beta != 0.0f, stream)) {
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
         const auto launch = [&]<class Codec>() {
             // Re-reading the weight for every column pays off only for narrow
             // batches; larger projections reach that crossover sooner.

@@ -7,6 +7,8 @@
 
 #pragma once
 
+#include "surogate_fork/ggml_decode_columns_policy.h" // T58's routing (plain C++)
+
 #include <cstdint>
 
 #if defined(__CUDACC__)
@@ -49,6 +51,19 @@ struct Spec {
     Blocks blocks      = nullptr;
     Out out            = nullptr;
 };
+
+/// Whether T58's weight-once column kernels (ggml_decode_columns_policy.h) take any of these ranges
+/// on their own. The fused launch then stands aside for the whole group: it runs one warp per
+/// (row, column) and would read each weight once per column again. Outputs are the same bits
+/// either way, so this decides speed only.
+template <class Blocks, class Out>
+constexpr bool columns_own(const GgmlDecodeColumnsPolicy& policy, const Spec<Blocks, Out>* specs,
+                           int count, std::int32_t tokens) noexcept {
+    for (int i = 0; i < count; ++i) {
+        if (ggml_decode_columns_takes(policy, tokens, specs[i].rows)) { return true; }
+    }
+    return false;
+}
 
 /// The kernel's parameter block. first[i] is range i's first row in the launch's row space
 /// (first[0] == 0); `codecs` is the set of formats present, which picks the instantiation.

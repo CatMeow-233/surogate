@@ -300,8 +300,10 @@ def decode_units() -> dict[str, Path]:
     assert "if(TARGET sinfer_ops)" in hook.group(1)
     assert 'target_include_directories(sinfer_ops PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/include")' in hook.group(1)
     fork = re.findall(r'"\$\{SUROGATE_FORK_NATIVE_DIR\}/serve/(gqa_attention_decode_gqa\w+\.cu)"', hook.group(1))
-    # fork/native/serve also holds other topics' units (T46's NVFP4 GEMV); only the decode units are T16's.
-    assert sorted(fork) == sorted(p.name for p in FORK_SERVE.glob("gqa_attention_decode_*.cu")), "a fork decode unit is not attached"
+    # fork/native/serve also holds other topics' units (T46, T58); only the decode units are T16's.
+    assert sorted(fork) == sorted(p.name for p in FORK_SERVE.glob("gqa_attention_decode_*.cu")), (
+        "a fork decode unit is not attached"
+    )
     assert not set(fork) & set(listed), "a decode unit is both upstream's and the fork's"
     listed.update({m: FORK_SERVE / m for m in fork})
     deferred = 'cmake_language(DEFER DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" CALL _surogate_fork_attach_serve)'

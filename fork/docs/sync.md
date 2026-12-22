@@ -353,6 +353,13 @@ git log --oneline HEAD..MERGE_HEAD -- <文件>                # 上游改了什�
 - 解决：以上游为准，再把这几处放回；窗口必须只包住 norm 和读它的投影（测试检查两次 `close()` 的位置）。fork 的 kernel 复制了上游的 `dense_decode_kernel` 存储、`rmsnorm_cta_bf16x2_kernel` 与 `rmsnorm_d2048_bf16x2_kernel` 的主体（在 `ggml_decode_fusion.cu`），`ggml_norm_q8.h` 复制了 `rmsnorm_cta_block` 与 `kRmsCtaMaxPairs` 并镜像 `launch_rmsnorm` 的路由，`ggml_decode_ranges.h` 镜像 `run_dense` 的行 kernel 条件（主机检查把它与从 `ggml_linear.cu` 取出的条件原文比较）。测试对这些上游代码做摘要 pin：同步后 pin 失败时，把上游的改动搬进对应的文件（新的规约顺序、新的 kernel 路由），再更新摘要；上游自己合并了这些启动时，删去对应的 topic。
 - 测试：`fork/patches/tests/native/test_ggml_decode_fusion.py`（`fork/dev test patches`，不需要 GPU；找到 nvcc 时比较 SASS 的浮点指令数）；GPU 主机上 `ctest -R '^sinfer_fork_ggml_decode_fusion_test$'`（`make serve-test-build` 之后，在 `csrc/build-serve` 中）。
 
+### T58 GGUF K-quant 多列解码（`SUROGATE_SERVE_GGML_DECODE_COLUMNS`，默认关闭）
+
+- 文件：`csrc/src/serve/ops/linear/ggml/ggml_dense_decode.cuh`（`dense_k_dots` 的 `static_assert` 从 `Columns == 1 || Columns == 2` 放宽到 1..8，只此一行）；`csrc/src/serve/ops/linear/ggml/ggml_linear.cu`（紧跟自身头文件的 include `surogate_fork/ggml_decode_columns.h`；`run_dense` 的 K-quant 分支在 `quantize_q8_1_planes_launch` 之后、`const auto launch = [&]<class Codec>()` 之前调用 `surogate_fork::ggml_decode_columns_linear`，返回 true 时 `CUDA_CHECK(cudaGetLastError()); return;`）；`csrc/src/serve/ops/linear/ggml/ggml_swiglu.cu`（同样的 include；`swiglu_decode_launch` 在量化之后调用 `surogate_fork::ggml_decode_columns_swiglu`，同样返回）。kernel 在 `fork/native/serve/`，原因与 5090 检查见 [performance.md](performance.md#gguf-k-quant-多列解码ledger-t58)。
+- 反向回放：用 `patch --dry-run` 把三个文件的改动放到 `282f9901` 及其前 14 天（`7076a14a`）、30 天（`9cde91c4`）的版本上，全部可以应用（两处 include 带 fuzz 1）；90 天前 `ops/linear/ggml/` 还不存在。上游最近一次改 `ggml_linear.cu` 是 2026-10-21，另外两个文件是 2026-09-12。
+- 解决：以上游为准，再把三处放回。上游改了 `dense_k_dots` 的算术（分区、归约树、activation 平面的布局）时，`fork/native/include/surogate_fork/ggml_columns_dot.cuh` 的 lean kernel 必须同样修改：`test_ggml_decode_columns.py` 从上游源码截取 `dense_k_dots` 与 codec 成员编译探针，两者不再逐位相同时失败。上游把 K-quant 的 decode 路线（`dense_decode_kernel` 的条件、tile 的宽度）或 `swiglu_decode_admits` 改动时，钩子的位置不变（仍在量化之后、上游路线之前），但要重新确认 `ggml_decode_columns_policy.h` 的默认值（T=2 全部行、T≥3 行数大于 4096）仍然只接管会重读权重或占用不足的路线。上游自己做了一权重多列的 K-quant decode 时，删去 T58 的三处与 fork 文件并更新 ledger。
+- 测试：`fork/dev test patches`（`fork/patches/tests/native/test_ggml_decode_columns.py`：路由策略、与上游 `dense_k_dots` 的逐位对照、钩子与接线的源码 pin）；GPU 主机上 `make serve-test-build`，再在 `csrc/build-serve` 中运行 `ctest -R '^sinfer_linear_ggml_k'`（上游条目加 fork 登记的三个开关条目）。
+
 ### 移动过的上游笔记与删除的文件
 
 - 上游修改已移动的笔记：没有冲突，修改合入 `docs/upstream-notes/` 中的文件。

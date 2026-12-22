@@ -20,6 +20,7 @@
 | [实验训练器的速度与显存开关](#实验训练器的速度与显存开关) | 无（fork 自有代码 `fork/experimental`） |
 | [实验训练器：融合的随机舍入更新与 GA 窗口打包](#实验训练器融合的随机舍入更新与-ga-窗口打包) | 无（fork 自有代码 `fork/experimental`） |
 | [服务端启动时的固定显存：嵌入投影、采样表与对话 checkpoint](#服务端启动时的固定显存嵌入投影采样表与对话-checkpoint) | T66、T67、T68 |
+| [GGUF K-quant 多列解码](#gguf-k-quant-多列解码ledger-t58) | T58 |
 
 尚未实现的改进项、要先在 5090 上跑的零代码实验和研究中发现的缺陷见[性能路线图](perf-roadmap/README.md)（2026 年 10 月无 GPU 的效率研究，按收益排序，标出各项在本分支的状态）。
 
@@ -1020,6 +1021,8 @@ ledger T62 与 T63，开关 `SUROGATE_FORK_GGML_FUSED_PROJECTIONS=1`（T62）与
 
 `ggml_linear_projections` 把同一个输入的 q、k、v（和 gate）在一次量化之后各启动一次 `dense_decode_kernel<Codec>`；`ggml_swiglu` 在 SwiGLU 对超过 64 MiB 时把 gate 与 up 各启动一次。开关打开时，连续几个各自会走行 kernel 的投影（`range_takes_row_kernel` 与 `run_dense` 的条件相同：Q4_K/Q5_K/Q6_K，T≤2，或 T≤4 且行数 ≤4096）合成一个网格（最多 4 段），每段保留自己的格式（Q4_K_M 的 q/k 是 Q4_K、v 是 Q6_K）。每个 block 是一个 warp 算一行，用 `dense_k_dot<Codec>` 和 `dense_decode_kernel` 的同一个存储表达式，所以逐位相同。kernel 按一次启动中出现的格式集合实例化：单一格式时寄存器与上游同级（Q4_K 51 对 45，Q6_K 80 对 74，每个 SM 驻留的 block 数相同）；Q4_K 与 Q6_K 混合时是 80 个寄存器，Q4_K 的行每个 SM 只能驻留 25 个 warp（上游 32 个）。这可能让这些行变慢，是默认关闭的原因。
 
+与 T58（[GGUF K-quant 多列解码](#gguf-k-quant-多列解码ledger-t58)）同时打开时 T58 优先：一组投影里只要有一个会走 T58 的列 kernel，`dense_decode_ranges_launch` 就返回 false，这一组改为各自启动，由 T58 对每个权重只读一次。T62 的网格仍是每个 (行, 列) 一个 warp，列数大于 1 时会重复读权重。两条路线的输出逐位相同，所以这条规则只影响速度；单列（T=1）时 T58 从不接手，T62 照常生效。规则在 `ranges::columns_own`，主机检查的 `columns_go_first` 覆盖它。
+
 ### T63：解码的 rmsnorm 同时写出 q8_1 平面
 
 GGUF 的投影在 rmsnorm 之后再量化一次（`quantize_q8_1_planes_kernel`）。开关打开时，`residual_policy.h` 默认的 `attention_norm` 与 `post_mixer_norm` 先调用 `rmsnorm_q8`：在 `NormQ8Window` 内（`text_context_impl.h` 的 `attn_mix` 与 `mlp_tail` 在非 prefill 阶段打开，紧接着 `Variant::attention_projection` 或 `Variant::post_mixer` 之后关闭），它运行 `launch_rmsnorm` 会选的那个 norm kernel 的副本（block 128/256/512 的 `rmsnorm_cta_bf16x2_kernel`，或 plain 2048 的 `rmsnorm_d2048_bf16x2_kernel`），在它存储的 BF16 值上加一段量化，写进每个引擎、每个设备一块的平面缓冲，并把平面与输出指针绑定。`ggml_linear_projections`、`ggml_swiglu` 的非融合路线和 `swiglu_decode_launch` 遇到指针、宽度、token 数都相同的输入时读这些平面，不再量化。超出范围的情况（FP32 残差、宽度 ≤256、通用 kernel 的宽度、超过 8 个 token、自带 norm 的 variant、带列组映射的输入、需要在 graph capture 中增长的缓冲）都退回上游的代码。
@@ -1087,3 +1090,94 @@ nsys stats -r cuda_gpu_kern_sum fusion_$s.nsys-rep
 - 否定：任何一次比较 DIFFERENT（停用并报告，这是缺陷）；或者 ms/token 没有下降、变慢。T62 在 Q4_K + Q6_K 混合的层上变慢时，看 nsys 中 `dense_decode_ranges_kernel<5>` 与原来三个 `dense_decode_kernel` 的时间之和。
 - 否定（T63）：非 GGUF 模型在 01 下比 00 慢超出 3 次运行的离散。那时要先只在 GGUF 层打开窗口，再考虑默认打开。
 - 两项都证实且在所有模型上（包括非 GGUF 模型）都不变慢时，可以考虑默认打开。
+
+## GGUF K-quant 多列解码（ledger T58）
+
+开关 `SUROGATE_SERVE_GGML_DECODE_COLUMNS`，默认关闭（`0`）。只影响 GGUF/GGML 的 Q4_K、Q5_K、Q6_K 权重在 2–8 列（MTP 或 DFlash 的验证轮、几个用户的解码轮）的 decode；T=1、其他格式（IQ4_XS、Q8_0 等）和所有 prefill 路线不变。
+
+| 变量 | 取值 | 输出 |
+|---|---|---|
+| `SUROGATE_SERVE_GGML_DECODE_COLUMNS` | `0` 或不设：上游路线（默认）；`1`：lean kernel；`2`：plain kernel（上游 `dense_k_dots` 放宽到 batch 的列数） | 三个取值逐位相同 |
+| `SUROGATE_SERVE_GGML_DECODE_COLUMNS_MAX` | 2–8，默认 4：最宽接管的列数 | 逐位相同 |
+| `SUROGATE_SERVE_GGML_DECODE_COLUMNS_MIN_ROWS` | 默认 4096：从 T=3 起，行数不超过它的矩阵留在上游路线；T=2 不论大小都接管 | 逐位相同 |
+| `SUROGATE_SERVE_GGML_DECODE_COLUMNS_ROWS_PER_BLOCK` | `1`（默认，一个 warp 一个 block，与上游相同）或 `4`（四行一个 block，至多 64 个寄存器） | 逐位相同 |
+
+四个变量在进程第一次走 K-quant decode 时读取一次。开关打开（`1`、`2`）时非法值抛 `std::invalid_argument` 并写出变量名；开关关闭（`0` 或不设）时另外三个变量不读，残留的非法值也不影响运行。因为结果逐位相同、但速度未在卡上测量，开关保持默认关闭，等 owner 用下面的测量决定。
+
+### 问题
+
+在一张 RTX 5090 上（`surogate/serve/BENCHMARKS.md` 第 676 行，2026-09-04，GPU 0），`unsloth/Qwen3.8-27B-GGUF` UD-Q4_K_M 在 1 个用户、`--spec mtp` 下 `--draft-tokens 1/2/3` 分别是 83.3 / 76.9 / 69.9 tok/s：多一个草稿 token 反而更慢。按代码阅读，原因在 K-quant 的验证宽度：
+
+- `ggml_linear.cu` 的 `run_dense`：T≤2（以及行数 ≤4096 时 T≤4）用 `dense_decode_kernel`，grid 是 (行, 列)，每个 warp 只算一行一列，所以每多一列就把整个权重再读一遍。1.04 GB 的 Q6_K 词表头（248320×5120）一定放不进 96 MB 的 L2，第二列只能再从 DRAM 读。73 MB 的 Q6_K down projection（5120×17408，5120 × 68 × 210 B）和 5120×6144 的 o projection 比 L2 小：同一次 launch 里第二列的读有多少由 L2 供给是未知数，要由下面 bench 的 cold/warm 对照与 `dram__bytes_read.sum` 回答。
+- T=3–8 且行数 >4096 时走 int8 tile `<16, 8>`：32 个线程负责 16 行，5120 行的矩阵在 170 个 SM 上只有约 1.9 个 warp/SM。
+- 融合的 SwiGLU（`ggml_swiglu.cu`）同样：T=2 用 `swiglu_k_dual_kernel`（一次两列），T≥3 用 `swiglu_k_tile_kernel`（32 线程 16 行）。
+- 本机用 ptxas 确认：sm_120a 与 sm_89 每个 SM 至多驻留 24 个 block（`__launch_bounds__(32, 25)` 被 ptxas 忽略并告警）。一个 warp 一个 block 的 kernel（上游的 `dense_decode_kernel` 也是）因此每个 SM 最多 24 个 warp，5120 行的投影（170 个 SM 上 30.1 个 warp/SM）要跑两波。
+
+### 做法
+
+fork 的 kernel（`fork/native/serve/ggml_columns_kernels.cuh`）一个 warp 算一行权重的所有列，每次 launch 每行权重只读一次。上游只保留两个钩子：`run_dense` 的 K-quant 分支和 `swiglu_decode_launch` 在量化 activation 平面之后调用 `surogate_fork::ggml_decode_columns_linear` / `ggml_decode_columns_swiglu`，返回 true 就结束（开关关闭、T=1、其他格式、四列以上的混合 gate/up 时返回 false，不 launch 任何东西）。`run_dense` 覆盖普通 linear、`linear_add`、共用一次量化的注意力投影（`ggml_linear_projections`）、`ggml_project_rows` 和 LM head。SwiGLU 的接纳仍由上游的 `swiglu_decode_admits` 决定。
+
+- plain kernel（`=2`）直接调用上游的 `dense_k_dots<Codec, T>`（只把它的 `static_assert` 从 1、2 放宽到 1..8）。每列的代码就是 `dense_k_dot` 的代码。
+- lean kernel（`=1`，`fork/native/include/surogate_fork/ggml_columns_dot.cuh`）做同样的浮点运算，顺序也相同，但减少 shuffle。上游在每个 group 的所有 lane 里算 dot 与 sum（各两次 xor shuffle），再把每个 group 的 s、v 广播给全部 32 个 lane（每个 group 两次 shuffle），所以 32 个 lane 重复跑两条 FMA 链。lean 先把精确的整数和在一个 group 的 lane 之间做 reduce-scatter（Q4_K/Q5_K 把 dot 与 sum 打包成一个字：dot·2^13 + sum，在 |sum| ≤ 32·128、|dot| ≤ 32·31·128 内精确），每个 lane 拿到一列的总和并按上游的表达式算出 v（Q6_K 也算 s）。每条链 (列, 奇偶) 只在一个 lane 里跑：Q4_K/Q5_K 每个 group 拉一个字（v），s 由链 lane 自己读；Q6_K 拉两个字（s、v）。FMA 链、顺序和最后的加法都是上游的。
+- 输出写法与 `dense_decode_kernel` 相同（`__float2bfloat16_rn(acc + (accumulate ? out : 0.0f))`）；SwiGLU 先把 gate 与 up 各自舍入为 BF16，再与 `swiglu_k_dual_kernel` 一样做激活。
+- 默认路线表（开关打开、默认值）：T=2 全部接管；T=3、4 接管行数 >4096 的矩阵，行数 ≤4096 的留在上游的重读路线（那里每列多出的 warp 可能比省下的读更有用，未测量）；T≥5 留在上游的 tile。
+
+### 数值
+
+所有开关取值的输出都与 T=1 的 launch 逐位相同，这也是上游 batch-invariance 测试的要求（`test_ggml_k.cpp` 的 `run_consistent_columns` 把 T=1–8、9、17、… 与一次 300 列的 launch 逐位比较，`run_swiglu` 把融合 SwiGLU 与分开的投影逐位比较）。因此开关不影响 greedy 输出，也不影响 MTP 的接受率。
+
+无 GPU 的证据（`fork/patches/tests/native/test_ggml_decode_columns.py`，`fork/dev test patches`）：从上游源码截取 `dense_k_dots` 和它调用的 codec 成员，与 lean kernel 一起编译成主机 C++，每个 warp 以 32 个 lane 在 ucontext 上锁步运行（每次 shuffle 都等全部 lane 到达），FMA 用 `std::fmaf`，`-ffp-contract=off`。Q4_K、Q5_K、Q6_K，T=2–8，K = 1、3、5 个 superblock，随机和极端的权重与 activation：lean 与 plain 的每一列都与该列单独的 `dense_k_dots<Codec, 1>` 逐位相同（2026-12-22，本机 1890 列，0 处不同，约 8 秒）。故意改坏 lean kernel 的三种方式（把链中的 FMA 换成乘加、倒转 Q6_K 的 group 顺序、改动最后的加法）都会让它失败。设备端：本机 SASS 中 lean 与 plain 的 FFMA/FMUL 数量与上述表达式一一对应（没有额外收缩出的 FFMA），设备上的逐位结果由下面的 GPU 测试确认。
+
+### 资源与本机编译
+
+2026-12-22，4 vCPU 无 GPU 的虚拟机，nvcc 13.5，按 `sinfer_ops` 的编译选项（`-std=c++20 -O3 -lineinfo --compress-mode=size`，无 fast-math）。
+
+- 编译时间：`ggml_dense_columns.cu`（84 个 kernel）约 1 分钟、`ggml_swiglu_columns.cu`（156 个 kernel）约 3 分钟，各为 sm_120a 单一架构；默认的 `89;90a;120a` 约为三倍。
+- 寄存器与 spill（ptxas `--resource-usage`，sm_120a）：线性投影在 T≤4 的全部 36 个 kernel（三种格式 × 三种列数 × 两种 kernel × 两种 block）都是 0 spill；一行一个 block 时 62–80 个寄存器（每 SM 24 个 warp，受 block 数限制），四行一个 block 时 ≤64（每 SM 32 个 warp）。spill 只出现在 Q6_K 的 5–8 列四行 block 上（12–48 B）。SwiGLU：Q4_K/Q4_K 与 Q5_K/Q5_K 在 T≤4 为 0 spill；Q6_K/Q6_K 与含 Q6_K 的混合对在 T=3、4 有 4–16 B 的 spill store；T≥5 spill 较多（plain 最多 388 B，lean 最多 152 B）。
+- 每个 superblock 的指令（`cuobjdump -sass` 中主循环的计数除以展开的 2，sm_120a；2、4 列取一行一个 block 的 kernel，8 列取四行一个 block 的）：
+
+| kernel | 列数 | 指令 | SHFL |
+|---|---:|---:|---:|
+| 上游 `dense_decode_kernel`，Q4_K（每列一次 launch） | 1 | 72 | 12 |
+| 上游 `dense_decode_kernel`，Q6_K（每列一次 launch） | 1 | 101 | 17 |
+| Q4_K plain | 2 / 4 / 8 | 99 / 164 / 303 | 24 / 48 / 96 |
+| Q4_K lean | 2 / 4 / 8 | 89 / 109 / 188 | 6 / 7 / 14 |
+| Q6_K plain | 2 / 4 / 8 | 131 / 202 / 366 | 34 / 68 / 136 |
+| Q6_K lean | 2 / 4 / 8 | 104 / 148 / 247 | 17 / 34 / 68 |
+
+估算（未测量）：在 1.79 TB/s、170 个 SM、2.4 GHz 下，每个 SM 每个时钟分到约 4.4 B，一个 Q4_K superblock 行（144 B）约 33 个时钟、Q6_K（210 B）约 48 个时钟；4 个调度器每时钟发射 4 条 warp 指令，shuffle 每时钟 1 条。按这个估算，plain kernel 在 T≥3 受 shuffle 限制（Q4_K 4 列 48 条 > 33 个时钟），lean kernel 到 T=4 仍在带宽之内（Q4_K 109 条指令 ≤ 132、7 条 shuffle），T=8 时两者都受发射限制。400 W 下时钟约 2.0 GHz，余量更小。这些只是估计，以下面的测量为准。
+
+- 内存：没有新的分配。kernel 读的是上游已经量化好的 activation 平面（workspace 公式不变）；SwiGLU kernel 每个 block 只有 2·行数·列数·2 B 的静态 shared memory。
+
+### RTX 5090 上的测量
+
+构建目录用 `make serve-test-build` 的 `csrc/build-serve`（`SERVE_TEST_CUDA_ARCH=120a`）。
+
+```bash
+# 1. 正确性：上游的条目加 fork 登记的三个开关条目（lean、plain、lean 四行一个 block；
+#    每个都设 MAX=8、MIN_ROWS=0，让 2-8 列的每个 K-quant batch 都走 fork kernel）。
+python csrc/src/testing/serve/ops/linear/ggml/gen_fixture.py   # 测试 fixture，写到 /tmp/surogate_ggml_test
+make serve-test-build
+cd csrc/build-serve && ctest -R '^sinfer_linear_ggml_k' --output-on-failure && cd -
+
+# 2. 列数扩展：27B 的形状，T=1,2,3,4,8，上游、dense（上游 dense_decode_kernel 在每个 T 直接 launch）、
+#    lean1/lean4、plain1/plain4、mmvq。上游的 tile 在 T≤2 不计时（ggml_linear.cu 不对外暴露它）。
+#    先锁定时钟或记下功耗上限；同一张卡上跑完整组。NCU=1 另外记录每个 kernel 的 DRAM 字节。
+fork/native/bench/ggml-columns/run.sh csrc/build-serve --repeat 31
+NCU=1 fork/native/bench/ggml-columns/run.sh csrc/build-serve --repeat 1 --cache cold --tokens 1,2,4
+
+# 3. 端到端：同一个 GGUF 文件（BENCHMARKS.md 那一行的 unsloth/Qwen3.8-27B-GGUF UD-Q4_K_M）、1 个用户，
+#    草稿数 1/2/3，开关 0、1、2 各起一次服务，用该文件测 83.3 / 76.9 / 69.9 时的同一个 1 用户客户端
+#    测 decode tok/s；再以 --spec none 起一次，比较 greedy 输出。
+for mode in 0 1 2; do for d in 1 2 3; do
+  SUROGATE_SERVE_GGML_DECODE_COLUMNS=$mode surogate serve <Qwen3.8-27B-UD-Q4_K_M.gguf> \
+    --spec mtp --draft-tokens $d --max-num-seqs 1
+done; done
+```
+
+怎么读：
+
+- 第 1 步四个条目都要通过。任何一个失败都说明某一列与 T=1 不再逐位相同，必须当作缺陷处理，不能放宽。fixture 目录（`SINFER_GGML_FIXTURE_DIR`，默认 `/tmp/surogate_ggml_test`）里没有 `gen_fixture.py` 的文件时，测试只跑零权重的用例（输出与 lane 算的是哪一列无关）并在 stderr 写“Only built-in zero-weight cases ran”；fork 的三个条目因此判为失败（`FAIL_REGULAR_EXPRESSION`），上游自己的条目仍判为通过。
+- 第 2 步的 `columns.csv`：`bitwise` 列，上游、dense、lean、plain 的每一行都应为 1；mmvq 的这一列回答“mmvq 是否与 `dense_k_dot` 逐位相同”（按代码阅读不会相同：它的 K 划分随列数变化，用的是 `block_q8_1` 的 activation）。`vs_upstream_T1` 是相对于上游 T=1 的时间。证实：lean 或 plain 在 down（5120×17408 Q6_K）和 head（248320×5120 Q6_K）上 T=2 不超过 T=1 的约 1.1 倍，且明显低于同一 T 的上游；在 gate_up 与 gate（17408×5120 Q4_K）上 T=3、4 低于上游的 tile。`dense` 行在 T=3、4 给出这些行数 >4096 的形状上重读路线的时间，与 `upstream`（tile）对照，就是上游自己的分界（T≤2，或行数 ≤4096 时 T≤4）在 27B 形状上的测量，也是 `MIN_ROWS` 默认值的依据。证伪：fork 的行在 T=2–4 不快于上游，或 cold 与 warm 一样快（说明权重本来就由 L2 供给，重读不是瓶颈）。`blocks_per_sm` 与 `waves` 给出 fork kernel 的驻留，按 kind 不同：`linear` 一行一个 block（1 个 warp）应为 24（受每 SM 24 个 block 的上限），四行一个 block（4 个 warp）应为 8；`swiglu` 每行有 gate、up 两个 warp，一行一个 block（2 个 warp）应为 16，四行一个 block（8 个 warp）应为 4。四种情形都是每 SM 32 个 warp；swiglu 的 16 与 4 来自 64 个寄存器的上限（本机 ptxas 显示这些 kernel 都用到 62–64 个），若卡上读到更大的值，说明寄存器更少，不是错误。`ncu.csv`：fork kernel 的 `dram__bytes_read.sum` 应在每个 T 都约等于权重字节，上游的 `dense_decode_kernel` 在 T=2 应约为两倍（除非矩阵留在 L2）。
+- 第 3 步：开关 1 或 2 时 `--draft-tokens 1` 应高于 83.3 tok/s；若 2、3 个草稿超过 1 个草稿，说明验证宽度确实是之前变慢的原因。greedy token 必须与 `--spec none` 完全相同。9B Q5_K_M 的 MTP 1 行（BENCHMARKS.md 221.9 tok/s）做同样的对照。只有这些结果都在同一张卡、同一功耗上限下测得之后，才能讨论改变默认值。
+- 收益的预期只是计算（未测量）：27B GGUF 的 MTP 1 约 +5% 到 +30%，其中确定的部分是 Q6_K 词表头每多一列约 0.58 ms 的重读；UD-Q4_K_M 中的 IQ4_XS 与 Q8_0 对象不受影响。

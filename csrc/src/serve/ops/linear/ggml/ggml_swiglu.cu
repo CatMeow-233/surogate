@@ -1,4 +1,5 @@
 #include "ops/linear/ggml/ggml_swiglu.h"
+#include "surogate_fork/ggml_decode_columns.h" // fork T58
 
 #include "core/device.h"
 #include "ops/linear/ggml/ggml_q8_1.h"
@@ -170,6 +171,12 @@ void swiglu_decode_launch(GgmlType gate_type, const void* gate, GgmlType up_type
         ds    = bound->ds;
     } else {
         quantize_q8_1_planes_launch(x, k, tokens, codes, ds, stream);
+    }
+    // fork T58: weight-once multi-column decode, SUROGATE_SERVE_GGML_DECODE_COLUMNS (default off)
+    if (surogate_fork::ggml_decode_columns_swiglu(gate_type, gate, up_type, up, rows, k, codes, ds,
+                                                  tokens, out, stream)) {
+        CUDA_CHECK(cudaGetLastError());
+        return;
     }
     const auto launch = [&]<GgmlType Gate, GgmlType Up>() {
         const auto* g     = static_cast<const std::uint8_t*>(gate);

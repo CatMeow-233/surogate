@@ -1659,3 +1659,58 @@ tests = [
 conflict_history = [
     "2026-12-22 reverse replay of the T62/T63 hunks onto the 2026-10-23 sync point, conflict blocks at 90/30/14 days: all four files absent 90 days back; ggml_dispatch.cpp 0/0, ggml_swiglu.cu 0/0, residual_policy.h 0/0, text_context_impl.h 1/1 (mlp_tail's close sits after the Rollout Routing Replay block upstream added there; keep the close after the block)",
 ]
+
+[[topic]]
+id = "T58"
+title = "serve: weight-once multi-column decode for GGML K-quants (2 to 8 columns)"
+commits = []   # not committed yet
+switch = "SUROGATE_SERVE_GGML_DECODE_COLUMNS=0 (default, upstream routes) | 1 (lean column kernel) | 2 (plain column kernel: upstream's dense_k_dots widened to the batch); with _MAX=2..8 (default 4), _MIN_ROWS (default 4096: from T = 3 a matrix with at most this many rows keeps upstream's route) and _ROWS_PER_BLOCK=1|4 (default 1); read at the first K-quant launch, the three sub-variables only when the switch is 1 or 2 (an invalid value then throws); every setting gives bit-identical outputs"
+# Upstream decodes a Q4_K/Q5_K/Q6_K projection of T columns with dense_decode_kernel, one warp per (row, column), at
+# T <= 2 and at T <= 4 when rows <= 4096, so each column reads the weight again; from T = 3 with more rows it takes
+# the int8 tile <16, 8> (32 threads per 16 rows, about two warps per SM for a 5120-row matrix on 170 SMs). The fused
+# SwiGLU does the same with swiglu_k_dual_kernel (two columns a launch) and swiglu_k_tile_kernel. Measured on one
+# RTX 5090 (surogate/serve/BENCHMARKS.md, the 2026-09-04 22:03 row): the 27B UD-Q4_K_M GGUF decodes
+# 83.3 / 76.9 / 69.9 tok/s at --draft-tokens 1/2/3.
+# The fork kernels (fork/native/serve/ggml_columns_kernels.cuh) run one warp per weight row with every column inside
+# it, so a row is read once per launch. Each column's floating-point work is dense_k_dot's, in the same order: the
+# plain kernel runs upstream's dense_k_dots<Codec, T> (its static_assert widened from {1, 2} to 1..8, the only change
+# to ggml_dense_decode.cuh); the lean kernel (fork/native/include/surogate_fork/ggml_columns_dot.cuh) reduce-scatters
+# the exact integer sums over each group's lanes and runs each column's two FMA chains in one lane, pulling one word
+# per group (7 shuffles per Q4_K superblock for four columns against 48; 17 per Q6_K superblock for two against 34).
+# Outputs are bit-identical to the T = 1 launch, which upstream's batch-invariance test (test_ggml_k.cpp,
+# run_consistent_columns and run_swiglu) demands.
+# ggml_linear.cu keeps two hunks: the include after its own header, and in run_dense's K-quant branch, after the
+# planes are quantised, `if (surogate_fork::ggml_decode_columns_linear(...)) { CUDA_CHECK(cudaGetLastError());
+# return; }`. ggml_swiglu.cu keeps the same two in swiglu_decode_launch, calling ggml_decode_columns_swiglu, after
+# upstream's admission (swiglu_decode_admits) and quantisation. Both calls return false, launching nothing, with the
+# switch off, for T = 1, for types other than the three K-quants, and for a mixed pair above four columns. Covered
+# through run_dense: plain linears, linear_add, the attention projections sharing one quantisation
+# (ggml_linear_projections), ggml_project_rows and the LM head.
+# Occupancy: sm_120 keeps at most 24 blocks an SM (ptxas refuses a minimum of 25), so one-warp blocks, upstream's
+# included, stop at 24 warps an SM; four-row blocks are bounded to 64 registers, 32 warps an SM.
+# CPU proof: fork/patches/tests/native/test_ggml_decode_columns.py compiles upstream's dense_k_dots (cut from its
+# source) and the lean dot as host C++, runs each warp as 32 lanes in lock step, and compares every column at
+# T = 2..8 with dense_k_dots<Codec, 1> on that column alone, bit for bit. Compiled for sm_120a here; speed and the
+# GPU tests are unverified until an RTX 5090 run (fork/docs/performance.md, "GGUF K-quant 多列解码").
+files = [
+    "csrc/src/serve/ops/linear/ggml/ggml_dense_decode.cuh",
+    "csrc/src/serve/ops/linear/ggml/ggml_linear.cu",
+    "csrc/src/serve/ops/linear/ggml/ggml_swiglu.cu",
+]
+fork_files = [
+    "fork/native/include/surogate_fork/ggml_decode_columns_policy.h",
+    "fork/native/include/surogate_fork/ggml_decode_columns.h",
+    "fork/native/include/surogate_fork/ggml_columns_dot.cuh",
+    "fork/native/serve/ggml_columns_kernels.cuh",
+    "fork/native/serve/ggml_dense_columns.cu",
+    "fork/native/serve/ggml_swiglu_columns.cu",
+    "fork/native/cmake/fork_native.cmake",   # sinfer_ops sources, three ctest entries, the bench target (shared with T16)
+    "fork/native/bench/ggml-columns/ggml_columns_bench.cu",
+    "fork/native/bench/ggml-columns/run.sh",
+    "fork/patches/tests/native/test_ggml_decode_columns.py",
+    "fork/patches/tests/native/test_gqa_fork_shapes.py",   # its fork/native/serve globs narrowed to the GQA decode units (shared with T16)
+]
+tests = ["fork/patches/tests/native/test_ggml_decode_columns.py"]
+conflict_history = [
+    "2026-12-22 patch --dry-run of the T58 hunks on the file versions at 282f9901 and the first-parent commits 14 days (7076a14a) and 30 days (9cde91c4) before it: all hunks apply (the include hunks with fuzz 1); 90 days back (5e6f33f7) the ggml directory does not exist. Upstream last changed ggml_dense_decode.cuh and ggml_swiglu.cu on 2026-09-12, ggml_linear.cu on 2026-10-21",
+]
