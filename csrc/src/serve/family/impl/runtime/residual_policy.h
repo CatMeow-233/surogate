@@ -21,6 +21,7 @@
 #include "core/ngram_ple_state.h"
 #include "core/tensor.h"
 #include "family/impl/runtime/prologue_columns.h"
+#include "surogate_fork/ggml_decode_fusion.h" // fork T63
 
 #include <bit>
 #include <concepts>
@@ -507,7 +508,12 @@ struct ResidualHooks {
         } else {
             (void)weights;
             (void)work;
-            ops::rmsnorm(residual, norm, eps, norm_unit_offset<Variant>(), hidden, stream);
+            // fork T63: in an open NormQ8Window the norm also writes the q8_1 planes of hidden.
+            if (!surogate_fork::ggml_decode_fusion::rmsnorm_q8(residual, norm, eps,
+                                                               norm_unit_offset<Variant>(), hidden,
+                                                               stream)) {
+                ops::rmsnorm(residual, norm, eps, norm_unit_offset<Variant>(), hidden, stream);
+            }
         }
     }
 
@@ -522,7 +528,12 @@ struct ResidualHooks {
         } else {
             (void)weights;
             (void)work;
-            ops::rmsnorm(residual, norm, eps, norm_unit_offset<Variant>(), hidden, stream);
+            // fork T63: in an open NormQ8Window the norm also writes the q8_1 planes of hidden.
+            if (!surogate_fork::ggml_decode_fusion::rmsnorm_q8(residual, norm, eps,
+                                                               norm_unit_offset<Variant>(), hidden,
+                                                               stream)) {
+                ops::rmsnorm(residual, norm, eps, norm_unit_offset<Variant>(), hidden, stream);
+            }
         }
     }
 };

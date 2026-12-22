@@ -1563,3 +1563,99 @@ conflict_history = [
     "2026-12-22 reverse replay of the T68 hunks onto the 2026-10-23 sync point, conflict blocks at 90/30/14 days: both files absent 90 days back (path); layouts_impl.h and decoder_state.cpp 0/0 against 52349be1 (30 days) and 7076a14a (14 days); upstream changed decoder_state.cpp once and 0 times in those windows",
     "2026-12-22 reverse replay of registry.cpp with the T66 and T68 hunks onto the same sync point: absent 90 days back (path), 0 against 52349be1 (30 days) and 7076a14a (14 days); the T68 hook first sat right after the projection and gave 1 conflict block at 30 days (startup_host_bytes did not exist then), so it sits after the elastic_kv line instead",
 ]
+
+[[topic]]
+id = "T62"
+title = "serve: GGUF K-quant projections of one activation in one dense_decode grid"
+commits = []
+switch = "SUROGATE_FORK_GGML_FUSED_PROJECTIONS=1 (default off, read once per process); outputs bit-identical by construction, not yet confirmed on a GPU"
+# GGUF decode (T=1, 2; T<=4 with <=4096 rows) runs each projection of an attention layer's input as its own
+# dense_decode_kernel<Codec> launch: q, k, v (and Qwen3.5's gate) after one shared quantise
+# (ggml_linear_projections), and gate and up separately where the SwiGLU pair is above swiglu_decode's 64 MiB
+# limit at T=1 (ggml_swiglu: 27B, Llama-3-8B at Q5_K and up). With the switch on, a run of consecutive projections
+# of the same input that would each have taken the row kernel (range_takes_row_kernel mirrors run_dense's
+# condition) launches as one grid, up to four ranges, each with its own K-quant format (Q4_K_M mixes Q4_K q/k with
+# a Q6_K v). Each block is one warp computing one row with dense_k_dot<Codec> and dense_decode_kernel's store
+# expression, so the bits are the same by construction; the sm_120a SASS of the fused kernel per format has the
+# same floating-point instruction counts as dense_decode_kernel<Codec> (test). Launches removed per attention layer:
+# 2 (q, k, v) or 3 (q, k, gate, v); 1 per MLP on the unfused SwiGLU route. The kernel is templated on the set of
+# formats a launch holds: one format keeps that format's register class (Q4_K 51 against 45 registers, Q6_K 80
+# against 74, the same blocks per SM); a Q4_K + Q6_K launch runs at 80 registers, so its Q4_K rows have 25 resident
+# warps per SM instead of 32 -- the reason the switch is off until measured. The admission, the launch table and
+# each block's row -> range selection are in surogate_fork/ggml_decode_ranges.h, which the kernel and the host check
+# both compile; the K-quant dot products and the call-site wiring are checked only by the GPU test. Bits, speed and
+# launch counts are GPU-unverified; the 5090 measurement is in fork/docs/performance.md ("GGUF 解码的融合启动").
+files = ["csrc/src/serve/ops/linear/ggml/ggml_dispatch.cpp"]   # shared with T63
+fork_files = [
+    "fork/native/cmake/fork_native.cmake",   # compiles serve/ggml/ggml_decode_fusion.cu into sinfer_ops, builds the GPU test (shared with T3, T5, T10, T14-T17, T20, T21, T24, T63)
+    "fork/native/include/surogate_fork/ggml_decode_fusion.h",   # shared with T63
+    "fork/native/include/surogate_fork/ggml_decode_ranges.h",   # admission, launch table, row selection (host-checked)
+    "fork/native/serve/ggml/ggml_decode_fusion.cu",   # shared with T63
+    "fork/native/tests/host/ggml_decode_fusion_check.cpp",   # shared with T63
+    "fork/native/tests/test-fork-ggml-decode-fusion.cpp",   # shared with T63
+    "fork/patches/tests/native/test_ggml_decode_fusion.py",   # shared with T63
+    "fork/patches/bench/ggml_decode_fusion_client.py",   # one-client load and output capture for the 5090 check (shared with T63)
+]
+tests = [
+    "fork/patches/tests/native/test_ggml_decode_fusion.py",
+    "fork/native/tests/host/ggml_decode_fusion_check.cpp",
+    "fork/native/tests/test-fork-ggml-decode-fusion.cpp",   # sinfer_fork_ggml_decode_fusion_test (GPU)
+]
+conflict_history = [
+    "2026-12-22 reverse replay of the T62/T63 hunks onto the 2026-10-23 sync point, conflict blocks at 90/30/14 days: ggml_dispatch.cpp absent 90 days back, 0/0",
+]
+
+[[topic]]
+id = "T63"
+title = "serve: the decode rmsnorm writes the q8_1 planes its GGUF projections read"
+commits = []
+switch = "SUROGATE_FORK_GGML_NORM_Q8=1 (default off, read once per process); outputs bit-identical by construction, not yet confirmed on a GPU"
+# GGUF decode quantises the rmsnorm output again in front of its projections (quantize_q8_1_planes_kernel, one
+# launch for q/k/v and one for gate/up). With the switch on, residual_policy.h's default attention_norm and
+# post_mixer_norm call surogate_fork::ggml_decode_fusion::rmsnorm_q8 first: inside a NormQ8Window (text_context_impl.h
+# opens one in attn_mix and mlp_tail for a non-prefill phase and closes it right after Variant::attention_projection
+# or Variant::post_mixer) it runs a copy of the norm kernel launch_rmsnorm would pick (rmsnorm_cta_bf16x2_kernel at
+# blocks 128/256/512, or rmsnorm_d2048_bf16x2_kernel for a plain 2048) with a quantise epilogue on the BF16 values it
+# stores, into a per-engine, per-device planes buffer (64 KiB granularity, grown only outside a graph capture), and
+# binds the planes to the output pointer. ggml_linear_projections, ggml_swiglu's unfused route and
+# swiglu_decode_launch read bound planes for an input of the same pointer, width and token count instead of
+# quantising. Anything outside the domain (FP32 residual, widths up to 256, the generic kernel's widths, more than 8
+# tokens, a variant with its own norm, a group-mapped input, a buffer that would have to grow during a capture)
+# declines and runs upstream's code. The window does not look at the weight format: with the switch on, a BF16, FP8
+# or NVFP4 checkpoint, and GGUF projections that do not read the planes (the GDN input projection), still run the
+# fused norm and write planes nobody reads -- bits unchanged, cost unmeasured (performance.md measures one non-GGUF
+# model). Bits: the norm's loads, sum, reduction and store are upstream's lines (SASS float-op counts equal with the
+# epilogue cut out); the quantise is order-independent (fmaxf, per-value IEEE division and roundf, integer sum). The
+# host check emulates whole rows lane by lane on the layout the kernel compiles (ggml_q8_planes_arith.h) against a
+# transcription of upstream's kernel, and runs the window, binding and kernel choice of ggml_norm_q8.h; the device
+# code around them is checked only by the GPU test. Bit identity is by construction and not yet confirmed on a GPU.
+# Launches removed: 2 per attention layer, 1 per GDN layer (its input projection quantises in its own block_q8_1
+# format, ggml_gdn_input.cu, and is not served). Cost: the quantise moves into the norm kernel (50 registers
+# against 40 at block 512, same blocks per SM) and the planes buffer, which ggml::scratch_bytes() does not count;
+# the consumers still reserve their own planes.
+# Not a defect fix. GPU-unverified; the 5090 measurement is in fork/docs/performance.md ("GGUF 解码的融合启动").
+files = [
+    "csrc/src/serve/ops/linear/ggml/ggml_dispatch.cpp",   # shared with T62
+    "csrc/src/serve/ops/linear/ggml/ggml_swiglu.cu",
+    "csrc/src/serve/family/impl/runtime/residual_policy.h",
+    "csrc/src/serve/family/impl/runtime/text_context_impl.h",
+]
+fork_files = [
+    "fork/native/cmake/fork_native.cmake",   # adds the fork include directory to sinfer_engine (shared with T62)
+    "fork/native/include/surogate_fork/ggml_decode_fusion.h",   # shared with T62
+    "fork/native/include/surogate_fork/ggml_norm_q8.h",   # window, binding, kernel choice (host-checked)
+    "fork/native/include/surogate_fork/ggml_q8_planes_arith.h",
+    "fork/native/serve/ggml/ggml_decode_fusion.cu",   # shared with T62
+    "fork/native/tests/host/ggml_decode_fusion_check.cpp",   # shared with T62
+    "fork/native/tests/test-fork-ggml-decode-fusion.cpp",   # shared with T62
+    "fork/patches/tests/native/test_ggml_decode_fusion.py",   # shared with T62
+    "fork/patches/bench/ggml_decode_fusion_client.py",   # shared with T62
+]
+tests = [
+    "fork/patches/tests/native/test_ggml_decode_fusion.py",
+    "fork/native/tests/host/ggml_decode_fusion_check.cpp",
+    "fork/native/tests/test-fork-ggml-decode-fusion.cpp",   # sinfer_fork_ggml_decode_fusion_test (GPU)
+]
+conflict_history = [
+    "2026-12-22 reverse replay of the T62/T63 hunks onto the 2026-10-23 sync point, conflict blocks at 90/30/14 days: all four files absent 90 days back; ggml_dispatch.cpp 0/0, ggml_swiglu.cu 0/0, residual_policy.h 0/0, text_context_impl.h 1/1 (mlp_tail's close sits after the Rollout Routing Replay block upstream added there; keep the close after the block)",
+]

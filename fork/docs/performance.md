@@ -989,3 +989,101 @@ SUROGATE_FORK_SERVE_SAMPLING_ROW_POOL=2 surogate serve <artifact> --max-num-seqs
 - T66（expert 放置）：记录开关关闭与打开时的 host MoE 层数与 expert 池大小；两者不同不推翻 T66，但要连同速度一起记下，再决定默认值。
 - T67：K=8 时 `runtime=` 少约 227 MiB（27B）或 139 MiB（8B），`resolved=` 相应增加；`test_sampling_constraints.py` 在 K=1 下全部通过；K=32 的贪心对照逐字相同，K=2 时没有请求失败（只有排队）。启动日志里有 `sampling row pool` 一行。`--presence-penalty 0.5` 且 K=2 时，运行请求数不超过 2，并且出现一次 `all 2 columns are held` 警告：这证实并发上限是 K，而不是“只有带 penalty 的请求排队”。K=1 的第二组里，10 条普通请求要等第一条请求结束才开始：这证实队首阻塞。若普通请求先开始，说明执行器的行为与这里的代码阅读不符，要回头查。
 - T68：128 lane 能启动，`runtime=` 比默认少约 9.4 GiB；多轮 agent 基准中记录 checkpoint 命中、重算的轮数与 warm-turn TTFT p50，对照默认（在默认仍能启动的 lane 数上）与 `SUROGATE_SERVE_CONVERSATION_CHECKPOINTS=1`。T68 的重算轮数不应多于 `=1`；若 `--kv-capacity auto` 下与 `=1` 没有区别，记录这一点，再用一个较小的显式 KV 容量复测。`--enforce-eager` 的 W8 组：开关打开时 `derived planes w8 X MiB, marlin Y MiB` 的 X + Y 与开关关闭时相同（差别在一个平面的大小以内），prefill tok/s 不低于关闭时的 98%，开关关闭时的贪心输出与打开时在没有重新 prefill 的轮次上逐字相同；X + Y 变小或 prefill 变慢就推翻这一修正。
+
+## GGUF 解码的融合启动
+
+ledger T62 与 T63，开关 `SUROGATE_FORK_GGML_FUSED_PROJECTIONS=1`（T62）与 `SUROGATE_FORK_GGML_NORM_Q8=1`（T63），都默认关闭，每个进程读一次。两个开关按构造与关闭时逐位相同（每行运行同样的设备代码、sm_120a SASS 的浮点指令数相同、量化在主机上逐位比较），但还没有在 GPU 上确认：确认要靠 `sinfer_fork_ggml_decode_fusion_test` 与下文的端到端比较。默认关闭是因为速度还没有在 GPU 上测量（T62 的混合格式启动寄存器更多，T63 在非 GGUF 模型上也会运行，见下文）。
+
+### 每层的启动数（按代码计数）
+
+单路解码（T=1），GGUF K-quant，CUDA graph 中的 kernel 节点；“之后”是两个开关都打开。
+
+| 层 | 上游 | 之后 | 去掉的启动 |
+|---|---|---|---|
+| Llama-3、Qwen3 的注意力层，SwiGLU 对不超过 64 MiB | 15 | 11 | q/k/v 3 → 1（T62），两次量化（T63） |
+| 同上，SwiGLU 对超过 64 MiB（T=1 时 `swiglu_decode_admits` 拒绝：Llama-3-8B 的 Q5_K 及以上、27B） | 17 | 12 | 另有 gate/up 2 → 1（T62） |
+| Qwen3.5 的注意力层（q、k、gate、v 四个投影，或原生 GGUF 的 q·gate、k、v 三个），SwiGLU 对不超过 64 MiB | 17（四个投影）或 18（三个投影，另有把 q·gate 拆开的两次拷贝） | 12 或 14 | 4 → 1 或 3 → 1（T62），两次量化（T63）；超过 64 MiB 时上游多 2、融合后多 1 |
+| Qwen3.5 的 GDN 层 | — | 少 1，SwiGLU 对超过 64 MiB 时少 2 | MLP 前的量化（T63），gate/up 2 → 1（T62）；GDN 输入投影用自己的 `block_q8_1` 量化（`ggml_gdn_input.cu`），不在范围内 |
+
+上游的 15 个：输入 rmsnorm、量化、q、k、v（`dense_decode_kernel`）、rope（Qwen3 是融合的 `qk_norm_rope`）、注意力 partial（KV 追加已融合在其中）与 reduce、o 的量化与 o（`linear_add` 的累加把残差加法融合在 GEMV 里）、post rmsnorm、量化、`swiglu_decode_kernel`（gate、up 与 SiLU·up 一个 kernel）、down 的量化与 down（同样累加进残差）。上游已有的融合因此是：KV 追加进注意力、qk-norm 与 rope、残差加法进 o 与 down、gate/up/激活、q/k/v 共用一次量化、每轮共享的注意力元数据、GDN 的输入投影与卷积。
+
+没有做的（每层还剩的 11 个中可以再去掉的），都需要跨 CTA 的依赖或修改上游的注意力与 SwiGLU kernel，留给以后的 topic：
+
+- o 的量化并入注意力 reduce：reduce 的一个 CTA 写一个 head 的 64 个连续值，即两个完整的 32 值组，可以逐位相同地在其中量化；但要改上游的 reduce kernel（含 fork T16 的形状），而且 Qwen3.5 在注意力与 o 之间还有 gate 乘法。
+- down 的量化并入 SwiGLU：一个 32 值组跨 32 个 CTA（每个 CTA 一行），需要“最后到达的 CTA 量化”的计数器或重排 kernel 的行分配；也可以逐位相同，没有做。
+- rope 并入 q/k 投影：一对旋转的两行（i 与 i+half）在不同的 block 里。
+- 残差加法后的 norm：down 的累加分布在所有 CTA 上，norm 需要整行，是全网格依赖。
+
+所以 S1 的 5–7 个目标在这两个 topic 之后还没有达到（11–12 个）。这些融合都不需要改变输出位；本节两项按构造不改变输出位（GPU 上待确认）。
+
+### T62：一次读同一激活的投影合成一个网格
+
+`ggml_linear_projections` 把同一个输入的 q、k、v（和 gate）在一次量化之后各启动一次 `dense_decode_kernel<Codec>`；`ggml_swiglu` 在 SwiGLU 对超过 64 MiB 时把 gate 与 up 各启动一次。开关打开时，连续几个各自会走行 kernel 的投影（`range_takes_row_kernel` 与 `run_dense` 的条件相同：Q4_K/Q5_K/Q6_K，T≤2，或 T≤4 且行数 ≤4096）合成一个网格（最多 4 段），每段保留自己的格式（Q4_K_M 的 q/k 是 Q4_K、v 是 Q6_K）。每个 block 是一个 warp 算一行，用 `dense_k_dot<Codec>` 和 `dense_decode_kernel` 的同一个存储表达式，所以逐位相同。kernel 按一次启动中出现的格式集合实例化：单一格式时寄存器与上游同级（Q4_K 51 对 45，Q6_K 80 对 74，每个 SM 驻留的 block 数相同）；Q4_K 与 Q6_K 混合时是 80 个寄存器，Q4_K 的行每个 SM 只能驻留 25 个 warp（上游 32 个）。这可能让这些行变慢，是默认关闭的原因。
+
+### T63：解码的 rmsnorm 同时写出 q8_1 平面
+
+GGUF 的投影在 rmsnorm 之后再量化一次（`quantize_q8_1_planes_kernel`）。开关打开时，`residual_policy.h` 默认的 `attention_norm` 与 `post_mixer_norm` 先调用 `rmsnorm_q8`：在 `NormQ8Window` 内（`text_context_impl.h` 的 `attn_mix` 与 `mlp_tail` 在非 prefill 阶段打开，紧接着 `Variant::attention_projection` 或 `Variant::post_mixer` 之后关闭），它运行 `launch_rmsnorm` 会选的那个 norm kernel 的副本（block 128/256/512 的 `rmsnorm_cta_bf16x2_kernel`，或 plain 2048 的 `rmsnorm_d2048_bf16x2_kernel`），在它存储的 BF16 值上加一段量化，写进每个引擎、每个设备一块的平面缓冲，并把平面与输出指针绑定。`ggml_linear_projections`、`ggml_swiglu` 的非融合路线和 `swiglu_decode_launch` 遇到指针、宽度、token 数都相同的输入时读这些平面，不再量化。超出范围的情况（FP32 残差、宽度 ≤256、通用 kernel 的宽度、超过 8 个 token、自带 norm 的 variant、带列组映射的输入、需要在 graph capture 中增长的缓冲）都退回上游的代码。
+
+窗口不看权重格式：开关打开时，只要 norm 在上面的范围内，融合 norm 就会运行并写平面，不管后面的投影会不会读。BF16、FP8、NVFP4 的检查点，以及不经过上面三个消费方的 GGUF 投影（例如 GDN 的输入投影 `ggml_gdn_input.cu`，它有自己的 `block_q8_1` 量化），都会多付量化段的代价（每个值一次 IEEE 除法、更多寄存器）和那块平面缓冲，结果没人读。输出位不变，代价未测量；所以测量计划里有一个非 GGUF 模型。只在 GGUF 层打开窗口需要从各 variant 的权重类型取一个标志（`FullAttentionProjectionWeights` 与 `MlpWeights` 按 variant 不同），没有做。
+
+逐位相同的依据：norm 的加载、求和、规约、倒数和存储是上游的原行（去掉量化段后，sm_120a SASS 的浮点指令数与上游相同，测试检查）；量化与访问顺序无关（`fmaxf`、逐值的 IEEE 除法与 `roundf`、整数求和），在主机上与上游 kernel 的转写逐位比较（`ggml_q8_planes_arith.h`）。
+
+### 内存与代价
+
+- 分配：T63 每个引擎、每个设备一块平面缓冲，按 64 KiB 取整（宽度 5120、8 个 token 时需要 46 KB，即 64 KiB），只在 graph capture 之外增长，旧的缓冲留给捕获过它的 graph。T62 没有新的分配。消费方仍按原样预留自己的平面（未用），workspace 规划不变。这块缓冲不在 `ops::detail::ggml::scratch_bytes()` 里：`registry.cpp` 的 mem-trace 不单列它，`program_impl.h` 在预热解码中量 graph 内存时会把这 64 KiB 算进 graph 内存。
+- 存活时间与峰值：不变（缓冲存活到引擎结束；64 KiB）。
+- 寄存器：融合 norm 在 block 512 时 50 个（上游 40），block 256/128 时 43 个（上游 40），d2048 26 个（上游 22），每个 SM 驻留的 block 数不变；它多做了量化（每个值一次 IEEE 除法）。T62 见上。
+- 吞吐：未测量。按代码计数，Qwen3.5-9B Q5_K_M（8 个注意力层、24 个 GDN 层；gate/up 对 69 MB，超过 64 MiB，走非融合路线）每个 token 少 88–96 个启动：注意力层的投影 16–24、各层的 gate/up 32（T62），量化 40（T63）。32 层全注意力的 8B Q4_K_M（gate/up 对 66 MB，走融合 SwiGLU）少 128 个，Q5_K_M 少 160 个。按每个 graph 节点约 1.86 us（此前在 RTX 5090 上校准时拟合出的值，不是对这些 kernel 的测量）估计，9B 约 0.16–0.18 ms，8B 约 0.24–0.30 ms。9B 的基数是实测数据推出的 5.68 ms/token（`surogate/serve/tools/bench/results/2026-09-11-local-models.json` 的 `qwen9`：RTX 5090，物理 GPU 7，512 个提示 token、128 个输出 token、单路，(p50 延迟 797.9 ms − TTFT 76.5 ms) / 127），节省的估计约为它的 3%。节省的数字都是估计，以下面的测量为准。
+
+### 本机检查
+
+2026-12-22，4 vCPU 虚拟机，无 GPU，nvcc 13.5（只编 sm_120a），GCC 13，与其他会话共用机器：
+
+- `fork/native/serve/ggml/ggml_decode_fusion.cu` 与改过的 `ggml_swiglu.cu` 用 `sinfer_ops` 的选项编译通过；`ggml_dispatch.cpp`、`targets/{llama,qwen3_5,gemma3}/impl/variant.cpp`（展开 `text_context_impl.h` 与 `residual_policy.h`）和 GPU 测试做了语法检查。没有链接，也没有在 GPU 上运行。
+- ptxas：所有新 kernel 0 字节栈、无 spill、无本地内存。
+- `fork/patches/tests/native/test_ggml_decode_fusion.py`：主机检查、上游代码的摘要 pin、上游改动处的 pin，以及找到 nvcc 时的 SASS 浮点指令数比较。
+- 主机检查编译的是 kernel 与调用处实际使用的三个不依赖 CUDA 的头文件，不是它们的转写：`ggml_q8_planes_arith.h`（量化算术与融合 norm 的 lane 布局：每 lane 两个值、`kPairLanes` 宽的 shuffle 段、code 与 ds 的下标）、`ggml_decode_ranges.h`（T62 的准入、启动表和每个 block 的行选择）、`ggml_norm_q8.h`（窗口、每线程的绑定、norm 的 kernel 选择）。它逐 lane 模拟整行的量化并与上游 kernel 的转写逐位比较（覆盖融合 norm 接受的每个宽度），用真实的 `ranges::build` 与 `ranges::pick` 检查每一行选中正确的段与指针，把 `ranges::admits` 与从 `ggml_linear.cu` 的 `run_dense` 中取出的条件原文比较，检查窗口只给一个 norm 上膛、关闭或析构后解除绑定、绑定不跨线程。pytest 另外 pin 住 kernel 使用这些头文件（`q8_store_pair` 里没有自己的 lane 宽度或下标）。
+- 主机检查覆盖不到的是这些头文件周围的设备代码（shuffle、加载与存储、K-quant 点积）以及三个上游调用处的接线（例如 `ggml_swiglu` 中 gate 与 up 输出的顺序），这些只有 GPU 测试检查。
+- 变异检查（在副本中每次植入一处改动，跑整个 pytest 文件，nvcc 在 PATH 上）：段选择差一、段起点错位、组宽改成 32 lane、ds 下标改成 `>> 5`（头文件中或 kernel 中）、`pair_amax` 漏掉绝对值、`close()` 不清除绑定、按指针查找时不比较 token 数、准入条件 `rows <= 4096` 改成 `<`、norm 选择的 `d <= 256` 改成 `<` 或 d2048 不看偏移，都至少让一项失败。`ds_lane` 改成每段两个 lane 存储不会失败：两个 lane 存同一个值，结果不变。交换 `ggml_swiglu` 中 gate/up 输出的变异只有 GPU 测试能发现。
+
+### RTX 5090 上的测量
+
+```bash
+make serve-test-build
+# 正确性：应打印 ok。它比较融合启动与上游启动（逐位），并以子进程在 00 10 01 11 四种设置下
+# 运行三个上游调用处（ggml_linear_projections、ggml_swiglu 的 gate/up 路线、swiglu_decode），
+# 每种设置的全部输出都应与 00 逐位相同，且打开的开关确实产生了融合启动（stderr 打印次数）。
+cd csrc/build-serve && ctest -R '^sinfer_fork_ggml_decode_fusion_test$' --output-on-failure && cd -
+
+# 每个 token 的时间：同一张卡、同一构建，四种设置 00 10 01 11（T62 T63），每种至少 3 次。
+# 记录 GPU 序号、PCIe 宽度、功率上限（400 W 与 575 W 各一组）与采样到的 SM 时钟。
+nvidia-smi --query-gpu=index,pci.bus_id,power.limit,clocks.sm --format=csv
+for s in 00 10 01 11; do
+  SUROGATE_SERVE_ROUND_TIMING=1 SUROGATE_FORK_GGML_FUSED_PROJECTIONS=${s%?} SUROGATE_FORK_GGML_NORM_Q8=${s#?} \
+    surogate serve models/Qwen_Qwen3.5-9B-Q5_K_M.gguf --port 8000 --served-model-name bench --no-thinking \
+      --max-model-len 4096 --max-num-seqs 1 --no-prefix-reuse 2> serve_$s.log &
+  # 等待服务就绪后：
+  python fork/patches/bench/ggml_decode_fusion_client.py run --model bench --seconds 90 --out fusion_$s.json
+  kill %1; wait
+done
+# 读法：serve_$s.log 中每 5 秒一行 "round-timing: ... decode <ms>ms/<rounds>"；
+# 丢掉前两行（预热），其余行的 ms 之和除以 rounds 之和就是一个 lane 下每个 token 的毫秒数。
+# 输出：四个文件两两比较都应打印 IDENTICAL。
+python fork/patches/bench/ggml_decode_fusion_client.py compare fusion_00.json fusion_11.json
+python fork/patches/bench/ggml_decode_fusion_client.py compare fusion_00.json fusion_10.json
+python fork/patches/bench/ggml_decode_fusion_client.py compare fusion_00.json fusion_01.json
+
+# 启动数：每种设置在解码中段录 10 秒，按 kernel 名统计每个解码轮的实例数。
+nsys profile --cuda-graph-trace=node --delay 30 --duration 10 -o fusion_$s \
+  surogate serve models/Qwen_Qwen3.5-9B-Q5_K_M.gguf ...   # 同上，另开 client
+nsys stats -r cuda_gpu_kern_sum fusion_$s.nsys-rep
+```
+
+同样的四种设置还应在 TinyLlama-1.1B Q5_K_M、Qwen3.5-0.8B Q4_K_M、一个 Llama-3-8B 或 Qwen3-8B 的 Q4_K_M 和 27B UD-Q4_K_M 上各跑一次：小模型受启动约束最强，27B 走 T62 的 gate/up 路线。另外在一个非 GGUF 模型（例如 Qwen3-8B 的 BF16 或 NVFP4 检查点）上只比较 00 与 01：T63 在那里只有代价（norm 多写平面，没人读），ms/token 不应变慢，nsys 中的 norm kernel 换成 `rmsnorm_q8_*`、量化实例数不变。
+
+判定：
+
+- 证实：比较全部 IDENTICAL；nsys 中每个解码轮的 `quantize_q8_1_planes_kernel` 实例数按上表减少（Llama/Qwen3 每层少 2，Qwen3.5 每个注意力层少 2、每个 GDN 层少 1），`dense_decode_kernel` 换成 `dense_decode_ranges_kernel`；ms/token 在 3 次运行的离散之外下降。只有 T62 或 T63 单独达到时，只打开那一个。
+- 否定：任何一次比较 DIFFERENT（停用并报告，这是缺陷）；或者 ms/token 没有下降、变慢。T62 在 Q4_K + Q6_K 混合的层上变慢时，看 nsys 中 `dense_decode_ranges_kernel<5>` 与原来三个 `dense_decode_kernel` 的时间之和。
+- 否定（T63）：非 GGUF 模型在 01 下比 00 慢超出 3 次运行的离散。那时要先只在 GGUF 层打开窗口，再考虑默认打开。
+- 两项都证实且在所有模型上（包括非 GGUF 模型）都不变慢时，可以考虑默认打开。

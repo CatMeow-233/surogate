@@ -5,6 +5,7 @@
 #include "ops/linear/ggml/ggml_swiglu_decode.cuh"
 #include "ops/linear/ggml/ggml_swiglu_k.cuh"
 #include "ops/linear/ggml/ggml_swiglu_block32.cuh"
+#include "surogate_fork/ggml_decode_fusion.h" // fork T63
 
 #include <stdexcept>
 #include <algorithm>
@@ -163,7 +164,13 @@ void swiglu_decode_launch(GgmlType gate_type, const void* gate, GgmlType up_type
     }
     auto* codes = static_cast<std::int8_t*>(scratch);
     auto* ds    = reinterpret_cast<__half2*>(codes + std::size_t(tokens) * k);
-    quantize_q8_1_planes_launch(x, k, tokens, codes, ds, stream);
+    // fork T63: the planes of x that the decode norm already wrote, when it did.
+    if (const auto* bound = surogate_fork::ggml_decode_fusion::bound_planes(x, k, tokens)) {
+        codes = bound->codes;
+        ds    = bound->ds;
+    } else {
+        quantize_q8_1_planes_launch(x, k, tokens, codes, ds, stream);
+    }
     const auto launch = [&]<GgmlType Gate, GgmlType Up>() {
         const auto* g     = static_cast<const std::uint8_t*>(gate);
         const auto* u     = static_cast<const std::uint8_t*>(up);

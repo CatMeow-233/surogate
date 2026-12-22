@@ -7,6 +7,7 @@
 #include "ops/linear/ggml/ggml_q8_1.h"
 #include "ops/linear/ggml/ggml_swiglu.h"
 #include "api/ops/silu_mul.h"
+#include "surogate_fork/ggml_decode_fusion.h" // fork T62, T63
 
 #include <cuda_bf16.h>
 
@@ -344,8 +345,13 @@ void ggml_linear_projections(const Tensor& x, std::span<const LinearProjection> 
     }
     const auto* input = static_cast<const __nv_bfloat16*>(x.data);
     const std::int32_t* previous_map = nullptr;
-    bool quantized = false;
-    for (const auto& p : projections) {
+    // fork T63: the planes of x that the decode norm already wrote, when it did.
+    namespace fusion = surogate_fork::ggml_decode_fusion;
+    const auto* bound = mapped ? nullptr : fusion::bound_planes(x.data, k, tokens);
+    if (bound != nullptr) { planes = {bound->scratch, bound->bytes}; }
+    bool quantized = bound != nullptr;
+    for (std::size_t i = 0; i < projections.size(); ++i) {
+        const auto& p = projections[i];
         const Weight view = view_for(p);
         if (view.input_group_map != previous_map) {
             input = static_cast<const __nv_bfloat16*>(x.data);
@@ -366,6 +372,24 @@ void ggml_linear_projections(const Tensor& x, std::span<const LinearProjection> 
                 auto* ds = reinterpret_cast<__half2*>(codes + std::size_t(tokens) * k);
                 quantize_q8_1_planes_launch(input, k, tokens, codes, ds, stream);
                 quantized = true;
+            }
+            // fork T62: this and the following projections of the same input as one grid.
+            if (fusion::fused_projections_enabled()) {
+                fusion::ProjectionRange ranges[fusion::kMaxRanges];
+                std::size_t end = i;
+                for (; end < projections.size() && end - i < fusion::kMaxRanges; ++end) {
+                    const Weight next = view_for(projections[end]);
+                    const auto next_type = ggml_type_for(next.qtype);
+                    if (next.input_group_map != previous_map ||
+                        !fusion::range_takes_row_kernel(next_type, next.n, k, tokens)) { break; }
+                    ranges[end - i] = {next_type, next.qdata, next.n,
+                                       static_cast<__nv_bfloat16*>(projections[end].out.data)};
+                }
+                if (end - i >= 2 && fusion::dense_decode_ranges_launch(ranges, static_cast<int>(end - i), k,
+                                                                       tokens, planes.data, planes.bytes, stream)) {
+                    i = end - 1;
+                    continue;
+                }
             }
             linear_prequantized_launch(type, view.qdata, view.n, k, tokens,
                 static_cast<__nv_bfloat16*>(p.out.data), planes.data, planes.bytes, stream);
@@ -417,13 +441,26 @@ bool ggml_swiglu(const Tensor& x, const Weight& w, Tensor& out,
         Tensor g = workspace.alloc(DType::BF16, {rows, tokens});
         Tensor u = workspace.alloc(DType::BF16, {rows, tokens});
         const Input in = input_for(x, w, &workspace, bytes, stream);
-        auto* codes = static_cast<std::int8_t*>(in.planes.data);
-        auto* ds = reinterpret_cast<__half2*>(codes + std::size_t(tokens) * w.k);
-        quantize_q8_1_planes_launch(in.x, w.k, tokens, codes, ds, stream);
-        linear_prequantized_launch(gate_type, gate.qdata, rows, w.k, tokens,
-                                   static_cast<__nv_bfloat16*>(g.data), in.planes.data, in.planes.bytes, stream);
-        linear_prequantized_launch(up_type, up.qdata, rows, w.k, tokens,
-                                   static_cast<__nv_bfloat16*>(u.data), in.planes.data, in.planes.bytes, stream);
+        // fork T62, T63: planes the decode norm wrote; gate and up as one grid.
+        namespace fusion = surogate_fork::ggml_decode_fusion;
+        Scratch planes = in.planes;
+        if (const auto* bound = fusion::bound_planes(in.x, w.k, tokens)) {
+            planes = {bound->scratch, bound->bytes};
+        } else {
+            auto* codes = static_cast<std::int8_t*>(planes.data);
+            auto* ds = reinterpret_cast<__half2*>(codes + std::size_t(tokens) * w.k);
+            quantize_q8_1_planes_launch(in.x, w.k, tokens, codes, ds, stream);
+        }
+        const fusion::ProjectionRange pair[2] = {
+            {gate_type, gate.qdata, rows, static_cast<__nv_bfloat16*>(g.data)},
+            {up_type, up.qdata, rows, static_cast<__nv_bfloat16*>(u.data)}};
+        if (!fusion::fused_projections_enabled() ||
+            !fusion::dense_decode_ranges_launch(pair, 2, w.k, tokens, planes.data, planes.bytes, stream)) {
+            linear_prequantized_launch(gate_type, gate.qdata, rows, w.k, tokens,
+                                       static_cast<__nv_bfloat16*>(g.data), planes.data, planes.bytes, stream);
+            linear_prequantized_launch(up_type, up.qdata, rows, w.k, tokens,
+                                       static_cast<__nv_bfloat16*>(u.data), planes.data, planes.bytes, stream);
+        }
         ops::silu_mul(g, u, out, stream);
     }
     return true;

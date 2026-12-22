@@ -76,6 +76,8 @@ function(_surogate_fork_attach_serve)
             "${SUROGATE_FORK_NATIVE_DIR}/serve/gqa_attention_decode_gqa128_32q8.cu"
             "${SUROGATE_FORK_NATIVE_DIR}/serve/gqa_attention_decode_gqa128_40q8.cu"
             "${SUROGATE_FORK_NATIVE_DIR}/serve/gqa_attention_decode_gqa128_32q32.cu"
+            # T62, T63: GGUF decode launch fusion; ggml_dispatch.cpp and ggml_swiglu.cu call it.
+            "${SUROGATE_FORK_NATIVE_DIR}/serve/ggml/ggml_decode_fusion.cu"
         )
         # T46: the one-token NVFP4 GEMV that the linear_add, attn_input_proj and gdn_input_proj
         # plans call for generic shapes under SUROGATE_SERVE_NVFP4_GENERIC_GEMV_FUSED=1 (an
@@ -85,6 +87,11 @@ function(_surogate_fork_attach_serve)
     endif()
     # T66-T68: registry.cpp, the family runtime headers the variant TUs instantiate and
     # decoder_state.cpp include fork headers; all of them compile into sinfer_engine.
+    if(TARGET sinfer_engine)
+        target_include_directories(sinfer_engine PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/include")
+    endif()
+    # T63: the family runtime (residual_policy.h, text_context_impl.h), compiled into
+    # sinfer_engine, opens the norm windows and calls the fused norm.
     if(TARGET sinfer_engine)
         target_include_directories(sinfer_engine PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/include")
     endif()
@@ -152,6 +159,18 @@ function(_surogate_fork_attach_serve)
             ENVIRONMENT "SUROGATE_SERVE_NVFP4_GENERIC_GEMV_FUSED=0")
         set_tests_properties(sinfer_nvfp4_generic_gemv_fused_on_test PROPERTIES
             ENVIRONMENT "SUROGATE_SERVE_NVFP4_GENERIC_GEMV_FUSED=1")
+    endif()
+    # T62, T63's GPU case: the fused launches against the upstream launches, bit for bit.
+    if(TARGET sinfer_ops AND COMMAND sinfer_add_op_test)
+        sinfer_add_op_test(sinfer_fork_ggml_decode_fusion_test
+            SOURCES "${SUROGATE_FORK_NATIVE_DIR}/tests/test-fork-ggml-decode-fusion.cpp"
+            LIBRARIES sinfer_ops)
+        set_target_properties(sinfer_fork_ggml_decode_fusion_test PROPERTIES EXCLUDE_FROM_ALL ON)
+        target_include_directories(sinfer_fork_ggml_decode_fusion_test PRIVATE
+            "${SUROGATE_FORK_NATIVE_DIR}/include")
+        if(TARGET serve-tests)
+            add_dependencies(serve-tests sinfer_fork_ggml_decode_fusion_test)
+        endif()
     endif()
 endfunction()
 cmake_language(DEFER DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" CALL _surogate_fork_attach_serve)

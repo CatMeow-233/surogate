@@ -48,6 +48,7 @@
 #include "api/ops/scalar.h"
 #include "api/ops/sigmoid_mul.h"
 #include "api/ops/silu_mul.h"
+#include "surogate_fork/ggml_decode_fusion.h" // fork T63
 
 #include <cuda_runtime.h>
 
@@ -1384,6 +1385,8 @@ void TextContext::attn_mix(const FullLayerW& w, Tensor& x, int fidx, int layer, 
         work_, cfg_.hidden, cfg_.layer_q_size(layer), cfg_.layer_kv_size(layer), T);
     Tensor h              = projection.hidden;
     debug_probe<Variant>("residual_in", x, cfg_.n_layers, s);
+    // fork T63: a decode norm may write h's q8_1 planes for the projection below (closed after it).
+    surogate_fork::ggml_decode_fusion::NormQ8Window norm_q8(ph != Phase::Prefill);
     Hooks::attention_norm(x, *w.input_norm, cfg_.rms_eps, *w.projection, h, work_, s);
     debug_probe<Variant>("post_input_norm", h, cfg_.n_layers, s);
 
@@ -1401,6 +1404,7 @@ void TextContext::attn_mix(const FullLayerW& w, Tensor& x, int fidx, int layer, 
     Tensor v_flat    = v.view({layer_kv_size, T});
     Variant::attention_projection(h, *w.projection, q_flat, gate_flat, k_flat, v_flat, ph, work_,
                                   s);
+    norm_q8.close();
     debug_probe<Variant>("q_proj_raw", q_flat, cfg_.n_layers, s);
     debug_probe<Variant>("k_proj_raw", k_flat, cfg_.n_layers, s);
     debug_probe<Variant>("v_proj_raw", v_flat, cfg_.n_layers, s);
@@ -2000,6 +2004,8 @@ void TextContext::mlp_tail(const Tensor* post_norm, const MlpW& m, Tensor& x, in
     cudaStream_t s = ctx_.stream;
     const int T    = x.ne[1];
     Tensor h       = workspace_recipe::post_mixer_hidden(work_, cfg_geometry(), T);
+    // fork T63: a decode norm may write h's q8_1 planes for the post-mixer (closed after it).
+    surogate_fork::ggml_decode_fusion::NormQ8Window norm_q8(ph != Phase::Prefill);
     Hooks::post_mixer_norm(x, *post_norm, cfg_.rms_eps, *m.payload, h, work_, s);
     debug_probe<Variant>("post_attention_norm", h, cfg_.n_layers, s);
 
@@ -2019,6 +2025,7 @@ void TextContext::mlp_tail(const Tensor* post_norm, const MlpW& m, Tensor& x, in
         ops::ScopedSparseMoeCapture routing_scope(capture_routing ? &routing_target : nullptr);
         Variant::post_mixer(h, *m.payload, x, ph, work_, s);
     }
+    norm_q8.close();
     // What a block does after its feed-forward, for a family that does anything: Gemma 4's
     // E-series folds in this layer's per-layer input here, between the feed-forward's residual
     // add and the layer scalar. A no-op for every other target.
