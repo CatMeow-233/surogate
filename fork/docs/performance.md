@@ -19,6 +19,7 @@
 | [原生 SFT 的打包评估](#原生-sft-的打包评估ledger-t50) | T50 |
 | [实验训练器的速度与显存开关](#实验训练器的速度与显存开关) | 无（fork 自有代码 `fork/experimental`） |
 | [实验训练器：融合的随机舍入更新与 GA 窗口打包](#实验训练器融合的随机舍入更新与-ga-窗口打包) | 无（fork 自有代码 `fork/experimental`） |
+| [服务端启动时的固定显存：嵌入投影、采样表与对话 checkpoint](#服务端启动时的固定显存嵌入投影采样表与对话-checkpoint) | T66、T67、T68 |
 
 尚未实现的改进项、要先在 5090 上跑的零代码实验和研究中发现的缺陷见[性能路线图](perf-roadmap/README.md)（2026 年 10 月无 GPU 的效率研究，按收益排序，标出各项在本分支的状态）。
 
@@ -890,3 +891,101 @@ done
 ```
 
 `sinfer_fp8_block_linear_bench` 的路径以 `ninja -C csrc/build-serve -t targets all | grep fp8_block_linear_bench` 为准。怎么读：组合一行的 o、down 在 5–16 token 应不超过流式下限的 1.3 倍（FP8 权重在 1.79 TB/s 下的下限：o 约 9.4 µs、down 约 28 µs，按字节数算的估计），8–16 个用户的解码 tok/s 至少 +8% 才算有收益（路线图的成功标准）。端到端时注意：在 5–16 token 上，组合让 `quantizes_activations` 为假，`linear_swiglu_down_add` 的融合 SwiGLU-down 路线因此不再接这些轮次，down 改为单独的 SwiGLU 加 `linear_add`；端到端比较的是整条路线。logprob 与默认设置不同是预期的（激活是精确的 BF16）。
+
+## 服务端启动时的固定显存：嵌入投影、采样表与对话 checkpoint
+
+三个开关都减少引擎在确定 KV 容量之前扣掉的字节，默认全部关闭（与上游相同），各自独立。省下的字节都落到 KV 容量上（`--kv-capacity auto` 时）或留作空闲显存。下面的字节数都是按代码算的，没有在 GPU 上测过。
+
+“逐位相同”指同一个请求在同样的批组成下得到同样的 logit 与 token。KV 变大（T66）或采样列排队（T67）会改变 KV 或采样列不足时请求被接纳的时机，从而改变批的组成；没有 `--batch-invariant` 时，批的组成本身就可能改变低位，这与开关无关。贪心对照因此用固定的请求集合，并在 KV 与列都不紧张的并发下比较。
+
+| topic | 开关 | 结果 | 默认 | 为什么默认关闭 |
+|---|---|---|---|---|
+| T66 | `SUROGATE_FORK_SERVE_SKIP_EMBED_PROJECTION=1` | 每个请求的输出逐位相同；KV 容量、banked expert 目标的自动 expert 池大小与 `--host-moe-layers auto` 选出的层数都可能改变（投影的每个调用者都看到更小的数） | 关闭 | 按代码阅读不会多用显存，但 KV 变大以后，按需派生的平面在 5090 上是否放得下要由 owner 先测过；expert 放置的变化也要先测 |
+| T67 | `SUROGATE_FORK_SERVE_SAMPLING_ROW_POOL=K` | 每个请求的采样值逐位相同；接纳仍是先来先服务，池满时队首等列，**它后面的所有请求一起等**（包括不需要列的），批的组成与接纳时间因此不同 | 关闭（每个 lane 一列） | 池满会阻塞整个队列；服务端或 `generation_config.json` 的默认 penalty 让每个请求都需要列，并发被限制为 K |
+| T68 | `SUROGATE_FORK_SERVE_ELASTIC_CHECKPOINTS=1` | 不同：拿不到 checkpoint 的对话下一轮重新 prefill，NVFP4/FP8 上接近平局的 token 可能变化；派生平面的预留不给 checkpoint，所以 W8 GEMM 的路径不受影响（按代码，待 5090 实测） | 关闭 | 改变多轮对话的复用率与 TTFT；只适用于单 stage 引擎 |
+
+### 派生平面的投影不算只做 gather 的 W8 token embedding（T66）
+
+`targets::projected_derived_residency_bytes`（`csrc/src/serve/targets/registry.cpp`）在确定 KV 容量之前，按每个 W8G32_F16S 设备对象字节数的 1.5 倍预留 FP8/FP4 与 Marlin 派生平面。token embedding 只被 gather 读取（`ops::embedding` → `embed_gather_w8_launch`），没有 GEMM 收到它，也就不会从它派生平面；只有 LM head 绑在 embedding 上（tied）时例外，而 tied 的 artifact 没有 `text/output_head` 对象（`Binder::offloads` 用的也是这个判断）。开关打开且 artifact 有自己的 `text/output_head` 时，`text/token_embedding` 与 `mtp/token_embedding` 不再计入投影（`fork/native/include/surogate_fork/serve_derived_projection.h`）。
+
+同一个函数还供给 `--host-moe-layers auto` 的探测预算与每个 stage 的拟合（`registry.cpp`），以及 banked expert 目标的 `ExpertCache::configure_derived_reserve`（`banked_experts.cpp`、qwen4exp 与 glm5_next 的 `package.cpp`）。开关打开时这些地方都看到更小的投影：自动 expert 池可能变大，`--host-moe-layers auto` 可能选出更少的层，expert 的放置与速度因此可能改变，每个请求的输出不变。
+
+预期（计算）：W8 词表的 Qwen3-8B，embedding 151936 × 4096 × 34/32 B = 661 MB，KV 多 0.92 GiB（BF16 KV 约 6.7k token）；Qwen3.6-27B 的 W8 词表 profile（GROUPWISE_INT、NVFP4_UNIFORM 等），248320 × 5120 × 34/32 B = 1.35 GB，多 1.89 GiB（FP8 KV 约 62k token）；词表为 FP8 或 NVFP4 的 artifact（nvfp4-all）为 0。
+
+### 采样表改为按需分配的列池（T67）
+
+`persistent_layout`（`family/impl/runtime/layouts_impl.h`）为每个 lane 留一列 `sampling token counts`（I32）与一列 `sampling logit bias`（FP32），覆盖整个词表：每个 lane 8 B × token_domain。请求只有在 penalty 非零时才读 counts 列（否则 `install_sampling` 给采样器空指针），只有带 logit_bias 时才读 bias 列，而 penalty 的默认值为 0。`SUROGATE_FORK_SERVE_SAMPLING_ROW_POOL=K` 时两张表只有 min(K, lane 数) 列，只分给需要的请求，请求结束（完成、abort、抢占、驱逐）时归还；需要列而池已满的请求在 `can_admit_lane` 被拒绝，和 KV 页不足一样留在队列里，下一轮边界重试，不会失败。分到的列在交出时清零（counts）或整列覆盖（bias），与上游每个 lane 的做法相同。允许的 token bitmask 和每个 lane 的 `SamplingConfig` 不变。
+
+| 模型（token_domain） | 每个 lane | 128 lane，上游 | 128 lane，K = 8 | 省下 |
+|---|---|---|---|---|
+| Qwen3.6-27B（248077） | 1.89 MiB | 242 MiB | 15.1 MiB | 227 MiB（FP8 KV 约 7.3k token） |
+| Qwen3-8B（151669） | 1.16 MiB | 148 MiB | 9.3 MiB | 139 MiB |
+
+另外，池化后不需要表的请求不再在接纳时清零 1-2 MB 的 counts 列。
+
+池满的代价。接纳是先来先服务：队首需要列而 K 列都被占用时，它拿不到 lane；默认的 `--kv-admission ondemand` 下“它后面的请求都不会先走”（`concurrent_executor.h` 的 `try_admit_one`），reserve 模式下保护账本只按 lane 与页推理，也不做 backfill。所以池满时整个队列一起等，不需要列的请求也一样；接纳顺序不变，接纳时间改变。服务端的 `--presence-penalty`、`--frequency-penalty`、`--repetition-penalty` 或 artifact 的 `generation_config.json` 里的 penalty 会让每个请求都需要列，这时同时运行的请求最多 K 个。引擎启动时打印池的列数与 lane 数（`sampling row pool (SUROGATE_FORK_SERVE_SAMPLING_ROW_POOL): …`），第一次因为没有空列而拒绝请求时打印一次警告（`sampling row pool: all K columns are held; …`）。让不需要列的请求越过被池挡住的队首需要改执行器，这里没有做。
+
+### 对话 checkpoint 按使用计费（T68）
+
+#115 为每个 lane 留一个对话 checkpoint：`layouts_impl.h` 把 `checkpoints.capacity` 设为 `max_concurrency`，把 slot × capacity 计入 `device_reservation_bytes`；`decoder_state.cpp` 把同样的字节作为 checkpoint 区域的 cap 记入 elastic 账本。一个 slot 与 lane 的循环状态一样大：Qwen3.6-27B 为 48 × 48 × 128 × 128 × 2 B + 48 × 10240 × 3 × 2 B = 74.8 MiB，按 2 MiB 取整为 76 MiB，128 lane 共 9.5 GiB。按计算，这会让 27B 的 128 lane、`--max-model-len 2304`、`--kv-capacity auto` 配置在启动时以 `minimum Engine runtime reservation requires` 拒绝（未观察到）。
+
+`SUROGATE_FORK_SERVE_ELASTIC_CHECKPOINTS=1` 时，区域只承诺一个 slot（`ElasticKvRegion` 的 `cap_pages = 0` 表示“全部”，不能表达零），以 overcommit 方式运行，网关的 headroom 用引擎的 `SUROGATE_SERVE_ELASTIC_KV_HEADROOM_MIB`（默认 1 GiB）；`device_reservation_bytes` 只计这一个 slot（128 lane 少 9652 MiB）。超出这一个 slot 的 checkpoint 只在网关允许时映射：其他 elastic 区域未映射的承诺、这次增长与 headroom 之和不超过当前空闲显存。fork 先按 `try_entitle` 的同一公式自己判断，拒绝时不调用 `try_entitle`，因为后者的每次拒绝都会标记设备压力，让同卡所有执行器放弃保留的 lane。拒绝和映射时的显存不足都让 `try_acquire_checkpoint` 返回 false，这就是上游“没有空闲 slot”的已有路径（先回收最久未用的保留 lane 的 checkpoint，再不行就延后捕获）。从归档恢复 checkpoint 的请求在接纳前由 `can_acquire_checkpoint` 经同一网关确认，并保留它批准的一个 slot 的配额，随后的恢复在配额内映射。
+
+派生平面的预留：`registry.cpp` 在确定 KV 容量之前扣掉 `projected_derived_residency_bytes`，留给从 W8 权重按需派生的 FP8/FP4 与 Marlin 平面，但这笔预留不在任何 elastic 账本里。`--enforce-eager` 时 `prepare_graphs` 直接返回，没有预热去派生平面，平面在服务中第一次用到时才分配；平面注册表发现空闲显存不到平面字节的两倍时记下一个空条目，此后整个进程都用 W8 kernel 计算这个权重（`w8fp8_plane.cu`、`marlin_plane.cu`）。如果网关只看 elastic 账本，一批对话就可能先把 checkpoint 映射进这笔预留。因此 `registry.cpp` 在投影之后、KV 曲线之前按设备记下投影（`note_derived_projection`），网关把“投影减去 `w8_derived_plane_bytes() + marlin_plane_bytes()`”（不小于 0，`derived_outstanding`）也算作已承诺。投影本身偏大（W8 字节的 1.5 倍，平面只部分采用），预热之后仍有一部分被保留：checkpoint 只能用 KV 定容没有预留出去的显存。
+
+执行器不需要改动：默认的 elastic（非 overcommit）KV 池的整段 cap 都算作已承诺，所以 checkpoint 拿不到 KV 页需要的显存。`--elastic-kv-overcommit` 配合默认的 `--kv-admission ondemand` 时，增长过程中的 `release_idle`（`release_idle_kv`）在抢占之前先驱逐保留的 lane，连同它们的 checkpoint；`--kv-admission reserve` 下它不运行，它也从不释放活跃 lane 持有的 checkpoint（上游整个进程都占着每个 slot，所以不会比上游多占）。
+
+只适用于单 stage 引擎：流水线并行时每个 stage 按自己设备的空闲显存判断，一个 stage 捕获、另一个延后时，下一轮各 stage 的计划不一致，`PipelineInstance::plan_request_for_lane` 会驱逐所有 stage 的归档前缀与这个 lane 的保留状态。单张 5090 不受影响。
+
+预期：`--kv-capacity auto` 时 KV cap、派生平面的预留与 1 GiB headroom 之外几乎没有空闲，checkpoint 大约就是承诺的那一个（与 `SUROGATE_SERVE_CONVERSATION_CHECKPOINTS=1` 相当），启动收益相同；显式设置较小的 KV 容量时，余下的空闲显存按需提供 checkpoint。
+
+### 验证（无 GPU）
+
+2026-12-22，4 vCPU 虚拟机，无 GPU，GCC 13：
+
+- `fork/dev test patches` 中的三个测试：`fork/patches/tests/native/test_serve_derived_projection.py` 把 `projected_derived_residency_bytes` 原样截取编译，开关关闭时等于上游的和，打开时恰好少 1.5 × embedding 字节，tied 时不变；pin 检查服务端源码中每处 token embedding 的用法都是 gather、绑定、LoRA 登记或只在没有 `text/output_head` 时才走的 tied 回退。`test_sampling_row_pool.py` 检查池的分配、归还与耗尽，并把 `sampling_device.cuh` 的 `sampling_suppressed` 与 `sampling_adjusted_logit` 原样截取，在同一组请求（有无 bias、各种 penalty、lane 复用、池满排队）上分别经上游的每 lane 表和 3 列的池运行，所有 adjusted logit 逐位相同（10658 步）。`test_elastic_checkpoints.py` 把 `elastic_kv_region.cu` 的承诺账本、`try_entitle` 与 `set_entitled_pages` 原样截取作为参照：随机的 20 万个账本状态下 fork 网关与 `try_entitle` 的结论相同，fork 拒绝时没有压力标记；27B、128 lane 的启动扣除从 9728 MiB 降到 76 MiB；派生平面的预留尚未分配时（`--enforce-eager` 的 W8 场景，3000 MiB 投影），不算预留的网关给出 39 个 checkpoint，算上预留只给承诺的 1 个，平面分配之后预留随之消失；有预留时网关的结论与把空闲显存减去预留后的 `try_entitle` 相同。去掉预留的变体在第一个随机状态就失败。
+- 编译：`registry.cpp`、`decoder_state.cpp` 与 qwen3_5 的 `variant.cpp`（实例化 `layouts_impl.h` 与 `program_impl.h`）按 `sinfer_engine` 的头文件目录和 `-O3 -DNDEBUG` 编译通过；llama、qwen3_5_moe、gemma4_e、qwen4exp 的 `variant.cpp` 语法检查通过。没有链接，也没有在 GPU 上运行。
+
+### RTX 5090 检查（未验证）
+
+每组只切换一个开关，其余参数相同；读启动日志中的 `KV capacity … resolved=<tokens> … runtime=<bytes> … turn-checkpoints=…` 一行。`SUROGATE_SERVE_MEM_TRACE=1` 另外打印各阶段的显存。
+
+```bash
+# T66：W8 词表的 Qwen3-8B 与一个 27B GROUPWISE_INT 或 NVFP4_UNIFORM artifact，各启动两次。
+surogate serve <artifact> --max-num-seqs 32 --max-model-len 4096 --kv-capacity auto 2>&1 | grep 'KV capacity'
+SUROGATE_FORK_SERVE_SKIP_EMBED_PROJECTION=1 surogate serve <artifact> --max-num-seqs 32 --max-model-len 4096 --kv-capacity auto 2>&1 | grep 'KV capacity'
+# 两种设置下各跑一次贪心输出，结果应逐字相同：
+python3 -I fork/patches/bench/serve_greedy_diff.py run --url http://127.0.0.1:8080 --model <name> --out off.jsonl
+python3 -I fork/patches/bench/serve_greedy_diff.py run --url http://127.0.0.1:8080 --model <name> --out on.jsonl
+python3 -I fork/patches/bench/serve_greedy_diff.py diff off.jsonl on.jsonl
+
+# T67：128 lane，不设与 K=8 各启动一次；再用 K=1 跑上游的 logit_bias 测试（需要列的请求会排队）。
+surogate serve <27B artifact> --max-num-seqs 128 --max-model-len 2304 --kv-capacity auto 2>&1 | grep 'KV capacity'
+SUROGATE_FORK_SERVE_SAMPLING_ROW_POOL=8 surogate serve <27B artifact> --max-num-seqs 128 --max-model-len 2304 --kv-capacity auto
+SUROGATE_FORK_SERVE_SAMPLING_ROW_POOL=1 SUROGATE_SAMPLING_TEST_ARTIFACT=<artifact> .venv/bin/python -m pytest -q tests/serve/test_sampling_constraints.py
+# 贪心对照同上（serve_greedy_diff.py 的请求里有 bias、penalty 与两者都有的变体，并发 32）：不设开关与 K=32 比较，
+# 应逐字相同；再跑一次 K=2，列满时排队，输出可能因批的组成不同而在低位不同，记录差异的条数。
+
+# T68：27B nvfp4-all，FP8 KV，128 lane（先确认默认设置是否以 "minimum Engine runtime reservation requires" 拒绝），
+# 再在 64 与 48 lane 上对照默认、SUROGATE_SERVE_CONVERSATION_CHECKPOINTS=1 与 T68。
+SUROGATE_FORK_SERVE_ELASTIC_CHECKPOINTS=1 surogate serve <27B artifact> --max-num-seqs 128 --max-model-len 2304 --kv-capacity auto 2>&1 | grep 'KV capacity'
+python3 surogate/serve/tools/bench/agentic_long_bench.py <url> <tokenizer> <label> --corpus <corpus> --tools --jsonl t68.jsonl
+# T68 与按需派生的平面：W8 权重的混合 GDN 模型（例如 Qwen3.5-4B 或 9B 的 W8 artifact），--enforce-eager，
+# 开关关闭与打开各启动一次；启动后立刻发 16 条并发多轮对话，再读 mem-trace 与 prefill 速度。
+SUROGATE_SERVE_MEM_TRACE=1 surogate serve <W8 artifact> --enforce-eager --kv-capacity auto --max-num-seqs 16
+SUROGATE_FORK_SERVE_ELASTIC_CHECKPOINTS=1 SUROGATE_SERVE_MEM_TRACE=1 surogate serve <W8 artifact> --enforce-eager --kv-capacity auto --max-num-seqs 16
+
+# T66 与 expert 放置：一个 banked expert 或 host MoE 模型，--host-moe-layers auto，开关关闭与打开各启动一次，
+# 读启动日志中的 "host MoE offload auto-resolved to N layers" 与 expert 池大小。
+
+# T67 的队首阻塞：K=2、--presence-penalty 0.5、32 条并发普通请求，读 /metrics 的运行请求数；
+# 再用 K=1：一条带 frequency_penalty 的长请求，接着一条带 logit_bias 的请求，再接 10 条普通请求。
+SUROGATE_FORK_SERVE_SAMPLING_ROW_POOL=2 surogate serve <artifact> --max-num-seqs 32 --presence-penalty 0.5
+```
+
+判断标准：
+
+- T66：开关打开时 `resolved=` 增加，增加的字节约为 1.5 × embedding 字节（8B 约 0.92 GiB、27B W8 词表约 1.89 GiB），nvfp4-all 不变；`serve_greedy_diff.py diff` 退出码为 0；`SUROGATE_SERVE_MEM_TRACE=1` 的 `mem-trace startup: … derived planes w8 X MiB, marlin Y MiB` 一行（图预热之后）中 X + Y 不超过开关打开时的投影（1.5 × 不含 embedding 的 W8 字节），跑满并发与长 prompt 时没有显存不足。任何一项不成立就推翻 T66。
+- T66（expert 放置）：记录开关关闭与打开时的 host MoE 层数与 expert 池大小；两者不同不推翻 T66，但要连同速度一起记下，再决定默认值。
+- T67：K=8 时 `runtime=` 少约 227 MiB（27B）或 139 MiB（8B），`resolved=` 相应增加；`test_sampling_constraints.py` 在 K=1 下全部通过；K=32 的贪心对照逐字相同，K=2 时没有请求失败（只有排队）。启动日志里有 `sampling row pool` 一行。`--presence-penalty 0.5` 且 K=2 时，运行请求数不超过 2，并且出现一次 `all 2 columns are held` 警告：这证实并发上限是 K，而不是“只有带 penalty 的请求排队”。K=1 的第二组里，10 条普通请求要等第一条请求结束才开始：这证实队首阻塞。若普通请求先开始，说明执行器的行为与这里的代码阅读不符，要回头查。
+- T68：128 lane 能启动，`runtime=` 比默认少约 9.4 GiB；多轮 agent 基准中记录 checkpoint 命中、重算的轮数与 warm-turn TTFT p50，对照默认（在默认仍能启动的 lane 数上）与 `SUROGATE_SERVE_CONVERSATION_CHECKPOINTS=1`。T68 的重算轮数不应多于 `=1`；若 `--kv-capacity auto` 下与 `=1` 没有区别，记录这一点，再用一个较小的显式 KV 容量复测。`--enforce-eager` 的 W8 组：开关打开时 `derived planes w8 X MiB, marlin Y MiB` 的 X + Y 与开关关闭时相同（差别在一个平面的大小以内），prefill tok/s 不低于关闭时的 98%，开关关闭时的贪心输出与打开时在没有重新 prefill 的轮次上逐字相同；X + Y 变小或 prefill 变慢就推翻这一修正。

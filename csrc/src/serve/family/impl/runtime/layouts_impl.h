@@ -26,6 +26,8 @@
 #include "api/ops/gqa_attention.h"
 #include "api/ops/bidirectional_gqa_attention.h"
 #include "api/ops/swa.h"
+#include "surogate_fork/elastic_checkpoints.h"
+#include "surogate_fork/sampling_row_pool.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -424,9 +426,12 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
     const auto i32 = [&](std::size_t n, const char* label) {
         return add_tensor(builder, DType::I32, {static_cast<std::int32_t>(n)}, label);
     };
+    // Ledger T67: one column per lane, or SUROGATE_FORK_SERVE_SAMPLING_ROW_POOL pooled columns.
+    const auto sampling_rows =
+        static_cast<std::int32_t>(surogate_fork::sampling_row_pool::rows_for(plan.max_concurrency));
     out.token_counts =
         add_tensor(builder, DType::I32,
-                   {plan.geometry.token_domain, static_cast<std::int32_t>(plan.max_concurrency)},
+                   {plan.geometry.token_domain, sampling_rows},
                    "sampling token counts");
     out.token_bitmask = add_tensor(builder, DType::I32,
         {(plan.geometry.token_domain + 31) / 32, static_cast<std::int32_t>(plan.max_concurrency)},
@@ -437,7 +442,7 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
              static_cast<int32_t>(decode_batch_capacity(plan.max_concurrency, plan.speculative_backend))}, "speculative allowed tokens");
     }
     out.logit_bias = add_tensor(builder, DType::FP32,
-        {plan.geometry.token_domain, static_cast<std::int32_t>(plan.max_concurrency)},
+        {plan.geometry.token_domain, sampling_rows},
         "sampling logit bias");
     const auto config_words = static_cast<std::int32_t>(
         (sizeof(ops::SamplingConfig) + sizeof(std::int32_t) - 1) / sizeof(std::int32_t));
@@ -1254,7 +1259,9 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
                                     "sequence memory plan"),
                         impl->workspace.capacity, "sequence memory plan"),
             impl->request_transient_capacity_bytes, "request transient reservation"),
-        checked_add(impl->graph_allowance_bytes, impl->persistent.checkpoints.reservation_bytes(),
+        checked_add(impl->graph_allowance_bytes,
+                    surogate_fork::elastic_checkpoints::device_charge_bytes( // ledger T68
+                        impl->persistent.checkpoints.slot_bytes, impl->persistent.checkpoints.capacity),
                     "conversation snapshot allowance"), "sequence graph allowance");
     return impl;
 }

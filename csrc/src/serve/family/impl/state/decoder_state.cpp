@@ -1,5 +1,8 @@
 #include <api/family/decoder_state.h>
 #include "core/elastic_kv_region.h"
+#include "core/device_footprint.h"
+#include "core/device_memory_error.h"
+#include "surogate_fork/elastic_checkpoints.h"
 
 #include <cstdio>
 #include <algorithm>
@@ -161,9 +164,25 @@ public:
     std::vector<std::uint32_t> free;
     std::size_t peak_bytes = 0;
     std::uint64_t revision = 0;
+    // Ledger T68 (surogate_fork/elastic_checkpoints.h): a committed floor, slots past it gated.
+    bool elastic = surogate_fork::elastic_checkpoints::enabled();
+    std::uint32_t entitled = 0;
+    PagedKVElasticOptions gate;
+
+    [[nodiscard]] std::uint32_t held() const noexcept {
+        return layout.capacity - static_cast<std::uint32_t>(free.size());
+    }
+    bool entitle(std::uint32_t next) noexcept {
+        return surogate_fork::elastic_checkpoints::entitle(
+            *region, entitled, layout.slot_bytes, layout.capacity, next, gate.headroom_bytes,
+            [&] { return elastic_kv_unmapped_commitment(gate.device); },
+            [&] { return surogate_fork::elastic_checkpoints::derived_outstanding(gate.device); },
+            [&] { return gate.free_bytes_probe ? gate.free_bytes_probe() : device_budget_free_bytes(gate.device); });
+    }
+    void settle_entitlement() noexcept { surogate_fork::elastic_checkpoints::settle(*region, entitled, held()); }
 
     DecoderCheckpointStore(const DecoderCheckpointLayout& plan, const PagedKVElasticOptions& options)
-        : layout(plan), slots(plan.lanes) {
+        : layout(plan), slots(plan.lanes), gate(options) {
         if (plan.capacity == 0 || plan.capacity > plan.lanes) {
             throw std::invalid_argument("Invalid conversation checkpoint capacity");
         }
@@ -171,7 +190,9 @@ public:
             region = std::make_unique<ElasticKvRegion>(ElasticKvRegionSpec{
                 .device = options.device, .fence_stream = options.fence_stream,
                 .bytes = plan.reservation_bytes(), .page_count = plan.capacity,
-                .granule_pages = 1, .reserve_granules = 0, .cap_pages = plan.capacity,
+                .granule_pages = 1, .reserve_granules = 0,
+                .cap_pages = surogate_fork::elastic_checkpoints::cap_pages(plan.capacity, elastic),
+                .overcommit = elastic, .headroom_bytes = elastic ? options.headroom_bytes : 0,
                 .free_bytes_probe = options.free_bytes_probe,
                 .planes = {{.offset = 0, .page_bytes = plan.slot_bytes}}});
         }
@@ -312,10 +333,18 @@ bool DecoderState::try_acquire_checkpoint(std::uint32_t lane) {
     auto& store = *checkpoints_;
     if (store.slots[lane]) { return true; }
     if (store.free.empty()) { return false; }
+    const bool gated = store.elastic && store.region; // ledger T68: past the floor, by the gate
+    if (gated && !store.entitle(store.held() + 1)) { return false; }
     const auto page = store.free.back();
     DeviceSpan backing{};
     if (store.region) {
-        store.region->acquire_page(static_cast<std::int32_t>(page));
+        try {
+            store.region->acquire_page(static_cast<std::int32_t>(page));
+        } catch (const DeviceOutOfMemory&) {
+            if (!gated) { throw; }
+            store.settle_entitlement();
+            return false;
+        }
         store.peak_bytes = std::max(store.peak_bytes, store.region->mapped_bytes());
         backing = {static_cast<std::byte*>(store.region->base()) + page * store.layout.slot_bytes,
                    store.layout.slot_bytes};
@@ -334,8 +363,13 @@ bool DecoderState::try_acquire_checkpoint(std::uint32_t lane) {
 }
 
 bool DecoderState::can_acquire_checkpoint(std::uint32_t lane) const noexcept {
+    // Ledger T68: an elastic store also asks its gate, and keeps the entitlement it grants for
+    // the restore that follows (at most one slot past what is held).
     return checkpoints_ && lane < checkpoints_->slots.size() &&
-           (checkpoints_->slots[lane] || !checkpoints_->free.empty());
+           (checkpoints_->slots[lane] ||
+            (!checkpoints_->free.empty() &&
+             (!checkpoints_->elastic || !checkpoints_->region ||
+              checkpoints_->entitle(checkpoints_->held() + 1))));
 }
 
 std::uint64_t DecoderState::checkpoint_revision() const noexcept {
@@ -351,6 +385,7 @@ void DecoderState::release_checkpoint(std::uint32_t lane) noexcept {
     store.slots[lane].reset();
     if (store.region) { store.region->release_page(static_cast<std::int32_t>(page)); }
     store.free.push_back(page);
+    if (store.elastic && store.region) { store.settle_entitlement(); } // ledger T68
     ++store.revision;
 }
 

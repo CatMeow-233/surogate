@@ -325,6 +325,27 @@ git log --oneline HEAD..MERGE_HEAD -- <文件>                # 上游改了什�
 - 解决：以上游为准，再把上面各处放回，位置都在 hidden-2560 的 GEMV 判断之后、通用形状的 W4A4 路线之前。fork 单元按上游 `nvfp4_gemv.cu` 的 `launch_generic` 启动同一个 kernel（`Nvfp4GemvKGeometry`、`Nvfp4GenericDecodeSchedule`、grid 为 `weight.n / kRowsPerCta`），只换输出形式；上游改动 `launch_generic`、`nvfp4_gemv_kernel` 的行映射或 store、`Nvfp4AddResidualEpilogue`、`nvfp4_generic_gemv_k` 或通用 W4A4 路线切分注意力父矩阵的顺序时，`test_nvfp4_generic_gemv_fused.py` 的 pin 或探针失败，按新代码调整 fork 单元。上游自己让这三个 op 在一个 token 时走通用 GEMV 时，比较两种做法，再决定是否删去 T46。
 - 测试：`fork/dev test patches`（`fork/patches/tests/native/test_nvfp4_generic_gemv_fused.py`：用截取的三个 plan 的路由函数编译的路由探针、用截取的 kernel 行映射编译的输出探针、源码 pin，不需要 GPU）；GPU 主机上 `make serve-test-build` 后在 `csrc/build-serve` 中运行 `ctest -R '^sinfer_nvfp4_generic_gemv_fused'`。
 
+### T66 派生平面投影不算只做 gather 的 token embedding（`SUROGATE_FORK_SERVE_SKIP_EMBED_PROJECTION=1`，默认关闭）
+
+- 文件：`csrc/src/serve/targets/registry.cpp`，`projected_derived_residency_bytes` 中三行（读开关、判断 `binder.has("text/output_head")`、循环条件中的 `surogate_fork::serve_derived_projection::excluded`）和对 `surogate_fork/serve_derived_projection.h` 的 include（同一个文件里还有 T68 的一处 hook 与 include）。fork 头文件目录由 `fork_native.cmake` 的 `_surogate_fork_attach_serve()` 加到 `sinfer_engine`。原因与 5090 检查见 [performance.md](performance.md#服务端启动时的固定显存嵌入投影采样表与对话-checkpoint)。
+- 反向回放：90 天前没有这个路径；30 天（`52349be1`）与 14 天（`7076a14a`）0/0，这两段时间上游改过它 8 次与 4 次。
+- 解决：以上游为准，再把三行放回循环。上游给投影加名字过滤或按 consumer 计算时，比较两种做法，再决定是否删去 T66。前提由 pin 检查：服务端源码中 token embedding 的每处用法都是 gather、绑定、LoRA 登记或只在没有 `text/output_head` 时才走的 tied 回退；上游新增一种用法（例如在它上面跑 GEMM）时 `test_every_token_embedding_use_is_a_gather_a_binding_or_the_tied_fallback` 失败，读新的用法再决定。
+- 测试：`fork/patches/tests/native/test_serve_derived_projection.py`（`fork/dev test patches`，不需要 GPU）；KV 容量的变化只能在 GPU 上确认。
+
+### T67 采样表的列池（`SUROGATE_FORK_SERVE_SAMPLING_ROW_POOL=K`，默认每个 lane 一列）
+
+- 文件：`layouts_impl.h`（`persistent_layout` 中 `sampling token counts` 与 `sampling logit bias` 的列数，与 T68 共用这个文件）；`program.h`（`sampling_rows` 成员与 include）；`program_impl.h`：绑定后 `sampling_rows.reset`，绑定后打印池的 `startup_note`，`can_admit_lane` 与 `can_admit_lane_after_retained_eviction` 各一行（`admits_or_warn`：池满第一次拒绝时警告一次），`start_prefill_lane` 的 `try` 内的 `assign` 与 bias 列，`install_sampling` 的列与清零条件，两处变为 `Complete` 的地方与 `clear_lane` 的 `release`，以及 `needs_sampling_row`。
+- 反向回放：90 天前没有这些路径；30 天与 14 天三个文件都是 0/0，这两段时间上游分别改过它们 11/4、10/7、20/9 次。
+- 解决：以上游为准，再把各处放回。上游新增请求在 lane 上结束的地方（新的 `Lifecycle::Complete` 或 `Empty` 赋值）时，`test_program_hooks` 的计数失败：在那里加 `sampling_rows.release`。上游改动 `install_sampling` 的 penalty 判断、新增按 lane 下标读这两张表的代码，或 kernel 不再经 `SamplingConfig` 的可空指针读它们时，`test_penalty_test_matches_install_sampling` 或 `test_tables_are_read_only_through_nullable_config_pointers` 失败，按新代码调整 `sampling_row_pool.h`。
+- 测试：`fork/patches/tests/native/test_sampling_row_pool.py`；开关打开时上游的 `tests/serve/test_sampling_constraints.py`（GPU）也应通过。
+
+### T68 对话 checkpoint 按使用计费（`SUROGATE_FORK_SERVE_ELASTIC_CHECKPOINTS=1`，默认关闭）
+
+- 文件：`layouts_impl.h`（`device_reservation_bytes` 中 checkpoint 一项改为 `elastic_checkpoints::device_charge_bytes`）；`decoder_state.cpp`（`DecoderCheckpointStore` 的成员、区域的 `cap_pages`/`overcommit`/`headroom_bytes`、`try_acquire_checkpoint` 的网关与显存不足时的回退、`can_acquire_checkpoint` 的网关、`release_checkpoint` 的配额归还，网关的派生平面预留 `derived_outstanding`）；`registry.cpp`（`construct_registered` 中 `elastic_kv` 一行之后的 `note_derived_projection` 与 include，与 T66 共用这个文件）。
+- 反向回放：90 天前没有这些路径；30 天与 14 天 0/0，这两段时间上游改过 `decoder_state.cpp` 1 次与 0 次。
+- 解决：以上游为准，再把各处放回。pin 检查这一改动依赖的上游行为：`cap_pages = 0` 表示全部页；`try_entitle` 每次拒绝都标记设备压力（所以 fork 先自己判断）；拿不到 slot 时捕获延后、恢复路径只在 `can_acquire_checkpoint` 之后接纳；`try_acquire_checkpoint` 的调用者只有四处；`--enforce-eager` 时 `prepare_graphs` 不预热平面、平面注册表拒绝后不再重试、图准备把 `w8_derived_plane_bytes() + marlin_plane_bytes()` 当作平面字节（`test_derived_plane_premises`）。上游把派生平面的预留放进 elastic 账本、或改为启动时就派生全部平面时，删去 `derived_outstanding` 这一项与 `registry.cpp` 的 hook。上游改动 `try_entitle` 的公式时，`test_gate_matches_try_entitle_and_the_27b_scenario` 失败（它把上游的函数原样编译作参照），按新公式改 `elastic_checkpoints::gate_admits`。上游自己不再按 lane 全额计费 checkpoint 时，删去 T68。
+- 测试：`fork/patches/tests/native/test_elastic_checkpoints.py`；上游的 `sinfer_conversation_checkpoints_test`（GPU）在开关打开时也应通过（它的 capacity 为 1，承诺与上游相同）。
+
 ### 移动过的上游笔记与删除的文件
 
 - 上游修改已移动的笔记：没有冲突，修改合入 `docs/upstream-notes/` 中的文件。

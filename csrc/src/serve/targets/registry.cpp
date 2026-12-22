@@ -22,6 +22,8 @@
 #include "runtime/engine/kv_capacity.h"
 #include "runtime/contract/sampling.h"
 #include "targets/qwen4exp/impl/config.h"
+#include "surogate_fork/serve_derived_projection.h"
+#include "surogate_fork/elastic_checkpoints.h"
 
 #include <chrono>
 #include <cstdio>
@@ -196,10 +198,13 @@ std::size_t projected_derived_residency_bytes(const artifact::Binder& binder,
     // only A16 never asks for one and derives nothing from its W8 weights.
     if (policy == ops::LinearPolicy::A16Only) { return 0; }
     std::uint64_t w8_bytes = 0;
+    const bool skip_embedding = surogate_fork::serve_derived_projection::skip_embedding_enabled(); // ledger T66
+    const bool separate_head  = skip_embedding && binder.has("text/output_head");
     for (const artifact::DeviceMaterialization& object : plan.device_objects) {
         const auto& descriptor = binder.descriptor(object.object);
         const auto* tensor     = std::get_if<artifact::TensorDescriptor>(&descriptor);
-        if (tensor != nullptr && tensor->format == artifact::NumericFormat::W8G32_F16S) {
+        if (tensor != nullptr && tensor->format == artifact::NumericFormat::W8G32_F16S &&
+            !surogate_fork::serve_derived_projection::excluded(tensor->name, skip_embedding, separate_head)) {
             w8_bytes += object.bytes;
         }
     }
@@ -460,6 +465,9 @@ ConstructedTarget construct_registered(const EngineOptions& options, DeviceConte
         effective.prefill_chunk = context_prefill(options.prefill_chunk, effective.max_context);
     }
     if (effective.elastic_kv_overcommit) { effective.elastic_kv = true; }
+    surogate_fork::elastic_checkpoints::note_derived_projection( // ledger T68: the checkpoint gate keeps it
+        device.device, derived_residency_bytes,
+        []() noexcept { return ops::detail::w8_derived_plane_bytes() + ops::detail::marlin_plane_bytes(); });
     auto sequence_planner =
         Target::make_sequence_planner(device, effective, weights_profile, geometry, declared_vision_geometry(reader));
     const runtime::SequenceCapacityCurve curve = sequence_planner.capacity_curve();

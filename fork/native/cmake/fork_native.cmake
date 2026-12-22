@@ -83,6 +83,11 @@ function(_surogate_fork_attach_serve)
         target_sources(sinfer_ops PRIVATE
             "${SUROGATE_FORK_NATIVE_DIR}/serve/nvfp4_generic_gemv_fused.cu")
     endif()
+    # T66-T68: registry.cpp, the family runtime headers the variant TUs instantiate and
+    # decoder_state.cpp include fork headers; all of them compile into sinfer_engine.
+    if(TARGET sinfer_engine)
+        target_include_directories(sinfer_engine PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/include")
+    endif()
     # T16's GPU cases (serve tests only). Upstream's test_gqa_attention.cpp reads the fork header
     # (its registration contract exempts the KV pair the fork withholds with the switch off), so
     # sinfer_gqa_attention_test gets the fork include directory first. sinfer_gqa_fork_shapes_test

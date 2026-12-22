@@ -447,6 +447,9 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
             (cfg.token_domain + 31) / 32, batch_capacity);
     }
     logit_bias                      = plan.persistent.logit_bias.bind(backing);
+    sampling_rows.reset(max_concurrency, static_cast<std::uint32_t>(token_counts.ne[1]), // ledger T67
+                        surogate_fork::sampling_row_pool::configured_rows() != 0);
+    surogate_fork::sampling_row_pool::startup_note(sampling_rows.pooled(), sampling_rows.rows(), max_concurrency);
     sampling_config                 = plan.persistent.sampling_config.bind(backing);
     tail_hidden_store               = plan.persistent.tail_hidden.bind(backing);
     rewrite_checkpoint_hidden_store = plan.persistent.rewrite_checkpoint_hidden.bind(backing);
@@ -609,8 +612,16 @@ void ProgramImplCore::burst_egress_copy_host(void* user) noexcept {
     }
 }
 
+// Ledger T67: the request reads the counts or the bias table (surogate_fork/sampling_row_pool.h).
+inline bool needs_sampling_row(const RequestPlanImpl& plan) noexcept {
+    return surogate_fork::sampling_row_pool::needs_row(
+        !plan.logit_bias.empty(), plan.sampling.presence_penalty, plan.sampling.frequency_penalty,
+        plan.sampling.repetition_penalty);
+}
+
 bool ProgramImplCore::can_admit_lane(std::uint32_t lane, const RequestPlan& plan) const noexcept {
     if (lane >= max_concurrency || plan.impl_ == nullptr) { return false; }
+    if (!sampling_rows.admits_or_warn(lane, needs_sampling_row(*plan.impl_))) { return false; } // ledger T67
     if (plan.impl_->archived &&
         (is_rewrite_checkpoint_restore(plan.impl_->reuse) ||
          plan.impl_->rewrite_checkpoint_action == RewriteCheckpointAction::KeepExisting ||
@@ -663,6 +674,7 @@ bool ProgramImplCore::leaves_kv_watermark(std::uint32_t lane, std::uint32_t old_
 bool ProgramImplCore::can_admit_lane_after_retained_eviction(
     std::uint32_t lane, const RequestPlan& plan) const noexcept {
     if (lane >= max_concurrency || plan.impl_ == nullptr) { return false; }
+    if (!sampling_rows.admits_or_warn(lane, needs_sampling_row(*plan.impl_))) { return false; } // ledger T67
     if (plan.impl_->archived &&
         (is_rewrite_checkpoint_restore(plan.impl_->reuse) ||
          plan.impl_->rewrite_checkpoint_action == RewriteCheckpointAction::KeepExisting ||
@@ -1006,13 +1018,14 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
         // tokens it generated before it was preempted (update_constraint walks the ledger).
         request.constraint_frontier = prompt_tokens - request.resumed_tokens;
         request.token_bitmask_host.clear();
+        (void)sampling_rows.assign(lane, needs_sampling_row(request_plan)); // ledger T67
         request.logit_bias_host.clear();
         if (!request_plan.logit_bias.empty()) {
             request.logit_bias_host.resize(cfg.token_domain, 0.0F);
             for (const auto& [token, bias] : request_plan.logit_bias) {
                 request.logit_bias_host[token] = bias;
             }
-            Tensor bias = logit_bias.slice(1, static_cast<std::int32_t>(sequence.lane), 1);
+            Tensor bias = logit_bias.slice(1, sampling_rows.row_of(sequence.lane), 1); // ledger T67
             CUDA_CHECK(cudaMemcpyAsync(bias.data, request.logit_bias_host.data(), bias.bytes(),
                                        cudaMemcpyHostToDevice, device.stream));
             request_plan.sampling.logit_bias = static_cast<const float*>(bias.data);
@@ -1459,6 +1472,7 @@ void ProgramImplCore::resolve_pending_batch(std::span<const std::uint32_t> lanes
                 unbind_sequence_kv(sequence);
                 sequence.retained = true;
                 request.lifecycle = Lifecycle::Complete;
+                sampling_rows.release(sequence.lane); // ledger T67
             } else {
                 request.lifecycle = Lifecycle::Active;
             }
@@ -1777,6 +1791,7 @@ void ProgramImplCore::clear_lane(SequenceState& sequence, RequestControl& reques
     request.save_gpu_prefix.reset();
     request.gpu_storage.reset();
     decoder->release_checkpoint(sequence.lane);
+    sampling_rows.release(sequence.lane); // ledger T67
     sequence.kv.reset();
     request.lifecycle           = Lifecycle::Empty;
     sequence.execution_frontier = 0;
@@ -2773,9 +2788,14 @@ void ProgramImplCore::update_constraint(const SequenceState& sequence, RequestCo
 
 void ProgramImplCore::install_sampling(SequenceState& sequence, RequestControl& request,
                                        const ops::SamplingConfig& config) {
-    Tensor counts = token_counts.slice(1, static_cast<std::int32_t>(sequence.lane), 1)
-                        .view({cfg.token_domain});
-    CUDA_CHECK(cudaMemsetAsync(counts.data, 0, counts.bytes(), device.stream));
+    // Ledger T67: the lane's column (per lane: the lane), or none for a pooled request without
+    // penalties or bias, which then reads null pointers as it does upstream.
+    const std::int32_t row = sampling_rows.row_of(sequence.lane);
+    Tensor counts = row >= 0 ? token_counts.slice(1, row, 1).view({cfg.token_domain}) : Tensor{};
+    const bool zero_counts = !sampling_rows.pooled() ||
+        (row >= 0 && (config.presence_penalty != 0.0F || config.frequency_penalty != 0.0F ||
+                      config.repetition_penalty != 1.0F));
+    if (zero_counts) { CUDA_CHECK(cudaMemsetAsync(counts.data, 0, counts.bytes(), device.stream)); }
     request.sampling_host     = config;
     update_constraint(sequence, request);
     const auto request_backend = request.target_only ? SpeculativeBackend::None : speculative_backend;
@@ -5326,6 +5346,7 @@ void ProgramImplCore::resolve_non_speculative_pending(SequenceState& sequence,
         }
     }
     request.lifecycle = terminal ? Lifecycle::Complete : Lifecycle::Active;
+    if (terminal) { sampling_rows.release(sequence.lane); } // ledger T67
     request.pending   = {};
     // Publish a reusable frontier before the field requests are admitted. Each
     // pipeline stage archives its own KV and recurrent state here.

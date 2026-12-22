@@ -1437,3 +1437,129 @@ tests = [
 conflict_history = [
     "2026-12-22 reverse replay of the T46 hunks from 282f9901, conflict blocks at 90/30/14 days: all three files absent 90 days back; nvfp4_linear_add_plan.cpp 0/0, nvfp4_gdn_input_plan.cpp 0/0, nvfp4_attn_input_plan.cpp 0/0",
 ]
+
+[[topic]]
+id = "T66"
+title = "serve: the derived-plane projection leaves out a gather-only W8 token embedding"
+commits = []   # filled in when the change is committed
+switch = "SUROGATE_FORK_SERVE_SKIP_EMBED_PROJECTION=1 (default off: upstream's 1.5x of every W8 device object; on, text/token_embedding and mtp/token_embedding are left out when the artifact stores its own text/output_head; read once per process; per-request outputs unchanged, but the KV capacity, the automatic expert-pool size of banked-expert targets and the layer count --host-moe-layers auto picks can all change, since every caller of the projection sees the smaller figure)"
+# targets::projected_derived_residency_bytes (registry.cpp) reserves 1.5x the bytes of every
+# W8G32_F16S device object before the KV cache is sized, for the FP8/FP4 and Marlin planes derived lazily from W8
+# weights. The token embedding is read only by the gather (ops::embedding -> embed_gather_w8_launch), so no plane is
+# ever derived from it unless the head is tied to it; a tied artifact stores no text/output_head object, the test
+# Binder::offloads already uses. The hook is three lines in the function (the switch, the head test, the exclusion
+# in the loop's condition) and the fork header's include; the decision is
+# surogate_fork::serve_derived_projection::excluded (serve_derived_projection.h). One function serves every caller
+# (registry.cpp's three, qwen4exp and glm5_next package.cpp, banked_experts.cpp), so with the switch on the KV sizing
+# (registry.cpp construct_registered), the --host-moe-layers auto probe and the per-stage fit (registry.cpp), and
+# ExpertCache::configure_derived_reserve (the three package/bank callers) all see the smaller projection: KV capacity,
+# the automatic expert pool and the chosen host-MoE layer count may move; per-request outputs do not. Calculated gain (not measured):
+# a W8-vocabulary Qwen3-8B (151936 x 4096 x 34/32 B = 661 MB of embedding) 0.92 GiB more KV; Qwen3.6-27B W8-vocabulary
+# profiles (248320 x 5120 x 34/32 B = 1.35 GB) 1.89 GiB; artifacts with an FP8/NVFP4 vocabulary (nvfp4-all) 0.
+# Compiled (registry.cpp, the sinfer_engine TU, g++ 13 -O3) without a GPU; the 5090 check is in
+# fork/docs/performance.md.
+files = ["csrc/src/serve/targets/registry.cpp"]   # shared with T68
+fork_files = [
+    "fork/native/cmake/fork_native.cmake",   # _surogate_fork_attach_serve: fork include directory on sinfer_engine (shared with T67, T68)
+    "fork/native/include/surogate_fork/serve_derived_projection.h",
+    "fork/patches/tests/native/test_serve_derived_projection.py",
+    "fork/patches/bench/serve_greedy_diff.py",   # greedy outputs with and without the switch (5090 check)
+]
+tests = ["fork/patches/tests/native/test_serve_derived_projection.py"]
+conflict_history = [
+    "2026-12-22 reverse replay of the T66 hunks onto the 2026-10-23 sync point, conflict blocks at 90/30/14 days: registry.cpp absent 90 days back (path), 0 against 52349be1 (30 days) and 7076a14a (14 days); upstream changed it 8 and 4 times in those windows",
+]
+
+[[topic]]
+id = "T67"
+title = "serve: the per-lane logit_bias and token_counts tables as a pool of columns"
+commits = []   # filled in when the change is committed
+switch = "SUROGATE_FORK_SERVE_SAMPLING_ROW_POOL=K (an integer >= 1; default unset: one column per lane, column = lane, upstream's per-request memset; set, min(K, lanes) columns, handed only to requests with a logit_bias or a nonzero penalty, a request that needs one while all are held queued by can_admit_lane; read once per process; each request's sampled values bit-identical; admission stays first come, first served, so a queue head refused for want of a column holds back every request behind it, those that need none too, and a penalty that applies to every request (--presence-penalty, --frequency-penalty, --repetition-penalty or generation_config.json) caps the requests running at once at K; the engine prints the pool at startup and warns once at the first such refusal)"
+# persistent_layout (layouts_impl.h) lays out `sampling token counts` (I32) and `sampling logit
+# bias` (FP32) as [token_domain, max_concurrency]: 8 B per vocabulary entry per lane (Qwen3.6-27B, token_domain
+# 248077: 1.89 MiB per lane, 242 MiB at 128 lanes; Qwen3-8B, 151669: 1.16 MiB, 148 MiB). A request reads its counts
+# column only with a nonzero penalty (install_sampling hands the sampler null otherwise) and its bias column only
+# with a logit_bias map; the sampler and the speculative round take null for both. Hooks: layouts_impl.h sizes both
+# tables with sampling_row_pool::rows_for; program.h holds the Pool; program_impl.h resets it at bind, refuses
+# admission in can_admit_lane and can_admit_lane_after_retained_eviction when the request needs a column and none is
+# free, assigns inside start_prefill_lane's try (so clear_lane releases on a throw), uses row_of() for the bias copy
+# and install_sampling (which memsets only an assigned column of a request with penalties when pooled), and releases
+# at both Complete transitions and in clear_lane (abort, preemption, eviction). KvResumeState's counts copy goes
+# through sampling_host.token_counts, which is the pooled column. The bitmask and the per-lane SamplingConfig stay
+# per lane. With K = 8 at 128 lanes: 227 MiB less on the 27B, 139 MiB on the 8B (calculated). The cost of a full
+# pool: under the default --kv-admission ondemand the executor serves first come, first served
+# (concurrent_executor.h, try_admit_one: "nothing behind it goes first"), and in reserve mode the protection ledger
+# reasons on lanes and pages only and backfills nothing, so a head refused by the pool stalls the whole queue;
+# server-level or generation_config.json penalties make every request need a column (runtime/contract/sampling.cpp,
+# resolve_sampling), which caps concurrency at K. ProgramImplCore prints the pool at construction
+# (sampling_row_pool::startup_note) and the admission hooks warn once per process at the first refusal
+# (Pool::admits_or_warn); no request passes a head blocked by the pool (that would need an executor hook). The sampler identity
+# probe runs the cut-out sampling_adjusted_logit through both layouts. Compiled (the qwen3_5 variant TU, g++ 13 -O3;
+# llama, qwen3_5_moe, gemma4_e, qwen4exp syntax-checked) without a GPU; the 5090 check is in fork/docs/performance.md.
+files = [
+    "csrc/src/serve/family/impl/runtime/layouts_impl.h",   # shared with T68
+    "csrc/src/serve/family/impl/runtime/program.h",
+    "csrc/src/serve/family/impl/runtime/program_impl.h",
+]
+fork_files = [
+    "fork/native/cmake/fork_native.cmake",
+    "fork/native/include/surogate_fork/sampling_row_pool.h",
+    "fork/patches/tests/native/test_sampling_row_pool.py",
+    "fork/patches/bench/serve_greedy_diff.py",   # greedy outputs with and without the switch (5090 check)
+]
+tests = ["fork/patches/tests/native/test_sampling_row_pool.py"]
+conflict_history = [
+    "2026-12-22 reverse replay of the T67 hunks onto the 2026-10-23 sync point, conflict blocks at 90/30/14 days: all three files absent 90 days back (path); layouts_impl.h, program.h, program_impl.h 0/0 against 52349be1 (30 days) and 7076a14a (14 days); upstream changed them 11/4, 10/7 and 20/9 times in those windows",
+]
+
+[[topic]]
+id = "T68"
+title = "serve: conversation checkpoints charged by use, a one-slot floor and the rest through the overcommit gate"
+commits = []   # filled in when the change is committed
+switch = "SUROGATE_FORK_SERVE_ELASTIC_CHECKPOINTS=1 (default off: upstream's one committed slot per lane; on, the checkpoint region commits one slot and device_reservation_bytes charges one, slots past it are mapped only when the elastic gate admits them, a refusal is the existing no-checkpoint path; the gate also keeps the derived-plane reserve the KV sizing left for W8-derived planes that are not allocated yet, so checkpoints never take it (under --enforce-eager no warmup derives the planes and a refused plane stays refused); read once per process; results differ only for a turn that upstream would have resumed from a checkpoint and that now prefills again, which on NVFP4/FP8 can change tokens at near-ties; single-stage engines only: pipeline stages gate each on their own device and can disagree)"
+# The code form of SUROGATE_SERVE_CONVERSATION_CHECKPOINTS=1. #115 sized the store at one checkpoint per lane and charges it in full:
+# layouts_impl.h sets checkpoints.capacity = max_concurrency and adds reservation_bytes() (slot x capacity) to
+# device_reservation_bytes; decoder_state.cpp commits the same bytes as the region's cap in the elastic ledger
+# (elastic_kv_region.cu checks the cap against free memory at construction). Qwen3.6-27B: 48 x 48 x 128 x 128 x 2 B
+# + 48 x 10240 x 3 x 2 B = 74.8 MiB, 76 MiB a slot, 9.5 GiB at 128 lanes. A floor of zero cannot be expressed: 0
+# means every page (elastic_kv_region.cu: cap_pages != 0 ? cap_pages : page_count), so the floor is one slot:
+# 9652 MiB less at 128 lanes (calculated). Hooks: layouts_impl.h charges elastic_checkpoints::device_charge_bytes;
+# decoder_state.cpp builds the region with cap_pages(capacity) and overcommit plus the engine's elastic headroom,
+# gates try_acquire_checkpoint and can_acquire_checkpoint through elastic_checkpoints::entitle (the fork's copy of
+# try_entitle's test first, so a refusal marks no device pressure, then try_entitle), returns false on a refusal
+# or a DeviceOutOfMemory while mapping, and gives the entitlement back on release (one probe slot kept). The
+# derived-plane reserve: registry.cpp's construct_registered subtracts projected_derived_residency_bytes before it
+# sizes the KV cache, but that reserve is in no elastic ledger, and under --enforce-eager prepare_graphs returns at
+# once (program_impl.h), so the planes are derived on first use while serving; a plane registry that finds less than
+# twice the plane's bytes free records an empty entry and serves that weight with the W8 kernels for the rest of the
+# process (w8fp8_plane.cu, marlin_plane.cu). One registry.cpp hook (note_derived_projection, after the projection,
+# before the KV curve) records the projection per device; the gate counts derived_outstanding (projection minus
+# w8_derived_plane_bytes() + marlin_plane_bytes(), saturating) as spoken for. The projection over-estimates, so part
+# stays withheld after warmup: checkpoints get only memory the KV sizing did not set aside. The executor needs no
+# hook: with the default elastic (non-overcommit) KV pool the gate counts the pool's whole unmapped cap as spoken
+# for, so checkpoints never take memory a KV page needs. Under --elastic-kv-overcommit with the default
+# --kv-admission ondemand, the growth pass's release_idle (release_idle_kv) evicts retained lanes, and their
+# checkpoints, before it preempts; it does not run under --kv-admission reserve and never frees a checkpoint an
+# active lane holds (bounded by upstream, which held every slot for the process). Pipeline parallelism: each
+# stage's store gates on its own device, so one stage can capture while another defers, and the next turn's
+# disagreeing plans make PipelineInstance::plan_request_for_lane evict the archived prefixes on every stage; T68 is
+# for single-stage engines. Under --kv-capacity auto little is free past the KV cap, the derived reserve and the
+# 1 GiB gate headroom, so expect about the floor's one checkpoint (as SUROGATE_SERVE_CONVERSATION_CHECKPOINTS=1)
+# plus what an explicit, smaller KV capacity leaves free. Compiled (registry.cpp, decoder_state.cpp and the qwen3_5
+# variant TU, g++ 13 -O3) without a GPU; the 5090 check is in fork/docs/performance.md.
+files = [
+    "csrc/src/serve/family/impl/runtime/layouts_impl.h",   # shared with T67
+    "csrc/src/serve/family/impl/state/decoder_state.cpp",
+    "csrc/src/serve/targets/registry.cpp",                  # shared with T66: note_derived_projection
+]
+fork_files = [
+    "fork/native/cmake/fork_native.cmake",
+    "fork/native/include/surogate_fork/elastic_checkpoints.h",
+    "fork/patches/tests/native/test_elastic_checkpoints.py",
+    "fork/patches/bench/serve_greedy_diff.py",   # greedy outputs with and without the switch (5090 check)
+]
+tests = ["fork/patches/tests/native/test_elastic_checkpoints.py"]
+conflict_history = [
+    "2026-12-22 reverse replay of the T68 hunks onto the 2026-10-23 sync point, conflict blocks at 90/30/14 days: both files absent 90 days back (path); layouts_impl.h and decoder_state.cpp 0/0 against 52349be1 (30 days) and 7076a14a (14 days); upstream changed decoder_state.cpp once and 0 times in those windows",
+    "2026-12-22 reverse replay of registry.cpp with the T66 and T68 hunks onto the same sync point: absent 90 days back (path), 0 against 52349be1 (30 days) and 7076a14a (14 days); the T68 hook first sat right after the projection and gave 1 conflict block at 30 days (startup_host_bytes did not exist then), so it sits after the elastic_kv line instead",
+]

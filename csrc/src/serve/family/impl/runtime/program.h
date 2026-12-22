@@ -27,6 +27,7 @@
 #include "family/impl/runtime/text_context.h"
 #include "family/impl/runtime/vision_context.h"
 #include "family/impl/runtime/vision_prefill.h"
+#include "surogate_fork/sampling_row_pool.h"
 
 #include <cstddef>
 #include <cstdlib>
@@ -763,6 +764,7 @@ public:
     Tensor sampling_config;
     Tensor token_counts;
     Tensor logit_bias;
+    surogate_fork::sampling_row_pool::Pool sampling_rows; // ledger T67: lane -> column of the two
     Tensor token_bitmask;
     std::unique_ptr<family::detail::SpeculativeConstraintRound> speculative_constraints;
     // One stable readout workspace per program, reused by every field/branch.
