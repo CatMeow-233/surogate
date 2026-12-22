@@ -2095,7 +2095,7 @@ conflict_history = [
 [[topic]]
 id = "T74"
 title = "Qwen2ForCausalLM declaration for training and shared-model GRPO"
-commits = []
+commits = ["5bef3c0a"]
 switch = "none needed: the hook only adds a declaration for an architecture upstream rejects (no DSL model registered for Qwen2ForCausalLM / qwen2), so every architecture upstream accepts compiles to the same IR as before"
 # surogate/dsl/models/__init__.py keeps one line after `from .qwen3 import Qwen3Model`: an import of
 # surogate/_fork/models/qwen2.py, whose @nn.hf_config registers Qwen2Model under Qwen2ForCausalLM /
@@ -2134,7 +2134,7 @@ conflict_history = []
 [[topic]]
 id = "T75"
 title = "GRPO per-rollout exclusion from the group baseline (THOR's per-sample filters)"
-commits = []
+commits = ["5bef3c0a"]
 switch = "SUROGATE_GRPO_SAMPLE_EXCLUDE=0 (default: both hooks are identities, bit-identical to upstream) | 1 (rollouts whose metrics carry sample_exclude > 0 leave the baseline and the batch); SUROGATE_GRPO_SAMPLE_EXCLUDE_MIN_KEPT=0.5 (fraction of a group that must be kept, ceil, at least 2); both read on every call. THOR environment argument generate_past_cut=false (default: stop at max_response_length) | true (THOR's prompt+response limit: THOR's kept set, more generated tokens)"
 # buffer.py keeps one hunk in Buffer.update: a local import, then after `rewards = [...]` the call
 # `rewards = kept_group_rewards(example_rollouts, rewards)` and `if rewards is None: continue`. On,
