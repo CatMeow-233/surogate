@@ -302,6 +302,39 @@ def test_trainer_packs_each_window_and_keeps_the_losses(tmp_path):
     assert manifest["config"]["packing"] == "window"
 
 
+@pytest.mark.parametrize(
+    "switches",
+    [
+        {"fused_kernels": ["rms_norm", "swiglu"]},
+        {"lora_rank": 2, "lora_dropout": 0.0, "lora_input_cast": "disabled"},
+        {"lisa_layers": 1, "lisa_outside_policy": "freeze"},
+        {"lisa_layers": 1, "lisa_outside_policy": "freeze", "fused_kernels": ["rms_norm", "swiglu"]},
+    ],
+    ids=["fused", "lora", "lisa", "lisa+fused"],
+)
+def test_packing_combines_with_the_other_opt_in_switches(tmp_path, switches):
+    """Each switch was built and tested alone; together they must still train on the same objective."""
+    data = tmp_path / "short.jsonl"
+    _write_documents(data, [5, 3, 7, 4, 6, 2, 5, 3])
+    base = tiny_config(
+        tmp_path,
+        "plain",
+        train_jsonl=str(data),
+        gradient_accumulation_steps=4,
+        batch_size=1,
+        max_steps=3,
+        save_every=0,
+        **switches,
+    )
+    losses = {}
+    for name, packing in (("switches", "none"), ("switches+window", "window")):
+        result = run_training(replace(base, output_dir=str(tmp_path / name), packing=packing))
+        rows = [json.loads(line) for line in Path(result["metrics_path"]).read_text().splitlines()]
+        losses[name] = [row["loss"] for row in rows]
+    assert len(losses["switches"]) == 3
+    assert losses["switches+window"] == pytest.approx(losses["switches"], rel=1e-5)
+
+
 class _Heads(torch.nn.Module):
     pass
 

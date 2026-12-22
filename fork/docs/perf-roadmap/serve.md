@@ -12,7 +12,7 @@
 |---|---|---|---|---|
 | F0 | partly implemented: `_surogate_fork_attach_serve()` in `fork/native/cmake/fork_native.cmake` attaches the sources in `fork/native/serve` and the fork include root to `sinfer_ops` (and the GQA test targets); `sinfer_nvfp4_cutlass`, `sinfer_fp8_block_sm120` and `sinfer_text` are not attached yet | 7a45b4f7 | T16 | [performance.md](../performance.md#服务端-gqa-形状注册) |
 | R1 | implemented, opt-in: `SUROGATE_SERVE_GQA_FORK_SHAPES=1` | 7a45b4f7, 2e5f766b | T16 | [performance.md](../performance.md#服务端-gqa-形状注册) |
-| R2 | implemented, opt-in: `SUROGATE_SERVE_NVFP4_GENERIC_GEMV_FUSED=1` (fused GDN and attention parents and `linear_add`; split exports already decode through `linear`) | not committed yet | T46 | [performance.md](../performance.md#服务端-nvfp4-通用形状的单-token-gemvledger-t46) |
+| R2 | implemented, opt-in: `SUROGATE_SERVE_NVFP4_GENERIC_GEMV_FUSED=1` (fused GDN and attention parents and `linear_add`; split exports already decode through `linear`) | 7307ce0c | T46 | [performance.md](../performance.md#服务端-nvfp4-通用形状的单-token-gemvledger-t46) |
 | R7 | no code: the arm is `SUROGATE_SERVE_FP8_BLOCK_MMA=1 SUROGATE_SERVE_FP8_BLOCK_GEMV_TOKENS=4` (existing switches); the 5090 A/B is written down; the 17-32-token tile is not done | none | none | [performance.md](../performance.md#服务端-block-fp8-的-516-token-用窄-tensor-core-kernel路线图-serve-r7未改代码) |
 
 ## 0. Scope, assumptions and scoring
