@@ -1173,3 +1173,58 @@ tests = ["fork/patches/tests/native/test_shared_sleep_kv.py"]
 conflict_history = [
     "2026-10-31 reverse replay of deec1701 onto the 2026-10-23 sync point, conflict blocks at 90/30/14 days: generation_service.cpp 0/0/0",
 ]
+
+[[topic]]
+id = "T30"
+title = "MoE intermediates that the recompute replay regenerates are not copied into persistent buffers"
+commits = []
+switch = "SUROGATE_FORK_MOE_SKIP_REPLAYED_SAVES=1 (default off, read once per process; acts only with forward replay active, the whole graph forwarded, ep_size 1 and no saved-tensor offload)"
+# Upstream's save_moe_layer_tensors (called from execute_forward's on_fwd_layer_end) D2D-copies every MoE-named tensor
+# of the finished layer into a name-keyed SavedTensorCache buffer (MoE-saved arena, then cudaMalloc) with no recompute
+# check, and prepare_saved_buffers_for_capture / save_tensors force the same persistence for MoE names in the save
+# list. With forward replay active replay_layer_forward re-runs the layer and rebinds every save-list entry of it to
+# the replayed tensors before the backward reads them, so the copies are dead (roadmap train-native #4: estimate
+# ~15 GB of buffers and ~30 GB of D2D per micro-step on a 32-layer 10B MoE at 4096 tokens). With the switch on, the
+# three call sites skip a MoE tensor that is produced inside exactly one layer range and read by no op outside it,
+# directly or through an alias op (View, Narrow, Split, Transpose, Concat): moe_out, which the next block reads
+# through its view mlp_down, keeps its copy (surogate_fork/moe_replay_saves.h, layer_local_owners). moe_topk's
+# explicit force_persist save of its input (router_probs in the Qwen3-MoE/LFM2-MoE graphs, router_logits when top-k
+# applies the softmax itself) keeps its copy in eager runs; under GraphExecutor's internal capture the name is no
+# longer preallocated, so that save stores metadata only (upstream's capture fallback) and the backward reads the
+# replay's rebinding. Expected bit-identical
+# gradients (the backward reads replayed values in both modes); off by default because no GPU run has confirmed it.
+# Peak, D2D bytes, step time and gradient equality: fork/docs/performance.md.
+files = ["csrc/src/runtime/executor/compiled_ops_save.cpp"]
+fork_files = [
+    "fork/native/include/surogate_fork/moe_replay_saves.h",
+    "fork/patches/tests/native/test_moe_replay_saves.py",
+]
+tests = ["fork/patches/tests/native/test_moe_replay_saves.py"]
+conflict_history = [
+    "2026-12-22 reverse replay of compiled_ops_save.cpp's T30 hunks (git merge-file onto upstream's file 90/30/14 days before the 2026-10-23 sync point, f7980a9e/52349be1/7076a14a), conflict blocks: compiled_ops_save.cpp 0/0/0",
+]
+
+[[topic]]
+id = "T31"
+title = "the recompute replay skips dense matmuls and views whose results the backward never reads"
+commits = []
+switch = "SUROGATE_FORK_REPLAY_DCE=1 (default off, read once per process; never with FP8 delayed scaling); SUROGATE_FORK_REPLAY_DCE_TRACE=1 prints the skipped ops per replayed layer"
+# Upstream's replay_layer_forward runs every op of the layer's forward range except loss ops. In a dense SwiGLU block
+# the down projection's output is read only by the next block's fused residual norm, whose backward reads its own
+# residual and rstd, so the replay's down GEMM, its input quantization and the LoRA-down GEMMs are dead (roadmap
+# train-native #11, estimate -5.2%/-8.1% FLOPs at 0.6B/8B). With the switch on, a per-layer mask (cached per graph
+# pair, surogate_fork/replay_live_mask.h) marks as roots every forward tensor the backward may read (the save list, every
+# non-gradient input of a backward op by tensor id and by name, and every forward output whose (layer, slot) a
+# non-gradient backward input names) and runs a reverse liveness pass over the layer; only Matmul, MatmulBias and View
+# outside MLP tile groups may be skipped. A skipped matmul consumes the FP8 pre-quantized-input flag as dispatch_matmul
+# would (not for a gate projection). Not done: the roadmap's bundled LN1 replay change (<=0.2%). Expected bit-identical
+# gradients; off by default because no GPU run has confirmed it. The 5090 check: fork/docs/performance.md.
+files = ["csrc/src/runtime/executor/compiled_ops_execute.cpp"]
+fork_files = [
+    "fork/native/include/surogate_fork/replay_live_mask.h",
+    "fork/patches/tests/native/test_replay_live_mask.py",
+]
+tests = ["fork/patches/tests/native/test_replay_live_mask.py"]
+conflict_history = [
+    "2026-12-22 reverse replay of compiled_ops_execute.cpp's T31 hunks (git merge-file onto upstream's file 90/30/14 days before the 2026-10-23 sync point, f7980a9e/52349be1/7076a14a), conflict blocks: compiled_ops_execute.cpp 0/0/0",
+]

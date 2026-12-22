@@ -45,9 +45,32 @@
 #include "utilities/comm.h"
 #include "utilities/dtype.h"
 
+#include "surogate_fork/moe_replay_saves.h"
+
 namespace dsl {
 
 namespace {
+
+// fork T30: whether a MoE tensor of the forward graph may skip its persistent copy because replay
+// regenerates it before the backward reads it (surogate_fork/moe_replay_saves.h). Alias ops are counted
+// generously: treating an op as an alias only keeps more copies.
+bool fork_moe_replay_regenerates(const CompiledGraph* graph,
+                                 int tid,
+                                 const surogate_fork::moe_replay_saves::RunState& run) {
+    if (!graph || tid < 0 || !surogate_fork::moe_replay_saves::skip_allowed(run)) return false;
+    thread_local surogate_fork::moe_replay_saves::Cache cache;
+    const std::vector<int>& owners = cache.get(*graph, [](const CompiledOp& op) {
+        switch (op.type) {
+            case CompiledOpType::View:
+            case CompiledOpType::Narrow:
+            case CompiledOpType::Split:
+            case CompiledOpType::Transpose:
+            case CompiledOpType::Concat: return true;
+            default: return false;
+        }
+    });
+    return static_cast<std::size_t>(tid) < owners.size() && owners[static_cast<std::size_t>(tid)] >= 0;
+}
 
 // Per-block MoE slots (router_logits, routing_weights, permuted_input,
 // expert_*, moe_out, ...) have dedicated TensorSlot enum values. The
@@ -166,6 +189,14 @@ void CompiledExecutor::save_moe_layer_tensors(int layer_idx) {
         layer_prefix = "blocks[" + std::to_string(layer_idx) + "].";
     }
 
+    // fork T30: under forward replay, tensors the layer's replay regenerates are not copied.
+    const surogate_fork::moe_replay_saves::RunState fork_t30{
+        surogate_fork::moe_replay_saves::enabled(),
+        mRecomputeEnabled && static_cast<bool>(mRecomputeFn),
+        mFwdOpLo == 0 && mFwdOpHi >= mCurrentGraph->ops.size(),
+        mConfig.EPSize > 1,
+        mOptions.OffloadSavedTensors};
+
     // Iterate through compile-time tensor name map looking for MoE tensors from this layer
     for (const auto& [name, tid] : mCurrentGraph->tensor_name_to_id) {
         // Skip global MoE tensors - these are scratch space reused each layer
@@ -184,6 +215,7 @@ void CompiledExecutor::save_moe_layer_tensors(int layer_idx) {
             classify_moe_tensor(mCurrentGraph, tid, name, "CompiledExecutor::save_moe_layer_tensors");
 
         if (!is_moe_tensor) continue;
+        if (fork_moe_replay_regenerates(mCurrentGraph, tid, fork_t30)) continue;
         if (tid < 0 || static_cast<std::size_t>(tid) >= mTensors.size()) continue;
         auto& tensor = mTensors[static_cast<std::size_t>(tid)];
         if (!tensor.Data) continue;
@@ -523,6 +555,16 @@ void CompiledExecutor::prepare_saved_buffers_for_capture(const std::vector<std::
     };
     // is_moe_tensor_name hoisted to file-scope helper above.
 
+    // fork T30: no buffer for MoE saves that replay regenerates (save_moe_layer_tensors and
+    // save_tensors skip their copies under the same predicate).
+    const CompiledGraph* fork_t30_graph = capture_graph ? capture_graph : mCurrentGraph;
+    const surogate_fork::moe_replay_saves::RunState fork_t30{
+        surogate_fork::moe_replay_saves::enabled(),
+        forward_replay_active,
+        fork_t30_graph && mFwdOpLo == 0 && mFwdOpHi >= fork_t30_graph->ops.size(),
+        mConfig.EPSize > 1,
+        mOptions.OffloadSavedTensors};
+
     for (const auto& name : save_list) {
         if (mWeights.has(name)) {
             continue;
@@ -535,7 +577,10 @@ void CompiledExecutor::prepare_saved_buffers_for_capture(const std::vector<std::
         const bool force_persist_name = is_forced_persist_global(name) || force_lora_hook;
         const bool is_moe_tensor = is_moe_tensor_name(name);
         const bool prefer_live = prefer_live_tensor(name);
-        const bool force_persist = is_moe_tensor && mConfig.NumExperts > 0;
+        const bool force_persist =
+            is_moe_tensor && mConfig.NumExperts > 0 &&
+            !(fork_t30_graph &&
+              fork_moe_replay_regenerates(fork_t30_graph, fork_t30_graph->find_tensor_id(name), fork_t30));
         const bool need_persist = should_persist(name, prefer_live, force_persist || force_persist_name);
 
         // Block-level tensors may be stack-backed and persisted by
@@ -690,6 +735,14 @@ void CompiledExecutor::save_tensors(const std::vector<std::string>& save_list, b
     const bool is_qwen3_5_model =
         contains_ci(mConfig.ModelTypeName, "qwen3_5") || contains_ci(mConfig.ModelTypeName, "qwen3.5") ||
         contains_ci(mConfig.ArchitectureName, "qwen3_5") || contains_ci(mConfig.ArchitectureName, "qwen3.5");
+    // fork T30: an explicit force_persist caller (moe_topk's input, router_probs or router_logits) keeps its copy
+    // in eager runs; under internal capture its buffer is no longer preallocated (metadata-only save).
+    const surogate_fork::moe_replay_saves::RunState fork_t30{
+        surogate_fork::moe_replay_saves::enabled() && !force_persist,
+        forward_replay_active,
+        !sub_range_forward,
+        mConfig.EPSize > 1,
+        mOptions.OffloadSavedTensors};
 
     auto prefer_live_tensor = [&](const std::string& tensor_name) -> bool {
         if (force_persist) {
@@ -850,7 +903,10 @@ void CompiledExecutor::save_tensors(const std::vector<std::string>& save_list, b
             }
         }
         if (found_tensor) {
-            const bool force_persist = is_moe_tensor_name(name) && mConfig.NumExperts > 0;
+            // fork T30: a MoE save that replay regenerates keeps the replay policy (metadata only).
+            const bool force_persist =
+                is_moe_tensor_name(name) && mConfig.NumExperts > 0 &&
+                !fork_moe_replay_regenerates(mCurrentGraph, mCurrentGraph->find_tensor_id(name), fork_t30);
             save_tensor_with_policy(name, *found_tensor, prefer_live, force_persist || force_persist_name);
             continue;
         }

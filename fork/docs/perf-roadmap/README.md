@@ -44,14 +44,14 @@
 | #1 | 不能捕获的 MoE 整步不再每步多跑一遍 eager 前向+反向 | 1.9–2.0 倍 tok/s（非 QLoRA、非预量化的 M10 SFT） | H | S | 已实现，默认开启（T20） |
 | #2 | `cpu_training` 全参微调用 GA=1 和放得下的最大 micro-batch | 同样每步 token 数时步时约快 1.6–1.9 倍（F8，前提是 B=8×2048 放得下） | M | S | 未做（只改配置，见 Z4） |
 | #3 | MoE GRPO colocate 用 `r3_corrected`（关闭 parity，R3 路由回放，TIS/CISPO）替代逐位 rollout parity | learner 步至少快 1.5 倍（G-MoE） | M | S | 未做 |
-| #4 | 重计算时不再把 MoE 中间张量复制进持久缓冲 | 峰值约 −15 GB（M10，BT=4096），每 micro-step 少约 31 GB 的 D2D（约 2–4%），可能决定 M10 放不放得下 | H | S | 未做 |
+| #4 | 重计算时不再把 MoE 中间张量复制进持久缓冲 | 峰值约 −15 GB（M10，BT=4096），每 micro-step 少约 31 GB 的 D2D（约 2–4%），可能决定 M10 放不放得下 | H | S | 已实现，默认关闭（T30） |
 | #5 | 长文档的确定性 dQ（先用现有的非确定性开关，再做整数网格的 dQ 后端） | 打包 24k+8k 行上注意力反向快 4.8–9.6 倍；2k 文档时 −2–3% | M | M | 未做（先跑 Z5） |
 | #6 | ≤4B 用 `recompute: false`，之后做按显存的 `recompute: auto` | D4 1.15–1.3 倍，D0.6 1.05–1.2 倍 | M | S | 未做（先跑 Z3） |
 | #7 | `cpu_training` 的 CPU 步与主机梯度加法 | F8 每步 −0.8–1.3 s；若保留 GA>1，主机加法的 2.3–2.8 倍惩罚降到 1.1–1.3 倍 | H | S | 部分实现（T13、T14、T15） |
 | #8 | FP8 冻结权重缓存分层（缓存 amax + 融合转置；只缓存前向） | D8 FP8 每 micro-step (A) −37 ms（约 5%），(B) −70 ms（约 9%） | H | S | 未做（先跑 Z6） |
 | #9 | CPU 上的 SIMD 8-bit AdamW | F8 每步 −1.4–2.3 s，主机内存约 −49 GB | M | M | 未做；它原本顺带修复的 C1 已由 T21 另行修复 |
 | #10 | QLoRA：缓存命中时跳过反量化、直接从存储格式转 FP8 | D8 QoFP8/QoNF4：有缓存 −23–28 ms（3%），无缓存 −75–80 ms（9–10%） | H | S | 未做 |
-| #11 | 回放时只执行反向会读到的 op | D8 FLOPs −8.1%、D0.6 −5.2%，结果逐位相同 | H | S-M | 未做 |
+| #11 | 回放时只执行反向会读到的 op | D8 FLOPs −8.1%、D0.6 −5.2%，结果逐位相同 | H | S-M | 已实现，默认关闭（T31）；附带的 LN1 回放改动未做 |
 
 ### serve
 
@@ -155,7 +155,7 @@ serve 组另有两个应同时启动的门槛实验，它们需要少量新代�
 
 ## 本分支实现的快速改进
 
-默认开启的只有四项，它们只去掉可证明是冗余或重复、结果不变的工作，每项都有恢复上游的开关：T11 的 `final`（对给定的 token 序列，每个请求的响应与上游相同；`SUROGATE_GRPO_DETOK=per_token` 恢复上游的循环）、T13（`SUROGATE_FORK_HOST_GRAD_MEMSET=1`）、T20（`SUROGATE_FORK_FORCE_GRAPH_WARMUP=1`）与 T29（`SUROGATE_SHARED_SLEEP_KEEP_KV=1`）。其余默认关闭，不设开关时与上游相同：T11 的 `incremental`、T12、T14 的两个开关、T15 与 T16。全部没有在 GPU 上运行过，下表的 5090 检查都未做；完整的设计、CPU 测量和检查步骤见 [performance.md](../performance.md) 中链接的一节。
+默认开启的只有四项，它们只去掉可证明是冗余或重复、结果不变的工作，每项都有恢复上游的开关：T11 的 `final`（对给定的 token 序列，每个请求的响应与上游相同；`SUROGATE_GRPO_DETOK=per_token` 恢复上游的循环）、T13（`SUROGATE_FORK_HOST_GRAD_MEMSET=1`）、T20（`SUROGATE_FORK_FORCE_GRAPH_WARMUP=1`）与 T29（`SUROGATE_SHARED_SLEEP_KEEP_KV=1`）。其余默认关闭，不设开关时与上游相同：T11 的 `incremental`、T12、T14 的两个开关、T15、T16、T30 与 T31。全部没有在 GPU 上运行过，下表的 5090 检查都未做；完整的设计、CPU 测量和检查步骤见 [performance.md](../performance.md) 中链接的一节。
 
 | 改动 | 来源 | ledger | 开关 | 提交 | 5090 检查 |
 |---|---|---|---|---|---|
@@ -167,6 +167,8 @@ serve 组另有两个应同时启动的门槛实验，它们需要少量新代�
 | [训练路径服务的非流式请求只在结束的一步构造文本](../performance.md#非流式请求只在结束的那一步构造文本t11) | python-rl R4 | T11 | `SUROGATE_GRPO_DETOK=final`，默认；`incremental`（另加 ByteLevel 窗口检查停止字符串）默认不用；`per_token` 恢复上游 | afe88d26、2586d3ac | 走训练路径的约 10B qwen3_moe LoRA `grpo-colocate` 至少 50 步，`per_token` vs 默认 vs 默认加 T12：比较 `train/pack_duration_ms`、`train/cycle_duration_ms` 中位数与有效 batch，MoE rollout 预期至少 1.15 倍；`max_concurrency=1` 时与 `per_token` 逐位相同 |
 | [decode 轮次按存活 session 决定大小](../performance.md#按存活-session-决定-decode-轮次的大小t12) | python-rl R4 | T12 | `SUROGATE_GRPO_LIVE_DISPATCH=1`，默认关闭 | e7ee206a | 同上一项的第三组：尾部轮次的有效 batch 约为 min(16, 存活数)，尾部的 pack 时间降低 |
 | [原生 GRPO SharedServer 睡眠前释放保留的 KV](../performance.md#原生-grpo-sharedserver-睡眠前释放保留的-kvledger-t29) | python-rl R8 | T29 | 默认开启（只去掉没人读的备份与恢复）；`SUROGATE_SHARED_SLEEP_KEEP_KV=1` 恢复上游顺序 | deec1701 | W-0.6B-GRPO 与 W-8B-GRPO 各 20 步，带与不带该开关：0.6B、C=16 时每步至少省 1 s；每步的 `cudaMallocHost`/`cudaFreeHost` 降到约 0；发布后第一轮的前缀命中与 rollout token 不变 |
+| [重计算时 MoE 中间张量不再复制进持久缓冲](../performance.md#moe-中间张量不再持久化t30) | train-native #4 | T30 | `SUROGATE_FORK_MOE_SKIP_REPLAYED_SAVES=1`，默认关闭；只在前向回放开启、整图前向、`ep_size` 为 1、无 saved-tensor offload 时生效 | 未提交 | LFM2-8B-A1B BF16 LoRA，BT=4096，GA=4，20 步，设与不设：`[saved-trace] preallocate_exit` 的 `bytes=` 与 `nvidia-smi` 峰值至少少 12 GB，D2D 字节相应减少，loss、梯度范数与 adapter sha256 逐位相同，tok/s 不降 |
+| [回放只运行反向会读的 op](../performance.md#回放只运行反向会读的-opt31) | train-native #11 | T31 | `SUROGATE_FORK_REPLAY_DCE=1`，默认关闭；FP8 delayed scaling 下不生效；`SUROGATE_FORK_REPLAY_DCE_TRACE=1` 打印每层跳过的 op | 未提交 | Qwen3-0.6B 与 8B 的 bf16/fp8/fp4/qfp8 LoRA，50 步，设与不设：每层 `skipped=2`，LoRA 挂在 `down_proj` 上时每步 GEMM 启动少约 3 × 层数 × micro-step 数（base 1 次、LoRA 2 次；不挂时 1 次），loss、梯度范数与 adapter sha256 逐位相同，8B 至少快 4%、0.6B 至少快 2.5% |
 | [服务端注册 128 宽的 GQA 32q8、40q8 与 MHA 32q32](../performance.md#服务端-gqa-形状注册) | serve R1 | T16 | `SUROGATE_SERVE_GQA_FORK_SHAPES=1`，默认关闭（关闭时 MHA 与注册前一样被拒绝）；int8 KV 始终走通用 kernel | 7a45b4f7、2e5f766b | `make serve-test-build` 后在服务构建目录运行 `ctest -R '^sinfer_gqa_(attention|fork_shapes)'`，四个条目都通过；同一构建只切换开关跑 `sinfer_causal_softmax_attention_bench`；成功标准：16×4K BF16 解码至少 1.15 倍，30K 历史上 40 token 一轮不超过 10 ms，int8 KV 仍可服务 |
 
 另外两项性能相关的改动属于缺陷修复，已列在上一节：T28 的 FIFO 排队（python-rl R22，CPU 模拟中一批从 155.6 s 降到 74.1 s），以及 T19 在回放中少跑的统计 kernel。T13–T15 的 CPU 测量来自 `fork/native/bench/cpu-optimizer/step.sh`：它用构建目录中 `compile_commands.json` 记录的命令编译真实的 `cpu_adamw.cpp` 与 `cpu_step_kernels.cpp`，再按 ISA 做逐位检查，复现方法见 [performance.md](../performance.md#复现)。部分做了但未完成的：train-native #7 中的逐层 GPU 范数（只在 GA=1 时成立）推迟；python-rl R2 第二步（K 个暂存槽加专用累加线程）推迟；serve 的 F0 挂接点已有（`fork/native/cmake/fork_native.cmake` 的 `_surogate_fork_attach_serve()`），但目前只挂到 `sinfer_ops` 和 GQA 测试目标。

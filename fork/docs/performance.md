@@ -6,6 +6,7 @@
 |---|---|
 | [避免冗余工作与交接](#避免冗余工作与交接) | T1、T3、T4、T6、T7、T8、T19 |
 | [不能捕获的整步只预热一次](#不能捕获的整步只预热一次) | T20 |
+| [重计算回放的冗余工作](#重计算回放的冗余工作ledger-t30t31) | T30、T31 |
 | [CPU 优化器并行](#cpu-优化器并行) | T5 |
 | [cpu_training 主机端步](#cpu_training-主机端步) | T13、T14、T15 |
 | [LoRA 融合输入梯度](#lora-融合输入梯度) | T2 |
@@ -68,6 +69,50 @@ ledger T20：`has_capture_unsafe_ops()` 在第一次 warmup 之前就已知（gr
 便宜的冒烟检查：用 `examples/sft/glm/create_dummy.py` 生成 dummy 模型（见 `examples/sft/glm/README.md`），以 `examples/sft/glm/dummy-lora.yaml` 跑默认与 `SUROGATE_FORK_FORCE_GRAPH_WARMUP=1` 各一次：10 步的 loss 与报告的 MoE 统计逐位相同。这只检查结果不变；dummy 模型太小，不用来测速。
 
 零代码对照：上游的 `SUROGATE_DSL_GRAPH_SKIP_WARMUP=1` 跳过包括第 0 步在内的全部 warmup 和 stack 缩小，stack 因此会大一些。
+
+## 重计算回放的冗余工作（ledger T30、T31）
+
+`recompute: true`（默认）时，反向在每个块之前用 `replay_layer_forward`（`compiled_ops_execute.cpp`）重跑这个块的前向 op，再把保存列表中这个块的条目改指向重算出的张量。两处工作因此是多余的：前向把 MoE 中间张量复制进持久缓冲（反向读到的是回放的值），回放又跑了结果没人读的 op。两项都默认关闭：按读代码的结论梯度应逐位相同，但没有在 GPU 上验证过，所以等所有者实测后再决定默认值。不设开关时与上游完全相同。
+
+### MoE 中间张量不再持久化（T30）
+
+上游的 `save_moe_layer_tensors`（`compiled_ops_save.cpp`，由 `execute_forward` 的 `on_fwd_layer_end` 调用）没有重计算判断：每个 MoE 层结束时，它把这一层所有名字属于 MoE 的张量 D2D 复制进按名字分配的 `SavedTensorCache` 缓冲（先用 256 MiB 的 MoE-saved arena，之后 `cudaMalloc`），`prepare_saved_buffers_for_capture` 和 `save_tensors` 也对保存列表中的 MoE 名字强制持久化。前向回放开启时这些副本在反向读之前就被回放结果替换，缓冲却在整个运行期间保持分配，每个 micro-step 还要付一遍复制。
+
+`SUROGATE_FORK_MOE_SKIP_REPLAYED_SAVES=1`（默认关闭，每个进程读一次）让这三处跳过满足下列条件的 MoE 张量：它只由某一层范围内的 op 产生，并且这一层之外没有 op 读它，也没有 op 通过别名 op（View、Narrow、Split、Transpose、Concat）读与它共享存储的张量。判断在 `fork/native/include/surogate_fork/moe_replay_saves.h` 的 `layer_local_owners`，按前向图缓存。下一个块通过 view `mlp_down` 读 `moe_out`，所以 `moe_out`（M10 形状下每层 16.8 MB）保留副本。只在前向回放开启、前向覆盖整个图（不是 dispatch-PP 的子范围）、`ep_size` 为 1、没有开 saved-tensor offload 时生效；`moe_topk` 在自己做 softmax 时用显式 `force_persist` 调用 `save_tensors` 保存它的输入（Qwen3-MoE 与 LFM2-MoE 的图中是 `moe_softmax`/`moe_sigmoid` 输出的 `router_probs`，top-k 自己做 softmax 时是 `router_logits`），这个副本在 eager 运行中照旧复制；但这个名字在保存列表中且被判定为层内张量时，`prepare_saved_buffers_for_capture` 不再为它预分配缓冲，GraphExecutor 内部的 CUDA graph 捕获中这次强制保存于是走上游已有的“捕获中不能分配则只存元数据”分支，没有副本。反向读的仍是回放重新绑定的值，结果不受影响。
+
+估计（不是测量）：roadmap 的 M10 形状（C=2048、E=64、k=8、专家中间维 1024、4096 个 token、32 层）每层少持久化约 0.47 GB，32 层约 15.1 GB（含 `router_probs`，按 FP32 计；roadmap 的 15.6 GB 含 `moe_out`、不含 `router_probs`），每个 micro-step 少约 30 GB 的 D2D 读写。实际减少的只是 256 MiB arena 之外的 `cudaMalloc` 部分。真实图中的 MoE 张量集合以卡上的计数为准。
+
+### 回放只运行反向会读的 op（T31）
+
+稠密 SwiGLU 块中，down 投影的输出 `mlp_down` 只被下一个块的融合残差 norm 读，而那个 norm 的反向读的是它自己的 residual 与 rstd；down matmul 的反向读它的输入（swiglu）和权重，不读输出。上游的回放仍然跑 down GEMM、它的输入量化和两个 LoRA-down GEMM。
+
+`SUROGATE_FORK_REPLAY_DCE=1`（默认关闭，每个进程读一次）在回放中跳过结果没人读的纯 op。按前向图、反向图和保存列表算一次每层的掩码（`fork/native/include/surogate_fork/replay_live_mask.h`）：根是反向可能读的每个前向张量（保存列表；反向 op 的每个非梯度输入，按 tensor id 和名字；以及与反向非梯度输入同层同 slot 的前向输出，这覆盖了 `<field>_flat` 一类别名）；然后在这一层的 op 上从后往前做活性传播。可以跳过的只有 MLP tile group 之外的 Matmul、MatmulBias 与 View，其余 op（路由、MoE、注意力、norm、EP、保存）一律照跑，所以 MoE 层与 Gemma 的 post-norm 块自动保留 down。被跳过的 matmul 像 `dispatch_matmul` 一样消耗 FP8 输入预量化标志（gate 投影除外），之后的 matmul 不会把这一层的缓冲当作已量化。FP8 delayed scaling 下不跳过任何 op（recipe 每次 matmul 都记录 amax）。`SUROGATE_FORK_REPLAY_DCE_TRACE=1` 在每次回放时向 stderr 打印 `[fork-replay-dce] layer=<L> skipped=<k> of <n> ops`。roadmap 附带的 LN1 回放改动（不超过 0.2%）没有做。
+
+估计（不是测量）：Qwen3-0.6B 每 token 每层少 3.15M 次乘加（down GEMM，C=1024、C_ff=3072），Qwen3-8B 少 50.3M 次（C=4096、C_ff=12288），另加 rank 16 的 LoRA-down；roadmap 估计步 FLOPs 分别 −5.2% 与 −8.1%。每个回放层的 base GEMM 从 4 个变为 3 个。`dispatch_matmul` 在同一次调用里执行 down 投影的 LoRA（`apply_lora_forward_payload` → `apply_lora_contribution`），所以 LoRA 挂在 `down_proj` 上时，每个回放层还少两次 LoRA GEMM（x·A 与 (x·A)·B；设了 `SUROGATE_ENABLE_LORA_B_SMALL_RANK` 时第二次可能是小 rank 专用 kernel，`lora_dropout` 大于 0 时另少一个 dropout kernel）。
+
+### 本机检查
+
+```bash
+fork/dev test patches -k "moe_replay_saves or replay_live_mask"
+```
+
+两个测试把 fork 头文件编译成主机 C++（需要 C++17 编译器，没有时跳过），用 Qwen3-MoE 与稠密 Qwen3 块的图模型检查哪些张量保留副本、哪些 op 被跳过（每个回放层 4 个 base GEMM 变 3 个；post-norm、反向按 slot 读 `mlp_down`、tile group 时一个也不跳），按探针的判断把上面的字节数与乘加数重新算一遍（这只是重算 roadmap 的估计：尺寸与形状写在测试里，哪些张量、哪些 matmul 算进去由 fork 头文件决定；它不是独立的参照，也不是测量），并固定 `compiled_ops_save.cpp` 与 `compiled_ops_execute.cpp` 中的调用点。两个上游文件用 surogate-common 的包含路径编译通过；没有在 GPU 上运行过。
+
+### 在 RTX 5090 上验证（待做）
+
+T30，M10 一类模型：在 `examples/sft/lfm2/lfm25-lora-bf16.yaml` 的基础上改 `model: LiquidAI/LFM2-8B-A1B`、`sequence_len: 2048`、`per_device_train_batch_size: 2`（BT=4096）、`gradient_accumulation_steps: 4`、`max_steps: 20`、`save_steps: 20`、`debug_memory_breakdown: true`，`recompute` 保持默认。同一构建跑两次：不设开关，以及 `SUROGATE_FORK_MOE_SKIP_REPLAYED_SAVES=1`；两次都设 `JEV_SAVED_OFFLOAD_TRACE=1`。
+
+- 显存：`[saved-trace] preallocate_exit` 一行的 `bytes=` 与 `count=`，以及 `nvidia-smi --query-gpu=memory.used --format=csv -lms 200` 的峰值。开关打开时 `bytes=` 应少约 0.47 GB × 层数（LFM2-8B-A1B 的层数与形状不同，按它的配置换算），峰值至少少 12 GB 才算达到 roadmap 的目标；低于 1 GB 说明真实图中的 MoE 张量大多被判定为跨层读取，记录下来。
+- 数值：20 步的 loss 与梯度范数逐位相同，第 20 步 adapter 权重文件的 sha256 相同。任何差异都否定“逐位相同”，开关保持关闭。
+- 速度：`nsys profile` 一个预热后的 micro-step，`nsys stats --report cuda_gpu_mem_size_sum`：Device-to-Device 字节数应少约 2 × 0.47 GB × 层数；步时不得变慢（50 步 tok/s 中位数，在 ±1% 内或更快）。
+- 原来放不下的形状：默认 OOM 的 BT 在打开开关后能否跑完 20 步。
+
+T31，稠密 LoRA：`examples/sft/qwen3/qwen3-lora-bf16.yaml`（Qwen3-0.6B）与改为 `model: Qwen/Qwen3-8B` 的同一配置，再加 `qwen3-lora-fp8.yaml`、`qwen3-lora-fp4.yaml`、`qwen3-lora-qfp8.yaml`；每个配置 `max_steps: 50`、`save_steps: 50`，同一构建不设与设 `SUROGATE_FORK_REPLAY_DCE=1` 各跑一次。
+
+- 生效：先设 `SUROGATE_FORK_REPLAY_DCE=1 SUROGATE_FORK_REPLAY_DCE_TRACE=1` 跑 2 步，每个回放层应打印 `skipped=2`（down matmul 与它的 view）；打印 `skipped=0` 说明反向确实读了 `mlp_down`，这一项对该模型没有收益，记录下来。
+- 数值：50 步的 loss 与梯度范数逐位相同，第 50 步 adapter 权重的 sha256 相同（fp8/fp4/qfp8 也要求逐位相同；不相同就否定该配置下的“逐位相同”）。
+- 速度：`nsys stats --report cuda_gpu_kern_sum` 中，把 cuBLASLt 的 GEMM kernel 与 rank 16 的 LoRA GEMM（以及小 rank 专用 kernel）分开计数。所列配置都把 LoRA 挂在 `down_proj` 上（`lora_target_modules` 含 `down_proj`），所以每步应少约 3 × 层数 × micro-step 数次 GEMM 启动（1 次 base、2 次 LoRA）；`lora_target_modules` 不含 `down_proj` 的配置只少 1 × 层数 × micro-step 数。FP8/FP4 配置中 base GEMM 是低精度 GEMM，它的输入量化 kernel 仍然运行；50 步 tok/s 中位数，roadmap 的目标是 8B 至少快 4%、0.6B 至少快 2.5%；变慢则否定。
+- 显存：`debug_memory_breakdown` 的峰值在 ±1% 内。
 
 ## CPU 优化器并行
 

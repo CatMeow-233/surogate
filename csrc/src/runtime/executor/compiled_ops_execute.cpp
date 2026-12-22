@@ -51,9 +51,39 @@
 #include "utilities/comm.h"
 #include "utilities/dtype.h"
 
+#include "surogate_fork/replay_live_mask.h"
+
 namespace dsl {
 
 namespace {
+
+// fork T31: the ops of layer `layer` that replay must run (surogate_fork/replay_live_mask.h). Prunable are
+// dense matmuls and views outside MLP tile groups; every other op always runs.
+const std::vector<char>& fork_replay_live_mask(const CompiledGraph& fwd,
+                                               const CompiledGraph* bwd,
+                                               const std::vector<std::string>* save_list,
+                                               int layer) {
+    thread_local surogate_fork::replay_live_mask::Cache cache;
+    auto for_each_tid = [&fwd](const std::string& name, const auto& mark) {
+        mark(fwd.find_tensor_id(name));
+        if (auto it = fwd.ssa_base_to_id.find(name); it != fwd.ssa_base_to_id.end()) mark(it->second);
+    };
+    auto is_block_slot = [](TensorSlot s) {
+        return s != TensorSlot::Mapped && s != TensorSlot::Saved && s != TensorSlot::Parameter;
+    };
+    auto prunable = [&fwd](std::size_t idx) {
+        const CompiledOp& op = fwd.ops[idx];
+        if (op.type != CompiledOpType::Matmul && op.type != CompiledOpType::MatmulBias &&
+            op.type != CompiledOpType::View) {
+            return false;
+        }
+        for (const auto& tg : fwd.mlp_tile_groups) {
+            if (idx >= tg.start_op_idx && idx <= tg.end_op_idx) return false;
+        }
+        return true;
+    };
+    return cache.mask(fwd, bwd, save_list, static_cast<std::size_t>(layer), for_each_tid, is_block_slot, prunable);
+}
 
 std::optional<bool> rope_role_from_ref(const CompiledGraph* graph, const TensorRef& ref) {
     if (!graph) return std::nullopt;
@@ -310,6 +340,20 @@ void CompiledExecutor::replay_layer_forward(int layer_idx,
             replay_tile_groups[tg.start_op_idx] = &tg;
         }
     }
+    // fork T31: skip pure ops whose results nothing reads. With FP8 delayed scaling every op runs
+    // (the recipe records an amax per matmul call).
+    const std::vector<char>* fork_live = nullptr;
+    if (surogate_fork::replay_live_mask::enabled() && !mRunState.has_fp8_delayed_scaling()) {
+        fork_live = &fork_replay_live_mask(fwd_graph, saved_graph, mSaveList, layer_idx);
+        static const bool fork_trace = std::getenv("SUROGATE_FORK_REPLAY_DCE_TRACE") != nullptr;
+        if (fork_trace) {
+            std::fprintf(stderr,
+                         "[fork-replay-dce] layer=%d skipped=%zu of %zu ops\n",
+                         layer_idx,
+                         surogate_fork::replay_live_mask::count_skipped(*fork_live),
+                         fork_live->size());
+        }
+    }
     for (std::size_t idx = start; idx < end && idx < fwd_graph.ops.size(); ++idx) {
         const auto& op = fwd_graph.ops[idx];
 
@@ -337,6 +381,17 @@ void CompiledExecutor::replay_layer_forward(int layer_idx,
 
         // Skip loss ops — these should never be replayed
         if (op.type == CompiledOpType::CrossEntropyLoss || op.type == CompiledOpType::FusedLMHeadLoss) {
+            continue;
+        }
+
+        // fork T31: a dead op is skipped; a skipped matmul still consumes the FP8 pre-quantized-input flag
+        // that dispatch_matmul would have consumed, so no later matmul reads this layer's buffer as ready.
+        if (fork_live && idx - start < fork_live->size() && !(*fork_live)[idx - start]) {
+            if (op.type != CompiledOpType::View && op.attrs.allow_quant && op.attrs.matmul_op.has_value() && mRecipe &&
+                mRecipe->uses_fp8_forward() && !(op.inputs.size() > 1 && is_mlp_gate_weight(op.inputs[1].name))) {
+                const DslRunState::FP8BufferReady flag = fp8_ready_flag_for_matmul_op(*op.attrs.matmul_op);
+                if (flag != DslRunState::FP8Ready_None) mRunState.consume_fp8_buffer_ready(flag);
+            }
             continue;
         }
 

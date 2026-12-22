@@ -290,6 +290,20 @@ git log --oneline HEAD..MERGE_HEAD -- <文件>                # 上游改了什�
 - 解决：以上游为准，再把这一段放回 `sleep()` 之前、`try` 之内。这一改动成立的前提由 pin 检查：训练阶段 `acquire_request_lifetime` 与 `wake_up` 拒绝请求；`publish_shared_adapter` 在 `wake()` 之后、清除 `shared_training_` 之前调用 `shrink_kv()`；`ConcurrentExecutor::shrink_kv` 驱逐归档前缀与每个空闲的保留 lane；`ElasticKvRegion::sleep` 只备份仍有页的 granule。上游让 KV 跨过训练阶段保留（例如发布不再驱逐前缀）时，删去 T29；上游自己在睡眠前驱逐时，也删去 T29。
 - 测试：`fork/patches/tests/native/test_shared_sleep_kv.py`（`fork/dev test patches`，不需要 GPU）；行为只能在 GPU 上确认，见 performance.md 与第 11 步。
 
+### T30 重计算回放会重算的 MoE 中间张量不再持久化（`SUROGATE_FORK_MOE_SKIP_REPLAYED_SAVES=1`，默认关闭）
+
+- 文件：`csrc/src/runtime/executor/compiled_ops_save.cpp`：一行 include；匿名命名空间中的 `fork_moe_replay_regenerates`；`save_moe_layer_tensors` 中的 `fork_t30` 运行条件与 MoE 判断之后的 `continue`；`prepare_saved_buffers_for_capture` 与 `save_tensors` 中 `force_persist` 的计算（加上 `!fork_moe_replay_regenerates(...)`）及各自的 `fork_t30`。逻辑在 `fork/native/include/surogate_fork/moe_replay_saves.h`；`surogate-common` 本来就有 fork 的 include 根目录。
+- 反向回放：0/0/0。90 天内上游改过 `compiled_ops_save.cpp` 4 次，30、14 天内没有改过。
+- 解决：以上游为准，再放回这几处。上游改了 MoE 保存的方式（例如自己加上重计算判断、改为按 slot 保存，或回放不再重新绑定保存列表）时，按 `test_moe_replay_saves.py` 的前提 pin 重新判断；上游自己在回放时跳过这些复制时删去 T30。
+- 测试：`fork/patches/tests/native/test_moe_replay_saves.py`；GPU 检查见 [performance.md](performance.md#moe-中间张量不再持久化t30)。
+
+### T31 重计算回放只运行反向会读的 op（`SUROGATE_FORK_REPLAY_DCE=1`，默认关闭）
+
+- 文件：`csrc/src/runtime/executor/compiled_ops_execute.cpp`：一行 include；匿名命名空间中的 `fork_replay_live_mask`；`replay_layer_forward` 中 op 循环之前的 `fork_live`（与 trace）以及循环中跳过 loss op 之后的跳过块（含 FP8 输入预量化标志的消耗）。逻辑在 `fork/native/include/surogate_fork/replay_live_mask.h`。
+- 反向回放：0/0/0。90 天内上游改过 `compiled_ops_execute.cpp` 1 次，30、14 天内没有改过。
+- 解决：以上游为准，再放回这几处。上游给 matmul 或 view 的前向加上别的副作用（新的就绪标志、按调用计数的状态、回放时的 slot 绑定被反向读取），或改变回放的 op 范围时，按 `test_replay_live_mask.py` 的 pin 重新判断可跳过的 op 类型；上游自己做了回放的活性分析时删去 T31。
+- 测试：`fork/patches/tests/native/test_replay_live_mask.py`；GPU 检查见 [performance.md](performance.md#回放只运行反向会读的-opt31)。
+
 ### 移动过的上游笔记与删除的文件
 
 - 上游修改已移动的笔记：没有冲突，修改合入 `docs/upstream-notes/` 中的文件。
