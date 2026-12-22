@@ -487,7 +487,13 @@ def test_fused_kernels_have_a_dependent_instantiation():
         assert code(text[text.index("{") :]).startswith("{ surogate_fork::decode_pdl::enter<Dependent>();"), kernel
     assert fusion.count("launch_maybe_dependent(") == 6  # the helper, the ranges launch, four norm launches
     assert "if (surogate_fork::decode_pdl::enabled()) {" in definition(FUSION_CU, r"void launch_maybe_dependent\(")
-    assert len(re.findall(r"<<<", fusion)) == 1  # every launch goes through the helper
+    # Every launch goes through the helper, except T82's blocks of several rows: plain, and only when T82 takes
+    # the call (they have no dependent form).
+    launches = re.findall(r"(\w+)(?:<[^<>;]*>)?\s*<<<", fusion)
+    assert launches == ["kernel", "dense_decode_ranges_rows_kernel"], launches
+    ranges = code(definition(FUSION_CU, r"bool dense_decode_ranges_launch\("))
+    helper, rows = ranges.index("launch_maybe_dependent("), ranges.index("const auto rows_launch")
+    assert ranges.index("if (!multi_row) {") < helper < ranges.index("return; }", helper) < rows
 
 
 def test_switch_default_off_and_documented():
@@ -667,8 +673,10 @@ def test_sass_dependent_kernels_pass_the_checker(nvcc_objects):
         assert result.ok, (function.name, result.problems)
     fusion = nvcc_objects["fusion"]
     dependent = [f for f in fusion if re.search(r"Lb1EEEv", f.name)]
+    rows = [f for f in fusion if "dense_decode_ranges_rows_kernel" in f.name]  # T82: 7 format sets x 2, 4, 8 rows
     plain = [f for f in fusion if not re.search(r"Lb1EEEv", f.name)]
-    assert len(dependent) == 14 and len(plain) == 14, (len(dependent), len(plain))
+    assert (len(dependent), len(plain), len(rows)) == (14, 14 + 21, 21)
+    assert not any(f in dependent for f in rows)
     for function in dependent:
         result = check.check_function(function, ("R1", "R2"), require_trigger=True)
         assert result.ok, (function.name, result.problems)

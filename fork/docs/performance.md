@@ -1931,6 +1931,7 @@ python3 -I fork/patches/bench/mtp_burst_ttft.py diff off8.jsonl on8.jsonl
 - `SUROGATE_SERVE_NO_PDL=1`：本开关一起关闭。
 - T58（`SUROGATE_SERVE_GGML_DECODE_COLUMNS`）：T58 的钩子在前，接手的调用用 T58 的普通启动；T89 只在 T58 不接手时生效。输出都逐位相同。
 - T62、T63：两个开关打开时，融合 kernel 以各自的 `Dependent` 实例启动。
+- T82（`SUROGATE_FORK_GGML_DECODE_ROWS`）：一块多行的 kernel（单独的和 T62 网格里的）没有依赖形式，T82 接手的单列调用用普通启动；norm、量化与 SwiGLU 的 twin 照常。两个开关一起打开时输出仍逐位相同，但 T89 能藏住的边变少。
 - T46 与其他 NVFP4、W8、BF16、FP8 的 GEMV：没有转换，普通启动；这些模型上只有 norm twin 生效，前后都是不触发的 kernel，预计没有收益。
 - graph 捕获、链式 graph（每轮最多 8 次 graph launch）与 `cudaGraphExecUpdate`：开关每个进程固定，捕获的拓扑与边类型每次相同。
 

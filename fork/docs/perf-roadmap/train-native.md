@@ -267,7 +267,7 @@ Other hardware facts:
 - **Success.** intgrid within 10% of atomic at 32k, bitwise reproducible, error ≤ the atomic BF16 path, and −≥1.5% at 2k.
 
 ### 6. Memory-aware recompute
-- **Status: step 2 implemented differently, uncommitted (ledger T93): `recompute: auto` measures instead of estimating.** The native SFT trainer builds a disposable recompute-off probe, runs two training steps on it and keeps `false` when every GPU still has the margin (max(2 GiB, 6%)) free; any failure or an uncovered setting chooses `true`; `true` and `false` are unchanged. The planner header and per-layer recompute are not done. Not measured on a GPU: [performance.md](../performance.md#recompute-autoledger-t93).
+- **Status: step 2 implemented differently, db5b37fc (ledger T93): `recompute: auto` measures instead of estimating.** The native SFT trainer builds a disposable recompute-off probe, runs two training steps on it and keeps `false` when every GPU still has the margin (max(2 GiB, 6%)) free; any failure or an uncovered setting chooses `true`; `true` and `false` are unchanged. The planner header and per-layer recompute are not done. Not measured on a GPU: [performance.md](../performance.md#recompute-autoledger-t93).
 - **Evidence.**
   - `RecomputeLevel` is binary. With recompute on, the save set is empty and every op is replayed.
   - Replay is 0.46G of 1.68G MAC/token at 0.6B (27%) and 7.0G of 22.3G at 8B (31%).
@@ -391,7 +391,7 @@ Other hardware facts:
 - **Success.** Bit-identical gradients; −≥4% (8B) and −≥2.5% (0.6B).
 
 ### 12. cpu_training non-block weights and grads
-- **Status: implemented, uncommitted (ledger T92), on by default; `SUROGATE_FORK_CPU_NONBLOCK_REUSE=0` restores upstream.** A gather is skipped while the staging buffer still holds the same master at the same version (untied: embedding and lm_head once each per micro-step, final norm once per step; tied: once per step), and on one GPU the non-block gradients are copied to the host on the last micro-step only (repeated tied copies dropped). Bit-identical by construction, checked on the CPU against a model of the buffer and of T13; the optional prefetch of lm_head on the copy stream and the separate head buffer are not done. Not measured on a GPU: [performance.md](../performance.md#cpu_training-的非块权重与梯度ledger-t92).
+- **Status: implemented, db5b37fc (ledger T92), on by default; `SUROGATE_FORK_CPU_NONBLOCK_REUSE=0` restores upstream.** A gather is skipped while the staging buffer still holds the same master at the same version (untied: embedding and lm_head once each per micro-step, final norm once per step; tied: once per step), and on one GPU the non-block gradients are copied to the host on the last micro-step only (repeated tied copies dropped). Bit-identical by construction, checked on the CPU against a model of the buffer and of T13; the optional prefetch of lm_head on the copy stream and the separate head buffer are not done. Not measured on a GPU: [performance.md](../performance.md#cpu_training-的非块权重与梯度ledger-t92).
 - **Evidence.**
   - The shared embedding/lm_head buffer plus the blanket `!cpu_training` version-skip disable (dsl_weight_manager.cpp:1081-1086) cause lm_head to be gathered twice per micro-step (forward fused loss, then backward) and the embedding once, all on MainStream.
   - Non-block grads are copied D2H every micro-step (dsl_grad_store.cpp:1027-1053), although only the last copy is used.
