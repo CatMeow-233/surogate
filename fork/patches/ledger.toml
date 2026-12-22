@@ -386,7 +386,7 @@ files = [
 fork_files = [
     "fork/native/cmake/fork_native.cmake",   # attaches the C++ test to dsl-run-state-tests (shared with T3, T5, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68)
     "fork/native/tests/test-fork-tied-lm-head.cpp",
-    "fork/native/src/cpu_adamw_checkpoint.cpp",   # build_layout: the CPU step's tied dedupe since T21 (shared with T21)
+    "fork/native/src/cpu_adamw_checkpoint.cpp",   # build_layout: the CPU step's tied dedupe since T21 (shared with T21, T38)
     "fork/patches/tests/native/test_tied_lm_head.py",
     "surogate/_fork/dispatch_pp_tied_head.py",
     "fork/patches/tests/native/test_dispatch_pp_tied_head.py",
@@ -497,7 +497,7 @@ files = [
 ]
 fork_files = [
     "fork/native/include/surogate_fork/host_grad_overwrites.h",
-    "fork/native/openmp-contract/CMakeLists.txt",   # shared with T5, T14, T15
+    "fork/native/openmp-contract/CMakeLists.txt",   # shared with T5, T14, T15, T38
     "fork/native/openmp-contract/cpu_step_check.cpp",
     "fork/patches/tests/native/test_cpu_step_hooks.py",
 ]
@@ -550,16 +550,16 @@ files = [
     "csrc/src/runtime/dsl/dsl_grad_store.cpp",
 ]
 fork_files = [
-    "fork/native/cmake/cpu_step_kernels.cmake",   # shared with T15
+    "fork/native/cmake/cpu_step_kernels.cmake",   # shared with T15, T38
     "fork/native/cmake/fork_native.cmake",   # adds cpu_step_kernels.cpp to surogate-common (shared with T3, T5, T10, T15–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68)
     "fork/native/include/surogate_fork/cpu_step_kernels.h",   # shared with T15
     "fork/native/src/cpu_step_kernels.cpp",   # shared with T15
-    "fork/native/include/surogate_fork/omp_team.h",   # serial groups (shared with T5)
-    "fork/native/openmp-contract/CMakeLists.txt",   # links the kernels into the probe library (shared with T5, T13, T15)
+    "fork/native/include/surogate_fork/omp_team.h",   # serial groups (shared with T5, T39)
+    "fork/native/openmp-contract/CMakeLists.txt",   # links the kernels into the probe library (shared with T5, T13, T15, T38)
     "fork/native/openmp-contract/cpu_step_check.cpp",   # shared with T13, T15
-    "fork/native/openmp-contract/team.cpp",   # shared with T5
-    "fork/native/openmp-contract/team_api.h",   # shared with T5
-    "fork/native/openmp-contract/team_check.cpp",   # shared with T5
+    "fork/native/openmp-contract/team.cpp",   # shared with T5, T39
+    "fork/native/openmp-contract/team_api.h",   # shared with T5, T39
+    "fork/native/openmp-contract/team_check.cpp",   # shared with T5, T39
     "fork/native/bench/cpu-optimizer/stepbench.cpp",   # also measures T13 and T15
     "fork/native/bench/cpu-optimizer/step.sh",
     "fork/patches/tests/native/test_cpu_step_hooks.py",   # shared with T13, T15
@@ -603,11 +603,11 @@ switch = "SUROGATE_FORK_CPU_ADAMW_SIMD=1 (default off, read once per process; re
 # replace this path for adamw_8bit and keep it as the FP32-state fallback.
 files = ["csrc/src/runtime/optimizers/cpu_adamw.cpp"]
 fork_files = [
-    "fork/native/cmake/cpu_step_kernels.cmake",   # shared with T14
+    "fork/native/cmake/cpu_step_kernels.cmake",   # shared with T14, T38
     "fork/native/cmake/fork_native.cmake",   # compiles cpu_step_kernels.cpp into surogate-common (shared with T3, T5, T10, T14, T16, T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68)
     "fork/native/include/surogate_fork/cpu_step_kernels.h",   # shared with T14
     "fork/native/src/cpu_step_kernels.cpp",   # shared with T14
-    "fork/native/openmp-contract/CMakeLists.txt",   # builds cpu-step-contract, its references at -O3 (shared with T5, T13, T14)
+    "fork/native/openmp-contract/CMakeLists.txt",   # builds cpu-step-contract, its references at -O3 (shared with T5, T13, T14, T38)
     "fork/native/openmp-contract/cpu_step_check.cpp",   # shared with T13, T14
     "fork/native/bench/cpu-optimizer/stepbench.cpp",   # shared with T14
     "fork/native/bench/cpu-optimizer/step.sh",   # shared with T14
@@ -1821,7 +1821,7 @@ conflict_history = [
 [[topic]]
 id = "T38"
 title = "cpu_training: opt-in 8-bit CPU AdamW state (flash_adamw_8bit's codec on the host)"
-commits = []   # not committed yet; the maintainer adds the hash
+commits = ["d22702f8"]
 switch = "SUROGATE_FORK_CPU_ADAMW_8BIT=1 (default off, read once per process): results differ from the FP32 moments (quantized state), so off until the owner has measured loss and step time on the 5090 host"
 # Upstream's step_cpu_streaming keeps FP32 m and v on the host (CPUAdamWState, 8 B/param: 65.5 GB at Qwen3-8B's
 # 8.19B parameters) even though the run selected adamw_8bit. With the switch, CpuAdamWCheckpoint (T21's module)
@@ -1855,8 +1855,8 @@ fork_files = [
     "fork/native/include/surogate_fork/cpu_adamw8bit.h",
     "fork/native/src/cpu_adamw8bit.cpp",
     "fork/native/include/surogate_fork/cpu_adamw_checkpoint.h",   # format v2, Codec, step_8bit (shared with T21)
-    "fork/native/src/cpu_adamw_checkpoint.cpp",   # shared with T21
-    "fork/native/openmp-contract/CMakeLists.txt",   # builds cpu-adamw8bit-contract (shared with T5, T13-T15)
+    "fork/native/src/cpu_adamw_checkpoint.cpp",   # shared with T10, T21
+    "fork/native/openmp-contract/CMakeLists.txt",   # builds cpu-adamw8bit-contract (shared with T5, T13–T15)
     "fork/native/openmp-contract/cpu_adamw8bit_check.cpp",
     "fork/native/tests/host/cpu_adamw_checkpoint.cpp",   # the flash8_* checks (shared with T21)
     "fork/native/bench/cpu-optimizer/adam8bench.cpp",   # also measures T39
@@ -1876,7 +1876,7 @@ conflict_history = [
 [[topic]]
 id = "T39"
 title = "cpu_training: opt-in interleaved block sums for the CPU gradient norm"
-commits = []   # not committed yet; the maintainer adds the hash
+commits = ["d22702f8"]
 switch = "SUROGATE_FORK_CPU_NORM_ILP=1 (default off, read once per process): the norm has the same bits; off until the owner has measured that it is not slower on the 5090 host"
 # T5's ordered_block_sum sums each 16384-element block in index order into one double, so a team thread waits for
 # one double addition per element. With the switch each thread sums up to 8 consecutive full blocks at once, one
