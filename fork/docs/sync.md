@@ -387,6 +387,20 @@ git log --oneline HEAD..MERGE_HEAD -- <文件>                # 上游改了什�
 - 解决：只有上游改写 `cpu_gradient_norm_squared()`、不再调用 `ordered_block_sum()` 时才需要处理（那是 T5 的冲突）；T39 跟着 T5 的调用走。
 - 测试：`fork/native/openmp-contract/team_check.cpp`（`fork/dev test openmp` 的 `training-openmp-team`）在每种 lane 数、1–4 个线程下检查开与不开的结果与串行块顺序逐位相同。
 
+### T70 8-bit AdamW 的 BF16 master 随机舍入（`SUROGATE_FORK_ADAMW8_SR_MASTER=1`，默认关闭）
+
+- 文件：`csrc/src/runtime/optimizers/flash_adamw_8bit.cu`（一行 `#include "surogate_fork/adamw8_sr_master.h"` 与 `<type_traits>`；`kFlashAdamW8bitKernel` 与 `kFlashAdamW8bitMultiTensorKernel` 加模板参数 `bool kSrMaster = false` 与结尾参数 `MasterSrKey sr_key`，`if constexpr (kSrMaster)` 的噪声字与存储，`else` 中是上游的 `p[idx] = T(param);`；单张量 kernel 的 `__launch_bounds__` 第二个参数为 `kSrMaster ? 4 : 3`；两个静态启动函数多一个 `sr_key` 参数，BF16 且有 key 时启动 `<T, true>`；上游 BF16 的 multi-tensor 重载传 `lora_key()`；文件末尾 `surogate_fork::bf16_sr::update_bf16` 与 `update_bf16_multi_tensor` 两个启动函数）、`adamw_8bit_optimizer.cpp`（一行 `#include`；BF16 master 的调用改为 `surogate_fork::bf16_sr::update_bf16(..., sr_key.get())`，`sr_key = master_key(slot.name, ...)`）、`surogate/core/config/sft_config.py`（`__post_init__` 中学习率检查之后的局部导入与 `log_bf16_master_note(self, logger)`）。原因与 5090 检查见 [performance.md](performance.md#8-bit-adamw-的-bf16-master-随机舍入)。
+- 反向回放（工作区改动，base `282f9901`）：`flash_adamw_8bit.cu` 0/0/0（上游最后一次修改在 2026-04-17）；`adamw_8bit_optimizer.cpp` 1/1/0，不带这个改动时 0/0/0，冲突块是 `7ff79100`（#281，2026-10-04，ZeRO 切分 8-bit 状态）改写的 BF16 调用点；`sft_config.py` 0/0/0。
+- 解决：以上游为准，再把模板参数、`if constexpr` 分支和调用点放回。上游改了 kernel 的参数表时，`sr_key` 仍放在最后；上游改了步号的来源（`step_val`、`opt_step`）时，确认噪声仍以真实的优化器步为 key（graph 重放要换噪声，恢复要复现噪声）；上游改了切分（`slot.elem_offset`、`wm_sharded`）时，按新布局给出元素在整个 master 中的下标。上游自己加上随机舍入时，比较做法后删去 T70。
+- 测试：`fork/patches/tests/native/test_adamw8_sr_master.py`（`fork/dev test patches`，不需要 GPU；主机检查需要 C++17 编译器）；GPU 主机上 `fork/dev test native`（`integration-tests '[adamw8-sr]'`）。默认实例的 SASS 不变是在本机用 nvcc 对比的，pin 只检查源码；上游改动这两个 kernel 后，在有 nvcc 的机器上按 ledger 中的方法重新对比一次。
+
+### T71 蒸馏损失的尾桶 KL（`SUROGATE_FORK_KD_TAIL_BUCKET=1`，默认关闭）
+
+- 文件：`csrc/src/kernels/kernels.h`（`KdBackwardArgs` 末尾的 `tail_ratio`）、`csrc/src/kernels/fused_classifier.cu`（一行 `#include`；`kd_cross_entropy_backward_kernel` 与 `kd_chunked_cross_entropy_backward_kernel` 加模板参数 `bool kTail = false`：行首读 `tail_r`，稠密循环中 `if constexpr (kTail) prob_tau *= tail_keep;`，保留 id 的循环中 `r != 0` 时跳过 `q` 为 0 的条目（capture 的 `-inf` 占位），其余调用 `surogate_fork::kd_tail::kept_dlogit` 整体改写；两个启动函数在 `kd->tail_ratio` 非空时启动 `<Type, true>`）、`csrc/src/runtime/ops/fused_lm_head_loss.cpp`（一行 `#include`；`kd_ptr = &kd_args;` 之后在开关打开且不是 `candidate_only` 时检查温度、分配 `kd_tail_ratio`、调用 `prepare_rows` 并设置 `kd_args.tail_ratio`；反向之后、释放 `kd_lse_*` 之前释放它）。行处理在 `fork/native/src/kd_tail_bucket.cu`。原因与 5090 检查见 [performance.md](performance.md#蒸馏损失的尾桶-kl)。
+- 反向回放（工作区改动，base `282f9901`）：`fused_classifier.cu` 3/0/0，不带这个改动时 0/0/0，90 天的冲突块来自 `87d55b15` 与 `9cd58353`（2026-09-19/20，候选集目标，改了 KD kernel 的启动分支）；`kernels.h` 0/0/0；`fused_lm_head_loss.cpp` 0/0/0。
+- 解决：以上游为准，再把模板参数、两处 `if constexpr (kTail)` 和启动分支放回。上游改了 KD 梯度的稠密表达式或保留 id 的修正时，`kept_dlogit` 与 `prob_tau *= tail_keep` 要跟着改，`fork/native/src/kd_tail_bucket.cu` 中 p 的表达式（`softcap_value(...) * inv_tau - lse_tau`）必须与反向 kernel 的 `prob_tau` 相同；上游改了 `maybe_softcap_value` 时 pin 会失败，同步复制到 `softcap_value`。上游自己加上缺失质量的其他策略时，比较后决定是否删去 T71。
+- 测试：`fork/patches/tests/native/test_kd_tail_bucket.py`（`fork/dev test patches`，不需要 GPU；探针需要 C++ 编译器，oracle 需要 torch，没有时跳过）；GPU 主机上 `integration-tests '[kd-tail-bucket]'`。
+
 ### 移动过的上游笔记与删除的文件
 
 - 上游修改已移动的笔记：没有冲突，修改合入 `docs/upstream-notes/` 中的文件。

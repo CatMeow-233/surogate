@@ -32,6 +32,7 @@
 #include "utilities/comm.h"
 #include "utilities/tensor.h"
 #include "utilities/tensor_container.h"
+#include "surogate_fork/adamw8_sr_master.h"  // fork ledger T70
 #include "surogate_fork/cpu_adamw_checkpoint.h"  // fork ledger T21
 
 namespace optimizers {
@@ -608,7 +609,10 @@ void AdamW8BitOptimizer::update(dsl::DslModel& model,
             if (grad_view.DType != ETensorDType::BF16) {
                 throw std::runtime_error(caller + ": unsupported grad dtype for " + slot.name);
             }
-            flash_adamw_update_8bit(val.template get<nv_bfloat16>(),
+            // fork ledger T70: a null key (SUROGATE_FORK_ADAMW8_SR_MASTER unset) runs upstream's RN store.
+            const auto sr_key = surogate_fork::bf16_sr::master_key(
+                slot.name, slot.wm_sharded ? static_cast<uint64_t>(model.mShardIdx) * n : slot.elem_offset);
+            surogate_fork::bf16_sr::update_bf16(val.template get<nv_bfloat16>(),
                                     grad_view.template get<nv_bfloat16>(),
                                     s1,
                                     s2,
@@ -624,7 +628,8 @@ void AdamW8BitOptimizer::update(dsl::DslModel& model,
                                     grad_scale,
                                     args.opt_params,
                                     args.opt_step,
-                                    stream);
+                                    stream,
+                                    sr_key.get());
         } else {
             throw std::runtime_error(caller + ": unsupported param dtype for " + slot.name);
         }

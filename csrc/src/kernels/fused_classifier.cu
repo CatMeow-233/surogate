@@ -21,6 +21,7 @@
 
 #include "kernel_utils.cuh"
 #include "kernels.h"
+#include "surogate_fork/kd_tail_bucket.h"  // fork ledger T71
 #include "utilities/utils.h"
 #include "utilities/vec.cuh"
 
@@ -959,7 +960,11 @@ __global__ void candidate_cross_entropy_backward_kernel(floatX* dlogits,
     }
 }
 
-template <class floatX>
+// fork ledger T71: kTail is the tail-bucket KL (surogate_fork/kd_tail_bucket.h). Rows with r = tail_ratio[row] == 0
+// run upstream's arithmetic; a row with r != 0 scales the dense KD term by 1 - r and its teacher ids are rewritten
+// with their whole gradient, CE part included, because p (1 - r) can be far from p - q there and the dense value
+// has already been rounded to floatX.
+template <class floatX, bool kTail = false>
 __global__ void kd_cross_entropy_backward_kernel(floatX* dlogits,
                                                  const floatX* logits,
                                                  const float* logsumexp,
@@ -996,6 +1001,8 @@ __global__ void kd_cross_entropy_backward_kernel(floatX* dlogits,
     const floatX* logits_vec = logits + static_cast<int64_t>(idx) * P;
     const float inv_softcap = softcap > 0.0f ? 1.0f / softcap : 0.0f;
     const int64_t kd_base = static_cast<int64_t>(idx) * kd.K;
+    [[maybe_unused]] const float tail_r = kTail ? kd.tail_ratio[idx] : 0.0f;  // fork ledger T71
+    [[maybe_unused]] const float tail_keep = 1.0f - tail_r;
 
     // Preserve the capped logit at each teacher id before the dense pass
     // overwrites the (aliased) logits buffer with gradients.
@@ -1012,6 +1019,7 @@ __global__ void kd_cross_entropy_backward_kernel(floatX* dlogits,
         float capped = maybe_softcap_value(raw, softcap);
         float prob = expf(capped - lse);
         float prob_tau = expf(capped * kd.inv_tau - lse_tau);
+        if constexpr (kTail) prob_tau *= tail_keep;  // fork ledger T71
         float indicator = (i == ix) ? 1.0f : 0.0f;
         float dlogit = (kd.ce_w * (prob - indicator) + kd.kd_scale * prob_tau) * dloss_val;
         if (softcap > 0.0f) {
@@ -1030,12 +1038,22 @@ __global__ void kd_cross_entropy_backward_kernel(floatX* dlogits,
         }
         float qk = kd.q[kd_base + k];
         float capped = kd_capped[k];
+        int64_t out_idx = static_cast<int64_t>(idx) * P + id;
+        if constexpr (kTail) {  // fork ledger T71
+            if (tail_r != 0.0f) {
+                if (!(qk > 0.0f)) continue;  // not kept (a -inf placeholder): its id is a tail id
+                dlogits[out_idx] = (floatX)surogate_fork::kd_tail::kept_dlogit(
+                    capped, lse, lse_tau, kd.inv_tau, id == ix, qk, kd.ce_w, kd.kd_scale, dloss_val, inv_softcap,
+                    softcap > 0.0f);
+                kl_partial += qk * (logf(fmaxf(qk, 1e-30f)) - (capped * kd.inv_tau - lse_tau));
+                continue;
+            }
+        }
         float sub = kd.kd_scale * qk * dloss_val;
         if (softcap > 0.0f) {
             float y = capped * inv_softcap;
             sub *= 1.0f - y * y;
         }
-        int64_t out_idx = static_cast<int64_t>(idx) * P + id;
         dlogits[out_idx] = (floatX)((float)dlogits[out_idx] - sub);
         kl_partial += qk * (logf(fmaxf(qk, 1e-30f)) - (capped * kd.inv_tau - lse_tau));
     }
@@ -1047,7 +1065,8 @@ __global__ void kd_cross_entropy_backward_kernel(floatX* dlogits,
     }
 }
 
-template <class floatX>
+// fork ledger T71: kTail as in kd_cross_entropy_backward_kernel.
+template <class floatX, bool kTail = false>
 __global__ void kd_chunked_cross_entropy_backward_kernel(floatX* dlogits,
                                                          const floatX* logits,
                                                          const float* logsumexp,
@@ -1083,6 +1102,8 @@ __global__ void kd_chunked_cross_entropy_backward_kernel(floatX* dlogits,
     const floatX* logits_vec = logits + static_cast<int64_t>(row_idx) * P;
     const float inv_softcap = softcap > 0.0f ? 1.0f / softcap : 0.0f;
     const int64_t kd_base = static_cast<int64_t>(row_idx) * kd.K;
+    [[maybe_unused]] const float tail_r = kTail ? kd.tail_ratio[row_idx] : 0.0f;  // fork ledger T71
+    [[maybe_unused]] const float tail_keep = 1.0f - tail_r;
 
     // Each (row, chunk) block owns [start, end) exclusively, so preloading
     // only the in-range teacher ids is race-free against other chunks.
@@ -1099,6 +1120,7 @@ __global__ void kd_chunked_cross_entropy_backward_kernel(floatX* dlogits,
         float capped = maybe_softcap_value(raw, softcap);
         float prob = expf(capped - lse);
         float prob_tau = expf(capped * kd.inv_tau - lse_tau);
+        if constexpr (kTail) prob_tau *= tail_keep;  // fork ledger T71
         float indicator = (i == ix) ? 1.0f : 0.0f;
         float dlogit = (kd.ce_w * (prob - indicator) + kd.kd_scale * prob_tau) * dloss_val;
         if (softcap > 0.0f) {
@@ -1117,12 +1139,22 @@ __global__ void kd_chunked_cross_entropy_backward_kernel(floatX* dlogits,
         }
         float qk = kd.q[kd_base + k];
         float capped = kd_capped[k];
+        int64_t out_idx = static_cast<int64_t>(row_idx) * P + id;
+        if constexpr (kTail) {  // fork ledger T71
+            if (tail_r != 0.0f) {
+                if (!(qk > 0.0f)) continue;  // not kept (a -inf placeholder): its id is a tail id
+                dlogits[out_idx] = (floatX)surogate_fork::kd_tail::kept_dlogit(
+                    capped, lse, lse_tau, kd.inv_tau, id == ix, qk, kd.ce_w, kd.kd_scale, dloss_val, inv_softcap,
+                    softcap > 0.0f);
+                kl_partial += qk * (logf(fmaxf(qk, 1e-30f)) - (capped * kd.inv_tau - lse_tau));
+                continue;
+            }
+        }
         float sub = kd.kd_scale * qk * dloss_val;
         if (softcap > 0.0f) {
             float y = capped * inv_softcap;
             sub *= 1.0f - y * y;
         }
-        int64_t out_idx = static_cast<int64_t>(row_idx) * P + id;
         dlogits[out_idx] = (floatX)((float)dlogits[out_idx] - sub);
         kl_partial += qk * (logf(fmaxf(qk, 1e-30f)) - (capped * kd.inv_tau - lse_tau));
     }
@@ -1383,6 +1415,10 @@ static void fused_cross_entropy_backward_imp(Type* dlogits,
         }
         candidate_cross_entropy_backward_kernel<<<grid_size, block_size, 0, stream>>>(
             dlogits, logits, logsumexp, dloss, targets, BT, V, P, softcap, *kd);
+    } else if (kd && kd->ids && kd->tail_ratio) {  // fork ledger T71
+        validate_kd_args(kd);
+        kd_cross_entropy_backward_kernel<Type, true><<<grid_size, block_size, 0, stream>>>(
+            dlogits, logits, logsumexp, dloss, targets, BT, V, P, softcap, *kd);
     } else if (kd && kd->ids) {
         validate_kd_args(kd);
         kd_cross_entropy_backward_kernel<<<grid_size, block_size, 0, stream>>>(dlogits,
@@ -1543,6 +1579,10 @@ static void chunked_cross_entropy_backward_imp(Type* dlogits,
         }
         candidate_cross_entropy_backward_kernel<<<BT, block_size, 0, stream>>>(
             dlogits, logits, logsumexp, dloss, targets, BT, V, P, softcap, *kd);
+    } else if (kd && kd->ids && kd->tail_ratio) {  // fork ledger T71
+        validate_kd_args(kd);
+        kd_chunked_cross_entropy_backward_kernel<Type, true><<<grid, block_size, 0, stream>>>(
+            dlogits, logits, logsumexp, dloss, targets, BT, V, P, CROSS_ENTROPY_BACKWARD_CHUNK_SIZE, softcap, *kd);
     } else if (kd && kd->ids) {
         validate_kd_args(kd);
         kd_chunked_cross_entropy_backward_kernel<<<grid, block_size, 0, stream>>>(dlogits,

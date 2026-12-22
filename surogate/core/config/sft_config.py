@@ -723,6 +723,9 @@ class SFTConfig(ModelConfig, TrainDatasetConfig):
             logger.warning(
                 f"Your learning rate {self.learning_rate} is set to a very high value. Consider decreasing it to avoid exploding gradients!"
             )
+        from surogate._fork.adamw8_sr_master import log_bf16_master_note  # fork ledger T70
+
+        log_bf16_master_note(self, logger)
 
         # Default: aggressive auto-tune for FFT, conservative LoRA carveout for LoRA.
         if self.auto_lmhead_chunks is None:

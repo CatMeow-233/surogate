@@ -24,6 +24,7 @@
 #include "recipes/recipe.h"
 #include "utilities/comm.h"
 #include "utilities/dtype.h"
+#include "surogate_fork/kd_tail_bucket.h"  // fork ledger T71
 
 namespace dsl {
 
@@ -724,6 +725,31 @@ void CompiledExecutor::dispatch_fused_lm_head_loss_backward(const CompiledOp& op
             }
             kd_ptr = &kd_args;
         }
+        Tensor kd_tail_ratio{};  // fork ledger T71: the tail-bucket KL (SUROGATE_FORK_KD_TAIL_BUCKET=1)
+        if (kd_enabled && !mKdCandidateOnly && surogate_fork::kd_tail::enabled()) {
+            surogate_fork::kd_tail::require_unit_temperature(mKdTemperature);
+            kd_tail_ratio = mRunState.temp_alloc(ETensorDType::FP32, {nano_batch_size}, "kd_tail_ratio");
+            const long kd_row0 = token_offset * static_cast<long>(mKdTopK);
+            surogate_fork::kd_tail::prepare_rows(kd_tail_ratio.get<float>(),
+                                                 kd_q.get<float>() + kd_row0,
+                                                 logits.Data,
+                                                 logits.DType == ETensorDType::BF16,
+                                                 kd_args.lse_tau,
+                                                 kd_args.ids,
+                                                 mKdTopkLogprobsGpu + kd_row0,
+                                                 tgt_slice.get<int>(),
+                                                 static_cast<int>(nano_batch_size),
+                                                 mKdTopK,
+                                                 V,
+                                                 P,
+                                                 kd_args.inv_tau,
+                                                 fuse_softcap_backward ? op.attrs.softcap : 0.0f,
+                                                 surogate_fork::kd_tail::min_mass(),
+                                                 mKdLossAccumGpu,
+                                                 kd_args.tau_sq,
+                                                 mRunState.MainStream);
+            kd_args.tail_ratio = kd_tail_ratio.get<float>();
+        }
 
         if (V > CROSS_ENTROPY_MAX_FUSED_SIZE) {
             chunked_cross_entropy_backward(logits,
@@ -751,6 +777,7 @@ void CompiledExecutor::dispatch_fused_lm_head_loss_backward(const CompiledOp& op
                                          kd_ptr);
         }
 
+        if (kd_tail_ratio.Data) mRunState.temp_free(kd_tail_ratio);  // fork ledger T71
         if (kd_lse_allocated) {
             mRunState.temp_free(kd_lse_scratch);
             mRunState.temp_free(kd_lse_tau);

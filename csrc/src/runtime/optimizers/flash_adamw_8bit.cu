@@ -19,8 +19,11 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
+#include <type_traits>
+
 #include "utilities/utils.h"
 #include "flash_adamw_8bit.h"
+#include "surogate_fork/adamw8_sr_master.h"  // fork ledger T70
 
 namespace optimizers {
 
@@ -65,8 +68,10 @@ __device__ __forceinline__ float inverse_softsign(float y) {
 // - No sign consistency correction
 // - Just: absmax -> normalize -> softsign/linear -> round to int8
 
-template <typename T>
-__launch_bounds__(FLASH_BLOCK_THREADS, 3) __global__
+// fork ledger T70: kSrMaster rounds the BF16 store stochastically. Its minimum of 4 blocks caps it at 64 registers
+// (it needs 63, no spills), so it runs 4 blocks per SM like upstream's instantiations (60 registers).
+template <typename T, bool kSrMaster = false>
+__launch_bounds__(FLASH_BLOCK_THREADS, kSrMaster ? 4 : 3) __global__
     void kFlashAdamW8bitKernel(T* p,
                                T* __restrict__ const g,
                                signed char* state1,    // momentum as int8
@@ -82,7 +87,8 @@ __launch_bounds__(FLASH_BLOCK_THREADS, 3) __global__
                                const float* __restrict__ opt_params,
                                const int* __restrict__ opt_step,
                                const float* __restrict__ gnorm_scale_ptr,
-                               const int n) {
+                               const int n,
+                               const surogate_fork::bf16_sr::MasterSrKey sr_key = {}) {
     // Read gnorm_scale from device memory (allows CUDA graph capture)
     const float gnorm_scale = gnorm_scale_ptr ? *gnorm_scale_ptr : 1.0f;
     float beta1_val = beta1;
@@ -105,6 +111,8 @@ __launch_bounds__(FLASH_BLOCK_THREADS, 3) __global__
     // Bias correction factors
     const float correction1 = 1.0f - __powf(beta1_val, step_val);
     const float correction2 = 1.0f - __powf(beta2_val, step_val);
+    [[maybe_unused]] uint32_t sr_word = 0;  // fork ledger T70
+    if constexpr (kSrMaster) sr_word = surogate_fork::bf16_sr::step_word(sr_key.seed, sr_key.salt, step_val);
 
     // Total blocks needed
     const int total_blocks = (n + FLASH_BLOCK_SIZE_N - 1) / FLASH_BLOCK_SIZE_N;
@@ -209,7 +217,12 @@ __launch_bounds__(FLASH_BLOCK_THREADS, 3) __global__
                     }
                 }
 
-                p[idx] = T(param);
+                if constexpr (kSrMaster) {  // fork ledger T70
+                    p[idx] = __ushort_as_bfloat16(surogate_fork::bf16_sr::bf16_bits_stochastic(
+                        param, surogate_fork::bf16_sr::noise16(sr_word, sr_key.elem_base + idx)));
+                } else {
+                    p[idx] = T(param);
+                }
             }
         }
 
@@ -275,13 +288,23 @@ static void launch_flash_adamw_8bit(T* p,
                                     const float* gnorm_scale,
                                     const float* opt_params,
                                     const int* opt_step,
-                                    cudaStream_t stream) {
+                                    cudaStream_t stream,
+                                    const surogate_fork::bf16_sr::MasterSrKey* sr_key = nullptr) {  // fork ledger T70
     if (n == 0) return;
 
     int total_blocks = (int)div_ceil(n, (size_t)FLASH_BLOCK_SIZE_N);
     // Cap grid size to avoid excessive blocks
     int grid_size = std::min(total_blocks, 1024);
 
+    if constexpr (std::is_same_v<T, nv_bfloat16>) {  // fork ledger T70
+        if (sr_key) {
+            kFlashAdamW8bitKernel<T, true><<<grid_size, FLASH_BLOCK_THREADS, 0, stream>>>(
+                p, const_cast<T*>(g), state1, state2, scales1, scales2, beta1, beta2, eps, step, lr, weight_decay,
+                opt_params, opt_step, gnorm_scale, (int)n, *sr_key);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+    }
     kFlashAdamW8bitKernel<T><<<grid_size, FLASH_BLOCK_THREADS, 0, stream>>>(p,
                                                                             const_cast<T*>(g),
                                                                             state1,
@@ -417,7 +440,7 @@ void flash_adamw_update_8bit(half* p,
 // state_offsets[i] gives the element offset into the contiguous state buffers
 // for tensor i (must be GROUP_SIZE-aligned).
 
-template <typename T>
+template <typename T, bool kSrMaster = false>  // fork ledger T70: kSrMaster rounds the BF16 store stochastically
 __launch_bounds__(FLASH_BLOCK_THREADS, 3) __global__
     void kFlashAdamW8bitMultiTensorKernel(T** params,
                                           T** __restrict__ const grads,
@@ -436,7 +459,8 @@ __launch_bounds__(FLASH_BLOCK_THREADS, 3) __global__
                                           float weight_decay,
                                           const float* __restrict__ opt_params,
                                           const int* __restrict__ opt_step,
-                                          const float* __restrict__ gnorm_scale_ptr) {
+                                          const float* __restrict__ gnorm_scale_ptr,
+                                          const surogate_fork::bf16_sr::MasterSrKey sr_key = {}) {
     const float gnorm_scale = gnorm_scale_ptr ? *gnorm_scale_ptr : 1.0f;
     float beta1_val = beta1;
     float beta2_val = beta2;
@@ -471,6 +495,11 @@ __launch_bounds__(FLASH_BLOCK_THREADS, 3) __global__
         const T* g = grads[tensor_idx];
         const int n = sizes[tensor_idx];
         const int s_offset = state_offsets[tensor_idx];
+        [[maybe_unused]] uint32_t sr_word = 0;  // fork ledger T70
+        if constexpr (kSrMaster) {
+            sr_word = surogate_fork::bf16_sr::step_word(
+                sr_key.seed, surogate_fork::bf16_sr::tensor_salt(sr_key.salt, tensor_idx), step_val);
+        }
 
         signed char* t_state1 = state1 + s_offset;
         unsigned char* t_state2 = state2 + s_offset;
@@ -552,7 +581,12 @@ __launch_bounds__(FLASH_BLOCK_THREADS, 3) __global__
                             param *= (1.0f - lr_val * weight_decay_val);
                         }
                     }
-                    p[idx] = T(param);
+                    if constexpr (kSrMaster) {  // fork ledger T70
+                        p[idx] = __ushort_as_bfloat16(surogate_fork::bf16_sr::bf16_bits_stochastic(
+                            param, surogate_fork::bf16_sr::noise16(sr_word, static_cast<uint64_t>(idx))));
+                    } else {
+                        p[idx] = T(param);
+                    }
                 }
             }
 
@@ -619,12 +653,22 @@ static void launch_flash_adamw_8bit_multi_tensor(T** params,
                                                  const float* gnorm_scale,
                                                  const float* opt_params,
                                                  const int* opt_step,
-                                                 cudaStream_t stream) {
+                                                 cudaStream_t stream,
+                                                 const surogate_fork::bf16_sr::MasterSrKey* sr_key = nullptr) {  // T70
     if (num_tensors == 0 || total_params == 0) return;
 
     int total_blocks = (int)div_ceil(total_params, (size_t)FLASH_BLOCK_SIZE_N);
     int grid_size = std::min(total_blocks, 256);
 
+    if constexpr (std::is_same_v<T, nv_bfloat16>) {  // fork ledger T70
+        if (sr_key) {
+            kFlashAdamW8bitMultiTensorKernel<T, true><<<grid_size, FLASH_BLOCK_THREADS, 0, stream>>>(
+                params, const_cast<T**>(grads), sizes, num_tensors, state1, state2, scales1, scales2, state_offsets,
+                beta1, beta2, eps, step, lr, weight_decay, opt_params, opt_step, gnorm_scale, *sr_key);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+    }
     kFlashAdamW8bitMultiTensorKernel<T><<<grid_size, FLASH_BLOCK_THREADS, 0, stream>>>(params,
                                                                                        const_cast<T**>(grads),
                                                                                        sizes,
@@ -727,7 +771,8 @@ void flash_adamw_update_8bit_multi_tensor(nv_bfloat16** params,
                                          gnorm_scale,
                                          opt_params,
                                          opt_step,
-                                         stream);
+                                         stream,
+                                         surogate_fork::bf16_sr::lora_key());  // fork ledger T70
 }
 
 // ----------------------------------------------------------------------------
@@ -776,3 +821,27 @@ void init_flash_adamw8bit_state(signed char* state1,
 }
 
 }  // namespace optimizers
+
+// fork ledger T70: the BF16 launchers with an explicit noise key (surogate_fork/adamw8_sr_master.h).
+namespace surogate_fork::bf16_sr {
+
+void update_bf16(nv_bfloat16* p, const nv_bfloat16* g, signed char* state1, unsigned char* state2, half* scales1,
+                 half* scales2, size_t n, float lr, float beta1, float beta2, int step, float eps, float weight_decay,
+                 const float* gnorm_scale, const float* opt_params, const int* opt_step, cudaStream_t stream,
+                 const MasterSrKey* key) {
+    optimizers::launch_flash_adamw_8bit(p, g, state1, state2, scales1, scales2, n, lr, beta1, beta2, step, eps,
+                                        weight_decay, gnorm_scale, opt_params, opt_step, stream, key);
+}
+
+void update_bf16_multi_tensor(nv_bfloat16** params, nv_bfloat16** grads, const int* sizes, int num_tensors,
+                              signed char* state1, unsigned char* state2, half* scales1, half* scales2,
+                              const int* state_offsets, size_t total_params, float lr, float beta1, float beta2,
+                              int step, float eps, float weight_decay, const float* gnorm_scale,
+                              const float* opt_params, const int* opt_step, cudaStream_t stream,
+                              const MasterSrKey* key) {
+    optimizers::launch_flash_adamw_8bit_multi_tensor(params, grads, sizes, num_tensors, state1, state2, scales1,
+                                                     scales2, state_offsets, total_params, lr, beta1, beta2, step,
+                                                     eps, weight_decay, gnorm_scale, opt_params, opt_step, stream, key);
+}
+
+}  // namespace surogate_fork::bf16_sr

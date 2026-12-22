@@ -9,7 +9,7 @@ include("${CMAKE_CURRENT_LIST_DIR}/cpu_step_kernels.cmake")
 # not pick it up; only targets that compile fork code get it. Fork sources that
 # upstream code calls (T3's expert weight gradients, T14/T15's host loops of the
 # cpu_training step, T21's CPU AdamW checkpoint state, T24's NVFP4 Four Over Six
-# kernels, T34-T37's FP8 frozen-weight operands) are compiled into the library, so the fork tests link against the code
+# kernels, T34-T37's FP8 frozen-weight operands, T71's tail-bucket KD row pass) are compiled into the library, so the fork tests link against the code
 # production runs.
 function(surogate_fork_configure_common target)
     surogate_enable_training_openmp(${target})
@@ -22,6 +22,7 @@ function(surogate_fork_configure_common target)
         "${SUROGATE_FORK_NATIVE_DIR}/src/fp8_frozen_weights.cpp"
         "${SUROGATE_FORK_NATIVE_DIR}/src/fp8_frozen_direct.cu"
         "${SUROGATE_FORK_NATIVE_DIR}/src/fp8_frozen_dispatch.cpp")
+    target_sources(${target} PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/src/kd_tail_bucket.cu")   # T71: the tail-bucket row pass
     surogate_fork_add_cpu_step_kernels(${target})
 endfunction()
 
@@ -37,6 +38,8 @@ function(_surogate_fork_attach_tests)
             "${SUROGATE_FORK_NATIVE_DIR}/tests/test-fork-lora-fused-dx.cu"
             "${SUROGATE_FORK_NATIVE_DIR}/tests/test-fork-fp8-quant.cpp"
             "${SUROGATE_FORK_NATIVE_DIR}/tests/test-fork-nvfp4-4o6.cu"
+            "${SUROGATE_FORK_NATIVE_DIR}/tests/test-fork-adamw8-sr.cu"
+            "${SUROGATE_FORK_NATIVE_DIR}/tests/test-fork-kd-tail-bucket.cu"
         )
     endif()
     if(TARGET dsl-run-state-tests)

@@ -24,6 +24,8 @@
 | [GGUF K-quant 多列解码](#gguf-k-quant-多列解码ledger-t58) | T58 |
 | [服务端 nucleus 与宽采样的 FP32 归一化（ledger T42）](#服务端-nucleus-与宽采样的-fp32-归一化ledger-t42) | T42 |
 | [服务端语法掩码的线程池填充与锁页上传（ledger T43）](#服务端语法掩码的线程池填充与锁页上传ledger-t43) | T43 |
+| [8-bit AdamW 的 BF16 master 随机舍入](#8-bit-adamw-的-bf16-master-随机舍入) | T70 |
+| [蒸馏损失的尾桶 KL](#蒸馏损失的尾桶-kl) | T71 |
 
 尚未实现的改进项、要先在 5090 上跑的零代码实验和研究中发现的缺陷见[性能路线图](perf-roadmap/README.md)（2026 年 10 月无 GPU 的效率研究，按收益排序，标出各项在本分支的状态）。
 
@@ -1479,3 +1481,56 @@ nsys stats --report cuda_api_sum constraint_$N.nsys-rep   # cudaMemcpyAsync 的�
 - `cuda_api_sum` 中 `cudaMemcpyAsync` 的次数：N ≥ 1 时每个受约束的轮次应从“受约束的行数”次降到“连续 lane 段数”次（lane 连续分配时通常是 1）；不降即否定。
 - `tpot_p50_ms`、`tpot_p99_ms`：受约束相对无约束的 TPOT 差值，在 N = 0 与 N ≥ 1 之间比较。N ≥ 1 时差值缩小即确认；差值不变说明这段主机时间不在关键路径上，开关保持关闭。路线图估计 16–64 用户时每轮遮住 0.4–16 ms 主机时间（+5–30%，未测量）；本机测得的串行掩码时间在 64 行时约 2 ms，因此卡上能看到的收益大约以此为上限，再加上省去的 pageable 拷贝的主机时间（未测量）。
 - nsys 的 worker 线程时间线：第一阶段的目标是每轮主机掩码时间 ≤ 串行的 25%，第二阶段（未实现）的目标是受约束的 TPOT 在无约束的 10% 以内。
+
+## 8-bit AdamW 的 BF16 master 随机舍入
+
+ledger T70，开关 `SUROGATE_FORK_ADAMW8_SR_MASTER=1`，默认关闭（每个进程读一次）。关闭时运行上游的 kernel 实例，sm_120a 的 SASS 与改动前逐条指令相同；打开时结果与上游不同（质量类改动），尚未用 loss 曲线测过。
+
+**问题。** 全参微调用 `optimizer: adamw_8bit`（默认）且不设 `master_dtype` 时，master 就是 BF16 的模型权重（`dsl_model.cpp`：master 默认取模型 dtype；FP32 master 要求 FP32 梯度，`adamw_8bit_optimizer.cpp`）。`flash_adamw_8bit.cu` 用 `p[idx] = T(param)` 存回，即舍入到最近：小于半个 BF16 ulp 的更新全部丢失。|w| ≈ 0.02 时 ulp 是 1.2e-4，lr 1e-6 的一步 Adam 只移动约 1e-6。
+
+**改动。** 两个 kernel 多一个模板参数 `bool kSrMaster = false` 和一个结尾的噪声 key；`kSrMaster` 的实例（只有 BF16）存 `bits(SR(x)) = (bits(x) + r) >> 16`，`r` 是 16 位哈希（`fork/native/include/surogate_fork/bf16_sr_store.cuh`）。对均匀的 `r` 它严格无偏：`bits(x) = 65536 h + l` 时进位概率为 `l / 65536`，相邻两个 BF16 值相差一个 ulp（跨 binade 时也是），所以期望恰好是 `x`；BF16 可表示的值永不移动。噪声只由（种子 `SUROGATE_FORK_ADAMW8_SR_SEED`，默认 0；参数名的 FNV-1a；优化器步号；元素在整个 master 中的下标）决定，没有状态：eager 时步号来自主机，graph 下来自每次重放前重写的 `opt_step`，所以每次重放的噪声都不同，恢复训练后与不中断的运行抽到相同的噪声，checkpoint 不需要存任何东西（因此没有用 T24 不进 checkpoint 的 graph 代数计数器）。ZeRO-1 切片传 `elem_offset`，ZeRO-3 分片传 `shard_idx * n`，噪声与 GPU 数无关。LoRA 的 multi-tensor kernel 按张量下标加盐（`lora_dtype: bf16` 时起作用）。`surogate/_fork/adamw8_sr_master.py` 在启动时提示：开关关闭、BF16 master、全参 `adamw_8bit`、lr < 1e-4 时给出警告；开关打开但不起作用时（`adamw`、`normuon`、`cpu_training`、FP32 master）也给出警告。不覆盖：FP16 master（优化器拒绝）、`cpu_training` 的 CPU AdamW。
+
+**本机证据（没有 GPU；nvcc 13.5，sm_120a）。** `cuobjdump -sass` 对比改动前后的 `flash_adamw_8bit.cu`：上游的 6 个实例和初始化 kernel 指令相同。单张量 SR 实例用 `__launch_bounds__(256, 4)`：63 个寄存器、无溢出，与上游实例（60 个）一样每个 SM 4 个 block；multi-tensor SR 实例 68 个寄存器、无溢出（每 SM 3 个 block，上游 64 个寄存器时是 4 个）。每个元素多约 20 条整数指令，LDG/STG 数不变，没有 local memory。主机检查 `fork/native/tests/host/bf16_sr_store_check.cpp`（`fork/patches/tests/native/test_adamw8_sr_master.py`，`fork/dev test patches`）：对 2.9 万个各类浮点数穷举 65536 个噪声值，期望恰好等于 x；噪声的高低字节卡方、跨步/元素/张量/种子的相关、哈希噪声下的均值偏差都在 6 个标准差内；切片与整体抽到相同噪声；模拟的恢复训练逐位相同（以启动计数器为 key 的对照组不相同）。
+
+**CPU 模拟（只模拟 master 的存储，FP32 矩，不是训练）。** `bf16_sr_store_check sim 200000 200 1e-6 1e-5 2e-5 1e-4 1e-3`：20 万个 N(0, 0.02) 权重，200 步 AdamW，梯度 = 固定偏置 + N(0, 1)：
+
+| lr | RN 实现的位移 | SR 实现的位移 | RN 相对误差 | SR 相对误差 | 移动过的权重 RN / SR |
+|---|---|---|---|---|---|
+| 1e-6 | 0.012 | 0.998 | 0.99 | 0.84 | 1.9 % / 70.7 % |
+| 1e-5 | 0.129 | 1.000 | 0.93 | 0.26 | 15.4 % / 97.8 % |
+| 2e-5 | 0.255 | 1.000 | 0.86 | 0.17 | 30.2 % / 99.1 % |
+| 1e-4 | 0.823 | 1.000 | 0.42 | 0.06 | 87.8 % / 99.8 % |
+| 1e-3 | 1.036 | 1.000 | 0.06 | 0.02 | 100.0 % / 100.0 % |
+
+“实现的位移”是位移在 FP32 master 位移上的投影 `<d, d32> / <d32, d32>`，“相对误差”是 `||d - d32|| / ||d32||`。SR 的期望位移等于 FP32 的，代价是每个权重至多一个 ulp 的零均值噪声：lr 1e-6、200 步时噪声仍是位移的 0.84 倍（1000 步时 0.38）。
+
+**显存（算术，未测）。** BF16 master 时每参数 2（权重）+ 2（梯度）+ 2（8-bit 矩）+ 0.125（scale）= 6.1 B；`adamw_8bit` + FP32 master 是 12.1 B，`adamw` + FP32 是 18 B。4B 模型的状态约 24.4 GB / 48 GB / 72 GB（不含激活），32 GB 卡上只有 BF16 master 放得下。开关本身不改变显存；它让 6.1 B 的配置不再丢更新。
+
+**5090 检查（未验证）。**
+
+1. 正确性：`fork/dev test native`，或 `csrc/build/integration-tests '[adamw8-sr]'`。三个用例：BF16 存储与同一 kernel 的 FP32 实例结果的主机舍入逐位相同，8-bit 状态相同；graph 重放以设备上的 `opt_step` 为 key（重放 5、6 步与 eager 的 5、6 步逐位相同）；LoRA 按张量加盐。若只有数值比较失败而状态相同，说明 FP32 与 BF16 实例的浮点运算不一致，报告第一个不同的元素。
+2. 速度：同一个全参 BF16 配置，开关 0/1 各跑 50 步，`nsys profile` 后 `nsys stats --report cuda_gpu_kern_sum`，比较 `kFlashAdamW8bitKernel<__nv_bfloat16, true>` 与 `<__nv_bfloat16, false>` 的总时间。估计（未测）：访存受限，±3 % 内；超出则看 ncu 的 `dram__throughput` 与 issue stall。
+3. 质量 A/B：Qwen3-1.7B 全参 SFT，`examples/training/full-finetune.yaml` 改 `model`、`learning_rate: 1e-5`、`max_steps: 500`，三组：(a) `optimizer: adamw_8bit`、不设 `master_dtype`/`gradient_dtype`、`SUROGATE_FORK_ADAMW8_SR_MASTER=1`；(b) 同 (a) 但开关为 0；(c) `adamw_8bit` 加 `master_dtype: fp32`、`gradient_dtype: fp32`。记录 train loss、eval loss、峰值显存与步时。支持的结果：(a) 的 loss 曲线在 (c) 的种子间波动内，(b) 明显更高；推翻的结果：(a) 偏离 (c)，或 (a) 与 (b) 没有差别（说明这个停滞在真实训练里不重要）。再用 Qwen3-4B 只跑 (a) 50 步，记录 allocator 峰值（`debug_memory_breakdown`）是否在 32 GB 内。
+4. 恢复：(a) 设 `save_steps: 10` 跑 20 步，再从第 10 步恢复跑到 20 步，比较两次第 20 步的权重。开关 0 时也做一次：两次都逐位相同说明 SR 没有破坏恢复；开关 0 时就不相同，则不确定性来自别处（反向中的 atomic 等），SR 的恢复性只能由主机检查说明。
+
+## 蒸馏损失的尾桶 KL
+
+ledger T71，开关 `SUROGATE_FORK_KD_TAIL_BUCKET=1`，默认关闭（每个进程读一次）；`SUROGATE_FORK_KD_TAIL_MIN_MASS` 默认 1e-3。关闭时运行上游的 KD kernel 实例，sm_120a 的 SASS 逐条指令相同。
+
+**定义。** 上游把 teacher 存下的 top-K logprob 在 K 个条目上重新归一化（“zero” 策略，[docs/guides/distillation.md](../../docs/guides/distillation.md)）。存下的是全词表 log-softmax（`surogate/distill/capture.py` 的 `topk(logits) - logsumexp(logits)`；vLLM 的 `prompt_logprobs` 也是），所以 teacher 落在 top-K 之外的质量 `Q_T = 1 - Σ exp(lp)` 是已知的，sidecar 格式不用改。开关打开时，`Q_T >= min_mass` 的行最小化
+
+`KL_bucket = Σ_k Q_k log(Q_k / p_k) + Q_T log(Q_T / P_T)`，`Q_k = exp(lp_k)`，`P_T = 1 - Σ_k p_k`
+
+即把 teacher 与 student 都合并成 K+1 个结果（K 个保留的 token 加一个尾桶）之后的精确 KL。它是全词表 KL 的**下界**（数据处理不等式），只有 student 在尾部的分布与 teacher 成比例时才相等；不是完整的 KL。对 logit 的梯度：保留的 id 为 `p - Q`，其余为 `p (1 - r)`，`r = Q_T / max(P_T, min_mass)`；KD 部分对整个词表求和为 0。
+
+**边界情况。** K 覆盖整个词表、teacher 尾部小于 `min_mass`（fp16 舍入使其为负时也一样）和被 mask 的行，按 zero 策略计算，与开关关闭时逐位相同（主机探针验证）。`min_mass` 默认 1e-3：sidecar 的 fp16 logprob 每个误差至多 `|lp| 2^-11`，使 `Q_T` 有约 4.9e-4 × 保留部分熵的误差，更小的尾部从 sidecar 中分辨不出。student 尾部小于 `min_mass` 时 `P_T` 取 `min_mass`：`r <= Q_T / min_mass`，梯度有界，报告的尾项偏小。teacher 词表大于 student 时，超出范围的 id 不保留，它们的质量算进尾桶。`expf(lp) = 0` 的条目也不保留：capture 把 student 词表之外的 teacher token 写成 id 0、logprob `-inf`（`surogate/distill/capture.py`），一行里可能有几个，也可能与真正保留的 id 0 并存；这些占位条目不计入 student 的保留质量，反向 kernel 也跳过它们，id 0 只按真正的条目（或作为尾部 id）计算。其余保留条目的 id 假定互不相同（top-K 就是这样写的）。要求 `temperature: 1`，否则在第一次反向时报错：升温后 teacher 的尾部质量不能由 top-K logprob 确定。`candidate_only` 不受影响。`kd_loss` 指标在尾桶行报告尾桶 KL，因此两种开关下的 `kd_loss` 不可直接比较；eval loss 只有 CE，可以比较。
+
+**实现。** `fork/native/src/kd_tail_bucket.cu` 在每个 LM-head 分块的 KD 反向之前每行跑一个 block：用 double 求和，写 `r`，把尾项加进 `kd_loss_accum`，尾桶行的 q 改写为 `exp(lp)`。`KdBackwardArgs::tail_ratio`（`kernels.h`）为空时走上游；两个 KD 反向 kernel 的 `kTail` 实例把稠密 KD 项乘以 `1 - r`，并整体改写尾桶行保留 id 的梯度（含 CE 部分，因为那里 `p (1 - r)` 可能远离 `p - q`，而稠密值已经按 floatX 舍入过）。
+
+**本机证据（没有 GPU）。** `cuobjdump -sass` 对比改动前后的 `fused_classifier.cu`：上游的 37 个 kernel 指令相同；4 个 `kTail` 实例 36–40 个寄存器、无溢出。主机探针 `fork/patches/tests/native/test_kd_tail_bucket.py`（`fork/dev test patches`）把这些 kernel 按源码原样编译成主机 C++：梯度与 KD loss 和 float64 的 torch autograd 一致（FP32 logits 2e-5，BF16 4e-3，融合与分块两种 kernel，有无 softcap）；尾桶行的 KD 梯度求和为 0；无尾部的行逐位等于 zero 策略；capture 的 `-inf` 占位条目（含与真 id 0 并存）与 oracle 一致；行 pass 以 256 线程的 block 运行（OS 线程模拟 `__syncthreads` 与 warp shuffle，K = 96 与 300）时与单线程和 oracle 一致；200 个随机分布上尾桶 KL 不超过全词表 KL，尾部成比例时相等。
+
+**5090 检查（未验证）。**
+
+1. 正确性：`csrc/build/integration-tests '[kd-tail-bucket]'`：V = 32000（融合 kernel）与 151936（分块 kernel）上的梯度与 float64 一致（2e-5），无尾部的行的 dlogits 逐位等于开关关闭的结果（`kd_loss` 由各行 block 用 atomicAdd 累加，顺序不定，只比到 1e-6 相对误差）；带 capture 占位条目的行同样与 float64 一致。
+2. 速度：`examples/distillation/qwen3-kd.yaml`（Qwen3-1.7B → 0.6B，`top_k: 64`）开关 0/1 各 50 步，比较步时与 `nsys stats --report cuda_gpu_kern_sum` 中 `prepare_rows_kernel` 的时间。估计（未测）：每行读 K 个 logit，相对 LM-head 反向可忽略（< 0.5 % 步时）。
+3. 质量 A/B：同一配置，`top_k` 取 64 与 8（8 时尾部更大），开关 0/1，各 500 步，记录 eval loss（只有 CE，两组可比）。支持的结果：开关 1 的 eval loss 更低，`top_k: 8` 时差距更大；推翻的结果：没有差别或更差。效果未测过，不要事先假定有收益。
