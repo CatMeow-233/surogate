@@ -30,6 +30,7 @@
 #include "runtime/lora/lora_model_utils.h"
 #include "runtime/lora/lora_run_state.h"
 #include "runtime/lora/lora_slice_dispatch.h"
+#include "surogate_fork/fp8_frozen_weights.h"  // fork ledger T34-T37
 
 namespace dsl {
 
@@ -400,10 +401,14 @@ void CompiledExecutor::dispatch_matmul(const CompiledOp& op, const modules::Forw
                 ctx.allow_fp4 = mRecipe->uses_fp4_forward();
 
                 // Wire FP8/FP4 buffers + static weight caches (GraphExecutor primes caches before CUDA graph capture).
+                // fork T34-T37: freed after forward_matmul, in reverse order
+                surogate_fork::fp8_frozen::ScopedTemps fork_temps(mRunState);
                 if (ctx.allow_fp8) {
-                    Tensor& b = resolve_weight();
-                    ctx.weight = &b;
                     ctx.inp_quant = fp8_forward_buffer(mRunState, *op.attrs.matmul_op);
+                    // fork T36/T37: a QLoRA weight is not dequantized when its FP8 image comes from elsewhere
+                    const auto fork_fp8 = fork_fp8_forward_decision(ctx, weight_name, b_template);
+                    Tensor& b = fork_fp8.skip_resolve ? b_template : resolve_weight();
+                    ctx.weight = &b;
                     ctx.delayed_quantizer_idx = fp8_quantizer_index(mRunState, *op.attrs.matmul_op, op.attrs.layer_idx);
 
                     // Check if the upstream activation dispatch has already pre-quantized
@@ -424,6 +429,10 @@ void CompiledExecutor::dispatch_matmul(const CompiledOp& op, const modules::Forw
                         if (it != mFP8Cache->end() && it->second.initialized && it->second.weight.Data) {
                             ctx.cached_weight = &it->second.weight;
                         }
+                    }
+                    if (!ctx.cached_weight) {
+                        // fork T34/T37: the E4M3 image from the cached amax (nullptr: upstream's on-the-fly path)
+                        ctx.cached_weight = fork_fp8_image(fork_fp8, weight_name, b, /*transposed=*/false, fork_temps);
                     }
                 }
                 if (ctx.allow_fp4 && mFP4Cache) {
@@ -458,6 +467,7 @@ void CompiledExecutor::dispatch_matmul(const CompiledOp& op, const modules::Forw
 
                 used_recipe = true;
                 mRecipe->forward_matmul(ctx);
+                if (fork_temps.owns(ctx.cached_weight)) ctx.cached_weight = nullptr;  // fork T34/T37: not a cache
                 ctx_ptr = &ctx;
             }
         }
@@ -618,7 +628,10 @@ void CompiledExecutor::dispatch_matmul_backward(const CompiledOp& op, const modu
 
     Tensor& d_out = resolve_tensor(op.inputs[0]);
     Tensor& a = resolve_tensor(op.inputs[1]);
-    Tensor& b = resolve_tensor(op.inputs[2]);
+    // fork T36/T37: a QLoRA weight is not dequantized when its FP8 dgrad image comes from elsewhere
+    Tensor fork_b_template{};
+    const auto fork_fp8 = fork_fp8_dgrad_decision(op, d_out, a, skip_weight_grad, fork_b_template);
+    Tensor& b = fork_fp8.skip_resolve ? fork_b_template : resolve_tensor(op.inputs[2]);
 
     const bool is_qkv_op = op.attrs.matmul_op.has_value() && (*op.attrs.matmul_op == modules::MatmulOp::QKV);
 
@@ -834,6 +847,7 @@ void CompiledExecutor::dispatch_matmul_backward(const CompiledOp& op, const modu
         }
         Tensor streamed_fp4_data_view{};
         Tensor streamed_fp4_scales_view{};
+        surogate_fork::fp8_frozen::ScopedTemps fork_temps(mRunState);  // fork T34-T37: freed after backward_matmul
         modules::MatmulContext ctx;
         ctx.dinp = dA_use;
         // Recipes accept a null dweight when wgrad is skipped. In particular,
@@ -873,6 +887,23 @@ void CompiledExecutor::dispatch_matmul_backward(const CompiledOp& op, const modu
                 // For FP8 backward, cache stores W^T in FP8 (K, N) to skip per-op quantize+transpose.
                 ctx.cached_weight = &it->second.weight;
             }
+        }
+        if (ctx.allow_fp8 && !ctx.cached_weight && mFP8Cache && surogate_fork::fp8_frozen::switches().tiers) {
+            // fork T35: the forward (N, K) image, which the recipe transposes per call; not for a square weight,
+            // whose (N, K) image the recipe would read as W^T (surogate_fork/fp8_frozen_policy.h)
+            auto it = mFP8Cache->find(weight_name);
+            if (it != mFP8Cache->end() && it->second.initialized && it->second.weight.Data &&
+                surogate_fork::fp8_frozen::forward_image_serves_dgrad(it->second.weight.Sizes[0],
+                                                                      it->second.weight.Sizes[1])) {
+                ctx.cached_weight = &it->second.weight;
+            }
+        }
+        if (ctx.allow_fp8 && !ctx.cached_weight) {
+            // fork T34/T37: the W^T image from the cached amax (nullptr: upstream's on-the-fly path)
+            ctx.cached_weight = fork_fp8_image(fork_fp8, weight_name, b, /*transposed=*/true, fork_temps);
+        }
+        if (fork_fp8.skip_resolve && !(ctx.allow_fp8 && ctx.cached_weight)) {
+            ctx.weight = &resolve_tensor(op.inputs[2]);  // fork T36/T37: no image after all, resolve as upstream
         }
         if (ctx.allow_fp4 && mRecipe) {
             // dgrad consumes W^T directly from the transposed FP4 cache.

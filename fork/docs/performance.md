@@ -15,6 +15,7 @@
 | [GPT-OSS 预量化 LoRA 的专家输入梯度](#gpt-oss-预量化-lora-的专家输入梯度) | T25 |
 | [GRPO 训练路径 rollout 服务的主机开销](#grpo-训练路径-rollout-服务的主机开销) | T11、T12 |
 | [服务端 GQA 形状注册](#服务端-gqa-形状注册) | T16 |
+| [冻结权重的 FP8 操作数](#冻结权重的-fp8-操作数) | T34、T35、T36、T37 |
 
 尚未实现的改进项、要先在 5090 上跑的零代码实验和研究中发现的缺陷见[性能路线图](perf-roadmap/README.md)（2026 年 10 月无 GPU 的效率研究，按收益排序，标出各项在本分支的状态）。
 
@@ -619,3 +620,80 @@ bench 只有 32q/8kv 这一个 128 宽的组（`d128-h32-kv8`）；40q/8kv 与 M
 - 端到端：Qwen3-8B，16 条并发 4K rollout，开关 0/1 各一次，记录解码 tok/s、nsys 中注意力 kernel 的时间占比，以及 rollout 与 trainer 的平均 |Δ logprob|；Qwen3-14B 做一次开关 0/1 的解码 tok/s，一个 128 宽 MHA 模型在开关 1 下做一次（开关 0 时它应在启动时被拒绝）。
 - 内存：Qwen3-8B 与 Qwen3-14B 在 32K 上下文下，开关 0/1 各启动一次，记录引擎启动时报告的内存摘要中解码规划（16 条 lane，以及验证宽度 4）和预填充规划的注意力 workspace，与上文“分配”中的估计对照。
 - 成功标准（路线图 R1）：16 × 4K、BF16 KV 下解码 tok/s ≥ 1.15 倍；L2 到 SM 的 sector ≤ KV 本身的 1.3 倍；30K 历史上 40 token 一轮的注意力 ≤ 10 ms；int8 KV 照常服务。
+
+## 冻结权重的 FP8 操作数
+
+ledger T34–T37，路线图 train-native #8 与 #10。四个开关都默认关闭，每个进程只读一次；不设或设为 `0` 时走上游的路径，打开任意一个时 stderr 有一行 `[fork fp8 frozen weights] amax=… tiers=… resolve_skip=… direct=…`。代码在 `fork/native/src/fp8_frozen_weights.cpp`（amax 存储与操作数构建）、`fork/native/src/fp8_frozen_direct.cu`（T37 的 kernel，设备代码在 `fork/native/include/surogate_fork/fp8_frozen_direct_kernels.cuh`）和 `fork/native/src/fp8_frozen_dispatch.cpp`（`CompiledExecutor` 的三个成员，`matmul.cpp` 只保留调用点）；决定逻辑是 `fork/native/include/surogate_fork/fp8_frozen_policy.h` 中的纯函数。
+
+### 改了什么
+
+fp8-hybrid 下，一个冻结权重（LoRA/QLoRA 的 base、冻结的 head）在 FP8 权重缓存里没有图像时，`FP8HybridRecipe` 每次调用都现场量化它：前向和重计算回放各做一次 abs_max 加量化（每参数读 2+2、写 1 字节，下面记作 5 B/param），dgrad 做 abs_max、量化到 (N,K) 临时张量、`transpose()` 到 (K,N) 临时张量、再 D2D 拷贝一次比例（7 B/param，两个权重大小的临时张量同时存在）。`fp8_weight_cache: auto` 要同时放下前向与 W^T 两份图像外加 max(2 GiB, 显存/10) 的余量，Qwen3-8B 约需 13.9 GB，在 32 GB 的卡上通常放不下，于是一份也不缓存。QLoRA 还要先把存储格式反量化成 BF16（4 个缓冲的池，每层的前向和它的重计算回放各反量化一次该层的权重），而缓存命中时这份 BF16 根本不用。
+
+| topic | 开关 | 做法 |
+|---|---|---|
+| T34 | `SUROGATE_FORK_FP8_FROZEN_AMAX=1` | 每个冻结权重的 amax 在第一次 eager 访问时用 recipe 自己的 abs_max kernel 算一次，存成一个设备 float；之后前向用它直接 `quantize_with_abs_max`，dgrad 用它一次 `quantize_and_transpose_with_abs_max` 写出 (K,N) 图像（上游 W^T 缓存用的同一个 kernel）。每遍 3 B/param，dgrad 只占一个临时张量 |
+| T35 | `SUROGATE_FORK_FP8_CACHE_TIERS=1` | `fp8_weight_cache: auto` 放不下全部时不再一份不缓存：在“空闲显存减上游同样的余量”内先缓存前向图像、再缓存 W^T 图像，各自从大到小（MLP 权重先），放不下的跳过；stderr 打印 `[fp8 weight cache] tiered: forward X of Y MiB, W^T Z of Y MiB`。没有 W^T 图像的非方阵权重的 dgrad 改用前向图像，recipe 已有的 (N,K) 分支每次转置（2 B/param）；方阵权重（如 o_proj）不这样做，见“数值” |
+| T36 | `SUROGATE_FORK_QLORA_RESOLVE_SKIP=1` | QLoRA 权重的 FP8 图像已缓存时不再反量化它：matmul 绑定参数的模板（形状与类型，无数据），GEMM 读的仍是同一份缓存图像 |
+| T37 | `SUROGATE_FORK_QLORA_DIRECT_FP8=1` | 没有缓存图像的 QLoRA 权重（FP8 per-block，块 64/128/256；BnB NF4，有无 double quant）从存储格式直接写成 E4M3 图像（(N,K) 或 (K,N)），用缓存的 amax，不经过 BF16：s+1 B/param（s 是每参数的存储字节） |
+
+T34 与 T37 的图像通过 `ctx.cached_weight` 交给 recipe，recipe 原有的缓存分支不变；正在被捕获的 matmul 如果还没经过第一次 eager 访问，这个权重在图中走上游的路径。T36、T37 跳过反量化之前，`fork_fp8_forward_decision` / `fork_fp8_dgrad_decision` 按 recipe 的进入条件（`fp8_hybrid_recipe.cpp` 的 descriptor 判断、`dispatch_matmul_backward` 的 recipe 入口与 E5M2 缓冲）确认 recipe 会走 FP8 GEMM 并读图像；最后没有拿到图像时调用点照上游解析权重。唯一剩下会读 BF16 权重的是 cuBLASLt 拒绝 FP8 前向 GEMM 后的 BF16 回退：这时 recipe 抛出异常并提示关掉 T36/T37，而不是用空指针算。有效性规则与上游只量化一次的 FP8 权重缓存相同（那个缓存也从不失效）：不可训练的权重在整个运行中不变。
+
+### 数值
+
+四项都应与上游逐位相同，理由与证据：
+
+- T34：冻结权重每次的 amax 相同（同一个 kernel、同一份输入，max 与顺序无关），量化 kernel 也相同；融合的量化转置与“量化后转置、拷贝比例”逐元素是同一个表达式 `cvt(scale * x)`，转置只搬字节。CPU 测试把上游的两个量化 kernel 与 `apply_and_transpose_helper` 从源码截出、在主机上逐线程运行，四种形状、power-of-two 比例开关两种设置下字节与比例都相同。
+- T35：缓存图像就是现场量化得到的图像；dgrad 用前向图像时 recipe 的转置与比例拷贝与它现场量化后的步骤相同。recipe 只按形状区分缓存图像：(K,N) 当作 W^T 直接用（先判断），(N,K) 当作 W 每次转置。方阵权重的 (N,K) 前向图像两种形状都对得上，会被当成 W^T 而不转置，dgrad 就算成 W·dout 而不是 W^T·dout。所以 matmul.cpp 只把非方阵权重的前向图像交给 dgrad（`forward_image_serves_dgrad`），方阵权重没有 W^T 图像时走 dgrad 的其他来源（T34/T37 的 (K,N) 图像，或上游的现场量化）；`decide_dgrad` 对它也不因前向图像而跳过解析。主机检查 `recipe_dgrad_layout` 按 recipe 的形状判断（Python 测试 pin 住这两行）检查每种来源都得到 W^T·dout，包括 8B 计划在 10 GiB 预算下的 36 个 o_proj（这个计划给它们都没有留 W^T 图像）。
+- T36：GEMM 读的是同一份缓存图像，只是少做一次没人读的反量化。
+- T37：每个元素先按上游反量化 kernel 的表达式算出值并舍入到 BF16（`fork/native/include/surogate_fork/fp8_frozen_arith.h` 逐条照抄，CPU 测试 pin 住上游的这些行），再用上游量化器的比例与转换。CPU 测试把上游的反量化 kernel（per-block 的向量化 kernel；NF4 与 double quant NF4 的向量化与简单 kernel）和量化 kernel 截出、在主机上运行，与 fork 的两个 kernel 逐字节比较：FP8 per-block 5 种形状（含 7×13 这种不整齐的）、NF4 与 double quant NF4 各 4 种，(N,K) 与 (K,N) 图像、比例全部相同；把 fork kernel 改错一处（去掉 BF16 舍入、交换半字节、转置下标、double quant 的 128 改 127）或把上游融合 kernel 的比例减半，相应的检查都失败。nvcc 默认把 `a*b+c` 收缩成 FMA，double quant 的 absmax 表达式因此依赖两边被同样收缩（主机检查按不收缩编译两边）：本机用 nvcc 13.5 为 sm_120a 编译 `bnb_quant.cu` 与 `fp8_frozen_direct.cu` 后用 `cuobjdump -sass` 查看，两边都是 `FADD …, -128` 接 `FFMA`。此外 `Store::prepare` 在卡上对每个权重第一次访问时把两份直接图像与反量化再量化的图像逐字节比较（两个权重大小的 `cudaMalloc` 缓冲，不占 DSL stack，同步一次），不同的权重保留反量化路径并在 stderr 打印 `[fork fp8 direct] <权重> …: N of M bytes differ…`。
+
+### 为什么默认关闭
+
+结果相同，但四项都没有在 GPU 上测过，而且各有可能的代价：T34 用一个融合 kernel 换掉“量化 + 转置”两个 kernel，它的速度没测过，另外每个冻结权重多一个常驻的设备 float（1024 个一组分配）；T35 把空闲显存中余量以外的部分变成常驻的 FP8 图像，可能挤掉别的用途；T36 打开后 BF16 回退不可用；T37 的 kernel 是简单的 grid-stride 与 8×8 分块循环，速度未知，第一次访问每个权重同步一次。
+
+### 估计（未测量）
+
+以下是按字节数推算的估计，不是测量结果。D8 指 Qwen3-8B LoRA，rank 16，全部线性层，seq 2048，B=2，GA=4，打包；块内可量化权重约 6.95e9 参数（qkv 6144×4096、out 4096×4096、gate+up 24576×4096、down 4096×12288，36 层）。
+
+| 配置 | 上游每 micro-step 的权重量化流量 | 开关后 | 路线图的时间估计 |
+|---|---|---|---|
+| D8 FP8，auto 缓存放不下 | 前向 5 + 回放 5 + dgrad 7 = 17 B/param，约 118 GB | T34：3+3+3 = 9 B/param；T35 全部前向图像（约 6.6 GiB）：约 0+0+2.4 B/param（非方阵 2；方阵的 o_proj 约占 8.7% 的参数，没有 W^T 图像时 dgrad 仍是 7，开 T34 时是 3） | (A) −37 ms，(B) −70 ms（759 ms 的步） |
+| D8 QoFP8 / QoNF4，FP8 缓存已填好 | 前向与回放各反量化一次：2(s+2) B/param | T36：0 | −23–28 ms |
+| D8 QoFP8 / QoNF4，无缓存 | 前向与回放各 (s+2)+5，dgrad 7（回放后池中命中） | T34+T37：前向与回放各 s+1，dgrad s+1 | −75–80 ms（路线图对“无缓存”的估计，含 T34） |
+
+0.6B 一类小模型的权重放得进 96 MB 的 L2，按 DRAM 字节推算的收益可能高估约 10 倍（路线图 §0）。只开 T36 而 W^T 未缓存、也不开 T34/T37 时，前向不再反量化，dgrad 就不再能在池中命中回放留下的 BF16，于是改由 dgrad 反量化：每层仍省一次反量化。
+
+### 在 RTX 5090 上测量
+
+都未做。用同一个构建，每组只切换开关，每个设置至少跑 2 次（先确认不开开关的两次结果彼此逐位相同；不相同时下面的“逐位相同”改为“在两次基线的差异之内”）。`benchmarks/benchmark_sft.sh MODEL RECIPE` 用 `examples/sft/qwen3/qwen3-lora-<recipe>.yaml` 并替换模型；要改 `fp8_weight_cache` 时复制该配置自己改。
+
+```bash
+# 基线与 T34（D8 FP8；先看 auto 的决定，路线图 Z6）
+benchmarks/benchmark_sft.sh Qwen/Qwen3-8B fp8 2>&1 | tee d8-base.log
+SUROGATE_FORK_FP8_FROZEN_AMAX=1 benchmarks/benchmark_sft.sh Qwen/Qwen3-8B fp8 2>&1 | tee d8-t34.log
+grep -h "fp8 weight cache\|fork fp8" d8-*.log
+# T35，以及 T35+T34
+SUROGATE_FORK_FP8_CACHE_TIERS=1 benchmarks/benchmark_sft.sh Qwen/Qwen3-8B fp8 2>&1 | tee d8-t35.log
+SUROGATE_FORK_FP8_CACHE_TIERS=1 SUROGATE_FORK_FP8_FROZEN_AMAX=1 benchmarks/benchmark_sft.sh Qwen/Qwen3-8B fp8 2>&1 | tee d8-t35-t34.log
+# QLoRA：T36 要有缓存图像（配置里 fp8_weight_cache: on，或 T35），T37 在无缓存时起作用
+for r in qfp8 qbnb; do
+  benchmarks/benchmark_sft.sh Qwen/Qwen3-8B $r 2>&1 | tee d8-$r-base.log
+  SUROGATE_FORK_QLORA_RESOLVE_SKIP=1 SUROGATE_FORK_FP8_CACHE_TIERS=1 benchmarks/benchmark_sft.sh Qwen/Qwen3-8B $r 2>&1 | tee d8-$r-t36.log
+  SUROGATE_FORK_QLORA_DIRECT_FP8=1 SUROGATE_FORK_FP8_FROZEN_AMAX=1 benchmarks/benchmark_sft.sh Qwen/Qwen3-8B $r 2>&1 | tee d8-$r-t37.log
+done
+# kernel 统计：每个设置跑一次 nsys，取预热之后的一段
+nsys profile --delay 120 --duration 20 -o d8-t34 env SUROGATE_FORK_FP8_FROZEN_AMAX=1 benchmarks/benchmark_sft.sh Qwen/Qwen3-8B fp8
+nsys stats --report cuda_gpu_kern_sum d8-t34.nsys-rep | grep -E \
+  "reduce_abs_max_kernel|quantize_with_abs_max_kernel|quantize_and_transpose_with_abs_max_kernel|transpose_kernel|dequantize_per_block_vec_kernel|kDequantizeBnBNF4|direct_rowmajor_kernel|direct_transposed_kernel|count_diff_kernel"
+```
+
+读什么、什么结果算确认：
+
+- 结果：每组前 100 步的 loss 与梯度范数和基线逐位相同（日志打印的全部位数）。T37 的日志中没有 `[fork fp8 direct] … differ` 行；如果有，记下权重名与格式，那些权重走的是反量化路径，结果仍应相同。开 T34 或 T37 时，进程结束时 stderr 有一行 `[fork fp8 frozen] amax store: N weights; direct images checked for C, (N,K) matched A, (K,N) matched B`：开 T37 的 QLoRA 运行中 A 与 B 应等于 C。T36 的日志中没有 “the FP8 GEMM failed and the BF16 weight was not resolved”。
+- T34：nsys 中每个 micro-step 的 `reduce_abs_max_kernel<bf16>` 次数减少约“未缓存的冻结权重数 × 3”（前向、回放、dgrad），`transpose_kernel` 中权重大小的那部分消失，`quantize_and_transpose_with_abs_max_kernel` 出现；步时间至少 −25 ms/micro-step（路线图 #8 (A) 的成功标准）。没有变化或变慢时，比较 `quantize_and_transpose_with_abs_max_kernel` 与它替换掉的 `quantize_with_abs_max_kernel` + `transpose_kernel` 的总时间。
+- T35：`[fp8 weight cache] tiered:` 一行给出缓存了多少；allocator 峰值（`debug_memory_breakdown`）大约多出前向那部分；缓存覆盖的权重不再有前向量化 kernel，非方阵权重的 dgrad 只剩 `transpose_kernel`，没有 W^T 图像的方阵权重（o_proj）的 dgrad 仍有现场量化；loss 与梯度范数逐位相同正是检查方阵权重的 dgrad 没有用错图像的那一项；1000 步内不 OOM；步时间至少 −50 ms/micro-step（#8 (B)）。
+- T36：QLoRA 配置中 `dequantize_per_block_vec_kernel`（QoFP8）或 `kDequantizeBnBNF4*`（QoNF4）的次数降到约 0（W^T 也缓存时）或减半；步时间至少 −15 ms/micro-step（#10）。
+- T37：预热后反量化 kernel 次数降到约 0，`direct_rowmajor_kernel` 与 `direct_transposed_kernel` 出现，`count_diff_kernel` 只在第一步出现；无缓存时步时间至少 −50 ms/micro-step（#10）；第一步的耗时增加（逐权重同步）记下来。
+- 所有项：DSL stack 高水位与 allocator 峰值不应变大（T34/T37 的 dgrad 只占一个临时张量，上游占两个），T35 除外。
+
+本机（无 GPU）做过的：受影响的翻译单元按 `surogate-common` 的编译参数编译通过（`matmul.cpp`、`graph_executor_weight_cache.cpp`、`fp8_hybrid_recipe.cpp`、三个 fork 源文件，`.cu` 用 nvcc 13.5 的 sm_120a），`fork/dev test patches` 中的 `test_fp8_frozen_weights.py` 通过。这个测试也覆盖 `fp8_frozen_dispatch.cpp` 收集决策输入的部分：输入怎样组合（`forward_facts` / `dgrad_facts`，在策略头文件中）由主机检查 `facts_forward`、`facts_dgrad` 对照上游条件穷举检查，每一处读取由 `test_the_dispatch_reads_are_pinned` 逐行 pin 住；把“不可训练”改成“总是冻结”、去掉方阵判断或去掉 matmul.cpp 中的方阵保护，都有检查失败。

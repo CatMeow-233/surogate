@@ -68,6 +68,12 @@ class Recipe;
 class NCCLCommunicator;
 struct RuntimeOptions;
 
+namespace surogate_fork::fp8_frozen {  // fork ledger T34-T37 (fork/native/include/surogate_fork/fp8_frozen_weights.h)
+struct Decision;
+class Store;
+class ScopedTemps;
+}  // namespace surogate_fork::fp8_frozen
+
 namespace dsl {
 
 class DslRunState;
@@ -922,6 +928,21 @@ private:
     // Caches
     std::unordered_map<std::string, FP8WeightCacheEntry>* mFP8Cache = nullptr;
     std::unordered_map<std::string, FP8WeightCacheEntry>* mFP8CacheT = nullptr;
+    // fork ledger T34-T37: FP8 operands of frozen weights (fork/native/src/fp8_frozen_dispatch.cpp)
+    std::shared_ptr<surogate_fork::fp8_frozen::Store> mForkFp8Frozen;
+    surogate_fork::fp8_frozen::Decision fork_fp8_forward_decision(const modules::MatmulContext& ctx,
+                                                                  const std::string& weight_name,
+                                                                  const Tensor& weight_template);
+    surogate_fork::fp8_frozen::Decision fork_fp8_dgrad_decision(const CompiledOp& op,
+                                                                const Tensor& d_out,
+                                                                const Tensor& a,
+                                                                bool skip_weight_grad,
+                                                                Tensor& weight_template);
+    const Tensor* fork_fp8_image(const surogate_fork::fp8_frozen::Decision& decision,
+                                 const std::string& weight_name,
+                                 const Tensor& weight,
+                                 bool transposed,
+                                 surogate_fork::fp8_frozen::ScopedTemps& temps);
     std::unordered_map<std::string, MoEFP8WeightCacheEntry>* mMoEFP8Cache = nullptr;
     std::size_t mMoEFP8CacheBytes = 0;
     std::optional<std::size_t> mMoEFP8CacheBudgetBytes;

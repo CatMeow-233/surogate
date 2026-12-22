@@ -25,6 +25,7 @@
 #include "runtime/training/runtime_options.h"
 #include "utilities/tensor.h"
 #include "serve/core/unified_memory.h"
+#include "surogate_fork/fp8_frozen_weights.h"  // fork ledger T35
 
 namespace dsl {
 namespace {
@@ -211,6 +212,37 @@ bool GraphExecutor::fp8_weight_cache_enabled() {
             case RuntimeOptions::Fp8WeightCacheMode::Auto:
                 enabled = fp8_weight_caches_fit(&needed);
                 why = enabled ? "auto: fits" : (needed == 0 ? "auto: nothing to cache" : "auto: does not fit");
+                if (!enabled && needed > 0 && surogate_fork::fp8_frozen::switches().tiers) {
+                    // fork T35: cache what fits (surogate_fork::fp8_frozen::plan_tiers), the candidates being the
+                    // weights fp8_weight_caches_fit counted
+                    std::vector<surogate_fork::fp8_frozen::CacheCandidate> fwd, bwd;
+                    for (bool backward : {false, true}) {
+                        for_each_fp8_cacheable_weight(backward, {}, [&](const std::string& name, Tensor& weight) {
+                            if (weight.Rank == 2 &&
+                                (weight.DType == ETensorDType::BF16 || weight.DType == ETensorDType::FP32) &&
+                                !mWeights.is_trainable(name) && !mWeights.work_is_transient(name)) {
+                                (backward ? bwd : fwd).push_back({name, fp8_weight_cache_bytes(weight)});
+                            }
+                        });
+                    }
+                    std::size_t free_bytes = 0;
+                    std::size_t total_bytes = 0;
+                    if (sinfer::device_mem_get_info(&free_bytes, &total_bytes) != cudaSuccess) {
+                        (void)cudaGetLastError();
+                        free_bytes = 0;
+                    }
+                    const std::size_t budget = surogate_fork::fp8_frozen::tier_budget(free_bytes, total_bytes);
+                    mForkFp8CachePlan = std::make_shared<surogate_fork::fp8_frozen::CachePlan>(
+                        surogate_fork::fp8_frozen::plan_tiers(std::move(fwd), std::move(bwd), budget));
+                    enabled = !mForkFp8CachePlan->empty();
+                    why = "auto: tiered (fork T35)";
+                    std::fprintf(stderr,
+                                 "[fp8 weight cache] tiered: forward %zu of %zu MiB, W^T %zu of %zu MiB\n",
+                                 mForkFp8CachePlan->forward_bytes >> 20,
+                                 mForkFp8CachePlan->forward_candidates_bytes >> 20,
+                                 mForkFp8CachePlan->transposed_bytes >> 20,
+                                 mForkFp8CachePlan->transposed_candidates_bytes >> 20);
+                }
                 break;
         }
     }
@@ -233,6 +265,7 @@ bool GraphExecutor::fp8_weight_cache_enabled() {
 
 void GraphExecutor::prime_fp8_weight_cache(const std::vector<char>& required) {
     for_each_fp8_cacheable_weight(/*backward=*/false, required, [&](const std::string& name, Tensor& weight) {
+        if (mForkFp8CachePlan && !mForkFp8CachePlan->caches_forward(name)) return;  // fork T35
         (void)get_fp8_cached_weight(name, weight, mRunState.MainStream);
     });
 }
@@ -298,6 +331,7 @@ const Tensor* GraphExecutor::get_fp8_cached_weight(const std::string& name, Tens
 
 void GraphExecutor::prime_fp8_weight_cache_transposed(const std::vector<char>& required) {
     for_each_fp8_cacheable_weight(/*backward=*/true, required, [&](const std::string& name, Tensor& weight) {
+        if (mForkFp8CachePlan && !mForkFp8CachePlan->caches_transposed(name)) return;  // fork T35
         (void)get_fp8_cached_weight_transposed(name, weight, mRunState.MainStream);
     });
 }

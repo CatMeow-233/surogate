@@ -53,6 +53,9 @@ struct CompiledGraph;
 struct FP8WeightCacheEntry;
 struct FP4WeightCacheEntry;
 }  // namespace dsl
+namespace surogate_fork::fp8_frozen {
+struct CachePlan;  // fork ledger T35 (fork/native/include/surogate_fork/fp8_frozen_policy.h)
+}  // namespace surogate_fork::fp8_frozen
 
 namespace dsl {
 
@@ -506,6 +509,7 @@ private:
     bool mPrefetchEnabled = false;
     bool mWeightCachesPrimed = false;  // True after first eager FP8/FP4 cache priming
     std::optional<bool> mFp8WeightCacheDecision;  // Memoized fp8_weight_cache_enabled()
+    std::shared_ptr<surogate_fork::fp8_frozen::CachePlan> mForkFp8CachePlan;  // fork T35: the tiered Auto cache
 
     // Pre-computed layer boundaries for predictable prefetch
     struct LayerBoundary {

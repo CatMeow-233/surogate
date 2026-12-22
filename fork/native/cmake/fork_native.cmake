@@ -9,7 +9,7 @@ include("${CMAKE_CURRENT_LIST_DIR}/cpu_step_kernels.cmake")
 # not pick it up; only targets that compile fork code get it. Fork sources that
 # upstream code calls (T3's expert weight gradients, T14/T15's host loops of the
 # cpu_training step, T21's CPU AdamW checkpoint state, T24's NVFP4 Four Over Six
-# kernels) are compiled into the library, so the fork tests link against the code
+# kernels, T34-T37's FP8 frozen-weight operands) are compiled into the library, so the fork tests link against the code
 # production runs.
 function(surogate_fork_configure_common target)
     surogate_enable_training_openmp(${target})
@@ -17,6 +17,11 @@ function(surogate_fork_configure_common target)
     target_sources(${target} PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/src/moe_weight_grad.cpp")
     target_sources(${target} PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/src/cpu_adamw_checkpoint.cpp")
     target_sources(${target} PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/src/nvfp4_4o6.cu")   # T24: the 4/6 kernels
+    # T34-T37: FP8 operands of frozen weights (amax store, direct QLoRA kernels, CompiledExecutor members)
+    target_sources(${target} PRIVATE
+        "${SUROGATE_FORK_NATIVE_DIR}/src/fp8_frozen_weights.cpp"
+        "${SUROGATE_FORK_NATIVE_DIR}/src/fp8_frozen_direct.cu"
+        "${SUROGATE_FORK_NATIVE_DIR}/src/fp8_frozen_dispatch.cpp")
     surogate_fork_add_cpu_step_kernels(${target})
 endfunction()
 
