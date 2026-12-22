@@ -11,6 +11,7 @@
 #include "runtime/engine/request_memory.h"
 #include "runtime/generation/generation_budget.h"
 #include "runtime/generation/readout_policy.h"
+#include "surogate_fork/mtp_packed_prefill.h"
 #include "api/family/frontend.h"
 #include "api/family/prepared_prompt.h"
 
@@ -2707,7 +2708,8 @@ private:
                     const bool candidate_readout = dflash_candidate_readout(
                         speculative_backend_, slots_[prefill_lanes_.front()]->options.execution);
                     if (can_pack_prefill_only(speculative_backend_, candidate_readout, kPackDFlash,
-                                             !membership.empty(), previous_unit_was_decode)) {
+                                             !membership.empty(), previous_unit_was_decode,
+                                             surogate_fork::mtp_packed_prefill::enabled())) { // ledger T86
                         // Prefill the staged prompts without a decode row. A DFlash readout
                         // pack alternates with active reasoning instead of entering its verify
                         // round. Prefill the staged prompts together (#14), in

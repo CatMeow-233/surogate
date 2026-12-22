@@ -268,5 +268,10 @@ function(_surogate_fork_attach_serve)
         set_tests_properties(sinfer_fork_ggml_decode_fusion_rows4_test PROPERTIES SKIP_RETURN_CODE 77
             ENVIRONMENT "SUROGATE_FORK_GGML_DECODE_ROWS=4")
     endif()
+    # T86: concurrent_executor.h reads SUROGATE_FORK_SERVE_MTP_PACKED_PREFILL through a fork header;
+    # upstream's executor test compiles that header outside sinfer_engine.
+    if(TARGET sinfer_executor_failure_lock_test)
+        target_include_directories(sinfer_executor_failure_lock_test PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/include")
+    endif()
 endfunction()
 cmake_language(DEFER DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" CALL _surogate_fork_attach_serve)

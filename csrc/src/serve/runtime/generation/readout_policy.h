@@ -22,12 +22,14 @@ bool target_only_readout(SpeculativeBackend backend, const Options& options) noe
 // Target-only prompts cannot share a speculative verification round. When both kinds
 // of work are active, give their prefill-only pack a turn after a decode round, then
 // return to decoding. The existing opt-in still controls packing drafter prefills.
+// pack_mtp (ledger T86, SUROGATE_FORK_SERVE_MTP_PACKED_PREFILL=1) lets an MTP engine pack too.
 inline bool can_pack_prefill_only(SpeculativeBackend backend, bool candidate_readout,
                                   bool pack_dflash, bool have_decoders,
-                                  bool previous_unit_was_decode) noexcept {
+                                  bool previous_unit_was_decode, bool pack_mtp = false) noexcept {
     const bool bypass = backend == SpeculativeBackend::DFlash && candidate_readout;
     const bool enabled = backend == SpeculativeBackend::None || bypass ||
-                         (backend == SpeculativeBackend::DFlash && pack_dflash);
+                         (backend == SpeculativeBackend::DFlash && pack_dflash) ||
+                         (backend == SpeculativeBackend::Mtp && pack_mtp);
     return enabled && (!have_decoders || (bypass && previous_unit_was_decode));
 }
 

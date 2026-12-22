@@ -428,6 +428,20 @@ git log --oneline HEAD..MERGE_HEAD -- <文件>                # 上游改了什�
 - 解决：以上游为准，再把三处放回。前提：`Buffer.update` 仍按 `example_id` 分组、由平组判断决定一组是否进入 `rollout_buffer`；`compute_advantages` 仍按连续的 `rollouts_per_example` 个 rollout 分组；`results` 仍与 `train_rollouts` 一一对应，值为 None 时该 rollout 不产生样本。上游改了其中任何一点时按新代码调整 `grpo_sample_exclude.py`。上游自己提供“排除出基线”的过滤器时，比较两种做法，再决定是否删去 T75。
 - 测试：`fork/patches/tests/grpo/test_sample_exclude.py`（其中一个用例按语法树检查 `grpo_orch.py` 的挂接位置，挂接点移动后它会失败）、`fork/patches/tests/grpo/test_thor_env.py` 与 `fork/patches/tests/grpo/test_thor_env_pool.py`（`fork/dev test patches`；与 THOR 比较的用例需要 `THOR_ROOT` 指向 owner 的 THOR 检出目录，没有时跳过），以及上游的 `tests/grpo/test_buffer.py`。
 
+### T85 长上下文的 MTP 图预留（`SUROGATE_FORK_SERVE_MTP_GRAPH_MIB=N`，默认关闭）
+
+- 文件：`layouts_impl.h`（`build_sequence_plan` 的 MTP 分支中超过 4096 的 82 MiB 改为 `surogate_fork::mtp_graph_allowance::long_context_bytes(82 MiB)`，与 T67、T68 共用这个文件）；`program_impl.h`（`prepare_graphs` 的图预留检查：`mtp_plan`、无法归属时的 `refuse_unattributed`、异常信息后的 `refusal_note`，与 T67 共用）；`registry.cpp`（`kv_sizing_free_bytes` 的后端参数改为 `kv_sizing_backend(...)`，与 T66、T68 共用）；三个文件各一行 include。原因与 5090 检查见 [performance.md](performance.md#mtp-服务长上下文的图预留与空闲引擎的-prompt-打包ledger-t85t86以及没有实现的按会话草稿数)。
+- 反向回放：90 天前三个文件都不存在；14 天（`7076a14a`）与 30 天（`52349be1`）`layouts_impl.h`、`program_impl.h` 0/0，`registry.cpp` 1/1：它改的 `kv_sizing_free_bytes` 调用是 2026-10-22 的 #153 才加的。
+- 解决：以上游为准，再把各处放回。上游自己标定 MTP 的每 lane 预留（像 qwen3_5 `variant.h` 的 `ordinary_graph_allowance_per_lane_bytes` 那样）或在捕获后归还余量时，比较两种做法，再决定是否删去 T85。上游给 MTP profile 加拓扑类时，`test_every_mtp_profile_list_is_one_topology_class` 失败，拒绝信息里的“每 lane”要改为按类计算。上游改了 `kv_sizing_free_bytes` 的规则（例如有草稿头时也计 bank）时，删去 `registry.cpp` 的 hook。两处耦合（无法归属时拒绝、计入 bank）只在 `lowers(capacity)` 时打开，它假定 MTP profile 以 `capacity - 1` 结束：上游改动 `validate_graph_profiles` 的端点或某个目标的 `mtp_graph_profiles` 不再以 `graph_profiles_through(capacity - 1, …)` 结束时，`test_every_mtp_profile_list_ends_at_capacity_minus_one` 失败，`lowers` 要改为按规划器实际预留的数判断。
+- 测试：`fork/patches/tests/native/test_mtp_graph_allowance.py`（`fork/dev test patches`，不需要 GPU）。
+
+### T86 空闲 MTP 引擎的 prompt-only 打包（`SUROGATE_FORK_SERVE_MTP_PACKED_PREFILL=1`，默认关闭）
+
+- 文件：`runtime/generation/readout_policy.h`（`can_pack_prefill_only` 末尾加默认为 false 的 `pack_mtp` 参数与 `enabled` 中的一项）；`runtime/engine/concurrent_executor.h`（include 一行；打包分支的调用多传 `surogate_fork::mtp_packed_prefill::enabled()`）。`fork_native.cmake` 给上游的 `sinfer_executor_failure_lock_test` 加 fork 头文件目录（它在 `sinfer_engine` 之外编译 `concurrent_executor.h`）。
+- 反向回放：90 天前两个文件都不存在；14 天 0/0；30 天 `readout_policy.h` 不存在，`concurrent_executor.h` 有 2 个冲突块（这期间打包分支为 DFlash 的候选读出改写过）。
+- 解决：以上游为准，再把参数与调用放回。上游自己让 MTP 打包时删去 T86。`mtp_packed_prefill.h` 按执行器的读法读 `SUROGATE_SERVE_MTP_STAGE_TOGETHER`（只有 `0` 是关）：上游改名或改读法时一起改，`test_mtp_engine_stages_several_prompts` 与 `test_header_reads_staging_like_the_executor` pin 着两边。pin 检查零 lane 混合轮对 MTP prompt 的前提（空的 decode 集合不被拒绝、每段带草稿头的 KV 行与视图、decode 行的工作在 `rows > 0` 之下）：上游改动这些时 `test_zero_lane_mixed_round_takes_mtp_prompts` 失败，先确认零 lane 的 MTP 轮仍然对齐每段的草稿头，再更新 pin。
+- 测试：`fork/patches/tests/native/test_mtp_packed_prefill.py`；GPU 主机上开关打开时上游的 `sinfer_executor_failure_lock_test` 也应通过。
+
 ### 移动过的上游笔记与删除的文件
 
 - 上游修改已移动的笔记：没有冲突，修改合入 `docs/upstream-notes/` 中的文件。

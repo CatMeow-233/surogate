@@ -7,6 +7,7 @@
 #include "ops/linear/w8a8/w8fp8_plane.h"
 #include "family/impl/runtime/instance.h"
 #include "family/impl/runtime/program.h"
+#include "surogate_fork/mtp_graph_allowance.h"
 #include <cstdio>
 #include <cstdlib>
 #include <string_view>
@@ -2627,7 +2628,8 @@ void ProgramImplCore::prepare_graphs() {
         // error naming bytes this one had never allocated. Say so and continue
         // -- the headroom the pool reserves is what actually protects serving,
         // and it is checked against the device, not against this delta.
-        if (!prepared.attributed) {
+        const bool mtp_plan = speculative_backend == SpeculativeBackend::Mtp; // ledger T85
+        if (!prepared.attributed && !surogate_fork::mtp_graph_allowance::refuse_unattributed(mtp_plan, capacity)) {
             std::fprintf(stderr,
                          "CUDA Graph preparation: device free fell by %zu bytes against a planned "
                          "allowance of %zu, but this figure counts every process on the device "
@@ -2637,7 +2639,9 @@ void ProgramImplCore::prepare_graphs() {
         } else {
             throw std::runtime_error("CUDA Graph preparation consumed " + std::to_string(consumed) +
                                      " bytes, exceeding the planned allowance of " +
-                                     std::to_string(graph_allowance_bytes) + " bytes");
+                                     std::to_string(graph_allowance_bytes) + " bytes" +
+                                     surogate_fork::mtp_graph_allowance::refusal_note(
+                                         mtp_plan, capacity, consumed, batch_capacity, prepared.attributed));
         }
     }
     // surogate vendor patch (PATCHES.md #27): prefill CUDA graphs.

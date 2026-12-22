@@ -28,6 +28,7 @@
 #include "api/ops/swa.h"
 #include "surogate_fork/elastic_checkpoints.h"
 #include "surogate_fork/sampling_row_pool.h"
+#include "surogate_fork/mtp_graph_allowance.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -1223,7 +1224,9 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
                     const std::uint64_t final_visible = std::min<std::uint64_t>(
                         impl->capacity,
                         static_cast<std::uint64_t>(profile.max) + 2ULL * impl->draft_window);
-                    return (final_visible <= 4096 ? 12ULL : 82ULL) * kMiB;
+                    return final_visible <= 4096 ? 12ULL * kMiB
+                                                 : surogate_fork::mtp_graph_allowance::long_context_bytes( // ledger T85
+                                                       82ULL * kMiB);
                 },
                 "MTP graph allowance");
             impl->graph_allowance_bytes =

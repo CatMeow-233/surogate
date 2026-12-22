@@ -2172,3 +2172,84 @@ tests = [
     "fork/patches/tests/grpo/test_thor_env_pool.py",
 ]
 conflict_history = []
+
+[[topic]]
+id = "T85"
+title = "serve: the per-lane MTP graph allowance at long contexts as a switch, refused loudly when too small"
+commits = []
+switch = "SUROGATE_FORK_SERVE_MTP_GRAPH_MIB=N (an integer in [1, 65536]; default unset: upstream's 82 MiB a lane per topology class for MTP profiles whose final window passes 4096 tokens; set, N MiB, the 12 MiB of the shorter profiles unchanged and the class taking the larger, so N < 12 books 12; any other value throws at plan time; read once per process and printed once at startup; it acts only on a plan whose allowance it lowers (capacity past 4096 tokens and N < 82; at contexts up to 4096 or N >= 82 the plan is upstream's apart from any larger booking); no arithmetic changes, so per-request outputs are bit-identical at the same batch schedule, but the KV capacity an automatic plan resolves to grows, which can change admission and preemption under memory pressure and with them the batch composition; where it lowers the allowance, the engine refuses to start when the captured graphs exceed the bound also when the driver cannot attribute the footprint to this process, so a startup must not overlap another process's allocations on the same device, and an automatic capacity is sized after the --enable-lora adapter banks, as upstream sizes plans without a draft head, so with adapters the KV is smaller than the freed graph room alone gives)"
+# build_sequence_plan (layouts_impl.h) books MTP graph memory per exact batch size as the sum over topology classes
+# of the largest per-profile figure: (final_visible <= 4096 ? 12 : 82) MiB, final_visible = min(capacity,
+# profile.max + 2 x draft_window). Every target's mtp_graph_profiles leaves its profiles in class 0, so any MTP plan
+# whose capacity passes 4096 books 82 MiB a lane: 2.56 GiB at 32 lanes and capacity 8192, where PATCHES.md #153
+# records 289-301 MiB of graphs captured (Qwen3.6-35B-A3B, MTP 2, 32 lanes; the GPU is not named). The allowance is
+# part of device_reservation_bytes, so an automatic KV capacity gives it up for the engine's lifetime. Hooks:
+# layouts_impl.h's MTP lambda returns surogate_fork::mtp_graph_allowance::long_context_bytes(82 MiB) above 4096;
+# program_impl.h's allowance check (prepare_graphs) refuses an unattributed excess too when the plan is MTP and the
+# switch lowers its allowance (refuse_unattributed(mtp_plan, capacity)) and appends refusal_note to the message: the
+# value set, the MiB a lane booked (max(N, 12)), the MiB a lane the capture took, and the two ways out; registry.cpp
+# passes kv_sizing_backend(backend, effective.max_context) to runtime::kv_sizing_free_bytes, which reads such a plan as
+# a plan without a draft head, because #153 relies on the 82 MiB slack to hold the adapter banks. "Lowers" is
+# lowers(capacity): switch set, N < 82, capacity > 4096; every target's mtp_graph_profiles ends at capacity - 1
+# (program_impl.h's validate_graph_profiles enforces it), so the last profile's final window is the capacity. No measured 5090 value exists for any target, so nothing is calibrated in code:
+# performance.md gives the measurement and the value to set. Calculated gain at 16 MiB (about 1.7x #153's 9.0-9.4 MiB
+# a lane): 2.06 GiB at 32 lanes, 67,584 FP8 KV tokens on the 27B (32 KiB a token); 0 at the 2304-token board. CPU
+# proof: fork/patches/tests/native/test_mtp_graph_allowance.py compiles the planner's MTP branch cut from
+# layouts_impl.h with qwen3_5's mtp_graph_profiles, graph_profiles_through and decode_batch_capacity cut from their
+# files (unset: 32 x 82 MiB at 32 lanes and capacity 8192; set: N MiB a lane). Compiled (registry.cpp, the qwen3_5 and
+# qwen3_5_moe variant TUs, g++ 13; qwen3_5 and registry.cpp at -O3) without a GPU; the 5090 check is in
+# fork/docs/performance.md ("MTP 服务").
+files = [
+    "csrc/src/serve/family/impl/runtime/layouts_impl.h",   # shared with T67, T68
+    "csrc/src/serve/family/impl/runtime/program_impl.h",   # shared with T67
+    "csrc/src/serve/targets/registry.cpp",                 # shared with T66, T68
+]
+fork_files = [
+    "fork/native/include/surogate_fork/mtp_graph_allowance.h",
+    "fork/patches/tests/native/test_mtp_graph_allowance.py",
+]
+tests = ["fork/patches/tests/native/test_mtp_graph_allowance.py"]
+conflict_history = [
+    "2026-12-22 three-way merge rehearsal (git merge-file, base the 2026-10-23 sync point, the working-tree file with and without the T85 hunks against the file 14 days (7076a14a) and 30 days (52349be1) back): layouts_impl.h and program_impl.h 0/0 either way; registry.cpp 1/1 with the hunk and 0/0 without it, because the kv_sizing_free_bytes call it edits arrived with PATCHES.md #153 on 2026-10-22; all three absent 90 days back (f7980a9e). Upstream changed them 11/4, 20/9 and 8/4 times in the 30/14-day windows",
+]
+
+[[topic]]
+id = "T86"
+title = "serve: prompt-only packed prefill rounds on an MTP engine"
+commits = []
+switch = "SUROGATE_FORK_SERVE_MTP_PACKED_PREFILL=1 (default off: upstream, an MTP engine with no lane decoding prefills its staged prompts one run_prefill_step at a time; on, two or more staged prompts share one zero-lane mixed round, as an engine without a draft head does since PATCHES.md #95; read once per process; results differ within tolerance: a packed prompt is cut into chunks by what is left of the round's window, so its recurrent state and GEMM shapes differ from a lone prefill and greedy tokens can change at near-ties; off with SUROGATE_SERVE_MTP_STAGE_TOGETHER=0: the fork header reads that variable as the executor does and disables packing, because admission there still stages one deferred prompt a pass and prompts longer than one window would pile up and pack; no effect on pipelined engines, which leave the loop iteration before this branch)"
+# readout_policy.h's can_pack_prefill_only allows the packed branch (concurrent_executor.h, after the staging wait)
+# only for SpeculativeBackend::None, a DFlash candidate readout, or DFlash with SUROGATE_SERVE_DFLASH_PACKED_PREFILL=1;
+# #95 left MTP out as "not validated". An MTP engine already stages a burst of arrivals together
+# (SUROGATE_SERVE_MTP_STAGE_TOGETHER, default on), and the program's zero-lane mixed round already takes MTP prompts:
+# launch_mixed_round accepts an empty decode set (pipeline stages use it), each prompt segment carries its own head KV
+# table row, head view and shifted ids (the head is aligned over every segment), and the decode-row work is guarded by
+# rows > 0. Hooks: can_pack_prefill_only gains a defaulted last parameter pack_mtp (false keeps upstream's function for
+# every input, so upstream's test_readout_policy.cpp and every other caller are unchanged) and enables MTP with it;
+# concurrent_executor.h passes surogate_fork::mtp_packed_prefill::enabled(). fork_native.cmake gives
+# sinfer_executor_failure_lock_test the fork include directory (it compiles concurrent_executor.h outside
+# sinfer_engine). The prefill CUDA graphs are not lost: MTP prompt rounds run eagerly upstream (PATCHES.md #27 note).
+# Expected (calculated, not measured): #95 measured a packed round of about 2,048 prompt tokens at about 10,300 tok/s
+# against 5,400 for a lone 200-token prompt on a 5090 without a draft head; applied to 4-8 simultaneous 200-token
+# prompts on an idle MTP engine, max TTFT about 35-45% lower; steady decode unchanged. Unverified: that the head's KV
+# written per segment of a zero-lane round leaves the next verify round's acceptance unchanged (the fake-state test
+# the plan asked for needs the device round; the CPU test pins the segment fields instead). CPU proof:
+# fork/patches/tests/native/test_mtp_packed_prefill.py compiles can_pack_prefill_only as it stands beside the upstream
+# body as an oracle over all inputs. Compiled (engine.cpp at -O3, test_readout_policy.cpp and
+# test_executor_failure_lock.cpp syntax-only, g++ 13) without a GPU; the 5090 check is in fork/docs/performance.md
+# ("MTP 服务").
+files = [
+    "csrc/src/serve/runtime/generation/readout_policy.h",
+    "csrc/src/serve/runtime/engine/concurrent_executor.h",
+]
+fork_files = [
+    "fork/native/cmake/fork_native.cmake",   # include directory for sinfer_executor_failure_lock_test (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T46, T58, T62, T63, T66–T68)
+    "fork/native/include/surogate_fork/mtp_packed_prefill.h",
+    "fork/patches/tests/native/test_mtp_packed_prefill.py",
+    "fork/patches/bench/mtp_burst_ttft.py",   # burst TTFT and greedy capture for the 5090 check
+    "fork/patches/tests/native/test_mtp_burst_ttft.py",
+]
+tests = ["fork/patches/tests/native/test_mtp_packed_prefill.py", "fork/patches/tests/native/test_mtp_burst_ttft.py"]
+conflict_history = [
+    "2026-12-22 three-way merge rehearsal (git merge-file, base the 2026-10-23 sync point, with and without the T86 hunks against the file 14 days (7076a14a) and 30 days (52349be1) back): readout_policy.h 0/0 at 14 days and absent at 30; concurrent_executor.h 0/0 at 14 days, 2 conflict blocks at 30 days with the hunks (0 without), because the packing branch was rewritten for DFlash candidate readouts in between; both absent 90 days back (f7980a9e). Upstream changed concurrent_executor.h 13/4 and readout_policy.h 1/0 times in the 30/14-day windows",
+]

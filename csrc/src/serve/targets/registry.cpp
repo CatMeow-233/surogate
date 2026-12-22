@@ -24,6 +24,7 @@
 #include "targets/qwen4exp/impl/config.h"
 #include "surogate_fork/serve_derived_projection.h"
 #include "surogate_fork/elastic_checkpoints.h"
+#include "surogate_fork/mtp_graph_allowance.h"
 
 #include <chrono>
 #include <cstdio>
@@ -501,7 +502,9 @@ ConstructedTarget construct_registered(const EngineOptions& options, DeviceConte
     device.synchronize();
     const std::size_t free_after_adapter_banks = current_free_device_bytes();
     const std::size_t sizing_free_bytes = runtime::kv_sizing_free_bytes(
-        kv_policy, effective.speculative.backend, free_before_adapter_banks, free_after_adapter_banks);
+        kv_policy, surogate_fork::mtp_graph_allowance::kv_sizing_backend(effective.speculative.backend, // ledger T85
+                                                               effective.max_context),
+        free_before_adapter_banks, free_after_adapter_banks);
     if (memory_trace_enabled()) {
         std::fprintf(stderr,
                      "mem-trace sizing: derived planes projected %zu MiB, adapter banks %zu MiB "

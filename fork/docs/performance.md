@@ -1777,3 +1777,105 @@ for d in 1 2 3; do python3 -I fork/patches/bench/serve_greedy_diff.py diff lk0_d
 - 第 1 步的 `serve_lookup_draft.py` 摘要按类给出首 token 之后的 decode tok/s；`serve_1_*.log` 最后一行 `lookup draft (ledger T78) final: ...` 给出各来源的轮数、草稿接受数与“不同处谁对”的计数。证实：rewrite 与 extract 类在同一草稿数下 tok/s 高于关闭时，`lookup right` 明显多于 `head right`；若某个草稿数（2 或 3）开着查找超过了关闭时最好的草稿数，说明查找让更宽的验证划算。证伪：rewrite/extract 的 tok/s 与关闭时相差在重复误差（BENCHMARKS.md：同一构建同一张卡约 0.6%）之内，或 `head right` 与 `lookup right` 相当（head 本来就会复制）。prose 类应与关闭时相差在误差之内；明显变慢说明 host 端的工作（索引、选择）进入了关键路径，用 `SUROGATE_SERVE_ROUND_TIMING=1` 对照轮时间。
 - 多个 lane（可选）：`--max-num-seqs 8 --spec-max-lanes 8`，8 个并发的长上下文 rewrite 请求，开关打开、`_TRACE=1`。读 `serve_1_*.log` 的 `index builds` 与 `no slot`：`index builds` 应约等于请求数（每个请求的 lane 建一次），不随轮数增长；`no slot` 约为（并发 lane 数 − `_LANES`）× 轮数。`index builds` 随轮数增长说明 lane 池在抖动，是缺陷。
 - 只有这些在卡上测得之后才能讨论默认值；目前默认关闭，因为结果虽在温度 0 时应逐位相同，速度可能变慢（不同处选错时），且没有测量。
+
+## MTP 服务：长上下文的图预留与空闲引擎的 prompt 打包（ledger T85、T86），以及没有实现的按会话草稿数
+
+两个开关都默认关闭（与上游相同），互相独立，只对 `--spec mtp` 的引擎起作用。下面的收益都是按代码与 BENCHMARKS.md 已有的行计算的，没有在 GPU 上测过。
+
+| topic | 开关 | 结果 | 默认 | 为什么默认关闭 |
+|---|---|---|---|---|
+| T85 | `SUROGATE_FORK_SERVE_MTP_GRAPH_MIB=N` | 只在它降低预留的计划上起作用（容量超过 4096 且 N < 82）；没有算术改变，批的调度相同时每个请求的输出逐位相同，但 `--kv-capacity auto` 解析出的 KV 容量变大，在显存压力下准入、抢占可能不同，批的组成与数值也就可能不同；值太小时引擎拒绝启动；`--enable-lora` 时 KV 按分配 bank 之后的显存计算；启动时不能与同卡上另一个进程的分配重叠（见下文） | 关闭（每 lane 82 MiB） | 没有任何目标在 5090 上测过 MTP 图的每 lane 字节，N 要由 owner 先量出来 |
+| T86 | `SUROGATE_FORK_SERVE_MTP_PACKED_PREFILL=1` | 不同（容差）：打包的 prompt 按轮内剩余窗口切块，循环状态（GDN）与 GEMM 形状与单独 prefill 不同，贪心 token 可能在接近平局处改变 | 关闭 | 改变数值；TTFT 收益与草稿头的接受率都要在卡上确认 |
+
+与 base 中已有开关的组合：T85 与 T66–T68 都只改启动时扣掉的字节，彼此相加；T68 的 checkpoint 网关看的是空闲显存，T85 让 KV 拿走更多，`--kv-capacity auto` 下 checkpoint 仍大约是承诺的那一个。T86 与 `SUROGATE_SERVE_DFLASH_PACKED_PREFILL` 作用于不同后端；`SUROGATE_SERVE_MTP_STAGE_TOGETHER=0` 时 T86 关闭（fork 头文件按执行器的读法读这个变量：只有 `0` 是关）。这一条不是自然成立的：该设置下准入每次仍以推迟首块的方式暂存一个 prompt，比一个窗口长的 prompt 会跨轮累积，不关闭的话空闲时仍会打包；`SUROGATE_SERVE_MTP_MIXED_VERIFY` 只管有 decode lane 的轮，T86 的轮没有 decode lane；流水线引擎在这个分支之前就离开循环，不受影响。T58、T62、T63（GGUF decode）不经过 prompt 轮，与 T86 无关。
+
+### T85：MTP 图预留按开关给出
+
+`build_sequence_plan`（`family/impl/runtime/layouts_impl.h`）为 MTP 计划按每个确切批大小预留图内存：各拓扑类中最大的 profile 数，profile 的最终窗口（`profile.max + 2 × draft_window`，不超过容量）不超过 4096 时 12 MiB，超过时 82 MiB。所有目标的 `mtp_graph_profiles` 都只有类 0，所以容量超过 4096 的 MTP 计划每 lane 预留 82 MiB：32 lane、容量 8192 时 2.56 GiB，而 PATCHES.md #153 记下的实际捕获是 289–301 MiB（Qwen3.6-35B-A3B，MTP 2，32 lane，文中没写 GPU）。这笔预留计入 `device_reservation_bytes`，自动 KV 容量为它让出空间，整个进程都不归还。
+
+`SUROGATE_FORK_SERVE_MTP_GRAPH_MIB=N` 把超过 4096 的 profile 改为每 lane N MiB（`fork/native/include/surogate_fork/mtp_graph_allowance.h`）。短 profile 的 12 MiB 不变，同一类取较大者，所以 N < 12 等于 12。不是 1–65536 的整数时在建计划时抛出异常。启动时打印一行 `SUROGATE_FORK_SERVE_MTP_GRAPH_MIB=N: MTP graphs past 4096 tokens booked at N MiB …`。开关只在它确实降低预留的计划上起作用（`lowers(capacity)`：容量超过 4096，且 N < 82；所有目标的 `mtp_graph_profiles` 都以 `capacity - 1` 结束，`program_impl.h` 的 `validate_graph_profiles` 也强制这一点，所以最后一个 profile 的最终窗口就是容量）。容量不超过 4096（2304 的 board）或 N ≥ 82 时预留与上游相同或更大，下面两处耦合（无法归属时拒绝、LoRA bank 计入）都不打开，行为与上游相同。
+
+值太小不会悄悄通过：上游在图捕获之后，若本进程（NVML 归属）的占用超过预留就拒绝启动，无法归属时只警告；开关降低了预留的 MTP 计划在无法归属时也拒绝，异常信息写出所设的值、实际预留的每 lane MiB（N < 12 时为 12）、捕获每 lane 用了多少 MiB，以及“调大或取消开关”。代价：无法归属的数字包含同一张卡上所有进程，上游正因为另一个引擎在这段时间里加载权重曾让启动失败才改为只警告。开关打开时，启动（图捕获）不能与同卡上另一个进程的分配重叠；在 NVML 无法按进程归属的主机或容器里，每次启动都是无法归属的，此时另一个进程的分配会让启动失败，失败信息会注明数字可能包含其他进程。
+
+LoRA：有草稿头时，上游的自动 KV 容量按分配 `--enable-lora` 适配器 bank 之前的空闲显存计算（`runtime::kv_sizing_free_bytes`），#153 靠 82 MiB 的余量容纳 bank。开关降低了预留时 `registry.cpp` 把 MTP 计划当作没有草稿头的计划，按分配 bank 之后的空闲显存计算（`mem-trace sizing` 一行显示 `counted`），所以 `--enable-lora` 时 KV 比只算省下的图预留要小。容量不超过 4096 或 N ≥ 82 时不计入（显示 `not counted`，与上游相同）：`runtime/engine/kv_capacity.h` 记录过在 MTP 计划上计入 bank 会拒绝本来能服务的计划。
+
+预期（计算，未测量）：取 N = 16（#153 的 9.0–9.4 MiB/lane 的约 1.7 倍），32 lane 时多出 2.06 GiB，27B 的 FP8 KV（每 token 32 KiB）约 67.6k token；64 lane 约 4.1 GiB。`--max-model-len 2304` 的 board 配置为 0（不超过 4096）。
+
+### T86：空闲 MTP 引擎上的 prompt-only 打包
+
+没有 lane 在 decode 时，执行器只在没有草稿头、或 DFlash 打开 `SUROGATE_SERVE_DFLASH_PACKED_PREFILL=1` 时把暂存的 prompt 打包进一个只含 prompt 的轮（`concurrent_executor.h`，`can_pack_prefill_only`，PATCHES.md #95）；MTP 引擎虽然把同时到达的 prompt 一起暂存（`SUROGATE_SERVE_MTP_STAGE_TOGETHER`，默认打开），但仍一个一个 `run_prefill_step`。程序端早已支持：`launch_mixed_round` 接受空的 decode 集合（流水线 stage 在用），每个 prompt 段带自己的草稿头 KV 行、视图与右移一位的 id，所以草稿头在每段上对齐，与有 decode lane 时的混合轮相同；decode 行的工作都在 `rows > 0` 之下。开关打开后 `can_pack_prefill_only` 的新参数 `pack_mtp`（默认 false，上游的测试与其他调用者不变）让 MTP 也走这个分支。MTP 的 prompt 轮在上游本来就不用 CUDA graph，打包不会失去 prefill 图。
+
+预期（计算，未测量）：#95 在 5090 上（没有草稿头，Rune Q4_K_M）测得约 2,048 token 的打包轮约 10,300 tok/s，单独一个 200 token 的 prompt 约 5,400 tok/s；照此，空闲 MTP 引擎上同时到达 4–8 个 200 token 的 prompt，最大 TTFT 约低 35–45%；稳态 decode 不变。未验证：零 lane 轮按段写入的草稿头 KV 不改变下一轮验证的接受率（需要设备上的轮，CPU 测试只 pin 了每段的字段）。
+
+### 按会话的草稿数（计划 P3-4 a）：没有实现
+
+想法是每个会话按自己测到的接受率选草稿数 0..D（0 即不推测），让推测永远不比不推测慢。先在 CPU 上回放了策略（`fork/patches/bench/mtp_window_sim.py`，输入全部来自 BENCHMARKS.md）：
+
+- 27B UD-Q4_K_M GGUF（5090，1 用户，草稿 1/2/3 为 83.3/76.9/69.9 tok/s，接受率没有报告，借用 35B 测到的 71.6/55/45%，没有不推测的行，T1/T0 取 1.25 或 1.45）；
+- 35B-A3B（5090，专家在主机内存，不推测 32.6，草稿 1/2/3 为 35.2/34.6/32.6，接受率 71.6/55/45%，轮的代价由此精确得出）；
+- Flash-Next（DGX Spark，不是 5090）：MTP 2/3 在散文上每轮 2.34/2.69 token，agent 运行中第三个草稿 82% 被接受，MTP 3 的轮比 MTP 2 贵约 20%。
+
+策略：每个会话按位置记 P(接受 ≥ j)（只在该位置被观测时衰减，半衰期 64 次），用标定的轮代价选 E(k)/T(k) 最大的 k；比当前好 2% 才换（换到 0 要 5%，因为从窄轮回来的第一轮不验证草稿）；比当前更宽的窗口每 16 轮探测一次，确认不换时间隔加倍到 64。一个宽度 D 的轮同时给出所有更小窗口本来会接受的个数（MTP 草稿是逐个生成的，接受停在第一个拒绝），所以只有更宽的窗口需要探测。
+
+`python3 -B fork/patches/bench/mtp_window_sim.py`（400 个会话，每个 400 轮，seed 1）的结果。每一格都相对于该混合下最好的固定草稿数（括号里写出是哪一个）；括号后是相对于同宽度固定草稿数的第二个数字：
+
+| 工作负载（会话组成；最好的固定草稿数） | 全部窗口 {0..D}（需要每个窗口一组 MTP 图） | {0, D}（今天可实现：窄轮或宽轮） | {0, 1}（`--draft-tokens 1`） |
+|---|---|---|---|
+| 27B GGUF，T1/T0 = 1.25（60% 实测接受率，30% agent，10% 低接受率；固定 1） | +3.9%（比固定 3 高 10.4%） | −3.9%（比固定 3 高 2.1%） | −0.01% |
+| 同上，T1/T0 = 1.45（固定 1） | +4.4%（比固定 3 高 10.9%） | +1.5%（比固定 3 高 7.9%） | +0.4% |
+| 35B，同样的组成（固定 2） | +6.7%（比固定 3 高 7.2%） | +6.9%（比固定 3 高 7.4%） | −3.2%（比固定 1 高 1.0%） |
+| 35B，只有实测的接受率（固定 1） | −1.2%（比固定 3 高 6.7%） | −8.5%（比固定 3 低 1.2%） | −0.6% |
+| Spark，一半散文一半 agent（固定 3） | −0.2%（只有 {2, 3}） | — | — |
+| Spark，会话中途散文与 agent 互换（固定 3） | −2.1% | — | — |
+
+表里的“按会话最优”（`oracle per session`，脚本的另一行）是按每个会话第一个 profile 预先选的固定窗口，不是上界：会话中途变化时它可以低于最好的固定值（Spark 互换：−0.96%）。
+
+结论：只用实测的行时，没有一个策略比最好的固定草稿数快：全部窗口 −0.2% 到 −2.1%，今天可实现的 {0, D} 与 {0, 1} 为 −8.5% 与 −0.6%（35B），与 DFlash 的经验一致（serving-models.md：微调过的 26B-A4B 上固定 7 个草稿比 `--spec-adaptive` 快）。收益只出现在会话之间接受率差别很大的混合里，而这些混合中的 agent 会话与低接受率的会话是假设的，5090 上没有测过（仓库测到的微调合并模型对自己的 MTP 头接受 78–81%）。在这样的假设混合里，今天可实现的 {0, 3} 在 35B 上是 +6.9%，超过下面重新考虑的约 4% 门槛；在 27B GGUF 上是 −3.9% 或 +1.5%（取决于没有测过的 T0），{0, 1} 不到 0.5%。所以不写引擎代码的决定只依赖一点：那些混合没有被测到。全部窗口的版本还要为每个窗口捕获一组 MTP 图（`mtp_impl.h` 的 frame 张量按 D 的宽度布局，主机 ingress/egress 的步长也是 D），改动大，这里无法验证。
+
+和 DFlash 自适应的区别：`family/impl/adaptive_dflash.h` 按（批大小、上下文段）在所有会话之间学习每个窗口的“每个提交 token 的秒数”，只从在该窗口上跑过的轮学习，每 32 次决定探测最久没用的窗口，好 10% 才换。这里的策略按会话学习接受率、按批大小标定轮代价，一个宽轮就给出所有更小窗口的答案。回放显示这能减少探测的损失，但没有改变结论：工作负载均匀时，任何自适应策略都只能追平最好的固定值，并付出探测的代价。
+
+重新考虑的条件（卡上）：用 `--request-log-jsonl` 记录真实会话的 `accepted_per_position`，如果同一个引擎上会话之间的接受率分布像上表的混合那样分散（一部分会话第一个草稿的接受率低于不推测的平衡点，27B GGUF 上约为 T1/T0 − 1），再把这些分布和量到的 T0–T3 填进 `mtp_window_sim.py` 的 `workloads()` 重跑；{0, D} 相对于最好的固定草稿数超过约 4% 时值得实现 {0, D}（不需要新的图），全部窗口比 {0, D} 再高约 4% 时才值得做每窗口的图。
+
+### 验证（无 GPU）
+
+2026-12-22，4 vCPU 虚拟机，无 GPU，GCC 13：
+
+- `fork/patches/tests/native/test_mtp_graph_allowance.py`（43 项）：把 `layouts_impl.h` 中 MTP 分支的原文、`graph_topology_allowance`、`checked_mul`/`checked_add`，`target_support.h` 的 `graph_profiles_through`，`api/types.h` 的 `decode_batch_capacity` 与 qwen3_5 的 `mtp_graph_profiles` 截取出来编译：不设开关时 32 lane、容量 8192 为 32 × 82 MiB（2.56 GiB），2304 的 board 为 128 × 12 MiB；设为 N 时为每 lane N MiB，不超过 4096 的计划不变，N < 12 等于 12；非法值抛出异常；拒绝信息只在开关降低预留的 MTP 计划上追加，并写出实际预留的 MiB；KV 定容的后端与无法归属时的拒绝只在开关降低预留时改变，且 `lowers(capacity)` 在一组容量、窗口、lane 数与 N 上恰好等于“规划器的 MTP 分支预留得比上游少”（容量 ≤ 4096 或 N ≥ 82 时与上游相同）。pin 检查三处 hook、`registry.cpp` 传入的 `effective.max_context` 就是规划器的容量，并检查所有目标的 `mtp_graph_profiles` 都不设拓扑类、都以 `capacity - 1` 结束。
+- `fork/patches/tests/native/test_mtp_packed_prefill.py`（18 项）：把 `readout_policy.h` 的 `can_pack_prefill_only` 原文与上游的函数体（作为参照）一起编译，在全部 3 × 16 种输入上，`pack_mtp` 为 false 或省略时与上游相同；为 true 时只有 MTP 改变，且恰好在没有 decode lane 时打包；开关只认 `1`，且 `SUROGATE_SERVE_MTP_STAGE_TOGETHER=0` 时关闭。pin 检查执行器的调用、打包分支（`packable >= 2` 时 `run_mixed_round(RoundMembership{})`）、流水线在此之前离开、MTP 的一起暂存，以及零 lane 混合轮对 MTP prompt 的前提。
+- `fork/patches/tests/native/test_mtp_burst_ttft.py`（4 项）：卡上测量用的客户端对本机的假服务器（其中一个请求返回 HTTP 429）运行：失败的请求被记录而不是让整次运行崩溃，所在的 burst 不进统计，退出码 2，`--out` 仍然写出；`diff` 把失败的请求与不同的文本分开计数。
+- `fork/patches/tests/native/test_mtp_window_sim.py`（10 项）：回放的固定草稿数还原它所依据的行（35B 的 32.6/35.2/34.6/32.6，27B 的 83.3/76.9/69.9，Spark 的 59.5/57.1，误差 1.5% 以内）；宽轮对更小窗口的反事实在同一组随机数上成立。
+- 编译：`registry.cpp`、`engine.cpp`（包含 `concurrent_executor.h`）与 qwen3_5 的 `variant.cpp`（实例化 `layouts_impl.h` 与 `program_impl.h`）按 `sinfer_engine` 的头文件目录与 `-O3 -DNDEBUG` 编译通过，目标文件里有 fork 函数的符号；qwen3_5_moe 的 `variant.cpp`、上游的 `test_readout_policy.cpp` 与 `test_executor_failure_lock.cpp`（加 fork 头文件目录）语法检查通过。没有链接，也没有在 GPU 上运行。
+
+### RTX 5090 测量（未验证）
+
+```bash
+# T85 第 1 步：量出每 lane 的 MTP 图字节（不设开关）。27B nvfp4-all 与 35B-A3B，草稿 1/2/3，32 与 64 lane。
+for d in 1 2 3; do for lanes in 32 64; do
+  SUROGATE_SERVE_MEM_TRACE=1 surogate serve <artifact> --spec mtp --draft-tokens $d --spec-max-lanes all \
+    --max-num-seqs $lanes --max-model-len 32768 --kv-capacity auto 2>&1 | grep -E 'KV capacity|decode graphs captured'
+done; done
+# T85 第 2 步：N = ceil(1.5 × 第 1 步里最大的 observed/lanes)，同样的组合再启动一次。
+SUROGATE_FORK_SERVE_MTP_GRAPH_MIB=<N> SUROGATE_SERVE_MEM_TRACE=1 surogate serve <artifact> --spec mtp --draft-tokens 3 \
+  --spec-max-lanes all --max-num-seqs 64 --max-model-len 32768 --kv-capacity auto 2>&1 | grep -E 'KV capacity|MTP_GRAPH_MIB'
+# T85 第 3 步：LoRA 与草稿头一起：--enable-lora --max-loras 1 --max-lora-rank 16，开关打开，读 mem-trace sizing 一行。
+# T85 第 4 步：开关打开时的贪心输出与不设开关时比较（同一并发、同一请求集合，KV 不成为瓶颈）。
+python3 -I fork/patches/bench/serve_greedy_diff.py run --url http://127.0.0.1:8080 --model <name> --out off.jsonl
+python3 -I fork/patches/bench/serve_greedy_diff.py run --url http://127.0.0.1:8080 --model <name> --out on.jsonl
+python3 -I fork/patches/bench/serve_greedy_diff.py diff off.jsonl on.jsonl
+
+# T86：27B nvfp4-all（与 9B）--spec mtp --draft-tokens 1 --max-num-seqs 8，空闲引擎上 4 与 8 个同时到达的约 200 token prompt。
+surogate serve <artifact> --spec mtp --draft-tokens 1 --max-num-seqs 8
+python3 -I fork/patches/bench/mtp_burst_ttft.py --url http://127.0.0.1:8080 --model <name> --burst 4 --bursts 20 --out off4.jsonl
+python3 -I fork/patches/bench/mtp_burst_ttft.py --url http://127.0.0.1:8080 --model <name> --burst 8 --bursts 20 --out off8.jsonl
+SUROGATE_FORK_SERVE_MTP_PACKED_PREFILL=1 SUROGATE_SERVE_PACK_TRACE=1 surogate serve <artifact> --spec mtp --draft-tokens 1 \
+  --max-num-seqs 8 --request-log-jsonl on.log.jsonl
+python3 -I fork/patches/bench/mtp_burst_ttft.py --url http://127.0.0.1:8080 --model <name> --burst 4 --bursts 20 --out on4.jsonl
+python3 -I fork/patches/bench/mtp_burst_ttft.py --url http://127.0.0.1:8080 --model <name> --burst 8 --bursts 20 --out on8.jsonl
+python3 -I fork/patches/bench/mtp_burst_ttft.py diff off8.jsonl on8.jsonl
+# 稳态 decode 与接受率：开关关闭与打开各跑一次 1 用户 decode（同一客户端），比较 tok/s 与请求日志的 accepted_per_position。
+```
+
+怎么读：
+
+- T85 第 1 步：`KV capacity … graphs=<observed>/<allowance>` 中 observed 除以 lane 数就是每 lane 的字节；`allowance` 应为 lane × 82 MiB。第 2 步：`resolved=` 增加约 lane × (82 − N) MiB 换算的 token 数（27B FP8 KV 每 token 32 KiB），`graphs=` 的 observed 与第 1 步相同，引擎正常启动并服务；第 4 步 `diff` 退出码为 0。证伪：observed/lane 超过约 55 MiB（收益不到三分之一），或 N 按 1.5 倍设置仍被拒绝（说明图字节随上下文或批的组成变化，单一的每 lane 值不够）。若 observed/lane 大于 12 MiB，把 N 设成 12 再启动一次：应在图捕获后以 `CUDA Graph preparation consumed … SUROGATE_FORK_SERVE_MTP_GRAPH_MIB=12 booked 12 MiB a lane` 拒绝，这证实“太小时大声失败”。第 3 步应显示 `adapter banks … (counted)`，并能启动和服务一个带适配器的请求；同样的命令改用 `--max-model-len 2304` 时应显示 `(not counted)`，与不设开关相同（开关在那里不降低预留）。第 4 步只证明批的调度相同时输出相同；KV 成为瓶颈的负载下调度可能不同，不在这一步的范围内。
+- T86：开关关闭时 `packed_prefill_rounds_total` 不增加；打开时增加，`pack-trace: staged=… packable=…` 中 packable ≥ 2。证实：8 个同时到达时每次 burst 最大 TTFT 的 p50 比关闭时低 15% 以上（预期 35–45%），4 个时也更低；1 用户 decode tok/s 与 `accepted_per_position` 在 2% 以内不变。证伪：最大 TTFT 不降低，或接受率下降（说明零 lane 轮写入的草稿头 KV 有问题，按缺陷处理）。`diff` 报告的不同文本条数要记下（容差：接近平局处的 token 可能变化）；全部不同或输出明显错误按缺陷处理。`mtp_burst_ttft.py` 以退出码 2 结束时（有请求失败，例如 429 或超时）那次运行不算测量，失败的请求会列出，重跑之前先查明原因。
