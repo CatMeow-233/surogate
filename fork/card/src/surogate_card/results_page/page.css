@@ -366,3 +366,15 @@ table.mt { width: 100%; border-collapse: collapse; font-size: 15px; }
 .ao-ex { margin: 0 0 10px; padding-left: 1.2em; color: var(--ink2); font-size: 15px; }
 .ao-ex li { margin: 3px 0; }
 #allon .block code { overflow-wrap: anywhere; }
+
+/* 卡用得多满 */
+.util h3 span { display: block; font-size: 14px; font-weight: 400; color: var(--ink2); }
+.util-t { width: 100%; border-collapse: collapse; font-size: 14px; }
+.util-t th, .util-t td { text-align: left; vertical-align: top; padding: 6px 8px; border-bottom: 1px solid var(--rule); }
+.util-t td span { display: block; color: var(--ink2); }
+.util-t .lv-yes { color: var(--warn); }
+.util-t .lv-no { color: var(--accent); }
+.util-t .lv-unknown { color: var(--ink2); font-weight: 500; }
+.util-next { margin: 0; padding-left: 20px; font-size: 14px; }
+@media (max-width: 640px) { .util-t thead { display: none; } .util-t tr, .util-t th, .util-t td { display: block; } }
+.sec h2 .syn { font-style: normal; background: var(--syn-bg); color: var(--syn-ink); font-size: 13px; font-weight: 700; padding: 1px 8px; border-radius: 4px; vertical-align: 4px; }

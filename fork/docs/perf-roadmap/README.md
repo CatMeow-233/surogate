@@ -80,7 +80,7 @@
 | R3 | 实验训练器的 5090 LISA/LoRA 配置关闭 gradient checkpointing | 1.25–1.35 倍 tok/s（修正后的显存估计放得下） | H | S | 未做（零代码） |
 | R4 | 训练路径服务：去掉逐 token 的整段去 token 化（路线图提议增量去 token 化），按存活 session 分轮 | W-MoE-GRPO：约 1k token 的 completion 下 rollout 约 1.2 倍（模拟），周期 −10–15%；非 Qwen 的 1B 稠密模型 rollout 约 2 倍 | H | S | 已用另一种做法实现：T11 默认的 `final` 只在结束 completion 的那一步构造文本（请求有停止字符串时每步仍对全文解码一次来检查），不做增量去 token 化；增量的停止字符串窗口是 `SUROGATE_GRPO_DETOK=incremental`，默认关闭；按存活 session 分轮是 T12（`SUROGATE_GRPO_LIVE_DISPATCH=1`），默认关闭 |
 | R5 | LISA 冻结 embedding/head 并截断反向 | W-EXP-LISA 每 microbatch FLOPs −22%（步约 −15–20%） | M | S | 已实现，默认关闭：`lisa_outside_policy: freeze`（fork 自有代码，未在 GPU 上测） |
-| R6 | colocate 并发按空闲显存自动设定，停止补发多余请求 | W-0.6B-GRPO 周期 −13–20%（C 16→64，解析估计） | M | S | 前半已实现，默认关闭（T94：`SUROGATE_FORK_COLOCATE_CONCURRENCY=auto`，db5b37fc）；停止补发多余请求未做 |
+| R6 | colocate 并发按空闲显存自动设定，停止补发多余请求 | W-0.6B-GRPO 周期 −13–20%（C 16→64，解析估计） | M | S | 前半已实现，默认关闭（T94：`SUROGATE_FORK_COLOCATE_CONCURRENCY=auto`，db5b37fc）；后半已实现，默认关闭（T105：`SUROGATE_FORK_GRPO_STOP_SURPLUS=1`，未提交） |
 | R7 | 实验训练器：GA 窗口内打包 + FA2 varlen | W-EXP-LoRA 在平均 300–600 token 的数据上 1.3–2 倍 tok/s | M | M | 已实现，默认关闭（`packing: window`，fork 自有代码，没有 ledger topic） |
 | R8 | 原生 SharedServer 睡眠前丢弃保留的前缀 KV | W-0.6B-GRPO 周期 −8–14%（C=16）；W-8B-GRPO −2–3%；怀疑者修正后每步约省 0.8–3 s | M-H | S | 已实现，默认开启（T29） |
 | R9 | 实验训练器：Liger 融合 RMSNorm、RoPE、SwiGLU | W-EXP-LISA/LoRA 步 −8–15% | M | S | 以另一种方式实现，默认关闭：`fused_kernels`，`torch` 后端前向逐位相同、为反向保存的更少（只省显存），`liger` 后端调用 Liger 的 Triton 函数（只测了接线）；未在 GPU 上测 |

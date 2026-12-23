@@ -35,6 +35,7 @@ prose_tok_s = 80.0
 host_peak_mib = 90000.0
 burst_max_ttft_ms = 220.0
 packed_rounds = 0.0
+wait_ckpt_s = 0.55
 
 # A switch that is identical and clearly faster: it should reach best.env.
 [[effect]]
@@ -235,3 +236,14 @@ message = "[fork T98] SUROGATE_SERVE_NVFP4_SM120_RULE=table: 2-63 token NVFP4 GE
 experiment = "*ALL-nvfp4-*"
 match = { SUROGATE_FORK_SERVE_DECODE_PDL = "1" }
 scale = { decode_tok_s = 0.9 }
+
+# T104, T105: the co-located GRPO phase hand-over and the end of surplus issue (synthetic).
+[[effect]]
+match = { SUROGATE_FORK_GRPO_HANDOFF = "memory" }
+scale = { wait_ckpt_s = 0.05, cycle_s = 0.97 }
+message = "[grpo handoff] SUROGATE_FORK_GRPO_HANDOFF=memory: policy versions and training batches are handed over in memory"
+
+[[effect]]
+match = { SUROGATE_FORK_GRPO_STOP_SURPLUS = "1" }
+scale = { cycle_s = 0.93, pack_s = 0.9 }
+message = "[grpo stop surplus] SUROGATE_FORK_GRPO_STOP_SURPLUS=1: no new rollout group once running groups cover the batch"

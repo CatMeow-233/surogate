@@ -62,6 +62,7 @@ def render(res: dict) -> str:
         S.field(res, hv),
         "<main>",
         *charts,
+        S.utilization(res),
         S.details(res),
         "</main>",
         f'<footer class="foot">fork/dev card · results.json 生成于 {esc(res.get("generated", ""))}'

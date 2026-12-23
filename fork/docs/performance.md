@@ -34,6 +34,7 @@
 | [原生 co-located GRPO 的 rollout 并发](#原生-co-located-grpo-的-rollout-并发ledger-t94) | T94 |
 | [同样 B × GA 时更大的 micro-batch](#同样-b--ga-时更大的-micro-batchledger-t100t101) | T100、T101 |
 | [打包文档的 varlen 门控 delta rule](#打包文档的-varlen-门控-delta-ruleledger-t102-与-t103) | T102、T103 |
+| [co-located GRPO 阶段之间的空闲](#co-located-grpo-阶段之间的空闲ledger-t104t105) | T104、T105 |
 
 尚未实现的改进项、要先在 5090 上跑的零代码实验和研究中发现的缺陷见[性能路线图](perf-roadmap/README.md)（2026 年 10 月无 GPU 的效率研究，按收益排序，标出各项在本分支的状态）。
 
@@ -2427,3 +2428,31 @@ T101：`cpu_training`、GA > 1、规划没开时，第一个执行的训练步�
 3. T103：再加 `SUROGATE_GDN_VARLEN_GRAPHS=1`，日志应写 `CUDA graphs stay on for this packed run`；loss 在 1e-3 之内（逐位相同时记下，T103 可以改为逐位相同类）。再跑一次 `sample_packing: false`（同样的 token 数）作参照。
 4. nsys：`nsys profile -t cuda --stats=true` 跑 20 步，`cuda_gpu_kern_sum` 中 `gdr_` 开头的 kernel 次数与时间、`cuda_api_sum` 的启动时间、GPU 空闲；每个 micro-step 的 gdr 启动应从约 14.4k 降到约 700（路线图的成功线是 1.5k 以下）。`cuobjdump --dump-resource-usage` 读 kernel 缓存（`~/.cache/surogate/kernels/gdn_varlen_*`）中 varlen cubin 的寄存器与栈，与同一目录的逐文档 cubin 比较。
 5. 失败要响：`SUROGATE_OUTER_CAPTURE_MAX_DOCS` 设得比一个 micro-step 的文档数小时，上游抛出 `outer capture doc cap exceeded`；把捕获上限调小、让捕获时溢出（T18 的 OverflowInCapture）时，varlen 的元数据 kernel 应以 `trap` 让这一步失败，而不是给出数值。
+
+## co-located GRPO 阶段之间的空闲（ledger T104、T105）
+
+原生 co-located GRPO 在一个进程里交替做 rollout 与训练。两处空闲与卡的用法无关，只来自交接与发放的方式（python-rl R23 与 R6 的后一半）。两个开关都默认关闭，都没有在 RTX 5090 上测量过。
+
+**T104：阶段交接（`SUROGATE_FORK_GRPO_HANDOFF=memory`，默认 `fs`）。** 上游的编排器每 1 s 查一次 `broadcasts/step_<n>/STABLE`（`Scheduler._apply_policy_update` 里的 `wait_for_path`），packer 每 0.2 s 查一次 `rollouts/step_<n>/rollouts.bin`（`SinglePacker.pack`），然后读文件、解码。等待的期望值是轮询周期的一半：每步约 0.5 + 0.1 = 0.6 s，最坏 1.2 s，这段时间卡上没有工作（估计；路线图按 0.6B 的周期约 20 s 估为 −3%）。开关打开时（`surogate/_fork/grpo_phase_handoff.py`）：
+
+- 训练线程发布策略之后（上游的 `SharedPolicy.broadcast` 返回之后，STABLE 照样写），版本号经进程内的事件交给编排器，它的等待立刻返回；超时与上游相同，STABLE 已经存在时也立刻返回。
+- 编排器把 batch 按文件发送器的方式编码，字节交给进程内的邮箱并唤醒 packer；同样的字节由一个后台线程按步的顺序写进 `rollouts.bin`，所以运行目录与上游相同（resume 照旧把它移到 `recovery`）。后台写失败时，下一次 `send` 或 `close` 抛出。
+- packer 从邮箱取它要的那一步的字节，用同一个解码器解码：它拿到的就是文件里的字节，打包出的 micro-batch 与文件交接逐位相同、顺序相同。没有这一步时它阻塞等待；每 0.5 s 醒一次看运行是否停止（`stop_event`），停止比 0.2 s 的轮询最多晚 0.5 s 被发现。
+
+结果类别：逐位相同（CPU 测试证明，见下）。默认关闭的原因只是后台写文件与训练步在同一个进程里同时进行，这部分的代价在卡上没有测过。
+
+**T105：批末不再发放多余的组（`SUROGATE_FORK_GRPO_STOP_SURPLUS=1`，默认关闭）。** 上游的 `_fill_inflight_requests` 始终保持 `max_inflight_rollouts` 个 rollout 在跑：一个 rollout 结束就开新的组，即使正在跑的组与已接受的 rollout 已经够这个 batch。co-located（`prefetch_batches` 关闭）在 batch 满时取消所有还在跑的组（`cancel_inflight_rollouts`），它们的 prefill 与 decode 白做了，而且在尾部与原有的 rollout 挤在同一轮 decode 里。路线图的模拟估计它占 0.6B rollout 阶段的 7.7–11.9%、8B 的 3–4%（模拟，未测量）。开关打开时（`surogate/_fork/grpo_stop_surplus.py`）只在 `rollouts_per_example × (在跑的组 + 等延迟打分的组) + 已接受的 rollout < batch_size` 时开新组：一个组丢掉（rollout 抛异常、失败次数用完、打分失败、buffer 不接受）的那一刻，正好空出一个补发的位置；组内失败的 rollout 照上游在组内重排，不算新组。下列情况开关不起作用并打印一行警告：`prefetch_batches` 打开（多余的 rollout 会进下一个 batch）、按 token 计 batch（`token_batch_size`）、`buffer.online_difficulty_filtering` 或 `buffer.flat_group_filtering` 打开、`SUROGATE_GRPO_SAMPLE_EXCLUDE=1`（T75）——这些会整组丢掉，需要提前跑着替补。
+
+结果类别：不同。上游的 batch 是最先完成的组，可能包含超过慢的原有组的多余组（偏向短的完成）；开关打开后 batch 是为它开始的组，被取消的多余组也不再消耗 buffer 的抽样（`sample_without_replacement` 时还消耗样本）。所以 batch、buffer 状态与训练结果都不同。
+
+**组合。** T104 与 T105 作用于周期的不同部分（交接的等待、rollout 的尾部），互不影响。T94（按空闲显存加 lane）加大并发时，上游的多余组也随之变多，T105 正好把它们去掉。T104 与 T7（进程内 micro-batch 交接，默认开启）是两段不同的交接：T7 在 packer 与 loader 之间，T104 在编排器与 packer 之间、以及策略发布处。
+
+**CPU 上的证据（本仓库的 CPU 机器，4 个 vCPU，与其他任务共用；不是显卡的结果）。** `fork/patches/tests/grpo/test_phase_handoff.py` 用真实的 `SharedPolicy`、`SharedInferencePool`、`Scheduler.maybe_update_policy`、训练器的 `_setup_data`、`SinglePacker` 与 `GRPODataLoader` 跑 4 步（从 0 开始与从第 6 步 resume 各一次），模拟的训练每步 30 ms：两种交接收到的 micro-batch 逐位相同、每步一次、顺序相同，`rollouts.bin` 逐字节相同；编排器等策略的时间，文件交接每步 1.001 s（轮询周期），内存交接每步 0.031 s（就是模拟的训练时间）。同一文件还测失败的后台写、停止时等待中的 packer 退出、超时与取消。`fork/patches/tests/grpo/test_stop_surplus.py` 用真实的 `generate_batch` 与一个 FIFO 的模拟服务（8 个 lane）：一个慢组时上游开了 7 个组、取消的组在 lane 上的时间与有用的一样多（0.33 s 对 0.33 s，模拟的时长，只说明机制），batch 是 `[0, 2, 3, 4]`（多余的组 4 顶替了慢组 1）；开关打开时只开 4 个组、取消 0 个、batch 是 `[0, 1, 2, 3]`；丢组、组内失败、打分失败、buffer 拒收时各补发正好一个组，不起作用的五种情况各打印警告。
+
+**在 RTX 5090 上测量**（目录表条目 `T104-06b`、`T104-8b`、`T105-06b`、`T105-8b`、`T104-T105-06b`，负载 `grpo-phase`；手动时 `surogate grpo-colocate --train <train.yaml> --infer <infer.yaml> --orch <orch.yaml>`，每种设置 50 步，A B B A 交替）：
+
+1. T104：每步的 `cycle=`（T6 的周期行）中位数应至少短 0.3 s（估计 0.6 s），`Orchestrator resumed: checkpoint N ready (after X s)` 的 X 应从“训练时间加上最多 1 s”降到接近训练时间本身；B 侧日志有 `[grpo handoff] …` 一行，`rollouts/step_*/rollouts.bin` 每步都在。周期不变短或变长就否定（后台写与训练争 GIL 或磁盘），这时它不该默认打开。
+2. T105：`pack=`（等 rollout）的中位数应变短，0.6B 估计 7.7–11.9%、8B 3–4%；指标中的 `scheduler/cancelled_rollouts` 应接近 0；B 侧日志有 `[grpo stop surplus] …: no new rollout group …`，不能出现 `is ignored`。rollout 阶段不变短就否定。
+3. 两个一起（`T104-T105-06b`）：周期的缩短应接近两者单独的和。
+4. `fork/dev card run --quick --profile timeline` 不包括 GRPO（没有 ALL-grpo 行）；要看阶段之间卡空着多久，对上面的条目手动跑一次 `nsys profile --trace=cuda --sample=none -o grpo <命令>`，或看结果页面“卡用得多满”一节里这些条目的 utilization.gpu。
+

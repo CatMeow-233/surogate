@@ -211,6 +211,9 @@ class Scheduler:
         self.errored_rollouts_by_task: dict[str, int] = defaultdict(int)
         self.total_rollouts_by_task: dict[str, int] = defaultdict(int)
         self.last_batch_generation_time = 0.0
+        from surogate._fork.grpo_stop_surplus import SurplusGate  # fork ledger T105
+
+        self._fork_surplus = SurplusGate.from_env(config, self.prefetch_batches, self.logger)
 
     @property
     def uses_token_batching(self) -> bool:
@@ -388,6 +391,9 @@ class Scheduler:
                 await self.schedule_rollout(group_id=group_id)
                 return True
 
+        fork_surplus = getattr(self, "_fork_surplus", None)  # fork ledger T105
+        if fork_surplus is not None and not fork_surplus.may_start_group(self):
+            return False
         example = self.buffer.sample_examples(n=1)[0]
         group_id = self.next_group_id
         self.next_group_id += 1
@@ -426,10 +432,14 @@ class Scheduler:
             )
             self.checkpoint_ready.clear()
             wait_for_ckpt_start_time = time.perf_counter()
-            await wait_for_path(
-                get_step_path(get_broadcast_dir(self.config.output_dir), next_ckpt_step) / "STABLE",
-                timeout=self.config.checkpoint_wait_timeout,
-            )
+            from surogate._fork.grpo_phase_handoff import policy_waiter  # fork ledger T104
+
+            stable = get_step_path(get_broadcast_dir(self.config.output_dir), next_ckpt_step) / "STABLE"
+            fork_waiter = policy_waiter(self.inference_pool)
+            if fork_waiter is not None:
+                await fork_waiter(next_ckpt_step, stable, self.config.checkpoint_wait_timeout)
+            else:
+                await wait_for_path(stable, timeout=self.config.checkpoint_wait_timeout)
             self.wait_for_ckpt_time = time.perf_counter() - wait_for_ckpt_start_time
             self.logger.info(
                 f"Orchestrator resumed: checkpoint {next_ckpt_step} ready (after {self.wait_for_ckpt_time:.2f}s)"
@@ -589,6 +599,7 @@ class Scheduler:
                     f"limit plus a slow judge can exceed it with nothing wrong. Raise "
                     f"batch_stall_timeout, or set it to 0 to disable this check."
                 )
+            self._fork_batch_progress = batch_progress  # fork ledger T105
             await self._fill_inflight_requests()
             pending: list[asyncio.Task] = list(self.inflight_requests.keys())
             pending.extend(self.scoring_tasks.keys())

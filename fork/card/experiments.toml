@@ -885,7 +885,7 @@ topic = "ALL"
 title = "GRPO：没有可以一起打开的逐位相同开关"
 source = "fork/docs/card.md#快速路径全部开关一起打开"
 mode = "manual"
-manual_reason = "作用于 GRPO 的 fork 开关里，只去掉冗余工作、结果不变的两个已默认开启（T11 的 final、T29 的睡眠前释放 KV），T28 的 fifo 与中止是默认开启的缺陷修复；默认关闭的 T12（按存活 session 分轮）与 T94（按空闲显存定 rollout 并发）在目录表里是结果不同类（轮次组成与 rollout 的顺序改变），T75 改变训练结果。所以没有“全部逐位相同的开关对默认”的 GRPO 一行；各自的条目是 T11、T11-T12、T29-*、T94-*。"
+manual_reason = "作用于 GRPO 的 fork 开关里，只去掉冗余工作、结果不变的两个已默认开启（T11 的 final、T29 的睡眠前释放 KV），T28 的 fifo 与中止是默认开启的缺陷修复；默认关闭的 T12（按存活 session 分轮）与 T94（按空闲显存定 rollout 并发）在目录表里是结果不同类（轮次组成与 rollout 的顺序改变），T75 改变训练结果。所以没有“全部逐位相同的开关对默认”的 GRPO 一行；各自的条目是 T11、T11-T12、T29-*、T94-*。T104（阶段交接走内存）在目录表里是逐位相同类，但默认关闭（后台写 rollouts.bin 的代价没有量过），而且 GRPO 运行在卡上不可复现（采样不固定 seed），一行 ALL 也不能在卡上检查输出相同：它的条目是 T104-*，T105-* 与 T104-T105-06b 是结果不同类。"
 priority = 7
 
 # -- 第一次会话（优先级 1，约 14 小时的估计）------------------------------------------------------
@@ -3872,3 +3872,100 @@ excluded = [
 ]
 priority = 11
 est_s = 400
+
+# -- T104、T105：co-located GRPO 阶段之间的空闲（python-rl R23 与 R6 的后一半）-------------------------------
+# 同一个 grpo 负载，多读一项：编排器等策略发布的时间（scheduler 的 "Orchestrator resumed: ... (after X s)" 一行）。
+[workload.grpo-phase]
+kind = "command"
+domain = "train"
+desc = "surogate grpo-colocate（另读等策略的时间）"
+cmd = ["{tool.surogate}", "grpo-colocate", "--train", "{train_cfg}", "--infer", "{infer_cfg}", "--orch", "{orch_cfg}", "{args}"]
+vars = { train_cfg = "{input.grpo-06b-train}", infer_cfg = "{input.grpo-06b-infer}", orch_cfg = "{input.grpo-06b-orch}" }
+compare = false
+warmup_runs = 0
+est_s = 1800
+[workload.grpo-phase.metrics]
+cycle_s = { reader = "regex", source = "log", pattern = 'step=\d+ cycle=([\d.]+)s', agg = "median", skip = 2, better = "lower", kind = "speed", unit = "s", label = "周期中位数（第 3 步起）" }
+pack_s = { reader = "regex", source = "log", pattern = 'step=\d+ cycle=[\d.]+s publish=[\d.]+s pack=([\d.]+)s', agg = "median", skip = 2, better = "lower", kind = "speed", unit = "s", label = "pack（等 rollout）中位数" }
+wait_ckpt_s = { reader = "regex", source = "log", pattern = 'Orchestrator resumed: checkpoint \d+ ready \(after ([\d.]+)s\)', agg = "median", skip = 1, better = "lower", kind = "speed", unit = "s", label = "编排器等策略发布的时间中位数（含训练本身）" }
+wall_s = { reader = "run", field = "wall_s", better = "lower", kind = "speed", unit = "s", label = "墙钟" }
+peak_mib = { reader = "gpu", field = "peak_mib", better = "lower", kind = "memory", unit = "MiB", label = "显存峰值", min_noise = 0.003 }
+
+[[experiment]]
+id = "T104-{w}"
+topic = "T104"
+title = "co-located GRPO 的阶段交接走内存与事件，不再轮询文件"
+source = "fork/docs/performance.md#co-located-grpo-阶段之间的空闲ledger-t104t105"
+workload = "grpo-phase"
+class = "identical"
+matrix = { w = ["06b", "8b"] }
+id_format = "T104-{w}"
+vars = { train_cfg = "{input.grpo-{w}-train}", infer_cfg = "{input.grpo-{w}-infer}", orch_cfg = "{input.grpo-{w}-orch}" }
+b = { env = { SUROGATE_FORK_GRPO_HANDOFF = "memory" } }
+b_expect = ['\[grpo handoff\] SUROGATE_FORK_GRPO_HANDOFF=memory']
+primary = "cycle_s"
+reads = ["cycle_s", "pack_s", "wait_ckpt_s", "wall_s", "peak_mib"]
+expect = [{ metric = "cycle_s", max_delta = -0.3 }]
+refute = [{ metric = "cycle_s", verdict = "worse" }]
+pass = "每步的周期至少短 0.3 s（估计 0.6 s：0.5 s 的 STABLE 轮询加 0.1 s 的 pack 轮询的期望值），wait_ckpt_s 接近训练本身的时间；两侧的 rollouts/step_*/rollouts.bin 都在（B 侧由后台线程写）。微批次逐位相同是 CPU 测试证明的（GRPO 运行在卡上不可复现：采样不固定 seed），这里只比较时间。"
+refute_text = "周期不变短或变长：后台写 rollouts.bin 与训练争 GIL 或磁盘，或者等待不在轮询上。"
+reads_text = "两侧各一步的 rollouts.bin 是否逐字节相同不能比（rollout 不同）；人工看 B 侧没有 'training batch sender is closed' 或写文件的错误。"
+priority = 5
+est_s = 2400
+
+[[experiment]]
+id = "T105-{w}"
+topic = "T105"
+title = "co-located GRPO：batch 已经够了就不再开新的 rollout 组"
+source = "fork/docs/performance.md#co-located-grpo-阶段之间的空闲ledger-t104t105"
+workload = "grpo-phase"
+class = "different"
+matrix = { w = ["06b", "8b"] }
+id_format = "T105-{w}"
+vars = { train_cfg = "{input.grpo-{w}-train}", infer_cfg = "{input.grpo-{w}-infer}", orch_cfg = "{input.grpo-{w}-orch}" }
+b = { env = { SUROGATE_FORK_GRPO_STOP_SURPLUS = "1" } }
+b_expect = ['\[grpo stop surplus\] SUROGATE_FORK_GRPO_STOP_SURPLUS=1: no new rollout group']
+b_reject = ['SUROGATE_FORK_GRPO_STOP_SURPLUS=1 is ignored']
+primary = "cycle_s"
+reads = ["cycle_s", "pack_s", "wait_ckpt_s", "peak_mib"]
+expect = [{ metric = "pack_s", verdict = "better" }]
+refute = [{ metric = "cycle_s", verdict = "worse" }]
+pass = "pack（rollout 阶段）变短：0.6B 估计 7.7–11.9%，8B 3–4%（路线图 R6 的模拟）；scheduler/cancelled_rollouts 接近 0。B 侧日志不能出现 'is ignored'（过滤器开着时开关不起作用）。"
+refute_text = "rollout 阶段不变短：多余的组在尾部并没有占用 decode 的时间，或者丢组后的补发在尾部拖慢了 batch。"
+reads_text = "每步的 scheduler/cancelled_rollouts（指标 JSONL）：人工。batch 由开始的组组成，不再是最先完成的组，所以训练结果不同。"
+priority = 5
+est_s = 2400
+
+[[experiment]]
+id = "T104-T105-06b"
+topic = "T104"
+title = "T104 与 T105 一起（0.6B）"
+source = "fork/docs/performance.md#co-located-grpo-阶段之间的空闲ledger-t104t105"
+workload = "grpo-phase"
+class = "different"
+b = { env = { SUROGATE_FORK_GRPO_HANDOFF = "memory", SUROGATE_FORK_GRPO_STOP_SURPLUS = "1" } }
+b_expect = ['\[grpo handoff\]', '\[grpo stop surplus\] SUROGATE_FORK_GRPO_STOP_SURPLUS=1: no new rollout group']
+primary = "cycle_s"
+reads = ["cycle_s", "pack_s", "wait_ckpt_s", "peak_mib"]
+expect = [{ metric = "cycle_s", verdict = "better" }]
+pass = "两者作用在周期的不同部分（阶段交接的等待与 rollout 的尾部），周期的缩短应接近两者单独的和；比单项更差说明有相互作用。"
+priority = 6
+est_s = 2400
+
+[[experiment]]
+id = "CARD-util"
+topic = "card"
+title = "卡用得多满：快速会话加 nsys 时间线与 GPU 指标"
+source = "fork/docs/card.md#卡用得多满"
+mode = "manual"
+manual_reason = "这是命令本身的一步，不是一个开关：在卡上运行 fork/dev card run --quick --inputs card-inputs.toml --profile metrics --out build/card/quick-util（profile 运行另算，不计入速度）。证实：结果页面“卡用得多满”一节每个 ALL-* 行的两侧都有 nvidia-smi 的五个回答与 nsys 的空闲比例，GPU 指标给出 DRAM 带宽；nsys 时间线的空闲比例与 100 − utilization.gpu 同向。否定：某个计数器在这张卡上读不到（页面写“不能判断”，看 gpu-fields.txt 与 pcie.txt），或 nsys 的 launch/start/stop 在服务行上没有写出报告（看 nsys.log）：都要修 fork/card/src/surogate_card/utilization.py 或 execute.py。"
+priority = 9
+
+[[experiment]]
+id = "CARD-counters"
+topic = "card"
+title = "卡用得多满：扩展的 nvidia-smi 采样会不会拖慢主机受限的行"
+source = "fork/docs/card.md#卡用得多满"
+mode = "manual"
+manual_reason = "这是命令本身的一个选项，不是负载的开关，A/B 两侧在同一个会话里总是同一种采样，所以只能手动比两个会话：在卡上依次运行 fork/dev card run --quick --inputs card-inputs.toml --ids ALL-gguf-27b-mtp1,ALL-lora-fp8-8b --counters base --out build/card/quick-counters-base 与同样的命令加 --counters full --out build/card/quick-counters-full（各自重复次数用默认值），比较两边 A 侧的 decode_tok_s（ALL-gguf-27b-mtp1）与 step_ms（ALL-lora-fp8-8b）的中位数。证实（扩展采样没有可见的代价，默认 full 成立）：两个指标的差都在 A 侧自己的重复噪声之内（页面上的噪声带）。否定：full 一侧超出噪声地更慢；那时把 fork/card/src/surogate_card/execute.py 的 Context.counters 默认改成 base，CARD-util 与需要计数器的会话再显式加 --counters full。估计（不是测量）：原来已经每 0.5 s 一次查询，多出的是每次查询多 12 个字段与每秒一次的 dmon，都在主机的一个 CPU 核上，不在卡上。"
+priority = 9

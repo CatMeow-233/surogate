@@ -513,6 +513,20 @@ git log --oneline HEAD..MERGE_HEAD -- <文件>                # 上游改了什�
 - 解决：以上游为准，再把两处放回。上游改了打包运行关掉 graph 的规则或 `train_step_graphed` 的 cap-and-pad 时，重新判断整步捕获是否还能重放 varlen 计划（T17、T18 的条目）。
 - 测试：同 T102。
 
+### T104 co-located GRPO 的事件驱动阶段交接（`SUROGATE_FORK_GRPO_HANDOFF=memory`，默认 `fs`）
+
+- 文件与位置，五处都是对 `surogate/_fork/grpo_phase_handoff.py` 的局部导入：`surogate/grpo/native_colocate.py` 中 `grpo_native_colocate` 开头的 `validate_configs(...)` 之后调用 `check_switches()`（拼错的 T104 或 T105 取值在建 trainer 与服务之前就报错），以及 `policy = SharedPolicy(...)` 之后、第一次 `policy.broadcast` 之前调用 `install_handoff`；`surogate/grpo/orchestrator/scheduler.py` 的 `_apply_policy_update` 里，`policy_waiter(self.inference_pool)` 不为 None 时等它，否则照上游 `wait_for_path`（与 T105 共用这个文件，互不相邻）；`surogate/grpo/orchestrator/grpo_orch.py` 中 `setup_training_batch_sender(...)` 之后用 `batch_sender(inference_pool, ...)` 包一层；`surogate/grpo/trainer.py` 的 `_setup_data` 里，上游设 `check_cancelled` 之后调用 `attach_receiver`（与 T6、T7、T10 共用这个文件）。原因与 5090 检查见 [performance.md](performance.md#co-located-grpo-阶段之间的空闲ledger-t104t105)。
+- 反向回放：还没有做；照“测量依据”的方法补上，记进 T104 的 `conflict_history`。
+- 解决：以上游为准，再把五处放回。上游改了 `rollouts.bin` 的路径或编码（`FileSystemTrainingBatchSender`、`BATCH_FILE_NAME`）、`SharedPolicy.broadcast` 写 STABLE 的方式、`SinglePacker.pack` 的等待循环或 `FileSystemTrainingBatchReceiver` 的起始步时，`test_phase_handoff.py` 的逐位比较会失败，按新代码改 fork 模块。上游自己改成事件驱动的交接时，比较两种做法，再决定是否删去 T104。
+- 测试：`fork/patches/tests/grpo/test_phase_handoff.py`（`fork/dev test patches`，不需要 GPU）。
+
+### T105 批末不再发放多余的 rollout 组（`SUROGATE_FORK_GRPO_STOP_SURPLUS=1`，默认关闭）
+
+- 文件：`surogate/grpo/orchestrator/scheduler.py`，三处：`__init__` 末尾局部导入 `SurplusGate` 并 `from_env`；`_schedule_next_request` 中开新组的 `sample_examples` 之前检查 `may_start_group`（用 `getattr`，不经 `__init__` 构造的测试桩保持上游规则）；`generate_batch` 循环里每次 `_fill_inflight_requests` 之前记下 `self._fork_batch_progress`。代码在 `surogate/_fork/grpo_stop_surplus.py`，原因见 [performance.md](performance.md#co-located-grpo-阶段之间的空闲ledger-t104t105)。
+- 反向回放：还没有做；照“测量依据”的方法补上，记进 T105 的 `conflict_history`。
+- 解决：以上游为准，再把三处放回；第三处必须在每次循环的 fill 之前。上游改了 batch 进度的计法（`get_batch_progress_increment`）、组的生命周期（`groups`、`scoring_tasks`、`drop_group`）或增加了新的整组过滤器时，在 `refusal()` 里补上，`test_stop_surplus.py` 会指出不对的地方。上游自己停止批末的多余发放时，删去 T105。
+- 测试：`fork/patches/tests/grpo/test_stop_surplus.py`（`fork/dev test patches`，不需要 GPU）。
+
 ### 移动过的上游笔记与删除的文件
 
 - 上游修改已移动的笔记：没有冲突，修改合入 `docs/upstream-notes/` 中的文件。

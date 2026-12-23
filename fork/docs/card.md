@@ -140,6 +140,18 @@ fork/dev card report                                                # 用已有�
 
 `best.env` 只导出在这张卡上证明了逐位相同、更快、并在合并运行中再次确认的开关。`best.env` 对所有负载都生效，所以只要本次选中的实验里有一个只打开这个开关（或其中一部分）的实验没通过正确性、没测完、输出与 A 不同、属于容差或结果不同类、有失败的运行、被否定规则否定，或者任何速度、显存、容量指标超出噪声地变差（开关自己的实验也算，例如显存峰值变大），这个开关就不导出；`best.env` 的注释与页面写明是哪个实验、什么原因。因为缺少输入、构建或只能手动而没跑的同开关实验不算反证，只在注释里列出。另外，默认已开启且被确认的开关（例如 T13）写成注释；结果相同、只省显存或增大容量的开关也写成注释，不导出。用法：`set -a; . build/card/run/best.env; set +a`，再启动训练或服务。`results.json` 有页面上的全部数字和每次运行的目录（`runs/` 下有每次运行的完整日志）。
 
+## 卡用得多满
+
+每次运行（快速与完整会话都一样，续跑时旧的运行目录照样读）都在后台采样卡的计数器，结果页面“卡用得多满”一节按负载与两侧回答：卡是不是在等主机、显存带宽是不是限制、到没到功率上限、显存空着多少、PCIe 忙不忙，以及下一步该试哪个开关或设置。规则与阈值写在 `fork/card/src/surogate_card/utilization.py` 开头，由 `fork/card/tests/test_utilization.py` 检查；数据不够得出结论时写“不能判断”，没有一条规则成立时写“没有结论”。dry-run 的这一节标“合成”。
+
+- 采样：`nvidia-smi --query-gpu=… -lms 500`（原来的显存、SM 时钟、功率、温度四列不变，后面加上这台机器的 nvidia-smi 接受的字段：时间戳、utilization.gpu、utilization.memory、enforced.power.limit、clocks.max.sm、memory.total、三个降频原因、PCIe 代数与宽度；每个会话第一次运行前逐个探测，不接受的字段不采，列名写在每个运行目录的 `gpu-fields.txt`），以及 `nvidia-smi dmon -s t -d 1`（PCIe 收发 MB/s，写进 `pcie.txt`）。代价（估计，没有量过）：原来就有的那个 nvidia-smi 进程每 0.5 s 一次查询从 4 个字段变成最多 16 个，另加一个每秒查询一次的 dmon 进程，以及每个 `fork/dev card` 进程一次 12 个单字段的探测；都是主机 CPU 上的驱动调用，卡上没有工作，A/B 两侧在同一个采样下运行。它会不会拖慢主机受限的行（1 用户解码、GRPO）由目录表的 `CARD-counters` 条目在卡上量。`fork/dev card run --counters base` 恢复原来的采样（四个字段，没有 dmon，不探测；页面这一节就只能从这四个字段回答功率与显存的问题），默认 `full`；每次运行的 `run.json` 与会话记录写明用的是哪一种。
+- 计数器的意思：utilization.gpu 是采样周期（按型号 1/6 s 到 1 s）里至少有一个 kernel 在跑的时间比例，100% 不说明 SM 用满，`1 − utilization.gpu` 是“卡上没有任何 kernel”的粗估；utilization.memory 是显存在读写的时间比例，不是带宽占用，所以它低（< 30%）能说明带宽不是限制，高不能说明是；功率与 `sw_power_cap` 说明驱动是否为了功率上限降频；显存峰值对总量给出空着多少；PCIe 对链路的原始速率（Gen5 x16 单向约 63 GB/s）。
+- 窗口：服务只取客户端运行期间的采样；训练取显存到峰值的 90% 之后、最后一次有 kernel 之前的采样，启动与收尾不算。
+- nsys（可选，只给快速会话的 ALL-* 行）：`fork/dev card run --quick --profile timeline` 在每行测完速度之后，每侧再跑一次 nsys（只追踪 CUDA；训练行 `nsys profile --delay 120 --duration 20`，服务行 `nsys launch` 启动服务、客户端前后 `nsys start` 与 `nsys stop`），从 `nsys stats --report cuda_gpu_trace` 算出第一个到最后一个 kernel 之间没有 kernel 的时间比例、只有复制的时间、kernel 之间空隙的中位数与最大值、1 ms 以上的长空隙（主机在做别的事）与 10 µs 以下的短空隙（启动开销）各占空闲的多少。`--profile metrics` 另加 nsys 的 GPU 指标采样（`--gpu-metrics-devices`），从导出的 sqlite 读 DRAM 读写带宽占峰值的比例（只平均卡上有 kernel 的采样，即同一时刻 GR Active、没有它时 SMs Active 大于 0 的采样；没有 kernel 的时间 DRAM 为 0，算进去会把带宽已满的解码行压到阈值以下；没有这两个指标时退回整个窗口的平均并在页面上注明）：≥ 70% 是“带宽已满，更多忙碌的 SM 帮不上”，< 40% 是否。profile 运行另算，不进速度与显存的结果；没有 nsys 时这一步跳过。延迟与时长可以在目录表的 `[defaults] profile = { delay_s, duration_s }` 或负载的 `profile` 中改。这些 nsys 的用法只在假的可执行文件上测过，没有在显卡上运行过。
+- 阈值：没有 kernel 的时间 ≥ 20% 为“是”、< 5% 为“否”，中间为“部分”（nvidia-smi 窗口内少于 6 个采样时不判断）；`sw_power_cap` 出现在 ≥ 20% 的采样或功率中位数 ≥ 上限的 95% 为“到了”，< 5% 且 < 85% 为“没到”；空着 ≥ 25% 为“很多”；PCIe 最高 ≥ 链路的 70% 为“忙”。下一步的建议按负载的种类（服务、训练、co-located GRPO）给出，例如 GRPO 在等时试 T104、T105、T94，服务在等时试更多并发或 T89，显存空着很多时服务试更多 lane、训练试更大的 batch 或 `recompute: auto`（T93）。
+
+在卡上确认这一节的做法是目录表的 `CARD-util` 条目（手动）：`fork/dev card run --quick --inputs card-inputs.toml --profile metrics --out build/card/quick-util`。采样本身的代价由 `CARD-counters` 条目（手动）量：同一个快速行用 `--counters base` 与 `--counters full` 各跑一次。
+
 ## 目录表
 
 [fork/card/experiments.toml](../card/experiments.toml) 开头的注释列出全部字段。要点：

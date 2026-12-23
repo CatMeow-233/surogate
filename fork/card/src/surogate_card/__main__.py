@@ -5,6 +5,9 @@
     fork/dev card run --quick [--budget 5h] ...               the all-on rows (ALL-*): every switch of a workload
                                                               together against the default, then a bisection
                                                               of the rows that fail or are not better
+    fork/dev card run --quick --profile timeline|metrics ...  plus one nsys run per side of each row (idle time,
+                                                              gaps between kernels; metrics: DRAM bandwidth)
+    fork/dev card run ... --counters base                    the nvidia-smi sampler of before (4 fields, no dmon)
     fork/dev card list   [--ids ID,...] [--inputs FILE]       what would run, and what is missing
     fork/dev card report --out DIR                            rebuild results.json, index.html, best.env
     fork/dev card check                                       validate the catalog
@@ -144,6 +147,7 @@ def build(args) -> tuple[C.Catalog, X.Context, J.Journal, dict]:
         keep_env=args.keep_env,
         port=int(args.port or cat.defaults.get("port", 18080)),
         tool_override=overrides,
+        counters=getattr(args, "counters", None) or "full",
     )
     return cat, ctx, J.Journal(out), fake
 
@@ -175,6 +179,7 @@ def cmd_run(args) -> int:
         fake_profile_data=fake,
         quick=args.quick,
         on_progress=(lambda sx: R.write(ctx.out, R.build(sx, "running"))) if args.quick else None,
+        profile=args.profile,
     )
     if args.quick and journal.data.get("sessions") and not journal.data["sessions"][-1].get("quick"):
         print(
@@ -330,6 +335,20 @@ def main(argv=None) -> int:
             help="without --ids: experiments up to this priority (default 1, the first session; 9 = all)",
         )
         if name == "run":
+            s.add_argument(
+                "--profile",
+                choices=("off", "timeline", "metrics"),
+                default="off",
+                help="with --quick: one more run per side of each row under nsys (timeline: idle time and gaps "
+                "between kernels; metrics: plus DRAM bandwidth from nsys GPU metrics); never a speed result",
+            )
+            s.add_argument(
+                "--counters",
+                choices=("full", "base"),
+                default="full",
+                help="full (default): nvidia-smi extra fields and dmon for the 卡用得多满 section; base: the sampler of "
+                "before (memory.used, clocks.sm, power.draw, temperature.gpu; no dmon, no field probe)",
+            )
             s.add_argument("--budget")
             s.add_argument("--retry-failed", action="store_true")
             s.add_argument("--new-card", action="store_true")

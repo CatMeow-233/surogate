@@ -29,6 +29,8 @@
 | R10 | implemented, opt-in: `lora_input_cast: disabled` (needs `lora_dropout: 0`); bitwise equal on CPU under BF16 autocast | none yet | none (fork-owned) | [training.md](../../experimental/docs/training.md#lora-input-casting) |
 | R12 | implemented, opt-in: `SUROGATE_FORK_EVAL_PACKING=packed` (and `padded`, the token-weighted reference); its hazard, defect 0.2, is guarded by T18 | none yet | T50 | [performance.md](../performance.md#原生-sft-的打包评估ledger-t50) |
 | R32 | open, now unblocked: defect 0.1 is fixed | none | none | |
+| R6 second half | implemented, opt-in: `SUROGATE_FORK_GRPO_STOP_SURPLUS=1` (no new group once running groups cover the batch; inert with prefetch, token batching or the group filters); not measured on a GPU | not committed | T105 | [performance.md](../performance.md#co-located-grpo-阶段之间的空闲ledger-t104t105) |
+| R23 | implemented, opt-in: `SUROGATE_FORK_GRPO_HANDOFF=memory` (an environment switch, not `colocate_handoff`); the packer decodes the bytes rollouts.bin holds, written by a background thread; not measured on a GPU | not committed | T104 | [performance.md](../performance.md#co-located-grpo-阶段之间的空闲ledger-t104t105) |
 
 **Scope.** This report covers four subsystems:
 - grpo-loop: colocated GRPO, i.e. orchestrator, packer, rollout servers and trainer.
@@ -274,6 +276,7 @@ Ordering notes:
 - **Status: implemented, opt-in (fork-owned).** `lisa_outside_policy: train|freeze` in `TrainConfig` (contract legacy value `train`); `freeze_outside_layers()` in the experimental `layers` module freezes the parameters before the optimizer is built and calls `disable_input_require_grads()`; `LayerSampler(outside_policy=...)` checks the freeze and records the policy in its state (legacy `train`). No `rotate` policy. CPU evidence (tiny 4-block Llama, block 2 selected): backward runs in blocks 2-3 instead of 0-3, the selected block's gradients are bitwise equal to the `train` policy's, kept activation bytes 64,320 vs 121,840 without GC. The 5090 runs are in [training.md](../../experimental/docs/training.md#rtx-5090-measurements).
 
 ### R6. Auto-size colocate concurrency and stop surplus issue
+- **Status: second half implemented, not committed (ledger T105), opt-in: `SUROGATE_FORK_GRPO_STOP_SURPLUS=1`.** A new group starts only while rollouts_per_example x (running groups + groups waiting for deferred scoring) + accepted rollouts < batch_size; a lost group frees room for one replacement when it is lost. Inert, with a warning, when prefetch_batches is on, token batching is used, or a group filter is on (online_difficulty_filtering, flat_group_filtering, T75's SUROGATE_GRPO_SAMPLE_EXCLUDE=1). Not measured on a GPU.
 - **Status: first half implemented, db5b37fc (ledger T94), opt-in: `SUROGATE_FORK_COLOCATE_CONCURRENCY=auto`.** After `GRPOTrainer()` the lanes are sized from the smallest `mem_free` less a reserve (max(4 GiB, 12%)), KV priced at BF16 for plain-attention configs, never below upstream's lanes and never above the step's rollouts or 256; on the training execution path also never above what the decode page pool (`decode_cache_bytes`, default free/4) holds at full context; an explicit `max_num_seqs` wins. Stopping surplus issue is not done. Not measured on a GPU: [performance.md](../performance.md#原生-co-located-grpo-的-rollout-并发ledger-t94).
 - **Evidence.**
   - `native_colocate.py:171-186` sets concurrency to `max_num_seqs` or `min(16, batch_size)`.
@@ -522,6 +525,7 @@ Ordering notes:
 - **Success.** Zero 429s and lost originals; `begin_training` wait ≤ one round after cancel; cycle -5% on W-MoE-GRPO.
 
 ### R23. Event-driven phase handoff (GRPO)
+- **Status: implemented, not committed (ledger T104), opt-in: `SUROGATE_FORK_GRPO_HANDOFF=memory`.** Deviation from the design below: the in-memory queue carries the encoded batch, not the `TrainingBatch` object, so the packer decodes exactly the bytes `rollouts.bin` holds (bit-identical micro-batches by construction, and no aliasing of `teacher_logprobs`, which packing extends in place); the waiter is found through `SharedInferencePool.policy`, and the published version is signalled by wrapping `SharedPolicy.broadcast` on the instance. Not measured on a GPU: [performance.md](../performance.md#co-located-grpo-阶段之间的空闲ledger-t104t105).
 - **Evidence.**
   - `scheduler.py:419-436` polls STABLE every 1 s and `packer.py:80-88` sleeps 0.2 s, with an in-process msgspec file round trip.
   - Expected delay is about 0.6 s per step (worst case 1.2 s), plus 30-100 ms of encode/IO, more with R3 routing payloads.

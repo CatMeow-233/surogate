@@ -2663,3 +2663,55 @@ files = [
 fork_files = ["surogate/_fork/gdn_varlen.py"]
 tests = ["fork/patches/tests/native/test_gdn_varlen.py"]
 conflict_history = []
+
+[[topic]]
+id = "T104"
+title = "native co-located GRPO: opt-in event-driven phase hand-over in memory"
+commits = []   # not committed yet
+switch = "SUROGATE_FORK_GRPO_HANDOFF=memory (default fs, read when the run starts; fs or unset keeps upstream's polled files); the packer decodes the very bytes rollouts.bin holds, so the packed micro-batches are bit-identical to the file hand-over and arrive in the same order; off by default only because the background rollouts.bin write runs beside the training step and its cost there is unmeasured"
+# python-rl R23. Upstream polls broadcasts/step_<n>/STABLE every 1 s (wait_for_path in Scheduler._apply_policy_update)
+# and the packer polls rollouts/step_<n>/rollouts.bin every 0.2 s (SinglePacker.pack): about 0.6 s a step of an idle
+# card at the expected phase (an estimate). Five hunks, each a local import of surogate/_fork/grpo_phase_handoff.py:
+# native_colocate.py calls check_switches() right after validate_configs (a mistyped T104 or T105 value raises before
+# the trainer and server are built) and install_handoff(policy, orch_config, logger) right after SharedPolicy(...) is built and
+# before its first broadcast (it wraps the instance's broadcast to signal the published version after upstream's
+# broadcast returns; STABLE is still touched); scheduler.py's _apply_policy_update asks policy_waiter(inference_pool)
+# and awaits it instead of wait_for_path (same timeout, returns at once when STABLE exists); grpo_orch.py wraps the
+# training-batch sender with batch_sender(inference_pool, sender) right after setup_training_batch_sender (encode,
+# hand the bytes over, write the same bytes to rollouts.bin on one background thread; a failed write raises at the
+# next send or at close); trainer.py's _setup_data calls attach_receiver(packer, phase_controller) after upstream sets
+# check_cancelled (the receiver blocks for its step and wakes every 0.5 s to see stop_event). Off: every hook returns
+# upstream's object or None. With T94 or T105: independent (they change lanes and issue, not the hand-over).
+files = [
+    "surogate/grpo/native_colocate.py",
+    "surogate/grpo/orchestrator/scheduler.py",
+    "surogate/grpo/orchestrator/grpo_orch.py",
+    "surogate/grpo/trainer.py",
+]
+fork_files = [
+    "surogate/_fork/grpo_phase_handoff.py",
+    "fork/patches/tests/grpo/test_phase_handoff.py",
+]
+tests = ["fork/patches/tests/grpo/test_phase_handoff.py"]
+conflict_history = []
+
+[[topic]]
+id = "T105"
+title = "GRPO scheduler: opt-in stop of surplus rollout groups once the batch is covered"
+commits = []   # not committed yet
+switch = "SUROGATE_FORK_GRPO_STOP_SURPLUS=1 (default off, read when the Scheduler is built); a new group starts only while rollouts_per_example x (running groups + groups waiting for deferred scoring) + accepted rollouts < batch_size, so a lost group gets one replacement when it is lost; inert, with a warning, when prefetch_batches is on, token_batch_size is set, buffer.online_difficulty_filtering or buffer.flat_group_filtering is on, or SUROGATE_GRPO_SAMPLE_EXCLUDE=1; results differ (the batch is the groups started for it, not the first groups to finish, and fewer buffer draws)"
+# python-rl R6, second half (T94 is the first). scheduler.py keeps three hunks: SurplusGate.from_env(config,
+# self.prefetch_batches, self.logger) at the end of __init__ (local import), the gate check in _schedule_next_request
+# just before a new group's sample_examples (getattr, so stub schedulers built without __init__ keep upstream's rule),
+# and self._fork_batch_progress = batch_progress before generate_batch's per-iteration _fill_inflight_requests. Upstream's
+# surplus is cancelled at the batch end when prefetch_batches is off (cancel_inflight_rollouts); the roadmap's simulation
+# puts it at 7.7-11.9% of the 0.6B rollout phase and 3-4% at 8B (not measured). With T94 (more lanes) the surplus would
+# otherwise grow with the lanes; with T104: independent. In native co-located runs T104's check_switches() hunk in
+# native_colocate.py also validates this variable before any model is loaded (the value is read again here).
+files = ["surogate/grpo/orchestrator/scheduler.py"]
+fork_files = [
+    "surogate/_fork/grpo_stop_surplus.py",
+    "fork/patches/tests/grpo/test_stop_surplus.py",
+]
+tests = ["fork/patches/tests/grpo/test_stop_surplus.py"]
+conflict_history = []

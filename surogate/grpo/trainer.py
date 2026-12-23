@@ -688,6 +688,9 @@ class GRPOTrainer:
         self.packer.single_sample_bins = bool(getattr(config, 'single_sample_bins', False))
         if self.phase_controller is not None:
             self.packer.check_cancelled = self.phase_controller.check_cancelled
+            from surogate._fork.grpo_phase_handoff import attach_receiver  # fork ledger T104
+
+            attach_receiver(self.packer, self.phase_controller)
 
         # Setup data loader (receives packed MicroBatches)
         self.data_loader = GRPODataLoader(

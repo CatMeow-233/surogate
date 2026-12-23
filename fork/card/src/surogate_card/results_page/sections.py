@@ -410,6 +410,89 @@ def speculative(res: dict) -> str:
 # -- details ---------------------------------------------------------------------------------------------
 
 
+UTIL_LEVEL = {"yes": "是", "partly": "部分", "no": "否", "unknown": "不能判断"}
+UTIL_FREE_LEVEL = {"yes": "很多", "no": "不多", "unknown": "不能判断"}
+
+
+def utilization(res: dict) -> str:
+    """卡用得多满: per workload and side, the plain answers of utilization.rules() and what to try next."""
+    u = res.get("utilization") or {}
+    rows = u.get("rows") or []
+    if not rows:
+        return ""
+    syn = ' <em class="syn">合成</em>' if res.get("synthetic") else ""
+    prof = u.get("profile_mode") or "off"
+    out = [
+        f'<section class="sec" id="utilization"><h2>卡用得多满{syn}</h2>',
+        '<p class="lede">每次速度运行都采样 nvidia-smi（每 0.5 s 一次；PCIe 用 dmon，每秒一次），只取工作阶段的采样'
+        "（服务：客户端运行期间；训练：显存到峰值的 90% 之后、最后一次有 kernel 之前）。"
+        "utilization.gpu 只说明有 kernel 在跑，不说明 SM 用满；utilization.memory 是显存在读写的时间比例，不是带宽占用，"
+        "所以它低能说明带宽不是限制，高不能说明是。"
+        + (
+            "这次有 nsys 时间线（"
+            + esc(prof)
+            + "）：没有 kernel 的时间与 kernel 之间的空隙来自它，它的运行不算速度结果。"
+            if prof != "off"
+            else "没有 nsys 时间线（快速会话加 <code>--profile timeline</code> 或 <code>metrics</code>）。"
+        )
+        + "规则与阈值在 <code>fork/card/src/surogate_card/utilization.py</code>；数据不够时写“不能判断”。</p>",
+    ]
+    for r in rows:
+        sides = r["sides"]
+        names = [s for s in ("A", "B") if s in sides]
+        head = "".join(f"<th>{'A（默认）' if s == 'A' else 'B'}</th>" for s in names)
+        qs = []
+        by_key = {s: {a["key"]: a for a in sides[s]["rules"].get("answers") or []} for s in names}
+        # The rows are every question (utilization.QUESTIONS, written to results.json; older files: the questions
+        # any side answered), so a side without samples cannot hide the other side's answers.
+        questions: dict[str, str] = {k: q for k, q in u.get("questions") or []}
+        for s in names:
+            for a in sides[s]["rules"].get("answers") or []:
+                questions.setdefault(a["key"], a["question"])
+        if any(by_key.values()):
+            for key, question in questions.items():
+                cells = []
+                for s in names:
+                    ans = by_key[s].get(key)
+                    if ans is None:
+                        none = sides[s]["rules"].get("none") or "没有采样"
+                        cells.append(f'<td><b class="lv lv-unknown">—</b><span>{esc(none)}</span></td>')
+                        continue
+                    words = UTIL_FREE_LEVEL if ans["key"] == "free" else UTIL_LEVEL
+                    cells.append(
+                        f'<td><b class="lv lv-{esc(ans["level"])}">{esc(words.get(ans["level"], ans["level"]))}</b>'
+                        f"<span>{esc(ans['why'])}</span></td>"
+                    )
+                qs.append(f"<tr><th>{esc(question)}</th>{''.join(cells)}</tr>")
+        first = sides[names[0]]["rules"]
+        nxt = []
+        for s in names:
+            rr = sides[s]["rules"]
+            items = rr.get("next") or []
+            label = "A" if s == "A" else "B"
+            if items:
+                nxt.append(f"<li><b>{label}</b>：" + "；".join(esc(x) for x in items) + "</li>")
+            else:
+                nxt.append(f"<li><b>{label}</b>：{esc(rr.get('none') or '没有结论')}</li>")
+        runs = "，".join(
+            f"{s} {(sides[s]['summary'] or {}).get('runs', 0)} 次运行"
+            + ("、nsys 1 次" if (sides[s].get("profile") or {}).get("timeline") else "")
+            for s in names
+        )
+        out.append(
+            f'<div class="block util"><h3>{esc(r["id"])}<span>{esc(r["title"])}</span></h3>'
+            f'<p class="hint">{esc(runs)}</p>'
+            + (
+                f'<table class="util-t"><thead><tr><th></th>{head}</tr></thead><tbody>{"".join(qs)}</tbody></table>'
+                if qs
+                else f'<p class="empty">{esc(first.get("none") or "没有采样")}</p>'
+            )
+            + f'<h4>下一步试什么</h4><ul class="util-next">{"".join(nxt)}</ul></div>'
+        )
+    out.append("</section>")
+    return "".join(out)
+
+
 def details(res: dict) -> str:
     return "".join(
         [

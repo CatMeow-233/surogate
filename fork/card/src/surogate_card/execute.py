@@ -21,12 +21,15 @@ from pathlib import Path
 
 from . import catalog as C
 from . import readers
+from . import utilization as U
 
 SCRUB_PREFIXES = ("SUROGATE_", "SINFER_", "JEV_", "CARD_")
 UNSET = "@unset"
 REAL_IN_DRY_RUN = ("git",)  # read-only: the page of a dry run still names the checked-out commit
 _LIVE: set[subprocess.Popen] = set()
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+# Tools the command itself uses beside the catalog's (the profile step); the catalog may override them.
+BUILTIN_TOOLS = {"nsys": [["nsys"], ["/usr/local/cuda/bin/nsys"], ["/opt/nvidia/nsight-systems/bin/nsys"]]}
 
 
 def kill_all() -> None:
@@ -62,6 +65,7 @@ class Context:
     keep_env: bool = False
     port: int = 18080
     tool_override: dict[str, list[str]] = field(default_factory=dict)
+    counters: str = "full"  # full: probed extra nvidia-smi fields and dmon; base: the four fields of before, no dmon
     scrubbed: list[str] = field(default_factory=list)
     card_src: Path = Path(__file__).resolve().parents[1]
 
@@ -90,7 +94,7 @@ def resolve_tool(ctx: Context, cat: C.Catalog, name: str) -> list[str] | None:
         return [sys.executable, "-m", "surogate_card.fake", name]
     if name in ctx.tool_override:
         return ctx.tool_override[name]
-    for cand in cat.tools.get(name, []):
+    for cand in cat.tools.get(name, BUILTIN_TOOLS.get(name, [])):
         cand = [c.replace("{root}", str(ctx.root)) for c in cand]
         prog = cand[0]
         if "/" in prog:
@@ -180,34 +184,48 @@ def gpu_used_and_procs(ctx: Context, smi: list[str] | None, env: dict) -> tuple[
 
 
 class Sampler:
-    """nvidia-smi in loop mode, one CSV line per sample: memory.used, clocks.sm, power.draw, temperature."""
+    """nvidia-smi in loop mode, one CSV line per sample, plus `nvidia-smi dmon -s t` for PCIe (utilization.py).
 
-    def __init__(self, smi: list[str] | None, ctx: Context, path: Path, env: dict):
+    The first four columns are memory.used, clocks.sm, power.draw, temperature.gpu, as they always were; the extra
+    fields this nvidia-smi accepts follow, named in gpu-fields.txt. Two light processes: one NVML query every 0.5 s
+    and one PCIe reading a second.
+    """
+
+    def __init__(self, smi: list[str] | None, ctx: Context, path: Path, env: dict, extras: list[str] | None = None):
         self.proc = None
+        self.dmon = None
         if smi is None:
             return
         sel = ["-i", ctx.gpu] if ctx.gpu != "" else []
+        fields = U.query_fields(extras or [])
+        (path.parent / U.FIELDS_FILE).write_text(" ".join(fields) + "\n", encoding="utf-8")
         self.fh = open(path, "w", encoding="utf-8")
         self.proc = subprocess.Popen(
-            smi
-            + sel
-            + [
-                "--query-gpu=memory.used,clocks.sm,power.draw,temperature.gpu",
-                "--format=csv,noheader,nounits",
-                "-lms",
-                "500",
-            ],
+            smi + sel + [f"--query-gpu={','.join(fields)}", "--format=csv,noheader,nounits", "-lms", str(U.SAMPLE_MS)],
             stdout=self.fh,
             stderr=subprocess.DEVNULL,
             env=env,
             start_new_session=True,
         )
         _LIVE.add(self.proc)
+        if extras is not None:  # probed: this nvidia-smi answers; dmon is tried, an unsupported one writes nothing
+            self.dfh = open(path.parent / U.PCIE_FILE, "w", encoding="utf-8")
+            self.dmon = subprocess.Popen(
+                smi + ["dmon", "-s", "t", "-d", "1"] + sel,
+                stdout=self.dfh,
+                stderr=subprocess.DEVNULL,
+                env=env,
+                start_new_session=True,
+            )
+            _LIVE.add(self.dmon)
 
     def stop(self) -> None:
         if self.proc is not None:
             _kill(self.proc, grace=5)
             self.fh.close()
+        if self.dmon is not None:
+            _kill(self.dmon, grace=5)
+            self.dfh.close()
 
 
 def port_free(port: int) -> bool:
@@ -268,8 +286,27 @@ class Runner:
     def __init__(self, ctx: Context, cat: C.Catalog):
         self.ctx = ctx
         self.cat = cat
-        self.tools = {name: resolve_tool(ctx, cat, name) for name in cat.tools}
+        self.tools = {name: resolve_tool(ctx, cat, name) for name in {**BUILTIN_TOOLS, **cat.tools}}
         self.smi = self.tools.get("nvidia_smi")
+        self._extras: list[str] | None = None
+
+    def sampler_fields(self, env: dict) -> list[str] | None:
+        """The extra nvidia-smi fields this machine answers (probed once per process); None without nvidia-smi and
+        with --counters base (then the sampler is the one of before: four fields, no dmon, no probe)."""
+        if self.smi is None or self.ctx.counters == "base":
+            return None
+        if self._extras is None:
+            sel = ["-i", self.ctx.gpu] if self.ctx.gpu != "" else []
+
+            def query(args):
+                try:
+                    r = subprocess.run(self.smi + sel + args, env=env, capture_output=True, text=True, timeout=30)
+                    return r.returncode, r.stdout + r.stderr
+                except (OSError, subprocess.TimeoutExpired) as err:
+                    return -1, str(err)
+
+            self._extras = U.probe_fields(query)
+        return self._extras
 
     # -- mapping -------------------------------------------------------------------------------
     def mapping(self, e: C.Experiment, side: C.Side | None, work: Path, port: int) -> dict[str, str]:
@@ -310,7 +347,9 @@ class Runner:
         purpose: str,
         extra_env: dict | None = None,
         timeout: float | None = None,
+        profile: str | None = None,
     ) -> dict:
+        """One run; profile ("timeline" or "metrics") runs it under nsys instead (a profile run is never measured)."""
         w = self.cat.workloads[e.workload]
         work = self.ctx.out / "runs" / safe(key)
         if work.exists():
@@ -327,6 +366,7 @@ class Runner:
         }
         env_shown = {k: v for k, v in {**w.get("env", {}), **side.env, **(extra_env or {})}.items()}
         rec["env"] = env_shown
+        rec["counters"] = self.ctx.counters
         timeout = timeout or float(w.get("timeout_s", self.cat.defaults.get("run_timeout_s", 3600)))
         used, procs = gpu_used_and_procs(self.ctx, self.smi, env)
         rec["gpu_used_before_mib"] = used
@@ -341,12 +381,15 @@ class Runner:
                     text = yaml_set(text, k, substitute(str(v), mp))
                 (work / cfg["to"]).write_text(text, encoding="utf-8")
                 rec["config_set"] = {k: substitute(str(v), mp) for k, v in sets.items()}
-            sampler = Sampler(self.smi, self.ctx, work / "gpu.csv", env)
+            nsys = self._nsys(w, work, profile)
+            sampler = Sampler(self.smi, self.ctx, work / "gpu.csv", env, self.sampler_fields(env))
             t0 = time.monotonic()
             try:
                 if w["kind"] == "command":
                     tmpl = w.get("capture_cmd", w["cmd"]) if purpose == "capture" else w["cmd"]
                     cmd = argv(tmpl, mp, self.tools, e.raw.get("args", []) + side.args)
+                    if nsys:
+                        cmd = nsys["tool"] + nsys["args"]["profile"] + cmd
                     rec["argv"] = cmd
                     code, to = run_command(cmd, env, self.ctx.root, work / "stdout.txt", work / "stderr.txt", timeout)
                     rec.update(exit_code=code, timed_out=to, ready=code == 0)
@@ -354,10 +397,12 @@ class Runner:
                     if not rec["ok"]:
                         rec["error"] = f"退出码 {code}" + ("（超时）" if to else "") + "：" + last_line(work)
                 else:
-                    self._serve(rec, w, e, side, mp, env, work, purpose, timeout)
+                    self._serve(rec, w, e, side, mp, env, work, purpose, timeout, nsys)
             finally:
                 rec["wall_s"] = time.monotonic() - t0
                 sampler.stop()
+            if nsys:
+                rec["profile"] = self._read_profile(nsys, env, work, profile)
         except MissingTool as t:
             rec.update(ok=False, error=f"缺少工具 {t}")
         except (OSError, KeyError) as err:
@@ -371,8 +416,10 @@ class Runner:
         (work / "run.json").write_text(json.dumps(rec, ensure_ascii=False, indent=1), encoding="utf-8")
         return rec
 
-    def _serve(self, rec, w, e, side, mp, env, work, purpose, timeout) -> None:
+    def _serve(self, rec, w, e, side, mp, env, work, purpose, timeout, nsys=None) -> None:
         server = argv(w["server"], mp, self.tools, e.raw.get("args", []) + side.args)
+        if nsys:  # nsys launch now, collection only around the clients (nsys start/stop)
+            server = nsys["tool"] + nsys["args"]["launch"] + [f"--session-new={nsys['session']}"] + server
         rec["argv"] = server
         log = open(work / "server.log", "w", encoding="utf-8")
         proc = _spawn(server, env, self.ctx.root, log, subprocess.STDOUT)
@@ -392,6 +439,9 @@ class Runner:
                 return
             clients = w.get("capture", []) if purpose == "capture" else w.get("client", [])
             ok = True
+            rec["load_window"] = [time.time(), None]
+            if nsys:
+                self._nsys_call(nsys, env, work, nsys["args"]["start"] + [f"--session={nsys['session']}"])
             for i, tmpl in enumerate(clients):
                 cmd = argv(tmpl, mp, self.tools, [])
                 rec.setdefault("clients", []).append(cmd)
@@ -405,11 +455,77 @@ class Runner:
                     ok = False
                     rec["error"] = f"服务在测量中退出（{proc.poll()}）"
                     break
+            rec["load_window"][1] = time.time()
+            if nsys:
+                self._nsys_call(nsys, env, work, ["stop", f"--session={nsys['session']}"])
             rec["ok"] = ok
             rec["exit_code"] = 0 if ok else 1
         finally:
-            _kill(proc, grace=30)
+            _kill(proc, grace=120 if nsys else 30)
             log.close()
+
+    # -- the profile step ----------------------------------------------------------------------------
+    def _nsys(self, w: dict, work: Path, profile: str | None) -> dict | None:
+        if not profile:
+            return None
+        tool = self.tools.get("nsys")
+        if tool is None:
+            raise MissingTool("nsys")
+        prof = {**self.cat.defaults.get("profile", {}), **w.get("profile", {})}
+        report = work / "profile"
+        args = U.nsys_profile_args(
+            w["kind"],
+            report,
+            profile == "metrics",
+            self.ctx.gpu,
+            float(prof.get("delay_s", 120)),
+            float(prof.get("duration_s", 20)),
+        )
+        return {"tool": tool, "args": args, "report": report, "session": "card-" + work.name[-40:]}
+
+    def _nsys_call(self, nsys: dict, env: dict, work: Path, args: list[str]) -> int:
+        with open(work / "nsys.log", "a", encoding="utf-8") as fh:
+            try:
+                return subprocess.run(nsys["tool"] + args, env=env, stdout=fh, stderr=fh, timeout=600).returncode
+            except (OSError, subprocess.TimeoutExpired) as err:
+                fh.write(f"{err}\n")
+                return -1
+
+    def _read_profile(self, nsys: dict, env: dict, work: Path, mode: str) -> dict:
+        rep = next(iter(sorted(work.glob("profile*.nsys-rep"))), None)
+        if rep is None:
+            return {"error": "nsys 没有写出报告（看 nsys.log）"}
+        out = work / "kernels.csv"
+        with open(out, "w", encoding="utf-8") as fo, open(work / "nsys.log", "a", encoding="utf-8") as fe:
+            try:
+                subprocess.run(
+                    nsys["tool"]
+                    + [
+                        "stats",
+                        "-q",
+                        "--report",
+                        "cuda_gpu_trace",
+                        "--format",
+                        "csv",
+                        "--force-export=true",
+                        "--output",
+                        "-",
+                        str(rep),
+                    ],
+                    env=env,
+                    stdout=fo,
+                    stderr=fe,
+                    timeout=1800,
+                )
+            except (OSError, subprocess.TimeoutExpired) as err:
+                return {"error": f"nsys stats：{err}"}
+        kernels, copies = U.read_kernel_trace(out.read_text(encoding="utf-8", errors="replace"))
+        res = {"mode": mode, "report": str(rep.relative_to(self.ctx.out)), "timeline": U.timeline(kernels, copies)}
+        if mode == "metrics":
+            res["metrics"] = U.read_gpu_metrics(rep.with_suffix(".sqlite"))
+        if res["timeline"] is None:
+            res["error"] = "报告里没有 kernel"
+        return res
 
     # -- checks and comparisons ----------------------------------------------------------------
     def check(self, key: str, e: C.Experiment, chk: dict) -> dict:

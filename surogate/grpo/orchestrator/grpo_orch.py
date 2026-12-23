@@ -480,6 +480,9 @@ async def orchestrate(config: GRPOOrchestratorConfig, *, inference_pool=None, in
         # Setup training batch sender for sending training examples to trainer
         logger.info(f"Initializing training batch sender ({config.rollout_transport})")
         training_batch_sender = setup_training_batch_sender(Path(config.output_dir), config.rollout_transport)
+        from surogate._fork.grpo_phase_handoff import batch_sender  # fork ledger T104: in-memory hand-over
+
+        training_batch_sender = batch_sender(inference_pool, training_batch_sender)
 
         # Track last online eval checkpoint step for this process
         last_eval_step = -1

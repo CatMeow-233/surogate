@@ -162,6 +162,10 @@ class SharedInferencePool:
 
 def grpo_native_colocate(train_config, infer_config, orch_config):
     validate_configs(train_config, infer_config, orch_config)
+    # Fork ledger T104/T105: a mistyped switch value fails here, before the trainer and the server are built.
+    from surogate._fork.grpo_phase_handoff import check_switches
+
+    check_switches()
     from surogate.grpo.native_checkpoint import NativeCheckpointCoordinator
     from surogate.grpo.trainer import GRPOTrainer
 
@@ -229,6 +233,10 @@ def grpo_native_colocate(train_config, infer_config, orch_config):
                 logger.info("Shared-model rollouts use the resident training model.")
                 server = SharedModelServer(trainer.trainer, train_config.tokenizer, config, settings)
             policy = SharedPolicy(server, train_config, orch_config, start_step=checkpoints.resume_step, checkpoints=checkpoints)
+            # Fork ledger T104: SUROGATE_FORK_GRPO_HANDOFF=memory hands phases over in memory instead of by polled files.
+            from surogate._fork.grpo_phase_handoff import install_handoff
+
+            install_handoff(policy, orch_config, logger)
             trainer.phase_controller = policy
             trainer.broadcast = policy
             policy.broadcast(trainer.trainer, checkpoints.resume_step)

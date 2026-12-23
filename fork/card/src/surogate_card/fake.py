@@ -29,6 +29,7 @@ import os
 import random
 import re
 import signal
+import subprocess
 import sys
 import time
 import tomllib
@@ -146,6 +147,73 @@ def signature() -> str:
 # -- tools ------------------------------------------------------------------------------------
 
 
+def _dmon() -> int:
+    """nvidia-smi dmon -s t: PCIe MB/s, one line per sample (synthetic, faster than the real 1 s)."""
+    signal.signal(signal.SIGTERM, _stop)
+    try:
+        print("# gpu  rxpci  txpci\n# Idx   MB/s   MB/s", flush=True)
+        while True:
+            r = rng(str(time.time()))
+            print(f"    0  {r.randint(800, 1600):5d}  {r.randint(100, 400):5d}", flush=True)
+            time.sleep(0.05)
+    except (_Stop, KeyboardInterrupt, BrokenPipeError):
+        return 0
+
+
+def _nsys_state(session: str) -> Path:
+    return Path(os.environ.get("CARD_FAKE_STATE", ".")) / f"nsys-{re.sub(r'[^A-Za-z0-9_.-]', '_', session)}.txt"
+
+
+def _nsys_report(out: str) -> None:
+    """A synthetic report: the kernel list `nsys stats` prints later (start ns, duration ns, name)."""
+    r = rng("nsys")
+    t, rows = 0, []
+    for i in range(400):
+        t += r.choice((3_000, 8_000, 20_000, 2_500_000 if i % 50 == 0 else 6_000))
+        d = r.randint(20_000, 120_000)
+        rows.append(f"{t},{d},kernel_{i % 7}")
+        t += d
+        if i % 40 == 0:
+            rows.append(f"{t},50000,[CUDA memcpy Host-to-Device]")
+            t += 50_000
+    Path(out + ".nsys-rep").write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+
+def nsys(args: list[str]) -> int:
+    sub, rest = (args[0], args[1:]) if args else ("", [])
+    opts, cmd, i = {}, [], 0
+    while i < len(rest):
+        a = rest[i]
+        if a == "-o":
+            opts["o"], i = rest[i + 1], i + 2
+        elif a.startswith("-"):
+            k, _, v = a.lstrip("-").partition("=")
+            opts[k], i = v, i + 1
+        else:
+            cmd = rest[i:]
+            break
+    if sub == "profile":
+        code = subprocess.call(cmd)
+        _nsys_report(opts["o"])
+        return code
+    if sub == "launch":
+        os.execvp(cmd[0], cmd)
+    if sub == "start":
+        _nsys_state(opts["session"]).write_text(opts["o"], encoding="utf-8")
+        return 0
+    if sub == "stop":
+        _nsys_report(_nsys_state(opts["session"]).read_text(encoding="utf-8"))
+        return 0
+    if sub == "stats":
+        rep = Path(cmd[-1])
+        print('"Start (ns)","Duration (ns)","CorrId","Name"')
+        for n, line in enumerate(rep.read_text(encoding="utf-8").splitlines()):
+            s, d, name = line.split(",", 2)
+            print(f'{s},{d},{n},"{name}"')
+        return 0
+    return 0
+
+
 def nvidia_smi(args: list[str]) -> int:
     prof = profile()
     q = next((a for a in args if a.startswith("--query-gpu=")), None)
@@ -156,6 +224,8 @@ def nvidia_smi(args: list[str]) -> int:
             for p in prof.get("other_processes", ["4242, python3, 2048 MiB"]):
                 print(p)
         return 0
+    if args[:1] == ["dmon"]:
+        return _dmon()
     if q is None:
         print("fake nvidia-smi -q: synthetic")
         return 0
@@ -164,7 +234,27 @@ def nvidia_smi(args: list[str]) -> int:
 
         def sample():
             mib = float(prof.get("base_mib", 600)) + live_memory()
-            print(f"{mib:.0f}, {2400 + rng(str(time.time())).randint(-60, 60)}, 395.0, 61", flush=True)
+            r = rng(str(time.time()))
+            live = {
+                "memory.used": f"{mib:.0f}",
+                "clocks.sm": f"{2400 + r.randint(-60, 60)}",
+                "power.draw": "395.0",
+                "temperature.gpu": "61",
+                "timestamp": time.strftime("%Y/%m/%d %H:%M:%S", time.localtime())
+                + f".{int(time.time() * 1000) % 1000:03d}",
+                "utilization.gpu": f"{r.randint(70, 95) if live_memory() else 0}",
+                "utilization.memory": f"{r.randint(25, 45) if live_memory() else 0}",
+                "enforced.power.limit": "400.00",
+                "power.limit": "400.00",
+                "clocks.max.sm": "3090",
+                "memory.total": "32607",
+                "clocks_throttle_reasons.sw_power_cap": "Active" if r.random() < 0.3 else "Not Active",
+                "clocks_throttle_reasons.hw_slowdown": "Not Active",
+                "clocks_throttle_reasons.sw_thermal_slowdown": "Not Active",
+                "pcie.link.gen.current": "5",
+                "pcie.link.width.current": "16",
+            }
+            print(", ".join(live.get(f, "[N/A]") for f in fields), flush=True)
 
         signal.signal(signal.SIGTERM, _stop)
         try:
@@ -202,7 +292,18 @@ def nvidia_smi(args: list[str]) -> int:
         "temperature.gpu": "40",
         "persistence_mode": "Enabled",
         "clocks_throttle_reasons.active": "0x0000000000000000",
+        "timestamp": "2026/01/01 00:00:00.000",
+        "utilization.gpu": "0 %",
+        "utilization.memory": "0 %",
+        "enforced.power.limit": "400.00 W",
+        "clocks_throttle_reasons.sw_power_cap": "Not Active",
+        "clocks_throttle_reasons.hw_slowdown": "Not Active",
+        "clocks_throttle_reasons.sw_thermal_slowdown": "Not Active",
     }
+    unknown = [f for f in fields if f not in known]
+    if unknown and len(fields) == 1:  # the real nvidia-smi refuses a field it does not know
+        print(f'Field "{unknown[0]}" is not a valid field to query.', file=sys.stderr)
+        return 2
     headers = {
         "power.limit": "power.limit [W]",
         "power.default_limit": "power.default_limit [W]",
@@ -374,6 +475,8 @@ def grpo(args: list[str]) -> int:
             f"step={s} cycle={value('cycle_s') * (1 + rng(f'c{s}').gauss(0, 0.003)):.3f}s publish={value('publish_s'):.3f}s "
             f"pack={value('pack_s'):.3f}s batch_wait=0.010s receive=0.020s"
         )
+        if s:
+            print(f"Orchestrator resumed: checkpoint {s} ready (after {value('wait_ckpt_s'):.2f}s)")
     return 0
 
 
@@ -540,6 +643,7 @@ def hostmem(args: list[str]) -> int:
 
 TOOLS = {
     "nvidia_smi": nvidia_smi,
+    "nsys": nsys,
     "sampling_client": sampling_client,
     "lookup_client": lookup_client,
     "burst_client": burst_client,

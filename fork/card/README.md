@@ -8,8 +8,9 @@
 | [profiles/](profiles) | 快速路径（`fork/dev card run --quick`）各行一起打开的开关，所有者也可以手动 `set -a; . <文件>; set +a`；每个变量上面一行写 topic、类别与作用 |
 | [data/](data) | 目录表引用的数据文件（T43 受约束生成用的 JSON schema） |
 | `src/surogate_card/catalog.py` | 加载与校验目录表，展开 `matrix`，占位符 |
-| `src/surogate_card/execute.py` | 运行一步：命令或服务加客户端，`nvidia-smi` 采样，进程组与中断 |
+| `src/surogate_card/execute.py` | 运行一步：命令或服务加客户端，`nvidia-smi` 与 `dmon` 采样，可选的 nsys 运行，进程组与中断 |
 | `src/surogate_card/readers.py` | 从日志中读出指标 |
+| `src/surogate_card/utilization.py` | 卡用得多满：采样的字段与探测、工作窗口、nsys 时间线与 GPU 指标、回答与下一步的规则 |
 | `src/surogate_card/stats.py` | 中位数、范围、A/A 噪声底、判定、规则 |
 | `src/surogate_card/session.py` | 顺序（机器、正确性、速度与显存、合并运行）与分析 |
 | `src/surogate_card/profiles.py` | 读 `profiles/*.env`（ALL-* 行的 B 侧） |

@@ -8,6 +8,7 @@ from pathlib import Path
 from . import bisection as B
 from . import catalog as C
 from . import journal as J
+from . import utilization as U
 from .results_page import render as page
 
 STATUS_ZH = {
@@ -103,6 +104,15 @@ def build(session, state: str) -> dict:
         "not_measured": not_measured,
         "quick": bool(getattr(session, "quick", False)),
         "bisections": all_on,
+        "utilization": U.collect(
+            session.ctx.out,
+            session.j.steps,
+            session.selected,
+            cat,
+            m,
+            getattr(session, "profile", None)
+            or next((s.get("profile") for s in reversed(session.j.data.get("sessions", [])) if s.get("profile")), None),
+        ),
     }
     res["best_env"] = best_env(res)
     return res

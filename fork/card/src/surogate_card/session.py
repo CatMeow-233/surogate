@@ -113,11 +113,13 @@ class Session:
         fake_profile_data=None,
         quick=False,
         on_progress=None,
+        profile=None,
     ):
         self.cat = cat
         self.ctx = ctx
         self.j = journal
         self.quick = quick
+        self.profile = profile if quick and profile not in (None, "off") else None  # nsys runs of the quick rows
         self.on_progress = on_progress  # called after every tier (a quick session writes its page each time)
         self.selected = select(cat, ids, max_priority, quick)
         self.budget_s = budget_s
@@ -230,6 +232,8 @@ class Session:
                 for e in ordered:
                     if self.correct(e)["gate"]:
                         self.guard(self.speed, e)
+                        if self.profile and e.all_on:
+                            self.guard(self.profile_runs, e)
                 self.progress()
             if self.quick:
                 for e in self.selected:
@@ -268,6 +272,8 @@ class Session:
             "ids": [e.id for e in self.selected],
             "repeats": self.repeats,
             "quick": self.quick,
+            "profile": self.profile,
+            "counters": self.ctx.counters,
         }
         self.j.data["sessions"].append(session)
         self.j.data["dry_run"] = self.j.data.get("dry_run", False) or self.ctx.dry_run
@@ -458,6 +464,23 @@ class Session:
             r = self.step(key, lambda key=key, sd=sd, side=side: self.runner.run(key, e, sd, side, "speed"), est, e)
             if r and not r.get("ok"):
                 break
+
+    def profile_runs(self, e: C.Experiment) -> None:
+        """One run per side under nsys (--profile): the idle time and the gaps between kernels, never a speed result."""
+        if e.mode != "ab":
+            return
+        if self.runner.tools.get("nsys") is None:
+            self.skipped[f"profile:{e.id}"] = "缺少工具 nsys"
+            return
+        est = 1.5 * self.estimate(e)
+        for side, sd in (("A", e.a), ("B", e.b)):
+            key = f"profile:{e.id}:{side}"
+            self.step(
+                key,
+                lambda key=key, sd=sd, side=side: self.runner.run(key, e, sd, side, "profile", profile=self.profile),
+                est,
+                e,
+            )
 
     # -- analysis -------------------------------------------------------------------------------
     def metric_specs(self, e: C.Experiment) -> dict:
