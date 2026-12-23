@@ -499,6 +499,20 @@ git log --oneline HEAD..MERGE_HEAD -- <文件>                # 上游改了什�
 - 解决：以上游为准，再把五处放回。上游改了训练循环读加载器的方式（步开始的 `has_next(n)`、每个 micro-step 之前的 `has_next()`、`chunk_size` 作为加载器单位）时，`test_the_trainer_loop_issues_the_calls_the_host_check_models` 失败：按新循环改 `load_rows` 与主机检查 `micro_batch_loader_check.cpp` 的两个循环。上游改了损失的归一化（`global_norm.cu` 的 `token_scale`、`dsl_model.cpp` 的 `total_tokens`）或路由损失（`moe_losses.cu` 的 `inv_tokens`）时，`test_the_gradient_is_normalised_by_the_step_token_count` 或 `test_router_loss_gradients_fp64` 失败，重新判断 `runtime_values` 里的乘数。上游改了 `surogate/train/sft.py` 的 `train_with_oom_recovery`（不再复用同一个 config、改了减半的规则）时，`test_hooks_in_upstream_files` 的 pin 失败：按新做法重新判断 `prepare_attempt`。上游修好 `DataLoader` 跳过没有块的文件之后，`evaluation_limit` 可以删去。上游自己做了按显存选 micro-batch 时，比较两种做法，再决定是否删去 T100。
 - 测试：`fork/patches/tests/native/test_micro_batch_auto.py`（`fork/dev test patches`，不需要 GPU；主机检查需要 C++20 编译器、CUDA 头文件与 libcudart、fmt 与 nlohmann_json 头文件，没有时跳过）。
 
+### T102 打包文档的 varlen 门控 delta rule（`SUROGATE_GDN_VARLEN=1`，默认关闭）
+
+- 文件：`csrc/src/runtime/ops/gated_delta_rule.cpp` 两处（前向：上游 `const bool documents` 之前调用 `fork_gdn_varlen_forward`，返回 true 就存输出并返回；反向：`const bool documents` 之前算 `fork_varlen`，`documents` 加上 `!fork_varlen`，分支链以 `if (fork_varlen) fill_zero(*d_initial)` 开头）；`csrc/src/runtime/executor/compiled_ops.h`（前置声明、`mForkGdnVarlen` 与四个成员）；`compiled_ops.cpp`（一个 include，构造函数里与上游 GDN kernel 一起加载 `gdr_vl_*`）；`surogate/kernels/jit_compile.py`（`_compile_gated_delta_rule` 之后调用 `compile_if_enabled`）。代码在 `fork/native/src/gdn_varlen.cpp`、`fork/native/include/surogate_fork/gdn_varlen.h`、`surogate/_fork/gdn_varlen.py` 与 `surogate/_fork/gdn_varlen_kernels.py`，原因与 5090 检查见 [performance.md](performance.md#打包文档的-varlen-门控-delta-ruleledger-t102-与-t103)。
+- 反向回放：还没有做；照“测量依据”的方法补上，记进 T102 的 `conflict_history`。
+- 解决：以上游为准，再把各处放回。上游改了某个 `gdr_*` kernel 的序言（`program_id` 的解码、`bos`、`T`、`h0`/`ht`/`dht`/`dh0` 的偏移）或参数表时，`gdn_varlen_kernels.py` 的替换不再匹配，生成器报错，`test_gdn_varlen.py` 失败：按新的序言改 `VARLEN_SPECS`，再跑测试（逐位比较与 sm_120 的浮点运算比较）。上游改了逐文档循环的步骤（新的 kernel、缓冲区、dg 的归约顺序）时，同步 `gdn_varlen.h` 的计划与 `gdn_varlen_oracle.py` 里那段循环的转写；`test_gdn_varlen.py` 按 `gdn_varlen_oracle.py` 的 `UPSTREAM_DIGESTS`（`GdnDocument`、`gdn_documents` 与两个逐文档分支的代码，去掉注释、合并空白后的 sha256）发现这类改动，同步完再把新的摘要写进表里（失败信息会给出）。上游改了 `cgr_backward_stack_bound` 里 h/dh 的大小时，同步 `stack_bytes_over_whole_row`。上游自己做了 varlen 的 GDN 时，比较两种做法，再决定是否删去 T102。
+- 测试：`fork/patches/tests/native/test_gdn_varlen.py`（`fork/dev test patches`，需要 Triton、CPU 的 torch 与 C++ 编译器，不需要 GPU；有 GPU 时多一项 GPU 上的逐位检查）。
+
+### T103 打包运行保留 CUDA graph（`SUROGATE_GDN_VARLEN_GRAPHS=1` 加 T102，默认关闭）
+
+- 文件：`surogate/train/row_packing.py` 一处（`cuda_graphs_for_gated_delta_rule` 在 `if packed:` 之前询问 `keeps_graphs_for_packing()`）；`csrc/src/binding/binding.cpp` 一处（`m.attr("FORK_GDN_VARLEN") = true`，在上游的 `LINEAR_ATTENTION_DOC_BOUNDARIES` 之后）。
+- 反向回放：还没有做；照“测量依据”的方法补上，记进 T103 的 `conflict_history`。
+- 解决：以上游为准，再把两处放回。上游改了打包运行关掉 graph 的规则或 `train_step_graphed` 的 cap-and-pad 时，重新判断整步捕获是否还能重放 varlen 计划（T17、T18 的条目）。
+- 测试：同 T102。
+
 ### 移动过的上游笔记与删除的文件
 
 - 上游修改已移动的笔记：没有冲突，修改合入 `docs/upstream-notes/` 中的文件。

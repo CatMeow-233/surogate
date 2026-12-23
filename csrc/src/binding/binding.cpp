@@ -203,6 +203,10 @@ NB_MODULE(_surogate, m) {
     // every document. Builds without it carry both across documents. Read by
     // surogate.train.row_packing before it admits row packing on such a model.
     m.attr("LINEAR_ATTENTION_DOC_BOUNDARIES") = true;
+    // fork T103: the extension runs packed Gated DeltaNet layers through the varlen plan when SUROGATE_GDN_VARLEN=1
+    // (graph-capturable); surogate/_fork/gdn_varlen.py keeps CUDA graphs on for packed SFT only with this attribute
+    // and SUROGATE_GDN_VARLEN_GRAPHS=1.
+    m.attr("FORK_GDN_VARLEN") = true;
 
     m.def("_decode_sample",
           [](nb::ndarray<nb::ndim<2>, nb::c_contig, nb::device::cuda> logits,

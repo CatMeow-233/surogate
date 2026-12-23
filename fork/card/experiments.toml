@@ -3765,3 +3765,110 @@ refute_text = "空闲显存明显多于 2 GiB 却没有这一行，或训练因�
 reads_text = "日志里的提示行与它写出的空闲显存：人工。"
 priority = 5
 est_s = 500
+
+# -- 打包文档的 varlen 门控 delta rule（T102、T103；路线图 serve R8、python-rl R28） -----------------------
+# 0.8B 例子（examples/sft/qwen35/qwen35-text-lora-bf16.yaml：sample_packing、2 × 4096 token、GA 4、LoRA bf16）。
+# 收益都是估计（performance.md 的同名一节）：路线图估计 T102 加 T103 的 tok/s +7–13%；T102 单独没有估计。
+
+[input.qwen35-0_8b]
+kind = "model"
+desc = "Qwen3.5-0.8B（Hub）"
+hub = "Qwen/Qwen3.5-0.8B"
+
+[[experiment]]
+id = "T102-0.8b"
+topic = "T102"
+title = "varlen 门控 delta rule：打包的 Qwen3.5-0.8B LoRA，每个阶段一次启动（eager，graph 仍关）"
+source = "fork/docs/performance.md#打包文档的-varlen-门控-delta-ruleledger-t102-与-t103"
+workload = "sft"
+model = "qwen35-0_8b"
+class = "identical"
+vars = { base_yaml = "examples/sft/qwen35/qwen35-text-lora-bf16.yaml", steps = "50" }
+checks = [{ name = "gdn-varlen-bits", cmd = ["{tool.check_pytest}", "-q", "{root}/fork/patches/tests/native/test_gdn_varlen.py"], expect = "passed", reject = '\d+ (skipped|failed|errors?)\b|no tests ran' }]
+b = { env = { SUROGATE_GDN_VARLEN = "1" } }
+b_expect = ['\[gdn varlen\] SUROGATE_GDN_VARLEN=1']
+b_reject = ['packed documents with .*: the gated delta rule', "run upstream's per-document loops"]
+primary = "tok_s"
+reads = ["tok_s", "step_ms", "peak_mib", "wall_s"]
+expect = [{ metric = "tok_s", verdict = "better" }]
+refute = [{ metric = "tok_s", verdict = "worse" }]
+pass = "检查全部通过（含 GPU 上的逐位一项，没有跳过）；50 步 loss 与梯度范数逐位相同；tok/s 在噪声之外高于默认（单独 T102 的收益没有估计：上游每个 micro-step 约 14.4k 次 gdr 启动，varlen 约 700，按代码计数）。显存峰值至多多出 h/dh 的 N − 1 个 chunk 槽（每个 512 KiB，op 内临时）；栈预留按 64 个文档多约 63 MiB（按代码计算）。"
+refute_text = "比默认慢：varlen kernel 新增的寄存器溢出（fwd_h、wy_fwd、bwd_wy，见 performance.md）超过了少启动的收益；看 T102-nsys 的每个 kernel 时间。"
+reads_text = "日志里的 [gdn varlen] 一行（文档槽数、chunk 槽数）：人工。"
+priority = 3
+est_s = 500
+
+[[experiment]]
+id = "T103-0.8b"
+topic = "T103"
+title = "varlen 加整步 CUDA graph：打包的 Qwen3.5-0.8B LoRA"
+source = "fork/docs/performance.md#打包文档的-varlen-门控-delta-ruleledger-t102-与-t103"
+workload = "sft"
+model = "qwen35-0_8b"
+class = "tolerance"
+vars = { base_yaml = "examples/sft/qwen35/qwen35-text-lora-bf16.yaml", steps = "50" }
+b = { env = { SUROGATE_GDN_VARLEN = "1", SUROGATE_GDN_VARLEN_GRAPHS = "1" } }
+b_expect = ['CUDA graphs stay on for this packed run']
+b_reject = ['Disabling CUDA graphs for this run', 'SUROGATE_GDN_VARLEN=1 inside a CUDA graph capture']
+compare = { kind = "series", series = ["loss"], rtol = 1e-3 }
+primary = "tok_s"
+reads = ["tok_s", "step_ms", "peak_mib", "wall_s"]
+expect = [{ metric = "tok_s", min_ratio = 1.07 }]
+refute = [{ metric = "tok_s", verdict = "worse" }]
+pass = "loss 在 1e-3 之内（逐位相同时记下：T103 可以改为逐位相同类）；tok/s 至少 1.07 倍（路线图的成功线，估计 +7–13%）；显存峰值至多 +3%（路线图）。"
+refute_text = "捕获失败、步数中途重新捕获不停（stderr 的 outer capture doc cap）、loss 超出容差，或不快于默认：保持关闭。"
+reads_text = "stderr 中 [CUDA graphs] outer capture doc cap auto-raised 一行（捕获的文档上限）：人工。"
+priority = 3
+est_s = 500
+
+[[experiment]]
+id = "T103-0.8b-padded"
+topic = "T103"
+title = "参照：同一配置不打包（sample_packing: false），graph 开"
+source = "fork/docs/performance.md#打包文档的-varlen-门控-delta-ruleledger-t102-与-t103"
+mode = "record"
+workload = "sft"
+model = "qwen35-0_8b"
+class = "different"
+vars = { base_yaml = "examples/sft/qwen35/qwen35-text-lora-bf16.yaml", steps = "50" }
+a = { set = { sample_packing = false } }
+reads = ["tok_s", "step_ms", "peak_mib", "wall_s"]
+pass = "记录：与 T103-0.8b 的 B 侧比较每秒的有效 token（打包的运行没有 pad token）。"
+priority = 4
+est_s = 500
+
+[[experiment]]
+id = "T102-nsys"
+topic = "T102"
+title = "varlen 门控 delta rule：nsys 的 gdr 启动数与空闲"
+source = "fork/docs/performance.md#打包文档的-varlen-门控-delta-ruleledger-t102-与-t103"
+mode = "manual"
+manual_reason = "需要 nsys profile -t cuda --stats=true 下跑 20 步（默认、T102、T102 加 T103 三种），读 cuda_gpu_kern_sum 中 gdr_ 开头的次数与时间、cuda_api_sum 的启动时间与 GPU 空闲；再用 cuobjdump --dump-resource-usage 比较 ~/.cache/surogate/kernels/gdn_varlen_* 与 gated_delta_rule_* 中 cubin 的寄存器与栈。本命令不挂 profiler。"
+priority = 4
+
+[[experiment]]
+id = "ALL-qwen35-packed"
+topic = "ALL"
+title = "打包的 Qwen3.5 LoRA：全部逐位相同的开关一起（0.8B）"
+source = "fork/docs/card.md#快速路径全部开关一起打开"
+workload = "sft"
+model = "qwen35-0_8b"
+class = "identical"
+profiles = ["train-qwen35-packed"]
+vars = { base_yaml = "examples/sft/qwen35/qwen35-text-lora-bf16.yaml", steps = "30" }
+primary = "step_ms"
+reads = ["step_ms", "tok_s", "peak_mib"]
+expect = [{ metric = "step_ms", verdict = "better" }]
+refute = [{ metric = "step_ms", verdict = "worse" }]
+pass = "30 步 loss 与梯度范数逐位相同；步时间在噪声之外短于默认（未估计，见 T102-0.8b）。"
+excluded = [
+    "T103（打包运行保留整步 CUDA graph）：容差类，见 T103-0.8b",
+    "T31（回放跳过不读的 op）：它的检查与估计只写了 Qwen3 的 bf16 与 nvfp4 LoRA，线性注意力的 op 没有核查过",
+    "T34–T37（冻结权重的 FP8 操作数）：只作用于 fp8-hybrid 与 QLoRA，这个配方是 bf16 LoRA",
+    "T93（recompute: auto，容差类）",
+    "T2（LoRA 融合输入梯度）：结果不是逐位相同",
+    "T50（评估打包）、T70、T71：结果不同类",
+    "T13–T15、T39、T92：只作用于 cpu_training；T20、T30：只作用于 MoE",
+]
+priority = 11
+est_s = 400

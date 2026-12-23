@@ -25,6 +25,7 @@ function(surogate_fork_configure_common target)
     target_sources(${target} PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/src/kd_tail_bucket.cu")   # T71: the tail-bucket row pass
     # T97: the stream-K training NVFP4 GEMM and SUROGATE_FORK_FP4_SCHED (matmul_cutlass_fp4_sm120.cu calls both)
     target_sources(${target} PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/src/nvfp4_sm120_streamk.cu")
+    target_sources(${target} PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/src/gdn_varlen.cpp")   # T102: varlen gated delta rule
     surogate_fork_add_cpu_step_kernels(${target})
 endfunction()
 

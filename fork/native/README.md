@@ -22,6 +22,8 @@
 
 各 topic 的提交、开关和冲突历史见 [ledger](../patches/ledger.toml)。
 
+T102 的文件不在上表的列举中：`include/surogate_fork/gdn_varlen.h`（打包文档的 varlen 门控 delta rule 的执行计划，无 CUDA 依赖）、`src/gdn_varlen.cpp`（`CompiledExecutor` 的四个成员与 `gdr_vl_*` kernel 的加载，由 `surogate_fork_configure_common()` 编译进 `surogate-common`）、`tests/host/gdn_varlen_plan.cpp`（把计划打印成 JSON，由 `fork/patches/tests/native/test_gdn_varlen.py` 用主机编译器构建，不需要 CUDA）。
+
 ## 挂接约定
 
 `csrc/CMakeLists.txt` 中 fork 只有两行（ledger T5），位于 `surogate-common` 的 `target_link_libraries` 之后：

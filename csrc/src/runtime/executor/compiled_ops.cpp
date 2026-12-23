@@ -44,6 +44,7 @@
 #include "runtime/training/runtime_options.h"
 #include "utilities/comm.h"
 #include "utilities/dtype.h"
+#include "surogate_fork/gdn_varlen.h"  // fork T102
 
 namespace dsl {
 
@@ -409,6 +410,7 @@ CompiledExecutor::CompiledExecutor(DslRunState& run_state,
         mKdaKernels.load(options.JitKernelManifests);
         mDsaKernels.load(options.JitKernelManifests);
         mGlmMatmulKernels.load(options.JitKernelManifests);
+        mForkGdnVarlen = surogate_fork::gdn_varlen::load_kernels(options.JitKernelManifests);  // fork T102
     }
     if (options.GlmRolloutParity &&
         (!options.DocMasking || options.EPSize != 1 || options.matmul_dtype() != ETensorDType::BF16 ||

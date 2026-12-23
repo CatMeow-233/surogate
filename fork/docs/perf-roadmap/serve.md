@@ -306,6 +306,8 @@ Dependencies:
 
 ### R8. Varlen chunked GDN for packed training
 
+- **Status: built as ledger T102 (`SUROGATE_GDN_VARLEN=1`, bit-identical to the per-document path on the host oracle) and T103 (`SUROGATE_GDN_VARLEN_GRAPHS=1`, graphs kept for packed SFT); both default off and unmeasured on a card. The kernels are generated from the in-repo ones, not re-vendored from FLA, so no tolerance is needed for T102. See [performance.md](../performance.md#打包文档的-varlen-门控-delta-ruleledger-t102-与-t103).**
+
 - **Evidence.**
   - `gated_delta_rule.cpp` loops over documents on the host:
     - forward: 6 launches per document;

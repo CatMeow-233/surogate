@@ -28,6 +28,7 @@
 #include "utilities/comm.h"
 #include "utilities/stack.h"
 #include "utilities/utils.h"
+#include "surogate_fork/gdn_varlen.h"  // fork T102
 
 namespace dsl {
 namespace {
@@ -348,6 +349,14 @@ void CompiledExecutor::dispatch_gated_delta_rule_common(const CompiledOp& op, co
                            stream);
         store_tensor(op.outputs[0], out_val);
         if (op.outputs.size() > 1 && !op.outputs[1].name.empty()) store_tensor(op.outputs[1], state_val);
+        return;
+    }
+
+    // fork T102: SUROGATE_GDN_VARLEN=1 runs packed documents as one launch per stage, also under graph capture.
+    if (fork_gdn_varlen_forward(q, q_eff, k_eff, v, g_input, beta, out_val, state_val, initial_state != nullptr,
+                                scale)) {
+        if (!op.outputs.empty() && !op.outputs[0].name.empty()) store_tensor(op.outputs[0], *out_ptr);
+        if (op.outputs.size() > 1 && !op.outputs[1].name.empty()) store_tensor(op.outputs[1], *final_state_ptr);
         return;
     }
 
@@ -756,7 +765,12 @@ void CompiledExecutor::dispatch_chunk_gated_delta_rule_backward(const CompiledOp
         if (debug_replay) fprintf(stderr, "[GDR_BWD] l2norm path complete\n");
     }
 
-    const bool documents = mCuSeqlensGpu != nullptr && mCuSeqlensCpu != nullptr && mNumDocs > 0;
+    // fork T102: SUROGATE_GDN_VARLEN=1 runs packed documents as one launch per stage, also under graph capture.
+    const bool fork_varlen =
+        !mOptions.MoeRolloutParity &&
+        fork_gdn_varlen_backward(d_out, initial_state || (d_final_state && d_final_state->Data), q, q_eff, k_eff, v,
+                                 g_input, beta, dq_data, dk_data, *d_v, *d_g, *d_beta, scale);
+    const bool documents = !fork_varlen && mCuSeqlensGpu != nullptr && mCuSeqlensCpu != nullptr && mNumDocs > 0;
     const char* whole_row_reason = sequence_chunk_active()                ? "sequence chunks"
                                    : initial_state                         ? "an initial state"
                                    : (d_final_state && d_final_state->Data) ? "a final-state gradient"
@@ -766,7 +780,9 @@ void CompiledExecutor::dispatch_chunk_gated_delta_rule_backward(const CompiledOp
         warn_documents_not_isolated("chunk_gated_delta_rule_backward", whole_row_reason);
     }
     const bool per_document = documents && !whole_row_reason;
-    if (mOptions.MoeRolloutParity) {
+    if (fork_varlen) {
+        fill_zero(*d_initial, stream);
+    } else if (mOptions.MoeRolloutParity) {
         if (sequence_chunk_active() || initial_state || (d_final_state && d_final_state->Data))
             throw std::runtime_error("MoE rollout parity requires unchunked gated delta rule sequences");
         Tensor query = q, key = k, dq_target = *d_q, dk_target = *d_k;
@@ -1357,6 +1373,12 @@ long cgr_backward_stack_bound(const CompiledOp& op, const BufferPlan& plan) {
     // bound with the smallest tile the autotuner may pick (BK=32 -> NK=cdiv(K,32)).
     const long NK = std::max(1L, (K + 31) / 32);
     bytes += align_stack_bytes(NK * B * T * H * FP32);  // dg_nk
+    // fork T102: SUROGATE_GDN_VARLEN=1 sizes h and dh for any layout of the planned document count, plus metadata.
+    if (surogate_fork::gdn_varlen::enabled()) {
+        const long Hv = op.inputs.size() >= 5 && op.inputs[4].shape.size() == 4 ? op.inputs[4].shape[2] : H;
+        bytes += surogate_fork::gdn_varlen::stack_bytes_over_whole_row(
+            B, T, Hv, K, V, surogate_fork::gdn_varlen::bound_documents());
+    }
     return bytes;
 }
 

@@ -574,6 +574,7 @@ Ordering notes:
 - **Success.** -10% step at 8B; < 1% rollbacks after warm-up.
 
 ### R28. GDN with packing (native SFT, Qwen3.5 hybrids)
+- **Status: built as ledger T102 (`SUROGATE_GDN_VARLEN=1`, bit-identical to the per-document path on the host oracle) and T103 (`SUROGATE_GDN_VARLEN_GRAPHS=1`, graphs kept for packed SFT); both default off and unmeasured on a card. The kernels are generated from the in-repo ones, not re-vendored from FLA, so no tolerance is needed for T102. See [performance.md](../performance.md#打包文档的-varlen-门控-delta-ruleledger-t102-与-t103).**
 - **Evidence.**
   - Each packed document in each GDN layer launches 6 forward kernels and about 16 backward kernels (`gated_delta_rule.cpp:354-430, 811-960`).
   - `trainer.py:318-332` forces eager mode for the whole run, so every non-GDN op is also eager.

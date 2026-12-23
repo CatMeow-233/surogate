@@ -2599,3 +2599,67 @@ files = ["surogate/train/trainer.py"]
 fork_files = ["surogate/_fork/micro_batch_auto.py"]
 tests = ["fork/patches/tests/native/test_micro_batch_auto.py"]
 conflict_history = []
+
+[[topic]]
+id = "T102"
+title = "native SFT: packed documents through a varlen chunked gated delta rule (one launch per stage)"
+commits = []
+switch = "SUROGATE_GDN_VARLEN=1 (default off, read once per process; unset or any other value runs upstream's per-document loops). On: compile_jit_kernels also compiles the gdr_vl_* kernels (generated from upstream's gdr_* kernels, each with its per-document kernel's autotuned constants, warps and stages) and packed documents (executor cu_seqlens with documents, no sequence chunks, no initial state, no final-state gradient) run one launch per pipeline stage for all documents, the layout read from the device cu_seqlens; bit-identical to upstream's per-document path (same kernel bodies, same tiles, same buffers at the same offsets; host oracle in the Triton interpreter and the sm_120 LLVM IR FP-operation order); manifests missing with the switch on throw; a document count x heads over 65535, 32-bit offsets overflowing, or temporaries larger than the free stack run upstream's per-document loops for that call outside a CUDA graph capture (logged once, same bits) and throw inside one; a layout the plan cannot run (more documents than the executor's count, a document crossing a row, more chunks than the capacity) traps in the metadata kernel; memory: h and dh hold NT_cap = min(tokens, ceil(tokens/64) + N - 1) chunk slots instead of the layout's sum ceil(len/64) (at most N - 1 more slots of H*K*V BF16 each), dg's per-K-block partials are [NK, tokens, H] FP32 instead of one document's; the op's stack bound counts the extra h/dh slots and the metadata for SUROGATE_OUTER_CAPTURE_MAX_DOCS documents (default 64: +63 MiB at the 0.8B example's 2 x 4096 tokens); graphs stay off for packed runs unless T103"
+# serve R8 / python-rl R28. Upstream (gated_delta_rule.cpp, the two GdnDocument loops) launches 6 forward kernels per
+# document and 9 backward kernels + 1 copy + (NK-1) axpy + 1 reverse cumsum per document, ~H CTAs each, from host
+# cu_seqlens (so the op cannot be captured): 794 launches per GDN layer and micro-step at 33 documents and NK = 2
+# (forward, backward, recompute replay of the forward), ~14.3k for the 0.8B example's 18 GDN layers. The plan
+# (surogate_fork/gdn_varlen.h) issues 8 forward kernels (2 metadata + 6) and 12 backward kernels plus 3 memsets,
+# 2 copies and NK axpy, whatever the number of documents. Kernels: surogate/_fork/gdn_varlen_kernels.py rewrites only
+# each upstream kernel's prologue (exact text substitutions that must match, so an upstream prologue change fails the
+# generator; body changes flow through): a CTA reads (document, chunk) from a chunk table with -1 sentinels, bos/T from
+# cu_seqlens, its first h slot from the per-document chunk offsets; the final state is stored only by the document that
+# ends a row (upstream's last write of the row), through K_ht = 0 block-pointer bounds otherwise; dh0 (upstream: a
+# scratch buffer) is not stored. Evidence without a GPU (test_gdn_varlen.py): the plan printed by
+# fork/native/tests/host/gdn_varlen_plan.cpp run step by step and a transcription of upstream's loops in the Triton
+# interpreter give equal bits for O, Ht, dq, dk, dv, dg, dbeta on 1-token documents, exact chunk multiples, ragged
+# lengths, empty documents in the middle and padded empty slots, K = 64 and 128, a replay of other layouts through the
+# plan built for the first; a second run repeats the bits; both are within 1-1.4% (norm) of an FP64 autograd reference.
+# Compiled for sm_120 (Triton 3.6, nvcc-free, Blackwell safe_dot, 0.8B shapes H=16 K=V=128): every varlen kernel's
+# LLVM IR has the per-document kernel's FP operations in the same order, the PTX the same FP instruction multiset
+# (fwd_o reorders independent ones), the same shared memory and HMMA count; cuobjdump at one config each: new spills
+# in fwd_h (48 B stack), fwd_o (24), wy_fwd (64), bwd_wy (+88), bwd_dhu (+16), fewer in bwd_dqkwg (-136), from the
+# base pointers that become registers; the autotuned configs on the card may differ. Speed unmeasured
+# (fork/card/experiments.toml T102-*). test_gdn_varlen.py also pins the code of upstream's per-document regions
+# (UPSTREAM_DIGESTS in gdn_varlen_oracle.py, next to their transcription), so an upstream change there fails it.
+files = [
+    "csrc/src/runtime/ops/gated_delta_rule.cpp",   # the forward hook before upstream's document branch; the backward chain's head; the stack bound's varlen bytes
+    "csrc/src/runtime/executor/compiled_ops.h",    # forward declarations, mForkGdnVarlen and three members
+    "csrc/src/runtime/executor/compiled_ops.cpp",  # loads the gdr_vl_* manifests next to upstream's GDN kernels
+    "surogate/kernels/jit_compile.py",             # compile_if_enabled after the per-document kernels
+]
+fork_files = [
+    "fork/native/include/surogate_fork/gdn_varlen.h",
+    "fork/native/src/gdn_varlen.cpp",
+    "fork/native/cmake/fork_native.cmake",   # compiles src/gdn_varlen.cpp (shared)
+    "fork/native/tests/host/gdn_varlen_plan.cpp",
+    "surogate/_fork/gdn_varlen.py",
+    "surogate/_fork/gdn_varlen_kernels.py",
+    "fork/patches/tests/native/test_gdn_varlen.py",
+    "fork/patches/tests/native/gdn_varlen_oracle.py",
+    "fork/patches/tests/native/gdn_varlen_interp.py",
+]
+tests = ["fork/patches/tests/native/test_gdn_varlen.py"]
+conflict_history = []
+
+[[topic]]
+id = "T103"
+title = "native SFT: CUDA graphs stay on for packed Gated DeltaNet models when the varlen plan runs"
+commits = []
+switch = "SUROGATE_GDN_VARLEN_GRAPHS=1 together with SUROGATE_GDN_VARLEN=1 (default off; either unset keeps upstream's rule, graphs off for packed runs of a model with Gated DeltaNet layers); also needs an extension with FORK_GDN_VARLEN; on: use_cuda_graphs stays as configured, so train_step_graphed captures the whole step with T17/T18's cap-and-pad document geometry and the varlen plan replays any layout of at most the captured document count (more documents recapture, T17); results within tolerance of the eager run until the card shows bit identity (the captured step also runs attention and the convolution with padded geometry)"
+# python-rl R28 / serve R8 second half. row_packing.cuda_graphs_for_gated_delta_rule (upstream) turned graphs off
+# because the per-document loops read host cu_seqlens and fall back to the whole row under a capture. One hunk there
+# asks surogate._fork.gdn_varlen.keeps_graphs_for_packing(); binding.cpp exports FORK_GDN_VARLEN so an older extension
+# (without the plan) keeps graphs off. GRPO keeps graphs off regardless (unchanged). Unmeasured.
+files = [
+    "surogate/train/row_packing.py",   # the keep-graphs hunk
+    "csrc/src/binding/binding.cpp",    # FORK_GDN_VARLEN
+]
+fork_files = ["surogate/_fork/gdn_varlen.py"]
+tests = ["fork/patches/tests/native/test_gdn_varlen.py"]
+conflict_history = []

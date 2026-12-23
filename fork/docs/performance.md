@@ -33,6 +33,7 @@
 | [recompute: auto](#recompute-autoledger-t93) | T93 |
 | [原生 co-located GRPO 的 rollout 并发](#原生-co-located-grpo-的-rollout-并发ledger-t94) | T94 |
 | [同样 B × GA 时更大的 micro-batch](#同样-b--ga-时更大的-micro-batchledger-t100t101) | T100、T101 |
+| [打包文档的 varlen 门控 delta rule](#打包文档的-varlen-门控-delta-ruleledger-t102-与-t103) | T102、T103 |
 
 尚未实现的改进项、要先在 5090 上跑的零代码实验和研究中发现的缺陷见[性能路线图](perf-roadmap/README.md)（2026 年 10 月无 GPU 的效率研究，按收益排序，标出各项在本分支的状态）。
 
@@ -2402,3 +2403,27 @@ T101：`cpu_training`、GA > 1、规划没开时，第一个执行的训练步�
 4. 正确性（不同类，只记录）：同一配置设开关跑两次 200 步，两次的决定相同时每步 loss 应逐位相同（探测不改变训练的随机数；NVFP4 加 graph 除外，见“数值”）。显式写成同一 B/GA 的运行不是对照：它的训练加载器按新单位建，读的行顺序不同。再与不设开关的 B=2/GA=4 比较 loss 曲线，差应在 bf16 的运行间噪声内（先跑两次不设开关的运行定噪声）。
 5. 恢复：B 侧在第 10 步保存 checkpoint，用不设开关的配置恢复，日志的加载器位置（epoch、file、chunk）应与不规划的运行在同一步相同。
 6. `T101-cpu-8b`：默认配置的日志在第一步之后应有一行 `[micro-batch] cpu_training with gradient_accumulation_steps=4`（空闲显存不少于余量时）。
+
+## 打包文档的 varlen 门控 delta rule（ledger T102 与 T103）
+
+路线图 serve R8 与 python-rl R28。Qwen3.5 混合模型打包训练时，上游的 `gated_delta_rule.cpp` 在主机上按文档循环：每个文档、每层前向 6 个 kernel，反向 9 个 kernel 加 1 次拷贝、NK−1 次 axpy 和 1 次反向 cumsum，每个 kernel 约 H 个 CTA；文档布局从主机的 `cu_seqlens` 读，所以这个 op 不能捕获，`row_packing` 因此给打包运行关掉 CUDA graph。
+
+**T102（`SUROGATE_GDN_VARLEN=1`，默认关闭）**：`compile_jit_kernels` 在上游的 `gdr_*` kernel 之后再编译 `gdr_vl_*`。它们由 `surogate/_fork/gdn_varlen_kernels.py` 从上游 kernel 的源码生成：只替换序言（精确的文本替换，必须匹配，上游改了序言时生成器报错；kernel 体的改动照样流入），一个 CTA 从 chunk 表（−1 表示空位）读出自己的（文档，chunk），从 `cu_seqlens` 读 bos 与长度，从每文档的 chunk 偏移读第一个 h 槽；每个 varlen kernel 用对应的逐文档 kernel 自动调优选中的常量、warp 与 stage 编译（从逐文档 manifest 读）。执行计划在 `fork/native/include/surogate_fork/gdn_varlen.h`：前向 8 次启动（2 个元数据 kernel 加 6 个），反向 12 次启动加 3 次 memset、2 次拷贝和 NK 次 axpy，与文档数无关；布局只从设备读，所以计划在 CUDA graph 中对至多 N 个文档的任何布局都能重放。每行的最终状态只由结束这一行的文档写（上游按顺序写，最后一个文档胜出）；上游写到暂存区的 dh0 不再写。元数据 kernel 检查 `cu[0] = 0`、`cu[N] = B·T`（文档多于执行器的文档数时不成立）、不递减、文档不跨行、chunk 数不超过容量，不成立时 `trap`（一个粘滞的启动错误，在重放的 graph 中也让这一步失败），不会悄悄混合文档。序列分块、初始状态和最终状态梯度保持上游的整行路径（与不开开关时一样带警告）。
+
+结果：与上游逐文档路径逐位相同（同样的 kernel 体、tile 与缓冲区偏移）。按 T102 的定义它在 eager 下运行，CUDA graph 仍按上游的规则关掉。代价：h 与 dh 按容量 `NT_cap = min(tokens, ceil(tokens/64) + N − 1)` 个 chunk 槽分配，比这个布局的 Σceil(len/64) 至多多 N − 1 个槽，每槽 H·K·V·2 字节（0.8B：16·128·128·2 = 512 KiB；33 个文档时每个缓冲至多多 16 MiB，T17 的 pad 模式 N = 64 时至多 31.5 MiB；都是 op 内的栈上临时，按代码计算）；dg 的每个 K 块部分和是 [NK, tokens, H] FP32（2 × 8192 × 16 × 4 = 1 MiB），上游是一个文档的长度。开关打开时，这个 op 的栈上界（`cgr_backward_stack_bound`，决定预留的栈大小）按 `SUROGATE_OUTER_CAPTURE_MAX_DOCS` 个文档（默认 64）加上多出的 h/dh 槽和三个元数据缓冲（`gdn_varlen.h` 的 `stack_bytes_over_whole_row`；0.8B、2 × 4096 token、64 个文档：2 × 63 × 512 KiB + 3 × 4 KiB ≈ 63 MiB，按代码计算）。文档更多时（eager 的批次，或 graph 自己把上限调高），每次调用先比较临时缓冲与栈的剩余；放不下，或者文档数 × 头数超过网格的 y 上限 65535、32 位偏移会溢出时，eager 下这次调用改走上游的逐文档循环（逐位相同，日志说一次原因），在 CUDA graph 捕获中则抛出带原因的异常（上游在捕获中会退回整行路径、跨文档混合状态）。所以默认关闭，等卡上的测量。
+
+**T103（`SUROGATE_GDN_VARLEN_GRAPHS=1` 加 `SUROGATE_GDN_VARLEN=1`，默认关闭）**：`row_packing.cuda_graphs_for_gated_delta_rule` 在两个变量都设、扩展有 `FORK_GDN_VARLEN` 时不再关掉打包运行的 CUDA graph，`train_step_graphed` 按 T17/T18 的 cap-and-pad 捕获整步。单独一个变量是因为整步捕获还改变注意力和卷积的执行几何（pad 到文档上限），逐位相同还没有在卡上看到，所以 T103 记为容差类。GRPO 照旧不开 graph。
+
+与其他开关一起：T17/T18 是 T103 的前提（文档上限与 pad 的 `cu_seqlens` 槽；空槽在 varlen kernel 里立即返回），文档数超过捕获上限时 T17 重新捕获；T93 的探测训练器同样走 varlen；T20 的整步 warmup 不受影响；MoE rollout parity 的路径在前面已经返回，不受影响。
+
+按代码计数（0.8B 例子 `examples/sft/qwen35/qwen35-text-lora-bf16.yaml`：每个 micro-step 2 × 4096 token，路线图估计约 33 个文档，路线图写的 18 个 GDN 层，NK = 2，重算开着）：上游每层每个 micro-step 前向 198 次、重放前向 198 次、反向 33 × 12 + 2 = 398 次启动，共约 800，18 层约 14.4k；varlen 每层 10 + 10 + 19 = 39，约 700。每次启动的 CTA：上游每个 chunk 并行的 kernel 约 4.4 × 16 ≈ 70 个（170 个 SM 的 0.41 个 wave），两个递推 kernel 4 × 16 = 64 个；varlen 的 chunk 并行 kernel 约 145 × 16 ≈ 2300 个有效 CTA，递推 kernel 4 × 33 × 16 = 2112 个（pad 模式 N = 64 时 4096 个，其中空槽立即返回）。估计（不是测量）：每次启动的主机开销按 3.5 µs 算（假设），上游每个 micro-step 约 50 ms 的启动时间，varlen 约 2.5 ms；路线图用 FlashQLA 的 5090 FLA 数字（graph 重放、代理形状）估计每个 micro-step 从约 45–60 ms 到约 34 ms，0.8B 例子 tok/s 提高 7–13%（T102 加 T103）。
+
+本机检查（无 GPU，`fork/patches/tests/native/test_gdn_varlen.py`）：`gdn_varlen_plan.cpp` 打印的计划逐步执行，与上游循环的逐行转写在 Triton 解释器里（BF16 经 FP32 计算并按就近偶数舍入，见 `gdn_varlen_interp.py`）对同样的输入给出逐位相同的 O、最终状态、dq、dk、dv、dg、dβ：1 token 的文档、恰好 64 的倍数、不是倍数的长度、中间的空文档、末尾 pad 的空槽、K = 64 与 128，以及用为第一个布局建的计划重放另外两个布局；第二次运行重复同样的位；两者与 FP64 autograd 参照的相对误差（范数）约 1–1.4%。解释器按顺序运行 CTA，看不到并发写，所以最终状态的写入条件单独检查（只有结束一行的文档写）。用 Triton 3.6 为 sm_120 编译（不需要 GPU，Blackwell 的 `safe_dot`，0.8B 的形状 H = 16、K = V = 128，每个 kernel 取一种配置）：每个 varlen kernel 的 LLVM IR 浮点运算与逐文档 kernel 顺序相同，PTX 的浮点指令多重集相同（fwd_o 重排了无依赖的指令），共享内存与 HMMA 数相同；`cuobjdump` 显示新的溢出：fwd_h 48 B 栈（LDL 9、STL 7），fwd_o 24 B，wy_fwd 64 B，bwd_wy +88 B，bwd_dhu +16 B，bwd_dqkwg 反而少 136 B；原因是原来在参数常量区的基址变成了寄存器。卡上自动调优选的配置可能不同。
+
+在 RTX 5090 上测量（目录表 T102-*、T103-*、ALL-qwen35-packed）：
+
+1. 正确性：`.venv/bin/python -m pytest -q -p no:cacheprovider fork/patches/tests/native/test_gdn_varlen.py`，有 GPU 时多一项 `test_gpu_bits_qwen35_shapes`（Triton JIT、张量核心、两个 1024 token 的行、8 个 pad 槽和一次重放）：应全部通过，没有跳过。
+2. T102：0.8B 例子 50 步，不设开关与 `SUROGATE_GDN_VARLEN=1`，各 3 次；每步 loss 与梯度范数应逐位相同，日志有 `[gdn varlen]` 一行。读 tok/s、步时间与显存峰值；路线图的 +7–13% 包括 T103 的 graph，T102 单独（eager）的收益没有估计。
+3. T103：再加 `SUROGATE_GDN_VARLEN_GRAPHS=1`，日志应写 `CUDA graphs stay on for this packed run`；loss 在 1e-3 之内（逐位相同时记下，T103 可以改为逐位相同类）。再跑一次 `sample_packing: false`（同样的 token 数）作参照。
+4. nsys：`nsys profile -t cuda --stats=true` 跑 20 步，`cuda_gpu_kern_sum` 中 `gdr_` 开头的 kernel 次数与时间、`cuda_api_sum` 的启动时间、GPU 空闲；每个 micro-step 的 gdr 启动应从约 14.4k 降到约 700（路线图的成功线是 1.5k 以下）。`cuobjdump --dump-resource-usage` 读 kernel 缓存（`~/.cache/surogate/kernels/gdn_varlen_*`）中 varlen cubin 的寄存器与栈，与同一目录的逐文档 cubin 比较。
+5. 失败要响：`SUROGATE_OUTER_CAPTURE_MAX_DOCS` 设得比一个 micro-step 的文档数小时，上游抛出 `outer capture doc cap exceeded`；把捕获上限调小、让捕获时溢出（T18 的 OverflowInCapture）时，varlen 的元数据 kernel 应以 `trap` 让这一步失败，而不是给出数值。

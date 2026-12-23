@@ -9,7 +9,7 @@
 | 子包 | .py 文件 | 作用 |
 |---|---|---|
 | `surogate` | 2 | 包根：`__init__.py` 与 setuptools-scm 生成的 `_version.py` |
-| `surogate/_fork` | 20 | fork：Python 补丁调用的代码，随原生 wheel 发布（ledger T6、T7、T10–T12、T28、T50） |
+| `surogate/_fork` | 22 | fork：Python 补丁调用的代码，随原生 wheel 发布（ledger T6、T7、T10–T12、T28、T50） |
 | `surogate/cli` | 20 | `surogate` 命令及其子命令入口 |
 | `surogate/core` | 38 | 共享基础：配置、数据集、模型与分词器加载 |
 | `surogate/debug` | 16 | 调试与诊断（`surogate debug`） |
@@ -24,7 +24,7 @@
 | `surogate/train` | 24 | SFT 与预训练训练循环 |
 | `surogate/transplant` | 2 | 分词器移植（`surogate transplant-tokenizer`） |
 | `surogate/utils` | 22 | 通用工具：日志、系统信息、adapter 合并等 |
-| 合计 | 570 |  |
+| 合计 | 572 |  |
 
 ## 命令行入口
 
@@ -72,6 +72,7 @@
 | _fork | _surogate | 仅函数内 |
 | _fork | dsl | 模块级 |
 | _fork | grpo | 模块级 |
+| _fork | kernels | 仅函数内 |
 | _fork | train | 仅函数内 |
 | _fork | utils | 模块级 |
 | cli | (包根) | 仅函数内 |
@@ -116,6 +117,7 @@
 | grpo | serve | 模块级 |
 | grpo | train | 模块级 |
 | grpo | utils | 模块级 |
+| kernels | _fork | 仅函数内 |
 | rewards | core | 模块级 |
 | rewards | grpo | 模块级 |
 | serve | (包根) | 仅函数内 |
@@ -137,7 +139,7 @@
 | utils | (包根) | 仅函数内 |
 | utils | _surogate | 仅函数内 |
 
-互相导入的子包：_fork ↔ dsl、_fork ↔ grpo、_fork ↔ train、cli ↔ serve、distill ↔ train、grpo ↔ rewards。
+互相导入的子包：_fork ↔ dsl、_fork ↔ grpo、_fork ↔ kernels、_fork ↔ train、cli ↔ serve、distill ↔ train、grpo ↔ rewards。
 
 ## 动态导入
 
@@ -159,6 +161,7 @@
 
 | 表达式 | 文件 |
 |---|---|
+| `Path(__file__).resolve().parents[1]` | `surogate/_fork/gdn_varlen.py` |
 | `Path(__file__).resolve().parent.parent` | `surogate/cli/serve.py` |
 | `Path(__file__).resolve().parent.parent.parent` | `surogate/cli/serve.py` |
 | `Path(__file__).resolve().parents[2]` | `surogate/regression/baseline_runner.py` |

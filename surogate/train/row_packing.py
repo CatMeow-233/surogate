@@ -106,6 +106,10 @@ def cuda_graphs_for_gated_delta_rule(ir_json: str | None, *, use_cuda_graphs: bo
     combination is restricted."""
     if not use_cuda_graphs or not gated_delta_rule_in(ir_json):
         return use_cuda_graphs, None
+    from surogate._fork.gdn_varlen import GRAPHS_KEPT_MESSAGE, keeps_graphs_for_packing  # fork T103
+
+    if packed and keeps_graphs_for_packing():
+        return True, GRAPHS_KEPT_MESSAGE
     if packed:
         return False, (
             "CUDA graphs and Gated DeltaNet (linear-attention) layers are incompatible with packed documents: a "

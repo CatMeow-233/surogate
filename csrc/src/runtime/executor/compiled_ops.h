@@ -73,6 +73,10 @@ struct Decision;
 class Store;
 class ScopedTemps;
 }  // namespace surogate_fork::fp8_frozen
+namespace surogate_fork::gdn_varlen {  // fork ledger T102 (fork/native/include/surogate_fork/gdn_varlen.h)
+struct Geometry;
+class Kernels;
+}  // namespace surogate_fork::gdn_varlen
 
 namespace dsl {
 
@@ -943,6 +947,16 @@ private:
                                  const Tensor& weight,
                                  bool transposed,
                                  surogate_fork::fp8_frozen::ScopedTemps& temps);
+    // fork ledger T102: varlen gated delta rule for packed documents (fork/native/src/gdn_varlen.cpp)
+    std::shared_ptr<surogate_fork::gdn_varlen::Kernels> mForkGdnVarlen;
+    bool fork_gdn_varlen_plan(bool extra_state, bool backward, long B, long T, long H, long K, long V,
+                              surogate_fork::gdn_varlen::Geometry& geo) const;
+    bool fork_gdn_varlen_forward(const Tensor& qk, void* q, void* k, const Tensor& v, const Tensor& g,
+                                 const Tensor& beta, const Tensor& out, const Tensor& final_state, bool initial_state,
+                                 float scale);
+    bool fork_gdn_varlen_backward(const Tensor& d_out, bool extra_state, const Tensor& qk, void* q, void* k,
+                                  const Tensor& v, const Tensor& g, const Tensor& beta, void* dq, void* dk,
+                                  const Tensor& dv, const Tensor& dg, const Tensor& db, float scale);
     std::unordered_map<std::string, MoEFP8WeightCacheEntry>* mMoEFP8Cache = nullptr;
     std::size_t mMoEFP8CacheBytes = 0;
     std::optional<std::size_t> mMoEFP8CacheBudgetBytes;

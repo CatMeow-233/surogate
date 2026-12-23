@@ -49,6 +49,9 @@ def compile_jit_kernels(ir_json: str, *, rollout_parity: bool = False) -> dict[s
         )
         gdr_manifests = _compile_gated_delta_rule(H, K, V)
         manifests.update(gdr_manifests)
+        from surogate._fork.gdn_varlen import compile_if_enabled  # fork T102: SUROGATE_GDN_VARLEN=1
+
+        manifests.update(compile_if_enabled(gdr_manifests, H, K, V, _detect_sm()))
 
     if _ir_uses_op(ir, "chunk_kimi_delta_rule"):
         config = next(
