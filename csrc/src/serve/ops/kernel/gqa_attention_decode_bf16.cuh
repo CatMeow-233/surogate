@@ -127,14 +127,14 @@ struct GqaSmallTTcResidentSmem {
 template <typename Geometry, int TokenTile, int WarpsPerCta, bool MultiBatch, bool Masked,
           typename CacheInput, typename CacheT = __nv_bfloat16, bool Sparse = false,
           int SparseBlock = 4, bool LaneColumns = false, int OutputChunk = Geometry::HeadDim,
-          bool QResident = false>
+          bool QResident = false, bool Ring = false>
 __launch_bounds__(WarpsPerCta > 4 ? 256 : 128, WarpsPerCta > 4 ? 1 : 2)
 __global__ void gqa_attention_small_t_tc_partial_bf16_kernel(
     const __nv_bfloat16* q, CacheInput input, const std::int32_t* pos, CacheT* cache_k,
     CacheT* cache_v, const std::int32_t* block_tables, const std::int32_t* valid_columns,
     const std::int32_t* table_rows, std::int32_t table_stride, std::int32_t tokens,
     std::int32_t full_width, std::int32_t column_begin, std::int32_t logical_capacity,
-    std::int32_t sliding_window, float scale,
+    std::int32_t sliding_window, float scale, std::int32_t partition_table,
     float* partial_acc, float* partial_m, float* partial_l,
     GqaBlockMask block_mask = GqaBlockMask{}, const std::int32_t* lane_columns = nullptr) {
     static_assert(TokenTile >= 1 && TokenTile <= 32);
@@ -150,6 +150,10 @@ __global__ void gqa_attention_small_t_tc_partial_bf16_kernel(
     constexpr bool kFp8Cache = GqaKvIsFp8<CacheT>::value;
     static_assert(kFp8Cache || sizeof(CacheT) == sizeof(__nv_bfloat16),
                   "KV cache storage must be bf16 or e4m3 codes");
+    // Fork T96 (SUROGATE_SERVE_GQA_DECODE_RING, surogate_fork/gqa_decode_partitions.h): a second
+    // K/V slot past the layout below, so tile kb + 1 is in flight while tile kb is scored.
+    static_assert(!Ring || (!kFp8Cache && !Sparse && !LaneColumns && Geometry::HeadDim <= 256),
+                  "the ring stages BF16 tiles of dense launches with heads up to 256 wide");
 
     // One 8-value K/V pair from the cache into the swizzled shared tile. The
     // bf16 cache moves the bytes asynchronously and untouched; the e4m3 cache
@@ -213,6 +217,15 @@ __global__ void gqa_attention_small_t_tc_partial_bf16_kernel(
         reinterpret_cast<std::uint16_t*>(gqa_small_t_smem + kPagesAt + Smem::kPageBytes);
     __nv_bfloat16* k_s = reinterpret_cast<__nv_bfloat16*>(gqa_small_t_smem + kQBytes);
     __nv_bfloat16* v_s = k_s + Bc * D;
+    // Fork T96: slot 0 is the K/V pair above, slot 1 follows the whole layout.
+    constexpr int kRingSlot1At = QResident ? ResidentSmem::kBytes : Smem::kBytes;
+    __nv_bfloat16* const ring_k0 = k_s;
+    __nv_bfloat16* const ring_k1 = reinterpret_cast<__nv_bfloat16*>(gqa_small_t_smem + kRingSlot1At);
+    // Tile kb's slot (surogate_fork::gqa_decode_partitions::ring_slot): the one its stage fills
+    // and its iteration reads.
+    const auto ring_slot_k = [ring_k0, ring_k1](int kb) {
+        return surogate_fork::gqa_decode_partitions::ring_slot(kb) != 0 ? ring_k1 : ring_k0;
+    };
 
     // A resident-query launch gives each KV head gridDim.x / KVHeads CTAs, one per Br rows.
     const int row_parts   = QResident ? static_cast<int>(gridDim.x) / Geometry::KVHeads : 1;
@@ -306,10 +319,12 @@ __global__ void gqa_attention_small_t_tc_partial_bf16_kernel(
     // Below `key_lo` the window excludes every token in the tile, so those keys
     // were staged and scored only to be masked away.
     // Absolute partitions keep each query's arithmetic independent of its batch or tile.
-    const int first_partition = gqa_key_partition(gqa_small_t_key_lo(first_pos, sliding_window));
+    // partition_table: the host's gqa_host_partition_table() (fork T95), the reducer's too.
+    const int first_partition =
+        gqa_key_partition_in(gqa_small_t_key_lo(first_pos, sliding_window), partition_table);
     const int key_hi = last_pos + 1;
     const int active_split_count =
-        min(split_count, gqa_key_partition(last_pos) + 1 - first_partition);
+        min(split_count, gqa_key_partition_in(last_pos, partition_table) + 1 - first_partition);
     if (split >= active_split_count) { return; }
     // Widest partitions first. CTAs start roughly in block order, and past 16K keys the last
     // partitions are the 2048-key ones: started last, they ran on after everything else had
@@ -317,8 +332,9 @@ __global__ void gqa_attention_small_t_tc_partial_bf16_kernel(
     // Each partition still writes its own split's partials, so the reduction is unchanged.
     split = active_split_count - 1 - split;
 
-    const int split_start = gqa_key_partition_begin(first_partition + split);
-    const int split_end = min(gqa_key_partition_begin(first_partition + split + 1), key_hi);
+    const int split_start = gqa_key_partition_begin_in(first_partition + split, partition_table);
+    const int split_end =
+        min(gqa_key_partition_begin_in(first_partition + split + 1, partition_table), key_hi);
     if (split_start >= split_end) {
         write_neutral();
         return;
@@ -496,12 +512,64 @@ __global__ void gqa_attention_small_t_tc_partial_bf16_kernel(
         }
     }
 
+    // Fork T96: tile `kb` into the slot at `ring_k` (V follows K), the loads the loop below issues,
+    // from the same addresses into the same swizzled places; the tile's page is looked up directly.
+    const auto ring_stage = [&](int kb, __nv_bfloat16* ring_k) {
+        const int tile_k0   = first_tile + kb * Bc;
+        const int tile_page = physical_pages_s[(tile_k0 >> kPagedKVPageShift) - first_page];
+        __nv_bfloat16* ring_v = ring_k + Bc * D;
+#pragma unroll 1
+        for (int chunk = tid; chunk < Bc * (D / 8); chunk += Threads) {
+            const int key_l      = chunk / (D / 8);
+            const int d          = (chunk - key_l * (D / 8)) * 8;
+            const int key        = tile_k0 + key_l;
+            __nv_bfloat16* k_dst = &ring_k[key_l * D + gqa_small_t_tc_swz(key_l, d)];
+            __nv_bfloat16* v_dst = &ring_v[key_l * D + gqa_small_t_tc_swz(key_l, d)];
+            if (key >= split_start && key < split_end) {
+                bool from_new = false;
+                if constexpr (CacheInput::writes_cache) {
+                    const int new_token = key - first_pos;
+                    from_new = new_token >= 0 && new_token < valid_tokens && key >= first_pos;
+                    if (from_new) {
+                        const std::int64_t off = gqa_kv_new_index<Geometry>(kv_head, d, new_token);
+                        sinfer::ops::cp_async<16>(k_dst, &input.k[off]);
+                        sinfer::ops::cp_async<16>(v_dst, &input.v[off]);
+                    }
+                }
+                if (!from_new) {
+                    const std::int64_t off = gqa_cache_index<Geometry>(tile_page, kv_head, d,
+                                                                       key & kPagedKVPageMask);
+                    stage_cache_pair(k_dst, v_dst, &cache_k[off], &cache_v[off]);
+                }
+            } else {
+                store_vec(k_dst, make_int4(0, 0, 0, 0));
+                store_vec(v_dst, make_int4(0, 0, 0, 0));
+            }
+        }
+        sinfer::ops::cp_commit();
+    };
+    if constexpr (Ring) {
+        if (key_blocks > 0) { ring_stage(0, ring_slot_k(0)); }
+    }
+
     for (int kb = 0; kb < key_blocks; ++kb) {
         const int k0 = first_tile + kb * Bc;
         if (!Sparse && kb != 0 && (k0 & kPagedKVPageMask) == 0) {
             physical_page = physical_pages_s[(k0 >> kPagedKVPageShift) - first_page];
         }
         bool staged = false;
+        if constexpr (Ring) {
+            // Tile kb + 1's slot was last read in iteration kb - 1, which ended at a barrier.
+            if (kb + 1 < key_blocks) {
+                ring_stage(kb + 1, ring_slot_k(kb + 1));
+                sinfer::ops::cp_wait<1>();
+            } else {
+                sinfer::ops::cp_wait<0>();
+            }
+            k_s    = ring_slot_k(kb);
+            v_s    = k_s + Bc * D;
+            staged = true;  // skips the synchronous stage below; the barrier after it publishes
+        }
         if constexpr (kPrefetch) {
             if (next_loaded) {
                 gqa_small_t_widen_fp8_tile<D, Bc, Threads>(k_s, v_s, next_k, next_v, tid);
@@ -563,8 +631,10 @@ __global__ void gqa_attention_small_t_tc_partial_bf16_kernel(
                 store_vec(v_dst, make_int4(0, 0, 0, 0));
             }
         }
-        sinfer::ops::cp_commit();
-        sinfer::ops::cp_wait<0>();
+        if constexpr (!Ring) {
+            sinfer::ops::cp_commit();
+            sinfer::ops::cp_wait<0>();
+        }
         __syncthreads();
 
         float score[QKNt][4];

@@ -471,6 +471,13 @@ git log --oneline HEAD..MERGE_HEAD -- <文件>                # 上游改了什�
 - 解决：以上游为准，再把两处放回；第二处必须在 `settings` 交给 `SharedServer` 或 `SharedModelServer` 之前。上游改了默认 lane 数、`kv_capacity` 的算法、训练路径 decode 页池的默认预算（`set_decode_cache_budget` 的 `available / 4`）或页大小 `DecodePageRows`，或给 co-located 服务传入 `kv_cache_dtype` 时，按新代码调整 `colocate_concurrency.py`（`test_colocate_concurrency.py` 的 pin 会失败）。上游自己按显存决定 lane 数时，比较两种做法，再决定是否删去 T94。lane 的价格还包括 SharedServer 的普通图预留（每个 lane 2 × 12 MiB，前 128 个）与 fp8-hybrid LoRA 的 FP8 权重缓存：上游改了 `ordinary_graph_allowance_per_lane_bytes` 的默认值、`kMaximumBatchColumns`、base 轮的倍数、SharedServer 的 `enable_lora`，或 FP8 缓存的字节与决定时机（`graph_executor_weight_cache.cpp`）时，`test_graph_allowance_constants_match_the_engine` 与 `test_fp8_cache_figures_match_the_trainer` 失败，按新代码改常数。
 - 测试：`fork/patches/tests/grpo/test_colocate_concurrency.py`（`fork/dev test patches`，不需要 GPU）。
 
+### T95、T96 解码注意力的细分区与 K/V 双槽环（`SUROGATE_SERVE_GQA_FINE_PARTITIONS=1|long`、`SUROGATE_SERVE_GQA_DECODE_RING=1`，默认关闭）
+
+- 文件：`csrc/src/serve/ops/kernel/gqa_attention_decode.cuh`（T95：include 一行；`gqa_host_partition_table()` 取代 `gqa_host_device_uses_fine_partitions()` 的主体并保留后者；两个分区函数改名为 `_in(…, table)` 形式，表 2 各多一行，单参数形式改为调用它们；`gqa_small_t_partition_capacity`；reducer 多参数 `partition_table`，`active_split_count` 用 `_in` 形式）；`gqa_attention_decode_bf16.cuh`（T95：partial kernel 多参数 `partition_table`，三处分区调用改为 `_in`；T96：模板参数 `Ring`、`static_assert`、槽指针与 `ring_slot_k`、`ring_stage` 与循环开头的环分支、`if constexpr (!Ring)` 包住 commit 与 wait）；`gqa_attention_decode_launch.cuh`（两者：`<type_traits>`、五处启动传 `gqa_partition_table()`、容量调用 `gqa_small_t_partition_capacity`、`launch_ring` 与 resident、dense 两个分支开头的尝试）。原因与 5090 检查见 [performance.md](performance.md#解码注意力用满所有-smt95t96)。
+- 反向回放：还没有做；照“测量依据”的方法补上，记进 T95、T96 的 `conflict_history`。
+- 解决：以上游为准，再把各处放回。上游改了分区表（任何一张）时，把新表放进 `_in` 形式，表 2 仍是“表 1 到 64K、之后 512 键”，并改 `test_upstream_tables_unchanged` 与 host check 里引用的数值；上游在设备代码里新增对单参数 `gqa_key_partition` 的调用时，改成 `_in(…, partition_table)` 并把表传进去（`test_kernels_read_only_the_table_they_are_given` 只查这两个 kernel）。上游给 partial kernel 或 reducer 加参数、改 staging 循环（`stage_cache_pair`、`from_new` 的条件、零填充）或共享内存布局（`GqaSmallTTcSmem`、`GqaSmallTTcResidentSmem`）时，`ring_stage` 跟着改成同样的加载，`test_ring_issues_the_plain_loads_and_skips_only_the_synchronous_stage` 的 pin 会失败；循环的槽与等待仍按 `ring_slot_k` 与 `kb + 1 < key_blocks` 写（pin 与 host check 的调度重放检查这两处）。上游自己让 sm_120 用细分区或给 BF16 tile 做多级流水时，比较两种做法，再决定是否删去 T95 或 T96。
+- 测试：`fork/patches/tests/native/test_gqa_decode_partitions.py`（host check 与 SASS 需要 nvcc，不需要 GPU）；GPU 主机上 `ctest -R '^sinfer_gqa_(attention|long_context)_((fine|long)_partitions|decode_ring)_on_test$'`。
+
 ### 移动过的上游笔记与删除的文件
 
 - 上游修改已移动的笔记：没有冲突，修改合入 `docs/upstream-notes/` 中的文件。

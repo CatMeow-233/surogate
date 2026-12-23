@@ -2403,3 +2403,89 @@ fork_files = [
 ]
 tests = ["fork/patches/tests/grpo/test_colocate_concurrency.py"]
 conflict_history = []
+
+[[topic]]
+id = "T95"
+title = "serve: fine split-KV decode partitions on sm_12x (Hopper's table, or a long table with 512-key partitions past 64K)"
+commits = []
+switch = "SUROGATE_SERVE_GQA_FINE_PARTITIONS=1 | long (default unset or 0: upstream's default table on every device but Hopper, which keeps its fine table whatever the switch says); 1 gives a cc 12.x device (sm_120, sm_121) Hopper's table (128 keys to 16K, 256 to 64K, 2048 beyond), long the same to 64K and 512-key partitions past it; any other value throws std::invalid_argument naming the variable; read once per process (the first attention plan or launch) and kept per device, so the workspace plan, every captured graph, the partial kernel and the reducer use one table; results differ from the default table's wherever a row sees keys at or past 4096 (other partitions, so another merge order; below 4096 every table gives the same bits), hence off; batch invariance holds by construction (partitions stay anchored to absolute key positions)"
+# Roadmap serve R9. On sm_120 the BF16/e4m3 small-T decode kernels (gqa_attention_decode_bf16.cuh) split keys into
+# 128-key partitions to 4K, 512 to 16K and 2048 beyond: a 32K decode of Gemma 4 12B's global layers (512-wide, one KV
+# head) is 64 CTAs whose last 8 stream 4 MB of K/V each, ~0.5 MB in flight against the ~1.25 MB the bus needs; a
+# windowed layer (Gemma's 1024-key window) at 32K is one or two 2048-key partitions per KV head, staged from the
+# partition's first key. Upstream already gives Hopper the fine table; the device side read it from __CUDA_ARCH__ ==
+# 900. gqa_attention_decode.cuh: the tables become gqa_key_partition_in / gqa_key_partition_begin_in(key, table) (table
+# 0 and 1 are upstream's text, table 2 adds one line to each); detail::gqa_host_partition_table() caches table + 1 per
+# device from surogate_fork::gqa_decode_partitions::device_table(major, minor, fine_switch()); the upstream
+# one-argument forms and gqa_fine_key_partitions() keep their meaning on the host (they read that table) and on the
+# device (Hopper's constant, no device code calls them any more); gqa_small_t_partition_capacity(max keys, span,
+# table) is the launcher's BF16/e4m3 capacity expression, shared with the host check. The reducer
+# (gqa_attention_small_t_reduce_output_kernel) and the partial kernel take `std::int32_t partition_table` (before `out`
+# and before `partial_acc`) and use only the _in forms; gqa_attention_decode_launch.cuh passes gqa_partition_table()
+# to all five launches (QSA, resident, ring, dense, reducer) and to the capacity. The table is a kernel argument, so
+# host and device agree on every architecture; Hopper's launches pass its fine table, as its device code assumed.
+# Plain instantiations of the Gqa256_8q1 unit (ptxas sm_120a, nvcc 13.5): 456 of its 462 partial and reducer kernels
+# keep their register, stack and local counts, 6 reducers use 1-8 registers fewer; the partition arithmetic is now a
+# runtime branch on the table (56 more SASS instructions in the width-one resident kernel).
+# Workspace: split buffers scale with the table's partition count at the plan's max visible keys: 64 -> 192 at 32K,
+# 112 -> 352 (fine) or 448 (long) at 128K, 560 -> 800 or 2240 at 1M; bytes = partitions x batch x width x q_heads x
+# (head_dim + 2) x 4 (performance.md has the per-shape table). The fallback prompt tiles (prompt_query_capacity, 32 MiB
+# cap) hold proportionally fewer queries. Host check (fork/native/tests/host/gqa_decode_partitions_check.cu, nvcc host
+# code over the kernels' header): tables tile the keys within the 64-page and 512-block lists, the capacity bounds
+# every row, a model of the partial kernel and reducer matches an fp64 oracle, keeps a row's bits at B=1 and in a B=8
+# envelope, and gives equal bits below 4096 keys. GPU-unverified (5090 checks in fork/docs/performance.md, "解码注意力用满
+# 所有 SM（T95、T96）"; ctest sinfer_gqa_{attention,long_context}_{fine,long}_partitions_on_test).
+files = [
+    "csrc/src/serve/ops/kernel/gqa_attention_decode.cuh",
+    "csrc/src/serve/ops/kernel/gqa_attention_decode_bf16.cuh",
+    "csrc/src/serve/ops/launcher/gqa_attention_decode_launch.cuh",
+]
+fork_files = [
+    "fork/native/include/surogate_fork/gqa_decode_partitions.h",
+    "fork/native/tests/host/gqa_decode_partitions_check.cu",
+    "fork/native/cmake/fork_native.cmake",
+    "fork/patches/tests/native/test_gqa_decode_partitions.py",
+]
+tests = [
+    "fork/patches/tests/native/test_gqa_decode_partitions.py",
+    "fork/native/tests/host/gqa_decode_partitions_check.cu",
+]
+conflict_history = []
+
+[[topic]]
+id = "T96"
+title = "serve: two-slot cp.async K/V ring in the BF16 small-T decode kernel for one-wave grids (heads up to 256)"
+commits = []
+switch = "SUROGATE_SERVE_GQA_DECODE_RING=1 (default unset or 0: off); any other value throws std::invalid_argument naming the variable; read once per process; taken per launch only for a BF16 cache, a dense launch (no QSA selection, no packed prompt lanes) of one or two columns, heads up to 256 wide, both slots inside 99 KB, and a grid the device holds at once with the ring's shared memory (cooperative_capacity_per_device); otherwise the plain kernel runs; bit-identical by construction (the same loads into the same swizzled places, the same arithmetic; only when the next tile's loads are issued changes)"
+# Roadmap serve R9 second half. The BF16 cache's tiles were staged with cp.async and waited for at once
+# (kPrefetch = QResident && kFp8Cache: only e4m3 had a one-tile-ahead stage), so a CTA's loads and its MMAs took turns.
+# gqa_attention_decode_bf16.cuh: template flag `bool Ring = false` (last); slot 1 follows the layout
+# (ResidentSmem::kBytes or Smem::kBytes); ring_stage(kb, slot) issues the plain loop's loads for tile kb (input rows for
+# the call's tokens, stage_cache_pair otherwise, zeros outside the split) and commits; tile 0 is staged before the loop,
+# tile kb + 1 at the top of iteration kb, after the barrier that ended kb - 1's reads of that slot, then cp_wait<1>
+# (cp_wait<0> on the last tile); `staged = true` skips the synchronous loop and `if constexpr (!Ring)` its commit and
+# wait. gqa_attention_decode_launch.cuh: launch_ring() raises the ring kernel's shared-memory limit, asks the co-resident
+# CTA count and launches it when the grid fits; the resident and dense branches try it first when ring_capable().
+# SASS (ptxas sm_120a, nvcc 13.5): Gqa256_8q1 resident width 1-2 rings 255 registers, no stack, against 238-249 plain;
+# two LDGDEPBAR, DEPBAR.LE SB0 0x1 then 0x0, the same 96 HMMA; at 3-4 columns the append rings spilled 8 bytes, hence
+# the two-column limit. Gqa128_16q8 rings 254-255 registers, no stack. Shared memory: 41,216 -> 73,984 bytes (256-wide
+# resident, 2 -> 1 CTA an SM), 19,712 -> 36,096 (128-wide, 4 -> 2 CTAs an SM by registers and shared memory). The
+# 512-wide resident tile (82 KB) has no room for a second 64 KB slot. Build: the Gqa256_8q1 decode unit took 5 min 14 s
+# against 4 min 44 s. With T95: independent (the ring changes when loads are issued, T95 which keys a CTA owns).
+# GPU-unverified (fork/docs/performance.md, "解码注意力用满所有 SM（T95、T96）"; ctest
+# sinfer_gqa_{attention,long_context}_decode_ring_on_test).
+files = [
+    "csrc/src/serve/ops/kernel/gqa_attention_decode_bf16.cuh",
+    "csrc/src/serve/ops/launcher/gqa_attention_decode_launch.cuh",
+]
+fork_files = [
+    "fork/native/include/surogate_fork/gqa_decode_partitions.h",
+    "fork/native/tests/host/gqa_decode_partitions_check.cu",
+    "fork/native/cmake/fork_native.cmake",
+    "fork/patches/tests/native/test_gqa_decode_partitions.py",
+]
+tests = [
+    "fork/patches/tests/native/test_gqa_decode_partitions.py",
+    "fork/native/tests/host/gqa_decode_partitions_check.cu",
+]
+conflict_history = []

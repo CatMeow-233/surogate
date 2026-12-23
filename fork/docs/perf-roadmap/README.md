@@ -65,7 +65,7 @@
 | R6 | nucleus/宽采样和投机接受改用补偿的 FP32 归一化 | Llama-3-8B FP8 默认采样（T 0.6、top_p 0.9）：每轮 −0.67–0.8 ms，约 +15–18% tok/s；Llama-3.2-1B/3B +30–100% | H | S-M | 第一阶段已实现，默认关闭（T42）；列并行验证与第二阶段未做 |
 | R7 | SM120 上 5–16 token 的 block-FP8 用 `mma_kernel` | Qwen3-8B-FP8，5–16 用户与验证轮：o/down 快 1.5–1.8 倍，每轮 +10–20% | M | S | 未改代码：零代码 A/B（`SUROGATE_SERVE_FP8_BLOCK_MMA=1 SUROGATE_SERVE_FP8_BLOCK_GEMV_TOKENS=4`）的命令已写好 |
 | R8 | 打包训练的 varlen 分块 GDN，SFT 重新打开 graph | Qwen3.5-0.8B 打包 LoRA SFT 示例 +7–13% tok/s；GRPO 打包 +2–5% | H | M | 未做 |
-| R9 | SM120 用细粒度的解码分区（D≤256 加两槽 ring） | Gemma 4 12B，BF16 KV，1 用户，32K：全局层约 185 µs 降到约 40 µs，约 1.25–1.5 倍 tok/s | M | S | 未做 |
+| R9 | SM120 用细粒度的解码分区（D≤256 加两槽 ring） | Gemma 4 12B，BF16 KV，1 用户，32K：全局层约 185 µs 降到约 40 µs，约 1.25–1.5 倍 tok/s | M | S | 已实现，默认关闭：T95 `SUROGATE_SERVE_GQA_FINE_PARTITIONS=1\|long`（结果不同；另加 64K 以后 512 键的 long 表；窗口层也受益），T96 `SUROGATE_SERVE_GQA_DECODE_RING=1`（逐位相同，只在一个 wave 以内的网格）；未在 GPU 上测 |
 | R10 | 语法掩码改由线程池填充，一次锁页 H2D | Qwen3-8B 的 JSON schema 与工具调用，16–64 用户：每轮遮住 0.4–16 ms 主机时间（+5–30%） | M | S | 第一阶段已实现，默认关闭（T43）；本机实测串行掩码时间每行约 17–37 µs（JSON）与 4–8 µs（工具调用），低于这里的假设；在那台超载的主机上线程池在所有有效设置下都比串行慢，主机侧收益尚未证明；第二阶段未做 |
 | R11 | 轮次预算策略（TTFT/TPOT） | 32 用户 × 2048 prompt / 16 输出：TTFT p50 接近 vLLM 的 0.8–1.0 倍，TPOT 按比例变慢，吞吐不变 | H | S-M | 未做（先做零代码 sweep） |
 

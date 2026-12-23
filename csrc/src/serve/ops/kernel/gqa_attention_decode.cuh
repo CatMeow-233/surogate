@@ -11,6 +11,7 @@
 #include "ops/common/warp.cuh"
 #include "ops/kernel/gqa_attention_geometry.cuh"
 #include "ops/kernel/paged_kv_address.cuh"
+#include "surogate_fork/gqa_decode_partitions.h" // fork T95
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -103,21 +104,27 @@ __device__ __forceinline__ int gqa_small_t_key_lo(int first_pos, int sliding_win
 // storage of the default scheme. Device code knows its own architecture; the host asks the
 // current device, which is the one its launches and workspaces are for.
 namespace detail {
-inline bool gqa_host_device_uses_fine_partitions() {
-    static std::atomic<int> cached[64] = {};  // 0 unknown, 1 default scheme, 2 Hopper
+// Fork T95: the table as a value (surogate_fork::gqa_decode_partitions::Table), so a cc 12.x device
+// can follow SUROGATE_SERVE_GQA_FINE_PARTITIONS; cc 9.0 answers the fine table as before.
+inline int gqa_host_partition_table() {
+    static std::atomic<int> cached[64] = {};  // 0 unknown, else table + 1
     int device = 0;
-    if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 64) { return false; }
+    if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 64) { return 0; }
     int known = cached[device].load(std::memory_order_relaxed);
     if (known == 0) {
         int major = 0;
         int minor = 0;
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device);
-        known = major == 9 && minor == 0 ? 2 : 1;
+        known = 1 + surogate_fork::gqa_decode_partitions::device_table(
+                        major, minor, surogate_fork::gqa_decode_partitions::fine_switch());
+        surogate_fork::gqa_decode_partitions::report_device_table(device, major, minor, known - 1);
         cached[device].store(known, std::memory_order_relaxed);
     }
-    return known == 2;
+    return known - 1;
 }
+
+inline bool gqa_host_device_uses_fine_partitions() { return gqa_host_partition_table() != 0; }
 } // namespace detail
 
 __host__ __device__ inline bool gqa_fine_key_partitions() {
@@ -135,10 +142,15 @@ __host__ __device__ inline bool gqa_fine_key_partitions() {
 // Partitions are anchored to absolute key positions, never to the current
 // sequence length or batch. Wider partitions in the tail bound temporary
 // storage at long contexts without regrouping a query when the context grows.
-__host__ __device__ inline int gqa_key_partition(int key) {
-    if (gqa_fine_key_partitions()) {
+// Fork T95: `table` names the partitions (0 default, 1 Hopper's fine table, 2 the fine table with
+// 512-key partitions past 64K). The kernels take it as an argument from the host, which reads
+// gqa_host_partition_table(); the one-argument forms below are upstream's and answer the same on
+// the host.
+__host__ __device__ inline int gqa_key_partition_in(int key, int table) {
+    if (table != 0) {
         if (key < 16384) { return key / 128; }
         if (key < 65536) { return 128 + (key - 16384) / 256; }
+        if (table == 2) { return 320 + (key - 65536) / 512; }
         return 320 + (key - 65536) / 2048;
     }
     if (key < 4096) { return key / 128; }
@@ -146,15 +158,42 @@ __host__ __device__ inline int gqa_key_partition(int key) {
     return 56 + (key - 16384) / 2048;
 }
 
-__host__ __device__ inline int gqa_key_partition_begin(int partition) {
-    if (gqa_fine_key_partitions()) {
+__host__ __device__ inline int gqa_key_partition_begin_in(int partition, int table) {
+    if (table != 0) {
         if (partition < 128) { return partition * 128; }
         if (partition < 320) { return 16384 + (partition - 128) * 256; }
+        if (table == 2) { return 65536 + (partition - 320) * 512; }
         return 65536 + (partition - 320) * 2048;
     }
     if (partition < 32) { return partition * 128; }
     if (partition < 56) { return 4096 + (partition - 32) * 512; }
     return 16384 + (partition - 56) * 2048;
+}
+
+__host__ __device__ inline int gqa_partition_table() {
+#if defined(__CUDA_ARCH__)
+    return gqa_fine_key_partitions() ? 1 : 0;
+#else
+    return detail::gqa_host_partition_table();
+#endif
+}
+
+__host__ __device__ inline int gqa_key_partition(int key) {
+    return gqa_key_partition_in(key, gqa_partition_table());
+}
+
+__host__ __device__ inline int gqa_key_partition_begin(int partition) {
+    return gqa_key_partition_begin_in(partition, gqa_partition_table());
+}
+
+// Fork T95: the BF16/e4m3 launch capacity of gqa_small_t_launch_capacity (the launcher's), for a
+// given table, so the host check sizes the split buffers the way the launcher does. `span` is the
+// envelope's widest visible key range (the sliding window plus the tile, or every key).
+inline int gqa_small_t_partition_capacity(std::uint32_t max_visible_keys, std::uint32_t span,
+                                          int table) {
+    const int partitions = gqa_key_partition_in(static_cast<int>(max_visible_keys) - 1, table) + 1;
+    const int spanned    = static_cast<int>((span + 127U) / 128U);
+    return partitions < spanned ? partitions : spanned;
 }
 
 template <typename Geometry>
@@ -229,8 +268,8 @@ __launch_bounds__(256) __global__ void gqa_attention_small_t_reduce_output_kerne
     const float* partial_acc, const float* partial_m, const float* partial_l,
     const std::int32_t* positions, const std::int32_t* valid_columns, std::int32_t tokens,
     std::int32_t full_width, std::int32_t column_begin, std::int32_t batch_size,
-    std::int32_t split_count, std::int32_t sliding_window, __nv_bfloat16* out,
-    const std::int32_t* lane_columns = nullptr) {
+    std::int32_t split_count, std::int32_t sliding_window, std::int32_t partition_table,
+    __nv_bfloat16* out, const std::int32_t* lane_columns = nullptr) {
     static_assert(DChunk > 0 && DChunk <= Geometry::HeadDim);
     static_assert(!LaneColumns || (MultiBatch && !Offset), "lane columns replace the batch stride");
 
@@ -280,7 +319,8 @@ __launch_bounds__(256) __global__ void gqa_attention_small_t_reduce_output_kerne
     const int window = (last_pos + 1) - key_lo;
     const int active_split_count = Int8
         ? gqa_small_t_active_splits<Geometry, true>(window, split_count, tokens)
-        : min(split_count, gqa_key_partition(last_pos) + 1 - gqa_key_partition(key_lo));
+        : min(split_count, gqa_key_partition_in(last_pos, partition_table) + 1 -
+                               gqa_key_partition_in(key_lo, partition_table));
 
     __shared__ float reduce[256];
 

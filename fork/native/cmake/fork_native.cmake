@@ -222,6 +222,22 @@ function(_surogate_fork_attach_serve)
         set_tests_properties(sinfer_gqa_fork_shapes_on_test sinfer_gqa_attention_fork_shapes_on_test
             PROPERTIES ENVIRONMENT "SUROGATE_SERVE_GQA_FORK_SHAPES=1")
     endif()
+    # T95, T96 GPU cases (serve tests only): upstream's GQA tests (precision against a reference,
+    # query and packed-prompt batch invariance, contexts past 256K) with the fine and long partition
+    # tables and with the decode ring. Their unset runs are upstream's entries.
+    if(TARGET sinfer_gqa_attention_test AND TARGET sinfer_gqa_long_context_test)
+        foreach(_setting "fine_partitions_on;SUROGATE_SERVE_GQA_FINE_PARTITIONS=1"
+                         "long_partitions_on;SUROGATE_SERVE_GQA_FINE_PARTITIONS=long"
+                         "decode_ring_on;SUROGATE_SERVE_GQA_DECODE_RING=1")
+            list(GET _setting 0 _name)
+            list(GET _setting 1 _env)
+            foreach(_test sinfer_gqa_attention_test sinfer_gqa_long_context_test)
+                string(REPLACE "_test" "_${_name}_test" _entry "${_test}")
+                add_test(NAME ${_entry} COMMAND ${_test})
+                set_tests_properties(${_entry} PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "${_env}")
+            endforeach()
+        endforeach()
+    endif()
     # T46's GPU check and bench (serve tests only): tests/test-fork-nvfp4-generic-gemv.cpp runs
     # linear_add, attn_input_proj and gdn_input_proj at one token on generic NVFP4 shapes through the
     # public ops. It copies upstream's sinfer_linear_add_nvfp4_test's include directories, options and

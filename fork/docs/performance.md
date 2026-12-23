@@ -2058,3 +2058,166 @@ nsys stats -r cuda_gpu_trace pdl_$p.nsys-rep > trace_$p.csv
 3. 显存：`log_gpu_util: 1` 的最小空闲与服务启动日志中的 KV 行；50 步内不应 OOM，也不应出现 wake 失败。训练阶段之后服务唤醒时最小空闲低于 1 GiB，说明预留不够，提高 `SUROGATE_FORK_COLOCATE_RESERVE_MIB` 再测，并把结果记进 T94 的 `conflict_history`。
 4. W-8B-GRPO（Qwen3-8B）再跑一次 auto：lane 数应少于 0.6B 的结果，同样不应 OOM。再用 fp8-hybrid 的 LoRA（`fp8_weight_cache` 不设，与 `SUROGATE_FORK_FP8_CACHE_TIERS=1` 各一次）跑 auto：auto 一行应写出 FP8 缓存的字节，第一次训练阶段的 `[fp8 weight cache] device 0: …` 一行之后，下一次唤醒（`publish_shared_adapter`）不应失败。
 5. 训练路径：一个走 `training` 的稠密模型（例如 Llama-3.2-1B LoRA，或 Qwen3-0.6B 加一个非标准 LoRA 目标；启动日志有 `Shared-model rollouts use the resident training model.`），`orch.batch_size` ≥ 64、`max_tokens` 1536，不设开关与 auto 各 50 步。auto 那一行应写 `training path` 并给出页池能装的 lane 数；`cancelled_rollouts_count` 与 rollout 失败数不应比 16 个 lane 多，`shared_weights.jsonl` 的 `max_decode_batch` 应升到接近 auto 的 lane 数。有新增的失败就否定这个界，退回不设开关。
+
+## 解码注意力用满所有 SM（T95、T96）
+
+路线图 serve R9。两个开关，都默认关闭，每个进程读一次：
+
+- `SUROGATE_SERVE_GQA_FINE_PARTITIONS=1 | long`（T95）：cc 12.x（sm_120、sm_121）的 split-KV small-T 解码 kernel 改用 Hopper 的细分区表（`1`），或细分区表加上 64K 以后的 512 键分区（`long`）。Hopper 照旧用它的细分区表，其他设备不变。结果与默认表不同（另一种合并顺序），所以默认关闭。
+- `SUROGATE_SERVE_GQA_DECODE_RING=1`（T96）：BF16 KV 的解码 tile 用两个 K/V 槽，下一个 tile 的 cp.async 在当前 tile 计算时就发出。按构造逐位相同；它让 256 宽的 kernel 每个 SM 少放一个 CTA，所以只在整个网格一次装得下时启用，速度没有测量，默认关闭。
+
+都没有在 GPU 上运行过。下面的数字除了标明“ptxas”“本机”的，都是估计。
+
+### 依据（代码核查）
+
+- `gqa_attention_decode.cuh` 的分区表：默认表 4K 以内 128 键、到 16K 是 512 键、之后 2048 键；Hopper 表 16K 以内 128、到 64K 是 256、之后 2048。设备端只在 `__CUDA_ARCH__ == 900` 时用 Hopper 表，主机端只在 cc 9.0 时用。sm_120 因此在 16K 以后一直是 2048 键的分区。
+- BF16 cache 的 tile 是同步 staging：`kPrefetch = QResident && kFp8Cache`，只有 e4m3 cache 提前一个 tile 装入寄存器；BF16 的 cp.async 发出后立刻 `cp_wait<0>`。
+- 每个分区是一个 CTA，从分区的第一个键开始 staging（`split_start = gqa_key_partition_begin(...)`，不是窗口的起点）。所以窗口层（Gemma 的窗口层走同一条 small-T 路径，`text_context_impl.h` 把 `sliding_window` 写进 envelope）在长上下文时，一个 KV 头只有一两个 2048 键的分区，每个 CTA staging 最多 64 个 tile，其中一半以上被窗口遮掉。路线图的 R9 只写了全局层；窗口层是这次核查新发现的，也是同一个开关的作用对象。
+- BF16/e4m3 的分区数不随批大小改变（BF16 不做 I8 那种按批收紧的 clamp），所以每一行的分区只由它自己的位置决定。
+
+### 做法
+
+T95：分区表改成带表号的函数 `gqa_key_partition_in(key, table)` 与 `gqa_key_partition_begin_in(partition, table)`（表 0、1 是上游原文，表 2 在两个函数里各多一行）。主机端 `detail::gqa_host_partition_table()` 按设备缓存一次 `device_table(major, minor, fine_switch())`（`surogate_fork/gqa_decode_partitions.h`）。partial kernel 与 reducer 多一个参数 `partition_table`，只用 `_in` 形式；启动器把 `gqa_partition_table()` 传给五处启动（QSA、resident、环、dense、reducer），split 容量也用同一张表（`gqa_small_t_partition_capacity`）。表号是 kernel 参数，所以主机与设备在任何架构上一致；上游的单参数形式在主机上读同一张表，在设备上保持 Hopper 的常量（已经没有设备代码调用它们）。开关打开时 stderr 每个设备打印一行 `gqa decode partitions (ledger T95): device <n> cc <x.y> uses the <fine|long> table`。
+
+T96：partial kernel 多一个模板参数 `Ring`（最后一个，默认 false）。槽 1 接在原布局之后；`ring_stage(kb, slot)` 发出普通循环对 tile kb 的同样加载（本次调用自己的 token 从输入读，其余从 cache 读，分区之外写零）并 commit；tile 0 在循环前发出，tile kb + 1 在第 kb 轮开头发出（那时第 kb − 1 轮读这个槽之后的 barrier 已经过了），再 `cp_wait<1>`，最后一个 tile `cp_wait<0>`。同步 staging 的循环由 `staged = true` 跳过，它的 commit 与 wait 由 `if constexpr (!Ring)` 跳过。启动器只在这些条件都成立时用环：BF16 cache，dense 启动（没有 QSA 选择、没有打包的 prompt lane），1–2 列，head 不超过 256，两个槽都在 99 KB 之内，并且 `cooperative_capacity_per_device` 说设备能同时放下整个网格。开关打开时 stderr 打印一行 `gqa decode ring (ledger T96): on`。
+
+### 分区数与 split 缓冲
+
+本机 host check（`fork/native/tests/host/gqa_decode_partitions_check.cu capacity`）打印的 split 容量（envelope 的最大可见键数下）：
+
+| 最大可见键 | 默认表 | fine | long |
+|---|---|---|---|
+| 4K | 32 | 32 | 32 |
+| 8K | 40 | 64 | 64 |
+| 16K | 56 | 128 | 128 |
+| 32K | 64 | 192 | 192 |
+| 64K | 80 | 320 | 320 |
+| 128K | 112 | 352 | 448 |
+
+split 缓冲 = 分区数 × 批 × 列数 × query 头 × (head dim + 2) × 4 字节，计划时按最大可见键数一次分配，各层共用。计算（不是测量），1 列，默认 / fine / long：
+
+| 形状 | 每分区每列 | 32K、B=1 | 32K、B=32 | 128K、B=1 | 128K、B=32 | 1M、B=32 |
+|---|---|---|---|---|---|---|
+| Gemma 4 12B 全局（512/16q1） | 32,896 B | 2.0 / 6.0 / 6.0 MiB | 64 / 193 / 193 MiB | 3.5 / 11.0 / 14.1 MiB | 112 / 353 / 450 MiB | 562 / 803 / 2249 MiB |
+| Gemma 4 31B 全局（512/32q4） | 65,792 B | 4.0 / 12.0 / 12.0 MiB | 129 / 386 / 386 MiB | 7.0 / 22.1 / 28.1 MiB | 225 / 707 / 900 MiB | 1124 / 1606 / 4498 MiB |
+| Qwen3-8B（128/32q8） | 16,640 B | 1.0 / 3.0 / 3.0 MiB | 33 / 98 / 98 MiB | 1.8 / 5.6 / 7.1 MiB | 57 / 179 / 228 MiB | 284 / 406 / 1138 MiB |
+
+窗口层的容量还受 `div_up(窗口 + 列数 − 1 + 127, 128)` 限制（1024 键的窗口是 9），不是计划的最大值。路线图的成功标准是“最大批下增长不超过卡的 2%”：32K 与 128K 时上表都在这以内（Gemma 4 31B 128K、B=32 的 long 是 900 MiB，2.7%，超过）；1M 上下文的 long 表不满足。prompt 的后备路径（`prompt_query_capacity`，32 MiB 上限）一次能放的 query 按分区数成比例减少，这条路径只在 prompt kernel 不接手的窄 prompt 段上用到。
+
+### 每个形状的模型（估计，不是测量）
+
+估计的算法：每个分区一个 CTA，时间 = tile 数 × 每 tile 时间（路线图 R9 的修正值：128 宽约 1.6 µs，512 宽 resident 约 2.9 µs；256 宽取 2.2 µs、64 宽 1.3 µs，是插值），CTA 按“最宽的先发”排进 SM × 每 SM 的 CTA 数个槽（512 宽 resident 80 KB，每 SM 1 个；256 宽 resident 41 KB，每 SM 2 个），一层的时间取这个排程与 DRAM 下限（KV 字节 ÷ 1.79 TB/s）的较大者，再加一次部分和写回（部分和 ÷ 1.79 TB/s）。reducer 的读回：部分和不超过 L2（96 MB）的一半时按从 L2 读回、不计；超过时（K/V 同时在流过 L2，部分和留不住）再按 DRAM 计一次（部分和 ÷ 1.79 TB/s）。本节表中按 DRAM 读回计的格：Gqa512_16q1 B=8 的 32K 与 128K 的 fine/long、Gqa512_64q1 B=1 128K 的 long、Gqa128_32q8 B=8 128K 的 long。饱和总线所需的在途字节约 1.25 MB（Little 定律，路线图）。
+
+B=1 与 B=8、W=1、BF16 KV、全局（不带窗口）层，µs，默认 / fine / long（DRAM 下限）：
+
+| 形状 | B | 8K | 32K | 128K |
+|---|---|---|---|---|
+| Gqa512_16q1（Gemma 4 12B 全局） | 1 | 47 / 13 / 13（9） | 187 / 41 / 41（37） | 188 / 192 / 158（150） |
+| Gqa512_16q1 | 8 | 81 / 84 / 84（75） | 309 / 356 / 356（300） | 1216 / 1303 / 1332（1200） |
+| Gqa512_16q2（Gemma 4 26B-A4B 全局） | 1 | 47 / 20 / 20（19） | 187 / 79 / 79（75） | 302 / 306 / 308（300） |
+| Gqa512_32q4（Gemma 4 31B 全局） | 1 | 48 / 40 / 40（37） | 188 / 157 / 157（150） | 604 / 613 / 616（600） |
+| Gqa512_64q1（GLM-5.3-Flash 吸收形式） | 1 | 49 / 16 / 16（9） | 190 / 61 / 61（37） | 194 / 211 / 217（150） |
+| Gqa256_8q1（Gemma 4 E2B 窗口层的形状，不带窗口时） | 1 | 35 / 9 / 9（5） | 141 / 20 / 20（19） | 141 / 142 / 77（75） |
+| Gqa256_16q2（Qwen3.6-35B-A3B） | 1 | 36 / 10 / 10（9） | 141 / 39 / 39（37） | 151 / 153 / 154（150） |
+| Gqa256_24q4（Qwen3.8-27B） | 1 | 36 / 20 / 20（19） | 142 / 78 / 78（75） | 301 / 305 / 306（300） |
+| Gqa256_16q8（不带窗口时） | 1 | 38 / 38 / 38（37） | 151 / 152 / 152（150） | 601 / 603 / 604（600） |
+| Gqa128_32q8（Qwen3-8B，T16） | 1 | 26 / 19 / 19（19） | 103 / 77 / 77（75） | 301 / 303 / 304（300） |
+| Gqa128_32q8 | 8 | 153 / 155 / 155（150） | 605 / 614 / 614（600） | 2408 / 2426 / 2466（2399） |
+
+例：Gemma 4 12B 全局层 32K、B=1。默认表 64 个 CTA；最后 8 个各 2048 键 = 64 个 64 KB 的 tile，64 × 2.9 ≈ 186 µs，这时只有 8 × 64 KB ≈ 0.5 MB 在途，远低于 1.25 MB。fine 表 192 个 CTA（128 个 128 键、64 个 256 键），170 个槽，最长 8 个 tile ≈ 23 µs，在途约 170 × 64 KB ≈ 11 MB，受总线限制：64 MB ÷ 1.79 TB/s ≈ 37.5 µs，加上 6 MB 部分和约 41 µs。128K 时 fine 表又是 2048 键（32 个 CTA 各 64 个 tile ≈ 186 µs），long 表的 448 个分区让最长的 CTA 只有 16 个 tile，回到下限附近。
+
+窗口层（1024 键窗口，对窗口前 2048 个位置取平均），µs，默认 / fine / long：
+
+| 形状 | 8K | 32K | ~97K | DRAM 下限 |
+|---|---|---|---|---|
+| Gqa256_16q8（Gemma 4 12B 窗口层） | 35 / 9 / 9 | 123 / 18 / 18 | 124 / 124 / 35 | 4.7 |
+| Gqa256_8q4（Gemma 3 4B） | 35 / 9 / 9 | 123 / 18 / 18 | 124 / 124 / 35 | 2.3 |
+| Gqa256_32q16（Gemma 4 31B 窗口层） | 35 / 9 / 9 | 123 / 18 / 18 | 124 / 124 / 35 | 9.4 |
+| Gqa128_32q16（Gemma 3 27B） | 26 / 6 / 6 | 90 / 13 / 13 | 90 / 90 / 26 | 4.7 |
+| Gqa256_8q1（Gemma 4 E2B，512 键窗口） | 35 / 9 / 9 | 101 / 18 / 18 | 103 / 103 / 35 | 0.3 |
+
+实际窗口以模型配置为准（这里取 1024 与 512 是假设）。窗口层的 CTA 是按分区的大小 staging 被遮掉的键，fine 表把每个 CTA 限制在 256 键以内；剩下的差距（18 µs 对 5 µs 的下限）是每个 CTA 8 个 tile 的串行时间，这是 T96 想缩短的部分。
+
+不帮忙的地方（总线已满，更多的 CTA 没有用）：
+
+- B ≥ 8 时，8 个 KV 头以上的形状和 512 宽的全局层：默认表已经超过一个 wave、受 DRAM 限制（例：Gqa512_16q1 B=8 32K 是 309 µs 对 300 µs 下限）。fine 表在这里只多出部分和的写回与读回：估计慢 1–15%（Gqa512_16q1 B=8 32K 的 fine 表部分和 50 MB，超过 L2 的一半，读回也走 DRAM：309 → 356 µs；Gqa128_32q8 B=8 只有 1–2%）。Gqa512_64q1（GLM 吸收形式）的 64 个 query 头每分区每行写 128 KB：B=8 32K 默认表的部分和已有 67 MB，fine 表 202 MB，写回加读回估计 375 → 526 µs，慢约 40%。
+- 8K 以内的 Qwen3 一类（8 个 KV 头）：默认表已经在下限（Gqa128_32q8 B=1 8K：26 → 19 µs 是估计里的最好情形，下限 19 µs）。
+- 128K 时 fine（`1`）不帮全局层：64K 以后它也是 2048 键。long 在 Gqa512_64q1 B=1 128K 也不帮：448 个分区的部分和 59 MB 要从 DRAM 读回（估计 217 µs，默认表 194 µs）。
+
+所以 fine 与 long 适合一个到几个用户的长上下文（Gemma 一类：全局层 KV 头少、窗口层多），多用户的高批量服务应保持关闭。表是进程级的（批不变性要求它不随批变化），不能按批自动切换。
+
+端到端的粗算（估计）：路线图按 Gemma 4 12B 的 8 个全局层算出 1.25–1.5 倍 tok/s（全局层每层省约 145 µs，每个 token 约 1.2 ms）；再加上 40 个窗口层每层约 105 µs（上表 32K），每个 token 还能再省约 4 ms。这个数字比 NVFP4 权重时一个 token 的权重读取（约 7 GB ÷ 1.79 TB/s ≈ 4 ms）还大，说明窗口层的估计很可能偏高（每 tile 时间在只有十几个 CTA 时未必是 2.2 µs），要在卡上测。层数与窗口是按 Gemma 3 的 5:1 配置推的，没有核对 Gemma 4 的配置文件。
+
+### T96：环的占用与估计
+
+ptxas sm_120a（nvcc 13.5，本机）：
+
+| kernel（W=1） | 普通：寄存器 / 栈 / 共享内存 | 环：寄存器 / 栈 / 共享内存 | 每 SM 的 CTA（普通 → 环） |
+|---|---|---|---|
+| 256 宽 resident（Gqa256_8q1，2 warp） | 248 / 0 / 41,216 B | 255 / 0 / 73,984 B | 2 → 1（共享内存） |
+| 128 宽（Gqa128_16q8，2 warp） | 254 / 0 / 19,712 B | 255 / 0 / 36,096 B | 4 → 2（寄存器 64K ÷ 16K，共享内存 100 KB ÷ 37 KB） |
+| 512 宽 resident | — | 放不下（82 KB + 64 KB） | — |
+
+环的 SASS（Gqa256_8q1 W=1）：两个 `LDGDEPBAR`、`DEPBAR.LE SB0, 0x1` 与 `0x0`、96 条 HMMA（与普通 kernel 相同）、没有 local memory。3–4 列的 append 环溢出 8 字节，所以环只给 1–2 列。
+
+启用条件是“整个网格同时驻留”：256 宽每 SM 1 个、170 个 CTA 以内；128 宽每 SM 2 个、340 个以内（估计，卡上以 `cudaOccupancyMaxActiveBlocksPerMultiprocessor` 为准）。本机 host check 的 `ring` 用例按 bench 的精确 envelope（split 数 = 该上下文的容量）打印每种几何启用环的列（`ring grids` 行），B=1：
+
+| bench 几何 | 默认表 | fine 表 |
+|---|---|---|
+| d256-h16-kv2（Gqa256_16q2） | 2K–64K（2 × 16 = 32 到 2 × 80 = 160 个 CTA；128K 是 224） | 2K–8K（16K 是 256） |
+| d256-h24-kv4（Gqa256_24q4） | 2K–8K（4 × 40 = 160；16K 是 224） | 2K–4K |
+| d128-h32-kv8（Gqa128_32q8，要 T16） | 2K–8K（8 × 40 = 320；16K 是 448） | 2K–4K |
+| d128-h16-kv8（Gqa128_16q8，Qwen3-0.6B） | 2K–8K | 2K–4K |
+
+B=8 的网格在这四种几何上从 2K 起就超过一个 wave，都走原来的 kernel。所以 Gqa256_16q2 的 32K B=1 是环（默认表 128 个 CTA），fine 表 32K 的 384 个不启用（这时总线已满，见上表）。Gemma 4 12B 窗口层 32K 的 fine 表约 40 个 CTA，启用。
+
+估计：同步 staging 的一个 tile 是“加载 L + 计算 C”，环让它接近 max(L, C)。路线图的每 tile 时间（128 宽 1.5–1.7 µs）里 L 与 C 各占多少没有测量；若 C 占三分之一，tile 时间降约三分之一，一层降 10–30%（只在 CTA 少、总线没满时）。这是估计，判据在卡上。
+
+### 批不变与逐位
+
+- 批不变（按构造）：分区锚定在绝对键位置，每一行的分区数只由它自己的位置决定，与批、列数、split 容量无关；表在进程内不变。本机 host check 的 `merge` 用例用 kernel 的分区与 reducer 的合并顺序建模，同一行在 B=1（精确的容量）和 B=8（envelope 到两倍长的容量）里逐位相同，三张表都是。
+- 与默认表：4096 键以内三张表的分区相同，逐位相同；之后分区不同，合并顺序不同，结果在 fp32 舍入内不同。本机 `merge` 用例（head dim 64，单位方差的 Q/K/V，fp64 对照）：各表对 fp64 的最大误差 2e-5 到 7e-4，彼此差在第 5 位有效数字；9000 键时 64 个 BF16 输出中有 1 个与默认表不同。卡上 greedy 的 token 可能因此改变，所以 T95 归为“结果不同”。
+- T96：同样的字节进同样的位置，同样的运算，逐位相同；只有下一个 tile 的加载何时发出变了。本机能查的是调度：host check 的 `ring` 用例按 `ring_slot` 与 `ring_outstanding`（`surogate_fork/gqa_decode_partitions.h`，kernel 的 `ring_slot_k` 用同一个规则）重放 0–66 个 tile，每一轮读的必须是本轮的 tile、已经落地、在它被写入的槽里，写入不能盖掉还没读的槽；pytest 把 kernel 的写法钉在这两个规则上。卡上的逐位只由 T96-ctest（上游的精度与批不变测试在环打开时）与 ALL-ring-06b（greedy 逐字相同）检查。
+
+### 与已有开关的组合
+
+- T95 与 T96 互不依赖：T95 决定每个 CTA 的键，T96 决定 CTA 内何时加载。两个都开时，fine 表的 CTA 更多，环启用的范围更小（见上）。
+- T16（`SUROGATE_SERVE_GQA_FORK_SHAPES=1`）：fork 注册的 128 宽形状走同一个 kernel，两个开关对它们同样起作用；关闭时这些形状走 generic kernel，两个开关都不起作用。所以 `d128-h32-kv8` 的 bench 条目（`T95-bench-d128-h32-kv8-*`、`T96-bench-d128-h32-kv8`）两侧都设 `SUROGATE_SERVE_GQA_FORK_SHAPES=1`，下面的命令也一样。
+- `SUROGATE_SERVE_GQA_RESIDENT_Q=0`（上游）：256 宽改走 dense kernel（35 KB，环 67 KB），环仍可用。
+- e4m3 KV（`--kv-cache-dtype fp8`）：T95 起作用（同一张表）；T96 不起作用（e4m3 的 resident kernel 已经提前一个 tile）。int8 KV：两个都不起作用（它有自己的分区策略）。
+- QSA 稀疏选择：T95 起作用（2048 键以内的分区仍然装得下 512 个块的列表）；T96 不起作用。
+- Hopper：T95 不改变它（它一直用 fine 表；`long` 也不给它）；T96 的规则同样适用。
+
+### 资源与本机编译
+
+- 编译（nvcc 13.5，sm_120a，本机，一次一个）：`gqa_attention_decode_gqa256_8q1.cu` 4 分 44 秒 → 5 分 14 秒（多了环的实例）；`gqa128_16q8` 2 分 24 秒、`gqa512_16q1` 5 分 57 秒（没有环的实例）、`gqa_attention_decode.cu` 4 秒，都编译通过。prefill 与 wrapper 的翻译单元没有重新编译（它们不调用改过的 kernel 与启动器）。
+- `fork/patches/tests/native/test_gqa_decode_partitions.py`：host check 的五个用例（`ring` 含调度重放与 bench 几何的 `ring grids`）、源码 pin（包括每一轮读写哪个槽）、ledger、bench 条目对 T16 形状的设置，以及一个小翻译单元的 SASS（环两个 cp.async 组、HMMA 与 barrier 数相同、无 local memory）。把槽的选择收进 `ring_slot_k` 之后，这个翻译单元四个 kernel 的 SASS 与之前逐条相同（本机 cuobjdump 比较）。
+
+### RTX 5090 上的测量
+
+```bash
+make serve-test-build
+cd csrc/build-serve
+# 0. 正确性：上游的 GQA 测试（精度、query 与打包 prompt 的批不变、256K 以上）在三种设置下。
+ctest -R '^sinfer_gqa_(attention|long_context)_(fine|long)_partitions_on_test$|^sinfer_gqa_(attention|long_context)_decode_ring_on_test$' --output-on-failure
+# 1. kernel：每种设置一次，同一张卡；B=1 与 8，2K–128K。
+for t in 0 1 long; do for g in d512-h16-kv2 d256-h16-kv2 d128-h32-kv8; do
+  # d128-h32-kv8 是 T16 的形状：不开 T16 时它走 generic kernel，分区表不起作用。
+  SUROGATE_SERVE_GQA_FORK_SHAPES=1 SUROGATE_SERVE_GQA_FINE_PARTITIONS=$t serve_bench/sinfer_causal_softmax_attention_bench --entry append \
+    --geometry $g --kv-dtype bf16,fp8 --tokens 1 --batch 1,8 --context 2048,4096,8192,16384,32768,65536,131072 \
+    --execution graph --cache cold --csv-out fine_${t}_$g.csv
+done; done
+for r in 0 1; do SUROGATE_SERVE_GQA_DECODE_RING=$r serve_bench/sinfer_causal_softmax_attention_bench --entry append \
+  --geometry d256-h16-kv2 --kv-dtype bf16 --tokens 1 --batch 1,8 --context 1024,2048,4096,8192,32768,65536,131072 \
+  --execution graph --cache cold --csv-out ring_$r.csv; done
+# ncu（32K、B=1、d512-h16-kv2）：dram__throughput.avg.pct_of_peak_sustained_elapsed 与 sm__warps_active.avg.pct_of_peak_sustained_active，三种表各一次。
+cd -
+# 2. 端到端：Gemma 4 12B、1 用户、32K（与 100K 的 long 对 fine），fork/dev card 的 T95-gemma12b-32k 与 T95-gemma12b-100k-long。
+fork/dev card run --ids T95-ctest,T96-ctest,T95-bench-d512-h16-kv2-1,T96-bench-d256-h16-kv2,T95-gemma12b-32k
+```
+
+判定：
+
+- 证实 T95：第 0 步通过；d512-h16-kv2 B=1 32K 至少快 20%（估计 187 → 79 µs），2K 不变；Gemma 4 12B 32K 的 tok/s 至少 1.2 倍（路线图的标准），显存峰值的增加不超过上面的表。
+- 否定 T95：32K 不快（每 tile 时间或在途字节的估计错了）；或 B=8 慢了 7% 以上，这时只在一个用户的长上下文服务中打开。
+- 证实 T96：0 步通过、ALL-ring-06b 的 greedy 逐字相同，d256-h16-kv2 B=1 2K–8K 变快。否定：任何比较不同（缺陷，停用并报告），或变慢（每 SM 少一个 CTA 的代价更大）。

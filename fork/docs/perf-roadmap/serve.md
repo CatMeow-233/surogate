@@ -338,6 +338,12 @@ Dependencies:
 
 ### R9. Fine decode partitions on SM120 (and a 2-slot ring for head dim ≤ 256)
 
+**Status: implemented, both opt-in and GPU-unverified (ledger T95, T96; fork/docs/performance.md, "解码注意力用满所有 SM（T95、T96）").** Differences from the plan below:
+  - `SUROGATE_SERVE_GQA_FINE_PARTITIONS` takes `1` (Hopper's table on cc 12.x) or `long` (the same to 64K, then 512-key partitions): past 64K Hopper's table is back to 2048-key partitions, and the estimate for Gemma 4 12B's global layers at 128K is then no better than the default table (188 vs 192 µs; long 158 µs, floor 150). The table travels to the partial kernel and the reducer as an argument, so host and device agree on every architecture.
+  - Re-check found a second target: windowed layers take the same kernel and stage from the partition's first key, so at 32K a 1024-key window is one or two 2048-key CTAs per KV head (estimate for Gemma 4 12B's windowed layers: ~123 → ~18 µs per layer).
+  - The ring is a template flag taken per launch when the device holds the whole grid at the ring's shared memory (one wave, not two: the ring halves the CTAs an SM holds at 256 wide), and only at one or two columns (the 256-wide append rings spilled 8 bytes at three and four). It does not fit the 512-wide resident tile, as the plan said.
+  - Cost the plan did not list: with B ≥ 8 the default table is already DRAM-bound and the fine table only adds partial-sum traffic (estimate +1-15%, about +40% for the 64-query-head absorbed GLM shape, counting the reducer's read-back from DRAM once the partials pass half of the 96 MB L2), so the switch is for one or a few long-context users. Workspace at 1M context with `long` is 4x the default table (performance.md has the table).
+
 - **Evidence.**
   - `gqa_fine_key_partitions` is gated on `__CUDA_ARCH__==900` and host cc 9.0. Past 16K, SM120 keeps 2,048-key partitions.
   - BF16 decode tiles are staged synchronously (`kPrefetch = QResident && kFp8Cache`).

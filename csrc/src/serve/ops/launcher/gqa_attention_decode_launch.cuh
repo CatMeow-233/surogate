@@ -24,6 +24,7 @@
 #include <string>
 #include <cstdlib>
 #include <stdexcept>
+#include <type_traits>
 
 
 namespace sinfer::ops::detail {
@@ -98,8 +99,9 @@ std::int32_t gqa_small_t_launch_capacity(GqaExecutionEnvelope envelope, std::int
             ? std::min(envelope.max_visible_keys,
                        static_cast<std::uint32_t>(envelope.sliding_window + tokens - 1 + 127))
             : envelope.max_visible_keys;
-        return std::min(gqa_key_partition(envelope.max_visible_keys - 1) + 1,
-                        div_up(static_cast<std::int32_t>(span), 128));
+        // Fork T95: the same minimum, with the table the kernels are given.
+        return gqa_small_t_partition_capacity(envelope.max_visible_keys, span,
+                                              gqa_partition_table());
     }
     std::int32_t capacity = 0;
     const auto include    = [&](std::uint32_t window) {
@@ -163,12 +165,48 @@ void launch_tc_partial_bf16(const Tensor& q, CacheInput input, const Tensor& pos
                     : static_cast<const std::int32_t*>(invocation.table_rows->data),
                 cache.block_tables.ne[0], invocation.width, invocation.full_width,
                 invocation.column_begin, logical_capacity, invocation.sliding_window, scale,
+                gqa_partition_table(), // fork T95
                 static_cast<float*>(partial_acc.data),
                 static_cast<float*>(partial_m.data), static_cast<float*>(partial_l.data),
                 invocation.selection);
         CUDA_CHECK(cudaGetLastError());
         return;
     }
+    // Fork T96: launch `ring_kernel` (the Ring instantiation of a dense kernel whose plain form
+    // takes `smem` bytes) when SUROGATE_SERVE_GQA_DECODE_RING=1 and the device holds its whole
+    // grid at once; false leaves the launch to the plain kernel. Same arguments, same bits.
+    constexpr bool kBf16Cache = std::is_same_v<CacheT, __nv_bfloat16>;
+    const auto launch_ring = [&](auto* ring_kernel, dim3 ring_grid, int threads, int smem) {
+        namespace parts = surogate_fork::gqa_decode_partitions;
+        if (!parts::ring_enabled()) { return false; }
+        const int ring_smem = smem + parts::ring_slot_bytes(Geometry::HeadDim);
+        CUDA_CHECK(::sinfer::ops::set_func_attribute_per_device(
+            ring_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, ring_smem));
+        const std::int64_t ctas = static_cast<std::int64_t>(ring_grid.x) * ring_grid.y * ring_grid.z;
+        if (!parts::ring_takes(true, ctas,
+                               ::sinfer::ops::cooperative_capacity_per_device(ring_kernel, threads,
+                                                                             ring_smem))) {
+            return false;
+        }
+        ring_kernel<<<ring_grid, threads, ring_smem, stream>>>(
+            static_cast<const __nv_bfloat16*>(q.data), input,
+            static_cast<const std::int32_t*>(pos.data), static_cast<CacheT*>(cache_k.data),
+            static_cast<CacheT*>(cache_v.data),
+            static_cast<const std::int32_t*>(cache.block_tables.data),
+            invocation.valid_columns == nullptr
+                ? nullptr
+                : static_cast<const std::int32_t*>(invocation.valid_columns->data),
+            invocation.table_rows == nullptr
+                ? nullptr
+                : static_cast<const std::int32_t*>(invocation.table_rows->data),
+            cache.block_tables.ne[0], invocation.width, invocation.full_width,
+            invocation.column_begin, logical_capacity, invocation.sliding_window, scale,
+            gqa_partition_table(), static_cast<float*>(partial_acc.data),
+            static_cast<float*>(partial_m.data), static_cast<float*>(partial_l.data),
+            GqaBlockMask{}, lane_columns_of(invocation));
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    };
     const auto dense = [&]<bool LaneColumns>() {
         // A 512-wide head held its query fragments and its 512-wide output accumulator in
         // registers at once and spilled about 1.4 KB a thread on every key tile, decode and
@@ -199,6 +237,16 @@ void launch_tc_partial_bf16(const Tensor& q, CacheInput input, const Tensor& pos
                     kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
                 const dim3 resident_grid(Geometry::KVHeads * kRowParts, splits,
                                          invocation.batch_size);
+                if constexpr (surogate_fork::gqa_decode_partitions::ring_capable(
+                                  Geometry::HeadDim, kBf16Cache, false, TokenTile, LaneColumns,
+                                  kSmem)) {
+                    if (launch_ring(gqa_attention_small_t_tc_partial_bf16_kernel<
+                                        Geometry, TokenTile, kWarps, MultiBatch, Masked, CacheInput,
+                                        CacheT, false, 4, LaneColumns, kOutputChunk, true, true>,
+                                    resident_grid, 32 * kWarps, kSmem)) {
+                        return;
+                    }
+                }
                 kernel<<<resident_grid, 32 * kWarps, kSmem, stream>>>(
                     static_cast<const __nv_bfloat16*>(q.data), input,
                     static_cast<const std::int32_t*>(pos.data), static_cast<CacheT*>(cache_k.data),
@@ -212,6 +260,7 @@ void launch_tc_partial_bf16(const Tensor& q, CacheInput input, const Tensor& pos
                         : static_cast<const std::int32_t*>(invocation.table_rows->data),
                     cache.block_tables.ne[0], invocation.width, invocation.full_width,
                     invocation.column_begin, logical_capacity, invocation.sliding_window, scale,
+                    gqa_partition_table(), // fork T95
                     static_cast<float*>(partial_acc.data),
                     static_cast<float*>(partial_m.data), static_cast<float*>(partial_l.data),
                     GqaBlockMask{}, lane_columns_of(invocation));
@@ -228,6 +277,16 @@ void launch_tc_partial_bf16(const Tensor& q, CacheInput input, const Tensor& pos
             LaneColumns, kOutputChunk>;
         CUDA_CHECK(::sinfer::ops::set_func_attribute_per_device(
             kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kDenseSmem));
+        if constexpr (surogate_fork::gqa_decode_partitions::ring_capable(
+                          Geometry::HeadDim, kBf16Cache, false, TokenTile, LaneColumns,
+                          kDenseSmem)) {
+            if (launch_ring(gqa_attention_small_t_tc_partial_bf16_kernel<
+                                Geometry, TokenTile, kDenseWarps, MultiBatch, Masked, CacheInput,
+                                CacheT, false, 4, LaneColumns, kOutputChunk, false, true>,
+                            grid, 32 * kDenseWarps, kDenseSmem)) {
+                return;
+            }
+        }
         kernel<<<grid, 32 * kDenseWarps, kDenseSmem, stream>>>(
             static_cast<const __nv_bfloat16*>(q.data), input,
             static_cast<const std::int32_t*>(pos.data), static_cast<CacheT*>(cache_k.data),
@@ -241,6 +300,7 @@ void launch_tc_partial_bf16(const Tensor& q, CacheInput input, const Tensor& pos
                 : static_cast<const std::int32_t*>(invocation.table_rows->data),
             cache.block_tables.ne[0], invocation.width, invocation.full_width,
             invocation.column_begin, logical_capacity, invocation.sliding_window, scale,
+            gqa_partition_table(), // fork T95
             static_cast<float*>(partial_acc.data),
             static_cast<float*>(partial_m.data), static_cast<float*>(partial_l.data),
             GqaBlockMask{}, lane_columns_of(invocation));
@@ -558,6 +618,7 @@ void gqa_attention_small_t_launch_for(const Tensor& q, CacheInput input, const T
                     : static_cast<const std::int32_t*>(invocation.valid_columns->data),
                 invocation.width, invocation.full_width, invocation.column_begin,
                 invocation.batch_size, splits, invocation.sliding_window,
+                gqa_partition_table(), // fork T95
                 static_cast<__nv_bfloat16*>(out.data), lane_columns_of(invocation));
       };
       // Prompt tiles supply enough query parallelism to give every reducer thread an

@@ -3273,3 +3273,220 @@ refute_text = "比 16 个 lane 慢，或训练阶段之后服务唤醒失败：�
 reads_text = "[colocate concurrency] 一行的 lane 数、预留与每 lane 字节，以及 cancelled_rollouts_count：人工。"
 priority = 5
 est_s = 2400
+
+# -- serve：解码注意力用满所有 SM（T95、T96） ------------------------------------------------------
+# 一种几何的解码宽度（W=1）：B=1 与 B=8 的 append 入口（解码轮把新的 K/V 写进 cache 的那个），CUDA graph、
+# L2 冷。每行的 median 由 regex 从 stdout 读出（report() 的格式）；全部数字也在 attention.csv。
+[workload.attention-decode-bench]
+kind = "command"
+domain = "serve"
+desc = "sinfer_causal_softmax_attention_bench，一种几何、W=1、B=1 与 8（T95、T96）"
+cmd = ["{tool.attention_bench}", "--entry", "append", "--geometry", "{geometry}", "--kv-dtype", "{kv_dtype}", "--tokens", "1", "--batch", "1,8", "--context", "{context}", "--execution", "graph", "--cache", "cold", "--csv-out", "{work}/attention.csv"]
+compare = false
+vars = { geometry = "d512-h16-kv2", kv_dtype = "bf16", context = "2048,4096,8192,16384,32768,65536,131072" }
+warmup_runs = 1
+est_s = 180
+[workload.attention-decode-bench.metrics]
+b1_2k_us = { reader = "regex", source = "stdout", pattern = 'entry=append .*?kv=bf16 .*?B=1 W=1 contexts=2048 valid=.*?median=\s*([\d.]+) us', agg = "last", better = "lower", kind = "speed", unit = "us", label = "B=1、2K 键（BF16）" }
+b1_8k_us = { reader = "regex", source = "stdout", pattern = 'entry=append .*?kv=bf16 .*?B=1 W=1 contexts=8192 valid=.*?median=\s*([\d.]+) us', agg = "last", better = "lower", kind = "speed", unit = "us", label = "B=1、8K 键（BF16）" }
+b1_32k_us = { reader = "regex", source = "stdout", pattern = 'entry=append .*?kv=bf16 .*?B=1 W=1 contexts=32768 valid=.*?median=\s*([\d.]+) us', agg = "last", better = "lower", kind = "speed", unit = "us", label = "B=1、32K 键（BF16）" }
+b1_128k_us = { reader = "regex", source = "stdout", pattern = 'entry=append .*?kv=bf16 .*?B=1 W=1 contexts=131072 valid=.*?median=\s*([\d.]+) us', agg = "last", better = "lower", kind = "speed", unit = "us", label = "B=1、128K 键（BF16）" }
+b8_32k_us = { reader = "regex", source = "stdout", pattern = 'entry=append .*?kv=bf16 .*?B=8 W=1 contexts=32768;.*?median=\s*([\d.]+) us', agg = "last", better = "lower", kind = "speed", unit = "us", label = "B=8、32K 键（BF16）" }
+wall_s = { reader = "run", field = "wall_s", better = "none", kind = "info", unit = "s", label = "墙钟" }
+
+[input.gemma4-12b]
+kind = "artifact"
+desc = "Gemma 4 12B（surogate serve 能加载的任一格式；纯注意力，KV 默认 BF16；全局层 512 宽 16q/1kv，窗口层 256 宽 16q/8kv）"
+local = true
+
+[[experiment]]
+id = "T95-ctest"
+topic = "T95"
+title = "细分解码分区：上游 GQA 测试（精度、批不变、256K 以上）在 fine 与 long 表下"
+source = "fork/docs/performance.md#解码注意力用满所有-smt95t96"
+mode = "record"
+workload = "checks-only"
+class = "different"
+checks = [{ name = "ctest", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_gqa_(attention|long_context)_(fine|long)_partitions_on_test$", "--output-on-failure"], expect = '100% tests passed', reject = 'No tests were found|\*\*\*Skipped|The following tests did not run' }]
+reads = ["wall_s"]
+pass = "四个 ctest 条目都通过：上游的精度对照、query 与打包 prompt 的批不变检查、256K 以上的长上下文用例，在两张表下都成立。"
+refute_text = "任一条目失败：表、容量或 kernel 收到的表不一致（先看是否打印了 gqa decode partitions 一行）。"
+priority = 2
+est_s = 600
+
+[[experiment]]
+id = "T95-bench-{g}-{t}"
+topic = "T95"
+title = "细分解码分区：单层解码注意力 kernel 时间（默认表对 fine / long 表）"
+source = "fork/docs/performance.md#解码注意力用满所有-smt95t96"
+workload = "attention-decode-bench"
+class = "different"
+matrix = { g = ["d512-h16-kv2", "d256-h16-kv2"], t = ["1", "long"] }
+id_format = "T95-bench-{g}-{t}"
+needs = ["csrc/build-serve/serve_bench/sinfer_causal_softmax_attention_bench"]
+vars = { geometry = "{g}" }
+b = { env = { SUROGATE_SERVE_GQA_FINE_PARTITIONS = "{t}" } }
+b_expect = ['gqa decode partitions \(ledger T95\): device \d+ cc 12\.\d uses the (fine|long) table']
+primary = "b1_32k_us"
+reads = ["b1_2k_us", "b1_8k_us", "b1_32k_us", "b1_128k_us", "b8_32k_us"]
+expect = [{ metric = "b1_32k_us", max_ratio = 0.8 }]
+refute = [{ metric = "b1_32k_us", verdict = "worse" }, { metric = "b1_2k_us", verdict = "worse" }]
+pass = "B=1、32K 键：估计（performance.md 的模型，按 roadmap R9 的每 tile 时间，不是测量）d512-h16-kv2 约 187 → 79 µs、d256-h16-kv2 约 141 → 38 µs，即至少快 20%；2K 键时三张表相同，必须不变（同一 kernel、同一分区）。long 只在 64K 以上与 fine 不同：d512-h16-kv2 在 128K 已经到总线下限（估计 302 对 300 µs 下限），128K 一列不应变化。128 宽的 d128-h32-kv8 是 fork 的 T16 形状，单独测在 T95-bench-d128-h32-kv8-*。"
+refute_text = "32K 不快于默认表：每 tile 时间或在途字节的估计不成立，把 ncu 的 dram__throughput 与 sm__warps_active 记下来再判断。2K 变慢：多出的运行时分支有代价（SASS 多 56 条指令）。"
+reads_text = "B=8、32K：模型估计细分区在这里慢 1–15%（分区数 × 批的部分和写回，超过 L2 一半时再加 DRAM 读回；d512-h16-kv2 估计 309 → 356 µs），读 b8_32k_us 的比值；fp8 KV（--kv-dtype fp8）与 ncu 的 dram__throughput.avg.pct_of_peak_sustained_elapsed：人工。"
+priority = 2
+est_s = 180
+
+[[experiment]]
+id = "T95-bench-d128-h32-kv8-{t}"
+topic = "T95"
+title = "细分解码分区：Gqa128_32q8（Qwen3-8B，T16 形状）单层解码注意力 kernel 时间，两侧都开 T16"
+source = "fork/docs/performance.md#解码注意力用满所有-smt95t96"
+workload = "attention-decode-bench"
+class = "different"
+matrix = { t = ["1", "long"] }
+id_format = "T95-bench-d128-h32-kv8-{t}"
+needs = ["csrc/build-serve/serve_bench/sinfer_causal_softmax_attention_bench"]
+vars = { geometry = "d128-h32-kv8" }
+a = { env = { SUROGATE_SERVE_GQA_FORK_SHAPES = "1" } }
+b = { env = { SUROGATE_SERVE_GQA_FORK_SHAPES = "1", SUROGATE_SERVE_GQA_FINE_PARTITIONS = "{t}" } }
+b_expect = ['gqa decode partitions \(ledger T95\): device \d+ cc 12\.\d uses the (fine|long) table']
+primary = "b1_32k_us"
+reads = ["b1_2k_us", "b1_8k_us", "b1_32k_us", "b1_128k_us", "b8_32k_us"]
+expect = [{ metric = "b1_32k_us", max_ratio = 0.8 }]
+refute = [{ metric = "b1_32k_us", verdict = "worse" }, { metric = "b1_2k_us", verdict = "worse" }]
+pass = "两侧都设 SUROGATE_SERVE_GQA_FORK_SHAPES=1：不设时这个 fork 形状走通用的 split-KV kernel（gqa_attention_generic.cu），它不用分区表，T95 不起作用。B=1、32K 键：估计（不是测量）约 103 → 77 µs，即至少快 20%；2K 键时三张表相同，必须不变。"
+refute_text = "32K 不快：8 个 KV 头时默认表已有 8 × 64 = 512 个 CTA，最后一个 wave 不缺在途字节，细分区只多出部分和的写回与读回。先确认 B 侧打印了 gqa decode partitions 一行（没有它说明没有走小 T kernel）。"
+reads_text = "B=8、32K：8 个 KV 头的形状总线已满，细分区只多出部分和的写回与读回，读 b8_32k_us 的比值（performance.md 的估计）。"
+priority = 3
+est_s = 180
+
+[[experiment]]
+id = "T95-gemma12b-32k"
+topic = "T95"
+title = "细分解码分区：Gemma 4 12B、1 用户、32K prompt 之后的解码"
+source = "fork/docs/performance.md#解码注意力用满所有-smt95t96"
+workload = "serve-board"
+model = "gemma4-12b"
+class = "different"
+vars = { lanes = "1", users = "1", greedy_conc = "1", prompt = "32768", output = "256", max_len = "33280", warmup_s = "30", window_s = "120" }
+b = { env = { SUROGATE_SERVE_GQA_FINE_PARTITIONS = "1" } }
+b_expect = ['gqa decode partitions \(ledger T95\): device \d+ cc 12\.\d uses the fine table']
+compare = false
+primary = "decode_tok_s"
+reads = ["decode_tok_s", "latency_p50_ms", "ttft_p50_ms", "peak_mib"]
+expect = [{ metric = "decode_tok_s", min_ratio = 1.2 }]
+refute = [{ metric = "decode_tok_s", verdict = "worse" }]
+pass = "生成 tok/s 至少 1.2 倍（roadmap R9 的成功标准；performance.md 的模型估计：全局层每层约 187 → 41 µs，窗口层每层约 123 → 18 µs，都是估计）。输出的低位会变（另一种合并顺序），所以不比较文本。"
+refute_text = "不快：先看 b_expect 那一行是否出现，再用 nsys 看注意力 kernel 的时间；窗口层的估计依赖 1024 键的窗口，模型实际的窗口写在 performance.md。"
+reads_text = "显存峰值的增加（分区缓冲，performance.md 的表）与 nsys 中 gqa_attention_small_t_tc_partial_bf16_kernel 的时间：人工。"
+priority = 3
+est_s = 600
+
+[[experiment]]
+id = "T95-gemma12b-100k-long"
+topic = "T95"
+title = "long 表对 fine 表：Gemma 4 12B、1 用户、100K prompt 之后的解码"
+source = "fork/docs/performance.md#解码注意力用满所有-smt95t96"
+workload = "serve-board"
+model = "gemma4-12b"
+class = "different"
+vars = { lanes = "1", users = "1", greedy_conc = "1", prompt = "100000", output = "256", max_len = "100352", warmup_s = "60", window_s = "180" }
+a = { env = { SUROGATE_SERVE_GQA_FINE_PARTITIONS = "1" } }
+b = { env = { SUROGATE_SERVE_GQA_FINE_PARTITIONS = "long" } }
+b_expect = ['gqa decode partitions \(ledger T95\): device \d+ cc 12\.\d uses the long table']
+compare = false
+primary = "decode_tok_s"
+reads = ["decode_tok_s", "latency_p50_ms", "peak_mib"]
+expect = [{ metric = "decode_tok_s", verdict = "better" }]
+refute = [{ metric = "decode_tok_s", verdict = "worse" }]
+pass = "64K 以上 fine 表又是 2048 键的分区：估计全局层每层约 188 → 158 µs（下限 150），窗口层约 124 → 35 µs，所以 long 应更快；显存峰值多出约 3 MiB/lane 的分区缓冲（128K 时 352 → 448 个分区）。"
+refute_text = "不快于 fine：64K 以上的长 CTA 不是瓶颈，long 表没有理由保留。"
+priority = 4
+est_s = 900
+
+[[experiment]]
+id = "T96-ctest"
+topic = "T96"
+title = "解码 K/V 双槽环：上游 GQA 测试在环打开时"
+source = "fork/docs/performance.md#解码注意力用满所有-smt95t96"
+mode = "record"
+workload = "checks-only"
+class = "identical"
+checks = [{ name = "ctest", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_gqa_(attention|long_context)_decode_ring_on_test$", "--output-on-failure"], expect = '100% tests passed', reject = 'No tests were found|\*\*\*Skipped|The following tests did not run' }]
+reads = ["wall_s"]
+pass = "两个 ctest 条目都通过（上游的精度对照与批不变检查在环打开时成立）。端到端的逐位相同由 ALL-ring-06b 一行（greedy 逐字相同）确认。"
+priority = 2
+est_s = 300
+
+[[experiment]]
+id = "T96-bench-{g}"
+topic = "T96"
+title = "解码 K/V 双槽环：单层解码注意力 kernel 时间（一个 wave 以内的网格）"
+source = "fork/docs/performance.md#解码注意力用满所有-smt95t96"
+workload = "attention-decode-bench"
+class = "identical"
+matrix = { g = ["d256-h16-kv2", "d256-h24-kv4"] }
+id_format = "T96-bench-{g}"
+needs = ["csrc/build-serve/serve_bench/sinfer_causal_softmax_attention_bench"]
+vars = { geometry = "{g}" }
+b = { env = { SUROGATE_SERVE_GQA_DECODE_RING = "1" } }
+b_expect = ['gqa decode ring \(ledger T96\): on']
+primary = "b1_8k_us"
+reads = ["b1_2k_us", "b1_8k_us", "b1_32k_us", "b8_32k_us"]
+expect = [{ metric = "b1_2k_us", verdict = "better" }]
+refute = [{ metric = "b1_2k_us", verdict = "worse" }, { metric = "b1_8k_us", verdict = "worse" }]
+pass = "环只在网格不超过一个 wave 时启用（同驻 CTA 数是估计，见主机检查 ring 一项打印的 ring grids 行；以卡上的 cudaOccupancy 查询为准）：d256-h16-kv2 的 B=1 从 2K 到 64K 都启用（默认表 2 × 16 = 32 到 2 × 80 = 160 ≤ 170），只有 128K（224）与 B=8 走原来的 kernel；d256-h24-kv4 的 B=1 从 2K 到 8K 启用（4 × 16 = 64 到 4 × 40 = 160），16K 以上与 B=8 走原来的 kernel。估计（不是测量）：每个 tile 的加载与计算重叠，tile 时间从 L + C 变成约 max(L, C)，启用的列快 10–30%。走原来 kernel 的列（d256-h24-kv4 的 32K、两种几何的 B=8）必须不变。"
+refute_text = "变慢：一个 SM 少了一个 CTA（256 宽 2 → 1，128 宽 4 → 2）的代价大于重叠；环不应打开。"
+reads_text = "b1_32k_us：d256-h16-kv2 在 32K 是环（2 × 64 = 128 个 CTA），是读数，不是不变量；d256-h24-kv4 在 32K 是原来的 kernel。与 SUROGATE_SERVE_GQA_FINE_PARTITIONS=1 同开时（另跑一次 B 侧加这个变量）：fine 表的网格更大，d256-h16-kv2 只到 8K（2 × 64 = 128），d256-h24-kv4 只到 4K（4 × 32 = 128）启用环；人工比较。"
+priority = 3
+est_s = 180
+
+[[experiment]]
+id = "T96-bench-d128-h32-kv8"
+topic = "T96"
+title = "解码 K/V 双槽环：Gqa128_32q8（Qwen3-8B，T16 形状）单层解码注意力 kernel 时间，两侧都开 T16"
+source = "fork/docs/performance.md#解码注意力用满所有-smt95t96"
+workload = "attention-decode-bench"
+class = "identical"
+needs = ["csrc/build-serve/serve_bench/sinfer_causal_softmax_attention_bench"]
+vars = { geometry = "d128-h32-kv8" }
+a = { env = { SUROGATE_SERVE_GQA_FORK_SHAPES = "1" } }
+b = { env = { SUROGATE_SERVE_GQA_FORK_SHAPES = "1", SUROGATE_SERVE_GQA_DECODE_RING = "1" } }
+b_expect = ['gqa decode ring \(ledger T96\): on']
+primary = "b1_8k_us"
+reads = ["b1_2k_us", "b1_8k_us", "b1_32k_us", "b8_32k_us"]
+expect = [{ metric = "b1_2k_us", verdict = "better" }]
+refute = [{ metric = "b1_2k_us", verdict = "worse" }, { metric = "b1_8k_us", verdict = "worse" }]
+pass = "两侧都设 SUROGATE_SERVE_GQA_FORK_SHAPES=1：不设时这个 fork 形状走通用 kernel，环不起作用。环在 B=1 的 2K 到 8K 启用（默认表 8 × 16 = 128 到 8 × 40 = 320 ≤ 340 个同驻 CTA，估计），16K 以上与 B=8 走原来的 kernel。估计（不是测量）：启用的列快 10–30%；32K 与 B=8 两列必须不变。"
+refute_text = "变慢：一个 SM 从 4 个 CTA 变成 2 个的代价大于重叠；环不应打开。"
+priority = 3
+est_s = 180
+
+[[experiment]]
+id = "ALL-ring-06b"
+topic = "ALL"
+title = "全部逐位相同的开关一起：Qwen3-0.6B、BF16 KV、1 用户、4K prompt（解码 K/V 双槽环）"
+source = "fork/docs/card.md#快速路径全部开关一起打开"
+workload = "serve-board"
+model = "qwen3-0_6b"
+class = "identical"
+profiles = ["serve-bf16kv"]
+vars = { lanes = "1", users = "1", greedy_conc = "1", prompt = "4096", output = "256", max_len = "8192", window_s = "45" }
+args = ["--kv-cache-dtype", "bf16"]
+primary = "decode_tok_s"
+reads = ["decode_tok_s", "ttft_p50_ms", "latency_p50_ms", "peak_mib"]
+expect = [{ metric = "decode_tok_s", verdict = "better" }]
+refute = [{ metric = "decode_tok_s", verdict = "worse" }]
+pass = "greedy 输出逐字相同；生成 tok/s 不变差。一个用户、4K 历史时每层是 8 个 KV 头 × 最多 33 个分区 ≤ 340 个 CTA，环启用（Gqa128_16q8，两槽 36 KB）。0.6B 的一轮多半受启动与延迟限制，注意力只占一部分：按 performance.md 的估计，提升不超过几个百分点。"
+excluded = [
+    "T95（细分解码分区）：ledger 与目录都是结果不同类（另一种合并顺序），单独测在 T95-*",
+    "T58、T62、T63、T82、T89：只作用于 GGUF K-quant 的矩阵与解码链，这个模型不是 GGUF",
+    "T66（嵌入投影）：只作用于 W8 artifact，这里是 BF16 检查点",
+    "T67（采样表列池）：1 个 lane 时没有作用；它在 ALL-kv-q8b-w8 一行",
+    "T78（查找草稿）：只作用于 MTP 轮，这里没有草稿头",
+    "T42（容差类）与 T43：这里是贪心、不受约束的请求",
+    "T16、T46、T68、T85：目录归为结果不同类",
+]
+priority = 8
+est_s = 240
