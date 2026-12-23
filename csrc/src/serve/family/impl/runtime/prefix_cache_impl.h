@@ -452,6 +452,22 @@ bool ProgramImplCore::plan_shared_prefix_leader(std::uint32_t lane, std::uint32_
 
 void ProgramImplCore::drop_shared_prefixes() noexcept {
     if (shared_prefixes.empty()) { shared_prefix_storage.reset(); return; }
+    // Fork (ledger T124): KV pressure (evict_retained_lane, release_idle_kv) and invalidations drop every
+    // entry, those the in-flight hold still reserves for its followers included (the followers then prefill
+    // the whole prompt). The trace counts them, so a weak hold result can be told from a hold that failed.
+    static const bool hold_trace = std::getenv("SUROGATE_SERVE_SHARED_PREFIX_TRACE") != nullptr;
+    if (hold_trace && !prefix_hold_reservations.empty()) {
+        static std::uint64_t reserved_dropped = 0;
+        const auto now = surogate_fork::prefix_hold::Reservations::Clock::now();
+        const auto hold_ms = surogate_fork::prefix_hold::settings().hold_ms;
+        std::uint32_t reserved = 0;
+        for (const auto& [hash, entry] : shared_prefixes) {
+            reserved += prefix_hold_reservations.protects(hash, entry->hits, now, hold_ms) ? 1U : 0U;
+        }
+        reserved_dropped += reserved;
+        std::fprintf(stderr, "shared-prefix: dropped %zu entries, %u reserved by the hold (%llu reserved so far)\n",
+                     shared_prefixes.size(), reserved, static_cast<unsigned long long>(reserved_dropped));
+    }
     // Pages a running or retained fork still borrows stay with it until it lets them go.
     shared_prefixes.clear();
     shared_prefix_storage.reset(); // its memory goes back once no plan holds an entry

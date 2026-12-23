@@ -70,6 +70,7 @@ HOST_CASES = [
     "ranges_admission_is_run_dense",
     "columns_go_first",
     "norm_route_stays_in_kernel_shapes",
+    "norm_planes_reserve_covers_every_captured_width",
     "norm_window_scopes_the_binding",
 ]
 
@@ -323,6 +324,20 @@ def test_planes_buffer_is_left_out_of_the_graph_figure():
     assert "total += buffer.bytes;" in counted
     assert "[[nodiscard]] std::size_t planes_bytes() noexcept;" in FORK_H.read_text(encoding="utf-8")
     assert fork.count("cudaMalloc(") == 1, "every planes allocation goes through planes_buffer"
+
+
+def test_planes_grow_once_for_every_captured_width():
+    """The planes buffer cannot grow under a capture, and the warm-up's only fused eager round is 1 lane wide: the
+    first growth reserves kNormQ8MaxTokens columns (norm_q8_planes_reserve), or the 2..8-column graphs of a model
+    with d > 7281 are captured without the fused norm; a capture that still finds it short says so once."""
+    grow = definition(FORK_CU, r"void\* planes_buffer\(")
+    assert "void* planes_buffer(std::size_t bytes, std::size_t reserve, cudaStream_t stream)" in grow
+    assert "const std::size_t wanted = reserve > bytes ? reserve : bytes;" in grow
+    assert "const std::size_t grown = (wanted + 65535) & ~std::size_t{65535};" in " ".join(grow.split())
+    assert grow.index("if (capturing(stream))") < grow.index("cudaMalloc(")
+    assert "if (!told.exchange(true))" in grow
+    norm = definition(FORK_CU, r"bool rmsnorm_q8\(")
+    assert "planes_buffer(bytes, norm_q8_planes_reserve(d, tokens), stream);" in norm
 
 
 def test_windows_close_right_after_their_projection():

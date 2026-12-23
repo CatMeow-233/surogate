@@ -4,7 +4,8 @@ SUROGATE_FORK_SERVE_ROUND_BUDGET=backlog lets a mixed round with decode rows tak
 (--max-num-batched-tokens) only while the staged prompts have at least BACKLOG tokens left, and at most BASE
 otherwise. The probe compiles the fork header and checks window_for against a Python oracle over windows, bases,
 thresholds and backlogs, and the reading of the three variables; the pins check the hook in launch_mixed_round:
-upstream's window when the rule is off, for zero-lane rounds, under --batch-invariant and on pipeline stages.
+upstream's window when the rule is off, for zero-lane rounds, for speculative verify rounds (MTP, DFlash), under
+--batch-invariant and on pipeline stages.
 """
 
 import itertools
@@ -174,7 +175,11 @@ def test_hook():
     launch = text[text.index("ProgramImplCore::launch_mixed_round("):]
     launch = launch[: launch.index("runtime::MixedRoundResult ProgramImplCore::consume_mixed_round(")]
     assert ("const std::uint32_t round_window = surogate_fork::round_budget::window_for( prefill_chunk, staged_backlog, "
-            "decode_columns == 0 || ops::batch_invariant() || pipeline_stage());") in launch
+            "decode_columns == 0 || verify != nullptr || ops::batch_invariant() || pipeline_stage());") in launch
+    # Speculative verify rounds (MTP via launch_mtp_round, DFlash via launch_dflash_round: both come back with the
+    # verify frame) keep the configured window. Their decode_columns are lanes x (draft + 1): with 128 lanes and 7
+    # drafts that is 1024, BASE's default at a 2048 window, so the rule would leave the prompts a cap of one token.
+    assert text.count("(void)launch_mixed_round(prefill_lanes, lanes, budgets, &frame);") == 2
     assert "const std::uint32_t mixed_chunk_cap = round_window > decode_columns ? round_window - decode_columns : 1U;" in launch
     assert ("const std::uint64_t staged_backlog = surogate_fork::round_budget::staged_backlog( prefill_lanes, "
             "[&](std::uint32_t lane) -> std::uint64_t { const RequestControl::Prefill& entry = *requests[lane].prefill; "

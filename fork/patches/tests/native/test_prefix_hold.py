@@ -295,6 +295,18 @@ def test_program_hooks():
     ):
         assert piece in body, piece
     assert body.index("prefix_hold_reservations.planned(hash, followers, now);") < body.index("staged.shared_capture =")
+    # drop_shared_prefixes (KV pressure and invalidations) drops reserved entries too; the trace counts them.
+    drop = text[text.index("void ProgramImplCore::drop_shared_prefixes() noexcept {"):]
+    drop = drop[: drop.index("void ProgramImplCore::capture_shared_prefix(")]
+    for piece in (
+        "if (shared_prefixes.empty()) { shared_prefix_storage.reset(); return; }",
+        'static const bool hold_trace = std::getenv("SUROGATE_SERVE_SHARED_PREFIX_TRACE") != nullptr;',
+        "if (hold_trace && !prefix_hold_reservations.empty()) {",
+        "reserved += prefix_hold_reservations.protects(hash, entry->hits, now, hold_ms) ? 1U : 0U;",
+        "shared_prefixes.clear(); shared_prefix_storage.reset();",
+    ):
+        assert piece in drop, piece
+    assert drop.index("if (hold_trace") < drop.index("shared_prefixes.clear();")
     # capture_shared_prefix: the eviction order with the reservations, and the capture noted.
     capture = text[text.index("void ProgramImplCore::capture_shared_prefix("):]
     capture = capture[: capture.index("void ProgramImplCore::restore_shared_prefix(")]

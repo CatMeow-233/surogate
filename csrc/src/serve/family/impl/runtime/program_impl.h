@@ -3875,13 +3875,16 @@ ProgramImplCore::launch_mixed_round(std::span<const std::uint32_t> prefill_lanes
         // rides in the same window, so the chunk shrinks by the batch size.
         // Fork (ledger T126, surogate_fork/round_budget.h): the backlog rule may give a round with
         // decode rows less than the configured window; unset, round_window is prefill_chunk.
+        // Speculative verify rounds (MTP and DFlash: `verify` set) keep the configured window: their
+        // lanes x (draft + 1) columns can reach BASE, which would leave the prompts one token a round.
         const std::uint64_t staged_backlog = surogate_fork::round_budget::staged_backlog(
             prefill_lanes, [&](std::uint32_t lane) -> std::uint64_t {
                 const RequestControl::Prefill& entry = *requests[lane].prefill;
                 return entry.prompt_tokens - entry.cursor;
             });
         const std::uint32_t round_window = surogate_fork::round_budget::window_for(
-            prefill_chunk, staged_backlog, decode_columns == 0 || ops::batch_invariant() || pipeline_stage());
+            prefill_chunk, staged_backlog,
+            decode_columns == 0 || verify != nullptr || ops::batch_invariant() || pipeline_stage());
         const std::uint32_t mixed_chunk_cap =
             round_window > decode_columns
                 ? round_window - decode_columns

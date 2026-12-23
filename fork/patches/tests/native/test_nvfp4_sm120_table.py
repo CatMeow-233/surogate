@@ -343,6 +343,19 @@ def test_width_check_covers_every_table_width():
     assert 'setenv("SUROGATE_SERVE_NVFP4_CUTLASS", "off", 1);' in text
     assert "const bool bad = !(error <= 1e-2);" in text
     assert "return counts.wrong == 0 ? 0 : 1;" in text
+    # Both forms the engine calls: the store (input projections, beta 0) and the in-place residual
+    # (nvfp4_linear_add_w4a4's o and down at verify widths: C == D, beta 1, CUTLASS's launch<true, ...>), the
+    # latter from a random residual and against cuBLASLt with beta 1.
+    assert "o.fill_residual(p, check(p, t, sm_count, false, o, counts)); check(p, t, sm_count, true, o, counts);" in text
+    assert "residual ? 1.0F : 0.0F," in text
+    assert "residual ? out.data : nullptr, out.data," in text
+    assert "cudaMemcpy(out.data, residual_buffer.p, bytes, cudaMemcpyDeviceToDevice)" in text
+    # The residual is drawn on the output's scale (plus or minus the store reference's largest |W x|): the measure
+    # divides by the largest |reference|, so a small residual let a dropped or doubled C pass near the bound.
+    assert "fill_uniform(values, 977U + static_cast<std::uint32_t>(t), -a, a);" in text
+    assert "-8.0F, 8.0F" not in text
+    assert "scale = std::max(scale, std::fabs(static_cast<double>(value)));" in text
+    assert "return scale;" in text
     cmake = code(_read(FORK_CMAKE))
     assert '"${SUROGATE_FORK_NATIVE_DIR}/tests/test-fork-nvfp4-sm120-widths.cpp"' in cmake
     assert '"${_t98_dir}/ops/linear/linear_test_common.cpp"' in cmake

@@ -29,6 +29,8 @@
 #include "ops/linear/ggml/ggml_dense_decode.cuh"
 #include "ops/linear/ggml/ggml_q8_1.h"
 
+#include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -40,6 +42,8 @@ namespace surogate_fork::ggml_decode_fusion {
 namespace {
 
 namespace gg = sinfer::ops::detail::ggml;
+// norm_q8_planes_bytes (ggml_norm_q8.h, CUDA-free) spells q8_1_bytes' block out.
+static_assert(sizeof(gg::block_q8_1) == 36 && gg::QK8_1 == 32, "norm_q8_planes_bytes assumes 36-byte blocks of 32");
 using sinfer::ops::RmsEpilogue;
 
 bool switch_on(const char* name) noexcept {
@@ -305,7 +309,9 @@ bool capturing(cudaStream_t stream) noexcept {
     return status != cudaStreamCaptureStatusNone;
 }
 
-void* planes_buffer(std::size_t bytes, cudaStream_t stream) {
+// `bytes` is what this call needs, `reserve` what the buffer grows to when it must grow (at least `bytes`):
+// growth is only possible outside a capture, so the first eager norm reserves for every captured width.
+void* planes_buffer(std::size_t bytes, std::size_t reserve, cudaStream_t stream) {
     PlanesState& state = sinfer::ops::engine_slot<PlanesState>();
     int device         = 0;
     if (cudaGetDevice(&device) != cudaSuccess) {
@@ -315,8 +321,19 @@ void* planes_buffer(std::size_t bytes, cudaStream_t stream) {
     const std::lock_guard<std::mutex> lock(state.mutex);
     PlanesState::Buffer& buffer = state.by_device[device];
     if (buffer.bytes >= bytes) { return buffer.data; }
-    if (capturing(stream)) { return nullptr; }
-    const std::size_t grown = (bytes + 65535) & ~std::size_t{65535};
+    if (capturing(stream)) {
+        // Host-only, no allocation or synchronisation: the capture goes on with the unfused norm.
+        static std::atomic<bool> told{false};
+        if (!told.exchange(true)) {
+            std::fprintf(stderr,
+                         "ggml norm-q8 (T63): planes buffer (%zu B) short of %zu B under a graph capture; "
+                         "that graph runs the unfused norm\n",
+                         buffer.bytes, bytes);
+        }
+        return nullptr;
+    }
+    const std::size_t wanted = reserve > bytes ? reserve : bytes;
+    const std::size_t grown  = (wanted + 65535) & ~std::size_t{65535};
     void* data              = nullptr;
     if (cudaMalloc(&data, grown) != cudaSuccess) {
         (void)cudaGetLastError();
@@ -460,7 +477,7 @@ bool rmsnorm_q8(const sinfer::Tensor& x, const sinfer::Tensor& weight, float eps
     const bool plain_2048 = route.kernel == NormQ8Kernel::D2048;
     const int block       = route.block;
     const std::size_t bytes = gg::q8_1_bytes(d, tokens);
-    void* planes            = planes_buffer(bytes, stream);
+    void* planes            = planes_buffer(bytes, norm_q8_planes_reserve(d, tokens), stream);
     if (planes == nullptr) { return false; }
     auto* codes = static_cast<std::int8_t*>(planes);
     auto* ds    = reinterpret_cast<__half2*>(codes + static_cast<std::size_t>(tokens) * d);

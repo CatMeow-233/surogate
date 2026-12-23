@@ -4938,6 +4938,7 @@ preemptions = { reader = "regex", source = "client", pattern = 'kv_preemptions_t
 captures = { reader = "regex", source = "server", pattern = 'shared-prefix: captured \d+ tokens', agg = "count", better = "higher", kind = "info", label = "共享前缀截取次数（SHARED_PREFIX_TRACE）" }
 storage_mib = { reader = "regex", source = "server", pattern = 'shared-prefix: state storage ([\d.]+) MiB', better = "lower", kind = "memory", unit = "MiB", label = "共享前缀槽的状态存储（第一次截取时一次分配，不在显存计划里）" }
 storage_failed = { reader = "regex", source = "server", pattern = 'shared-prefix: state storage of [\d.]+ MiB \(\d+ slots\) failed', agg = "count", better = "lower", kind = "info", label = "状态存储分配失败（> 0：缓存整场关闭，这次运行无效）" }
+reserved_dropped = { reader = "regex", source = "server", pattern = 'shared-prefix: dropped \d+ entries, \d+ reserved by the hold \((\d+) reserved so far\)', agg = "last", better = "lower", kind = "info", label = "KV 压力或失效时被清掉的 T124 保留条目（累计，SHARED_PREFIX_TRACE；没有这一行时为空，即没有清掉保留条目）" }
 peak_mib = { reader = "gpu", field = "peak_mib", better = "lower", kind = "memory", unit = "MiB", label = "显存峰值", min_noise = 0.003 }
 
 # 没有草稿头的空闲引擎上同时到达的一批短 prompt（T125）：与 serve-burst 相同的客户端，服务不带 --spec。
@@ -4969,12 +4970,12 @@ model = "q8b-w8"
 class = "tolerance"
 b = { env = { SUROGATE_FORK_SERVE_PREFIX_HOLD = "1", SUROGATE_FORK_SERVE_SHARED_PREFIX_PAGE_FRACTION = "0.5" } }
 primary = "wave_s"
-reads = ["wave_s", "ttft_p50_ms", "ttft_p99_ms", "prefill_tokens", "shared_hits", "captures", "storage_mib", "storage_failed", "preemptions", "peak_mib"]
+reads = ["wave_s", "ttft_p50_ms", "ttft_p99_ms", "prefill_tokens", "shared_hits", "captures", "storage_mib", "storage_failed", "preemptions", "reserved_dropped", "peak_mib"]
 expect = [{ metric = "wave_s", verdict = "better" }, { metric = "prefill_tokens", max_ratio = 0.3 }]
 refute = [{ metric = "wave_s", verdict = "worse" }]
 pass = "B 侧实际 prefill 的 prompt token 不到 A 侧的 30%（主机模拟：32 x 1000 + 224 x 40 = 40,960 对 256,000，即 16%；模拟假定一组的成员同时排队），共享前缀命中 token 与截取次数大于 0，一波用时在噪声之外变短（路线图按 8–15k tok/s 的 prefill 估计一个 step 少 11–22%，是估计）。"
 refute_text = "prefill token 没有减少（leader 被拒：看 prefix-hold 行的 not planned / refused），或一波更慢（follower 等待的代价大于省下的 prefill）。"
-reads_text = "先看 B 侧的 storage_failed：大于 0 表示第一次截取时槽的状态存储分配失败，整场没有缓存，这次运行无效（不是 T124 的结论）。storage_mib 是这块不在显存计划里的存储，一并写进结果。温度 1 时两侧的文本本来就不同；要比较输出时把 temperature 设为 0 再跑一次，用 serve_group_prefill.py diff 比较两侧的 groups.jsonl：fork 的续算与上游的共享前缀 fork 一样只在容差内相同。抢占次数与显存峰值：B 侧的共享页最多占页池的一半（PAGE_FRACTION 0.5）。"
+reads_text = "先看 B 侧的 storage_failed：大于 0 表示第一次截取时槽的状态存储分配失败，整场没有缓存，这次运行无效（不是 T124 的结论）。storage_mib 是这块不在显存计划里的存储，一并写进结果。温度 1 时两侧的文本本来就不同；要比较输出时把 temperature 设为 0 再跑一次，用 serve_group_prefill.py diff 比较两侧的 groups.jsonl：fork 的续算与上游的共享前缀 fork 一样只在容差内相同。抢占次数与显存峰值：B 侧的共享页最多占页池的一半（PAGE_FRACTION 0.5）。KV 紧张时（保留 lane 被逐出、`release_idle_kv`）上游的 `drop_shared_prefixes` 清掉全部条目，T124 保留给 follower 的也在内，那些 follower 随后整段 prefill：reserved_dropped（`shared-prefix: dropped … reserved by the hold` 一行的累计数；没有这一行时为空，即没有清掉保留条目，A 侧没有保留，总是空）大于 0 时，prefill token 偏高是 KV 压力造成的，不是扣住失效，与 preemptions 一起写进结果。"
 priority = 3
 est_s = 900
 
@@ -4989,7 +4990,7 @@ class = "tolerance"
 a = { env = { SUROGATE_SERVE_SHARED_PREFIX_SLOTS = "32" } }
 b = { env = { SUROGATE_SERVE_SHARED_PREFIX_SLOTS = "32", SUROGATE_FORK_SERVE_PREFIX_HOLD = "1", SUROGATE_FORK_SERVE_SHARED_PREFIX_PAGE_FRACTION = "0.5" } }
 primary = "wave_s"
-reads = ["wave_s", "ttft_p50_ms", "ttft_p99_ms", "prefill_tokens", "shared_hits", "captures", "storage_mib", "storage_failed", "preemptions", "peak_mib"]
+reads = ["wave_s", "ttft_p50_ms", "ttft_p99_ms", "prefill_tokens", "shared_hits", "captures", "storage_mib", "storage_failed", "preemptions", "reserved_dropped", "peak_mib"]
 expect = [{ metric = "wave_s", verdict = "better" }, { metric = "prefill_tokens", max_ratio = 0.3 }]
 refute = [{ metric = "wave_s", verdict = "worse" }]
 pass = "同 T124-q8b-w8：prefill token 不到 30%，命中与截取次数大于 0，一波变短。"
@@ -5009,7 +5010,7 @@ class = "tolerance"
 vars = { stagger = "20" }
 b = { env = { SUROGATE_FORK_SERVE_PREFIX_HOLD = "1", SUROGATE_FORK_SERVE_SHARED_PREFIX_PAGE_FRACTION = "0.5" } }
 primary = "prefill_tokens"
-reads = ["wave_s", "ttft_p50_ms", "ttft_p99_ms", "prefill_tokens", "shared_hits", "captures", "storage_failed", "preemptions", "peak_mib"]
+reads = ["wave_s", "ttft_p50_ms", "ttft_p99_ms", "prefill_tokens", "shared_hits", "captures", "storage_failed", "preemptions", "reserved_dropped", "peak_mib"]
 expect = [{ metric = "prefill_tokens", max_ratio = 0.35 }, { metric = "wave_s", verdict = "better" }]
 refute = [{ metric = "prefill_tokens", min_ratio = 0.6 }]
 pass = "B 侧 prefill token 不到 A 侧的 35%（主机模拟：成员间隔一轮时 42,880 对 256,000；只在接纳时决定 leader 时是 163,840），一波变短；prefix-hold 行里有 (late) 的 capture planned。"

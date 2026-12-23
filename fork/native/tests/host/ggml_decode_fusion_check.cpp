@@ -528,6 +528,40 @@ void norm_route_stays_in_kernel_shapes() {
     }
 }
 
+// The planes buffer grows only outside a capture, and the warm-up's eager rounds that fuse run 1 lane: the
+// growth a norm asks for must already hold every width a capture may take (1..kNormQ8MaxTokens columns),
+// for every routed width, d 8192 included (8 x 9216 = 73728 B, past the 64 KiB a 1-lane round rounds to).
+void norm_planes_reserve_covers_every_captured_width() {
+    const char* test = "norm_planes_reserve_covers_every_captured_width";
+    int routed = 0;
+    for (int d = 32; d <= 16384; d += 32) {
+        if (fusion::norm_q8_route(d, 1, false).kernel == fusion::NormQ8Kernel::None &&
+            fusion::norm_q8_route(d, 1, true).kernel == fusion::NormQ8Kernel::None) {
+            continue;
+        }
+        ++routed;
+        const std::size_t widest = static_cast<std::size_t>(fusion::kNormQ8MaxTokens) * (d / 32) * 36U;
+        for (int tokens = 1; tokens <= fusion::kNormQ8MaxTokens; ++tokens) {
+            const std::size_t need = static_cast<std::size_t>(tokens) * (d / 32) * 36U;
+            if (fusion::norm_q8_planes_bytes(d, tokens) != need) {
+                fail(test, "planes bytes differ from q8_1_bytes at d " + std::to_string(d));
+                return;
+            }
+            if (fusion::norm_q8_planes_reserve(d, tokens) != widest) {
+                fail(test, "reserve at d " + std::to_string(d) + " tokens " + std::to_string(tokens) +
+                               " does not cover kNormQ8MaxTokens columns");
+                return;
+            }
+        }
+    }
+    if (routed == 0 || fusion::norm_q8_route(8192, 1, false).kernel == fusion::NormQ8Kernel::None) {
+        fail(test, "d 8192 is not routed");
+    }
+    if (fusion::norm_q8_planes_reserve(8192, 1) != 73728U || fusion::norm_q8_planes_reserve(8192, 12) != 110592U) {
+        fail(test, "reserve at d 8192");
+    }
+}
+
 void norm_window_scopes_the_binding() {
     const char* test = "norm_window_scopes_the_binding";
     int x = 0, other = 0;
@@ -593,6 +627,7 @@ int main(int argc, char** argv) {
         {"ranges_admission_is_run_dense", ranges_admission_is_run_dense},
         {"columns_go_first", columns_go_first},
         {"norm_route_stays_in_kernel_shapes", norm_route_stays_in_kernel_shapes},
+        {"norm_planes_reserve_covers_every_captured_width", norm_planes_reserve_covers_every_captured_width},
         {"norm_window_scopes_the_binding", norm_window_scopes_the_binding},
     };
     std::vector<std::string> names;

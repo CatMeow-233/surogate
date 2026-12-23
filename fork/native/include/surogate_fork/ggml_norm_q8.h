@@ -19,6 +19,21 @@ namespace surogate_fork::ggml_decode_fusion {
 /// Most token columns the fused norm serves (the decode and verify widths).
 inline constexpr std::int32_t kNormQ8MaxTokens = 8;
 
+/// Bytes of the planes for `tokens` columns of width d (q8_1_bytes: tokens x d/32 blocks of 36 bytes, 32 int8
+/// codes and one half2).
+constexpr std::size_t norm_q8_planes_bytes(std::int32_t d, std::int32_t tokens) {
+    return d > 0 && tokens > 0 ? static_cast<std::size_t>(tokens) * static_cast<std::size_t>(d / 32) * 36U : 0U;
+}
+
+/// What the shared planes buffer is grown to when a norm of width d at `tokens` columns finds it short outside
+/// a capture: the planes of kNormQ8MaxTokens columns (or of `tokens`, if more). The buffer cannot grow under a
+/// capture, and the load-time warm-up runs its eager rounds at 1 lane and at the batch limit (past
+/// kNormQ8MaxTokens, never fused), so sized by the 1-lane round alone it would decline the wider decode graphs
+/// of a model with d > 7281 (8 columns are 9 x d bytes, above the 64 KiB rounding), silently.
+constexpr std::size_t norm_q8_planes_reserve(std::int32_t d, std::int32_t tokens) {
+    return norm_q8_planes_bytes(d, tokens > kNormQ8MaxTokens ? tokens : kNormQ8MaxTokens);
+}
+
 /// The planes of `x` [k, tokens] that the open window's norm wrote. `scratch` and `bytes` are
 /// the whole buffer in linear_prequantized_launch's layout; `codes` and `ds` point into it.
 struct BoundPlanes {

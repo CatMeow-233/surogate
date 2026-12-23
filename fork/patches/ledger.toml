@@ -1616,7 +1616,9 @@ switch = "SUROGATE_FORK_GGML_NORM_Q8=1 (default off, read once per process); out
 # opens one in attn_mix and mlp_tail for a non-prefill phase and closes it right after Variant::attention_projection
 # or Variant::post_mixer) it runs a copy of the norm kernel launch_rmsnorm would pick (rmsnorm_cta_bf16x2_kernel at
 # blocks 128/256/512, or rmsnorm_d2048_bf16x2_kernel for a plain 2048) with a quantise epilogue on the BF16 values it
-# stores, into a per-engine, per-device planes buffer (64 KiB granularity, grown only outside a graph capture), and
+# stores, into a per-engine, per-device planes buffer (64 KiB granularity, grown only outside a graph capture, and then
+# for kNormQ8MaxTokens columns at once, norm_q8_planes_reserve, so the 1-lane warm-up round covers the 2..8-column
+# graphs of a d > 7281 model; a capture that still finds it short prints one stderr line), and
 # binds the planes to the output pointer. ggml_linear_projections, ggml_swiglu's unfused route and
 # swiglu_decode_launch read bound planes for an input of the same pointer, width and token count instead of
 # quantising. Anything outside the domain (FP32 residual, widths up to 256, the generic kernel's widths, more than 8
@@ -2539,7 +2541,10 @@ switch = "SUROGATE_SERVE_NVFP4_SM120_RULE=table (default rows: upstream's rule, 
 # rows (surogate_fork/nvfp4_sm120_tile_rows.inc) are empty until the owner's route-bench run. T46 serves one token
 # (its GEMV) and never meets the table. The route bench checks results only at T = 8, 32 and 128, so
 # fork/native/tests/test-fork-nvfp4-sm120-widths.cpp (ctest sinfer_fork_nvfp4_sm120_widths_test, serve tests only)
-# checks every tile against cuBLASLt at each width 2..63 on the engine's segment shapes. Compiled here: nvfp4_cublaslt.cpp (g++ 13) and w4fp4_cutlass_gemm.cu
+# checks every tile against cuBLASLt at each width 2..63 on the engine's segment shapes, in both forms: the store
+# (beta 0, the input projections) and the in-place residual (C == D, beta 1, nvfp4_linear_add_w4a4's o and down;
+# its own launch<true, ...> instantiations) on a random BF16 residual drawn on the output's scale (plus or minus the
+# store reference's largest |W x|, so a dropped, doubled or misplaced C errs by about the output's size). Compiled here: nvfp4_cublaslt.cpp (g++ 13) and w4fp4_cutlass_gemm.cu
 # (nvcc 13.5, sm_120a); speed GPU-unverified.
 files = [
     "csrc/src/serve/ops/linear/nvfp4/nvfp4_cublaslt.cpp",
@@ -3423,7 +3428,11 @@ switch = "SUROGATE_FORK_SERVE_PREFIX_HOLD=1 (default off: upstream's admission a
 # captures in flight plus reserved entries would fill the slots, or the pages would pass the budget (decide_leader); an
 # entry the hold planned is reserved until its planned followers forked it or hold_ms after its capture, and
 # capture_shared_prefix evicts every unreserved entry before a reserved one (evict_first; with nothing reserved, upstream's
-# order) and notes the capture; never-forked entries from cancelled followers, timeouts or upstream's own captures are
+# order) and notes the capture; that order covers capture_shared_prefix only: upstream's drop_shared_prefixes (KV pressure:
+# evict_retained_lane, release_idle_kv; invalidations: evict_archived_prefixes) still drops every entry, reserved ones
+# included, and with SUROGATE_SERVE_SHARED_PREFIX_TRACE it prints how many of them were reserved (card metric
+# reserved_dropped); keeping them would make release_idle_kv free nothing and preempt a running lane instead. Never-forked
+# entries from cancelled followers, timeouts or upstream's own captures are
 # not reserved, so they cannot switch the hold off. capture_shared_prefix also traces (SUROGATE_SERVE_SHARED_PREFIX_TRACE)
 # the size of the slots' state storage and its allocation failure. program_impl.h computes the page budget with
 # page_budget() (unset: capacity/8 as upstream).
@@ -3499,7 +3508,7 @@ conflict_history = []
 id = "T126"
 title = "serve: a static backlog rule for the prompt window of a mixed round"
 commits = ["b4dd90e8"]
-switch = "SUROGATE_FORK_SERVE_ROUND_BUDGET=backlog (default unset or fixed: upstream, every mixed round takes the whole --max-num-batched-tokens window); on, a round with decode rows takes the whole window while the staged prompts have at least SUROGATE_FORK_SERVE_ROUND_BUDGET_BACKLOG tokens left (default twice the window) and at most SUROGATE_FORK_SERVE_ROUND_BUDGET_BASE otherwise (default half the window); zero-lane rounds, --batch-invariant and pipeline stages keep the whole window; DFlash decode rounds (launch_dflash_round) are not touched; all read once per process; meant with a larger --max-num-batched-tokens than the one it replaces (memory is planned for the configured window); results differ within tolerance: prompts are cut into other chunks, as for any change of --max-num-batched-tokens"
+switch = "SUROGATE_FORK_SERVE_ROUND_BUDGET=backlog (default unset or fixed: upstream, every mixed round takes the whole --max-num-batched-tokens window); on, a round with decode rows takes the whole window while the staged prompts have at least SUROGATE_FORK_SERVE_ROUND_BUDGET_BACKLOG tokens left (default twice the window) and at most SUROGATE_FORK_SERVE_ROUND_BUDGET_BASE otherwise (default half the window); zero-lane rounds, --batch-invariant, pipeline stages and speculative verify rounds (MTP's launch_mtp_round and DFlash's launch_dflash_round, which come back into launch_mixed_round with the verify frame and carry lanes x (draft + 1) decode columns) keep the whole window; all read once per process; meant with a larger --max-num-batched-tokens than the one it replaces (memory is planned for the configured window); results differ within tolerance: prompts are cut into other chunks, as for any change of --max-num-batched-tokens"
 # Serve roadmap R11 (static rule; the adaptive controllers it cites lost or were simulated). One hook in program_impl.h's
 # launch_mixed_round: the staged prompts' remaining tokens are summed after the lanes are validated and
 # surogate_fork::round_budget::window_for replaces prefill_chunk in mixed_chunk_cap; the lone-prompt mixed graph's chunk

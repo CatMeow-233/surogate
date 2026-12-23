@@ -8,6 +8,16 @@
 // times the other widths unchecked; the table's measured rows come from those timings, so this test is what makes a
 // wrong result at, say, T = 3 or 63 visible before the table is turned on.
 //
+// Every tile runs in both forms the engine uses: the store (out = W x, as the input projections call it, beta 0)
+// and the in-place residual (out = out + W x with C == D, as nvfp4_linear_add_w4a4 calls it for o and down at
+// verify widths, beta 1). The residual form is its own CUTLASS instantiation (launch<true, ...>: split-K stream-K
+// accumulation onto C, and C's ColumnMajor layout under SwapAB), so a check of the store alone does not cover it.
+// The residual is random BF16, not a constant, so a transposed or misplaced C shows, and it is drawn on the scale of
+// the output (uniform in plus or minus the largest |W x| of the store form's reference at that width): the error
+// measure divides by the largest |reference|, so a residual much smaller than W x would let a dropped, doubled or
+// misplaced C pass just under the bound on the large down shapes. On the output's scale such a C errs by about the
+// output's size; an error in the W x part is measured against at most twice its scale.
+//
 //   sinfer_fork_nvfp4_sm120_widths_test               the shapes below at T = 2..63
 //   sinfer_fork_nvfp4_sm120_widths_test n k [n k ...] other shapes
 //
@@ -146,9 +156,10 @@ Problem make_problem(std::int32_t n, std::int32_t k) {
 }
 
 /// One width's operands: the BF16 activation, its W4A4 quantisation in the tiled scale layout every route reads,
-/// and an output plane.
+/// an output plane, and the residual the in-place form starts the output from.
 struct Operands {
     DeviceBuffer x_buffer;
+    DeviceBuffer residual_buffer;
     DeviceArena workspace;
     Nvfp4W4a4Workspace quantised{};
     DeviceBuffer out_buffer;
@@ -161,6 +172,7 @@ struct Operands {
               fill_uniform(values, 31U + static_cast<std::uint32_t>(t), -2.0F, 2.0F);
               return to_device_bf16(values);
           }()),
+          residual_buffer(static_cast<std::size_t>(p.n) * t * 2),
           workspace(nvfp4_w4a4_workspace_capacity_bytes(t, p.k) + 4096),
           out_buffer(static_cast<std::size_t>(p.n) * t * 2),
           x(x_buffer.p, DType::BF16, {p.k, t}),
@@ -170,7 +182,27 @@ struct Operands {
         cuda_check(cudaDeviceSynchronize(), "quantise");
     }
 
-    void cublaslt(const Problem& p) {
+    /// Draws the residual uniform in [-amplitude, amplitude] (the store reference's largest |W x|; 1 when that is
+    /// zero or not finite).
+    void fill_residual(const Problem& p, double amplitude) {
+        const int t = static_cast<int>(out.ne[1]);
+        const float a = std::isfinite(amplitude) && amplitude > 0.0 ? static_cast<float>(amplitude) : 1.0F;
+        std::vector<float> values(static_cast<std::size_t>(p.n) * t);
+        fill_uniform(values, 977U + static_cast<std::uint32_t>(t), -a, a);
+        residual_buffer = to_device_bf16(values);
+    }
+
+    /// The in-place form starts from the residual; the store form from poison it must overwrite.
+    void prepare(const Problem& p, bool residual) {
+        const std::size_t bytes = static_cast<std::size_t>(p.n) * out.ne[1] * 2;
+        if (residual) {
+            cuda_check(cudaMemcpy(out.data, residual_buffer.p, bytes, cudaMemcpyDeviceToDevice), "residual");
+        } else {
+            cuda_check(cudaMemset(out.data, 0xff, bytes), "poison");
+        }
+    }
+
+    void cublaslt(const Problem& p, bool residual) {
         nvfp4_cublaslt_gemm(p.weight,
                             0,
                             p.n,
@@ -179,12 +211,12 @@ struct Operands {
                             static_cast<__nv_bfloat16*>(out.data),
                             p.n,
                             out.ne[1],
-                            0.0F,
+                            residual ? 1.0F : 0.0F,
                             nullptr);
     }
 
     /// False when the tile declines the shape or throws (nvfp4_cublaslt_gemm then runs cuBLASLt).
-    bool cutlass(const Problem& p, int tile) {
+    bool cutlass(const Problem& p, int tile, bool residual) {
         const float alpha = 1.0F / (p.weight.input_scale_divisor * p.weight.weight_scale_divisor);
         try {
             if (!nvfp4_cutlass_gemm(quantised.codes,
@@ -192,7 +224,7 @@ struct Operands {
                                     static_cast<const std::uint8_t*>(p.weight.qdata),
                                     static_cast<const std::uint8_t*>(p.weight.scales),
                                     alpha,
-                                    nullptr,
+                                    residual ? out.data : nullptr,
                                     out.data,
                                     out.ne[1],
                                     p.n,
@@ -216,18 +248,24 @@ struct Counts {
     int table_wrong = 0;
 };
 
-void check(const Problem& p, int t, int sm_count, Counts& counts) {
-    Operands o(p, t);
+/// Returns the largest |reference| (for the store form: the scale the residual is drawn on).
+double check(const Problem& p, int t, int sm_count, bool residual, Operands& o, Counts& counts) {
     const std::size_t count = static_cast<std::size_t>(p.n) * t;
-    o.cublaslt(p);
+    const char* form = residual ? "residual" : "store";
+    o.prepare(p, residual);
+    o.cublaslt(p, residual);
     cuda_check(cudaDeviceSynchronize(), "cuBLASLt");
     const std::vector<float> expected = read_bf16(o.out.data, count);
+    double scale = 0.0;
+    for (const float value : expected) {
+        scale = std::max(scale, std::fabs(static_cast<double>(value)));
+    }
     const int picked = table::table_tile(p.n, p.k, t, sm_count);
     for (const Tile& tile : kTiles) {
         const char* mark = tile.index == picked ? "  <- table" : "";
-        cuda_check(cudaMemset(o.out.data, 0xff, count * 2), "poison");
-        if (!o.cutlass(p, tile.index)) {
-            std::printf("n=%6d k=%6d T=%4d  %-16s declines%s\n", p.n, p.k, t, tile.name, mark);
+        o.prepare(p, residual);
+        if (!o.cutlass(p, tile.index, residual)) {
+            std::printf("n=%6d k=%6d T=%4d  %-8s %-16s declines%s\n", p.n, p.k, t, form, tile.name, mark);
             continue;
         }
         const double error = relative_error(read_bf16(o.out.data, count), expected);
@@ -237,15 +275,17 @@ void check(const Problem& p, int t, int sm_count, Counts& counts) {
             ++counts.wrong;
             counts.table_wrong += tile.index == picked ? 1 : 0;
         }
-        std::printf("n=%6d k=%6d T=%4d  %-16s relative error %.2e%s%s\n",
+        std::printf("n=%6d k=%6d T=%4d  %-8s %-16s relative error %.2e%s%s\n",
                     p.n,
                     p.k,
                     t,
+                    form,
                     tile.name,
                     error,
                     bad ? "  WRONG" : "",
                     mark);
     }
+    return scale;
 }
 
 }  // namespace
@@ -275,10 +315,13 @@ int main(int argc, char** argv) {
         for (const auto& [n, k] : shapes) {
             const Problem p = make_problem(n, k);
             for (const int t : ts) {
-                check(p, t, sm_count, counts);
+                Operands o(p, t);
+                o.fill_residual(p, check(p, t, sm_count, false, o, counts));
+                check(p, t, sm_count, true, o, counts);
             }
         }
-        std::printf("%s NVFP4 CUTLASS tiles against cuBLASLt at %zu widths on %zu shapes, %d SMs: %d of %d checks "
+        std::printf("%s NVFP4 CUTLASS tiles against cuBLASLt (store and in-place residual) at %zu widths on %zu shapes, "
+                    "%d SMs: %d of %d checks "
                     "wrong (%d of them the table's tile)\n",
                     counts.wrong == 0 ? "OK" : "FAIL",
                     ts.size(),
