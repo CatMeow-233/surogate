@@ -436,3 +436,13 @@ dispatch-PP 自己的一步滞后模式也不使用这个类：`dispatch_pp_trai
 ```bash
 git grep -n -E 'AsyncStaleAdamW|AsyncOptimizer|async_optimizer\.h' -- csrc surogate tests ':!csrc/src/runtime/optimizers/async_optimizer.*'
 ```
+
+## `sinfer_w8_route_selection_test` 还按旧的行规则检查 2112 行
+
+`csrc/src/testing/serve/ops/test_w8_route_selection.cpp:57-59` 要求 n = 2112、k = 2816 在 17 到 4096 个 token 的每种宽度都走 SIMT，理由是 2112 不是 128 的整数倍。`csrc/src/serve/ops/linear/w8/w8_dispatch.cpp` 的 `generic_w8_a16_launch` 现在只要求行数是 64 的整数倍（2112 = 33 × 64），注释说每条路线在 262,208 = 4,097 × 64 行上都与 SIMT 一致，所以这个形状走 MMA 的一致性 kernel，测试的 6 项失败。测试和分派都是上游 `282f9901` 的原样，fork 没有改过；它不需要显卡，在任何机器上都这样失败。
+
+`ctest` 跑全部 `sinfer_` 测试时会看到这一项，不要当成 fork 的回归；卡上目录里的 ctest 筛选都不包含它。上游更新测试后删去本节。重新核对：
+
+```bash
+csrc/build-serve/serve_tests/sinfer_w8_route_selection_test
+```

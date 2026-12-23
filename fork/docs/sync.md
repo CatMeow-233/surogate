@@ -492,6 +492,11 @@ git log --oneline HEAD..MERGE_HEAD -- <文件>                # 上游改了什�
 - 解决：以上游为准，再把各处放回；表必须排在显式的 `SUROGATE_SERVE_NVFP4_CUTLASS` 与 GB10 规则之后。`test_nvfp4_sm120_table.py` pin 住上游的 tile 编号（`cutlass_tile_setting` 的解析与 `bench_nvfp4_routes.cpp` 的表）、stream-K tile 用 CUTLASS 的默认分解（头文件的 `stream_k_spreads` 照它写成）与 `streamk_workspace` 的存在。上游改 tile 编号、增加 tile、改 stream-K 的分解或工作区时，按新代码改头文件与工具；上游自己给 SM 12.0 做了按形状的小 token 规则时，比较两种做法，再决定是否删去 T98。实测行与上游无关，但 tile 编号变了要重新跑一次 route bench。
 - 测试：`fork/patches/tests/native/test_nvfp4_sm120_table.py`（`fork/dev test patches`，不需要 GPU）；GPU 上 ctest `sinfer_fork_nvfp4_sm120_widths_test`（`fork/native/tests/test-fork-nvfp4-sm120-widths.cpp`，serve 测试：六个 tile 在 2–63 的每个宽度上对 cuBLASLt）。它沿用 route bench 的 `Operands` 写法与 `linear_test_common.cpp` 的权重生成；上游改了这两处或让 route bench 自己检查所有宽度时（pin 住的是 `{8, 32, 128}` 那一行），按新代码改它或删去它。
 
+### T99 `test_dflash_admission.cpp` 在重载了 `cudaMemcpyAsync` 的 CUDA 上编译（始终开启，只改测试）
+
+- 冲突文件：`csrc/src/testing/serve/test_dflash_admission.cpp` 的拦截函数，一处：函数类型写明，不再用 `decltype(&cudaMemcpyAsync)`。
+- 解决：上游自己改掉了这一行，或删掉了这个拦截函数，就取上游的并删去 T99；否则放回这一处。`test_serve_tests_compile.py` 把拦截函数截取出来，对有无重载的两种声明各编译一次。
+
 ### T100、T101 原生 SFT 的 micro-batch 规划（`SUROGATE_FORK_MICRO_BATCH=auto`，默认关闭）与 `cpu_training` 的累加提示
 
 - 文件：`surogate/train/trainer.py`，T100 四处、T101 一处：`SurogateTrainerWrapper.__init__` 的第一条语句是局部导入并调用 `prepare_attempt(config, logger)`（必须在任何读取 config 的语句之前：`sft.py` 的显存不足重试用同一个 config 再建一次 wrapper）；T93 的 `plan_recompute` 调用之前局部导入并调用 `plan_micro_batch(self, config, logger, eval_files)`（必须在加载器、行打包器与 `check_step_budget` 之后，第一个 `SurogateTrainer(` 之前）；`run_training_loop` 里 `_batches_per_step` 的非 dispatch 分支改为 `self.total_batch_size // self.chunk_size`；`_load_training_microbatch` 的 `self.train_loader.load_batch(...)` 改为 `load_rows(self, ...)`；T101 在训练步之后的 `_maybe_shrink_stack_after_warmup()` 后面，`step == self.start_step` 时调用 `warn_cpu_training_accumulation`。代码在 `surogate/_fork/micro_batch_auto.py`，原因与 5090 检查见 [performance.md](performance.md#同样-b--ga-时更大的-micro-batchledger-t100t101)。

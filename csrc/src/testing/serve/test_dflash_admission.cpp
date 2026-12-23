@@ -19,7 +19,9 @@ void require(bool condition, const char* message) {
 // Observe the source used by the real eager copy or captured memcpy node.
 extern "C" cudaError_t CUDARTAPI cudaMemcpyAsync(void* dst, const void* src, std::size_t bytes,
                                                   cudaMemcpyKind kind, cudaStream_t stream) {
-    static const auto real = reinterpret_cast<decltype(&cudaMemcpyAsync)>(dlsym(RTLD_NEXT, "cudaMemcpyAsync"));
+    // Fork ledger T99: spelled out, since newer cuda_runtime.h overloads cudaMemcpyAsync and decltype(&...) is ambiguous.
+    using MemcpyAsync = cudaError_t(CUDARTAPI*)(void*, const void*, std::size_t, cudaMemcpyKind, cudaStream_t);
+    static const auto real = reinterpret_cast<MemcpyAsync>(dlsym(RTLD_NEXT, "cudaMemcpyAsync"));
     if (kind == cudaMemcpyHostToDevice && bytes == sizeof(sinfer::family::DFlashDecodeIngress)) {
         ingress_source = src;
     }
