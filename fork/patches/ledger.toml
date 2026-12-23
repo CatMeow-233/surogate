@@ -157,7 +157,7 @@ switch = "always on"
 # edit to the moved lines conflicts with this hunk; port it into the fork function.
 files = ["csrc/src/runtime/ops/moe_grouped_gemm.cpp"]
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # compiles src/moe_weight_grad.cpp into surogate-common (shared with T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102)
+    "fork/native/cmake/fork_native.cmake",   # compiles src/moe_weight_grad.cpp into surogate-common (shared with T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102, T113)
     "fork/native/include/surogate_fork/moe_weight_grad.h",
     "fork/native/include/surogate_fork/moe_weight_grad_policy.h",
     "fork/native/src/moe_weight_grad.cpp",
@@ -381,10 +381,10 @@ files = [
     "csrc/src/runtime/optimizers/adamw_8bit_optimizer.cpp",
     "surogate/dsl/models/gemma3.py",   # declares the tie the official Gemma 3 configs leave to HF's default
     "surogate/train/trainer.py",       # SFT: the dispatch-PP refusal call after the IR is built
-    "surogate/grpo/trainer.py",        # GRPO: the same call (the file is shared with T6–T8, T104)
+    "surogate/grpo/trainer.py",        # GRPO: the same call (the file is shared with T6–T8, T104, T118, T120)
 ]
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # attaches the C++ test to dsl-run-state-tests (shared with T3, T5, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102)
+    "fork/native/cmake/fork_native.cmake",   # attaches the C++ test to dsl-run-state-tests (shared with T3, T5, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102, T113)
     "fork/native/tests/test-fork-tied-lm-head.cpp",
     "fork/native/src/cpu_adamw_checkpoint.cpp",   # build_layout: the CPU step's tied dedupe since T21 (shared with T21, T38)
     "fork/patches/tests/native/test_tied_lm_head.py",
@@ -551,7 +551,7 @@ files = [
 ]
 fork_files = [
     "fork/native/cmake/cpu_step_kernels.cmake",   # shared with T15, T38
-    "fork/native/cmake/fork_native.cmake",   # adds cpu_step_kernels.cpp to surogate-common (shared with T3, T5, T10, T15–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102)
+    "fork/native/cmake/fork_native.cmake",   # adds cpu_step_kernels.cpp to surogate-common (shared with T3, T5, T10, T15–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102, T113)
     "fork/native/include/surogate_fork/cpu_step_kernels.h",   # shared with T15
     "fork/native/src/cpu_step_kernels.cpp",   # shared with T15
     "fork/native/include/surogate_fork/omp_team.h",   # serial groups (shared with T5, T39)
@@ -604,7 +604,7 @@ switch = "SUROGATE_FORK_CPU_ADAMW_SIMD=1 (default off, read once per process; re
 files = ["csrc/src/runtime/optimizers/cpu_adamw.cpp"]
 fork_files = [
     "fork/native/cmake/cpu_step_kernels.cmake",   # shared with T14, T38
-    "fork/native/cmake/fork_native.cmake",   # compiles cpu_step_kernels.cpp into surogate-common (shared with T3, T5, T10, T14, T16, T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102)
+    "fork/native/cmake/fork_native.cmake",   # compiles cpu_step_kernels.cpp into surogate-common (shared with T3, T5, T10, T14, T16, T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102, T113)
     "fork/native/include/surogate_fork/cpu_step_kernels.h",   # shared with T14
     "fork/native/src/cpu_step_kernels.cpp",   # shared with T14
     "fork/native/openmp-contract/CMakeLists.txt",   # builds cpu-step-contract, its references at -O3 (shared with T5, T13, T14, T38)
@@ -668,7 +668,7 @@ files = [
     "csrc/src/testing/serve/ops/test_gqa_attention.cpp",
 ]
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # _surogate_fork_attach_serve (shared with T3, T5, T10, T14, T15, T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102)
+    "fork/native/cmake/fork_native.cmake",   # _surogate_fork_attach_serve (shared with T3, T5, T10, T14, T15, T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102, T113)
     "fork/native/include/surogate_fork/gqa_fork_shapes.h",
     "fork/native/serve/gqa_attention_decode_gqa128_32q8.cu",
     "fork/native/serve/gqa_attention_decode_gqa128_40q8.cu",
@@ -705,14 +705,14 @@ switch = "always on (defect fix)"
 # executor's and the profile's functions from the sources with host CUDA stubs and compares every replayed
 # micro-step's attention pairs with eager for FA2 and mem_eff; kernels are GPU-unverified (5090 checks in the errata).
 files = [
-    "csrc/src/binding/py_train.cpp",                              # shared with T1, T20
-    "csrc/src/runtime/executor/graph_executor.h",                 # shared with T1, T18, T35
-    "csrc/src/runtime/executor/graph_executor.cpp",               # shared with T1, T18
+    "csrc/src/binding/py_train.cpp",                              # shared with T1, T20, T120
+    "csrc/src/runtime/executor/graph_executor.h",                 # shared with T1, T18, T35, T113
+    "csrc/src/runtime/executor/graph_executor.cpp",               # shared with T1, T18, T113
     "csrc/src/runtime/executor/causal_lm_execution_profile.cpp",
 ]
 fork_files = [
     "fork/native/include/surogate_fork/doc_mask_staging.h",       # shared with T18
-    "fork/native/cmake/fork_native.cmake",   # fork include root for _surogate and dsl-run-state-tests, attaches the C++ test (shared with T3, T5, T10, T14–T16, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102)
+    "fork/native/cmake/fork_native.cmake",   # fork include root for _surogate and dsl-run-state-tests, attaches the C++ test (shared with T3, T5, T10, T14–T16, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102, T113)
     "fork/native/tests/test-fork-doc-mask-staging.cpp",
     "fork/patches/tests/native/test_doc_mask_staging.py",         # shared with T18
 ]
@@ -738,8 +738,8 @@ switch = "always on (defect guard)"
 # untouched; over the cap under a capture (train_step_graphed never does it) it reports once and keeps upstream's
 # truncation; stage_cu_seqlens_for_micro_step throws on an over-cap list outside a capture.
 files = [
-    "csrc/src/runtime/executor/graph_executor.h",                 # shared with T1, T17, T35
-    "csrc/src/runtime/executor/graph_executor.cpp",               # shared with T1, T17
+    "csrc/src/runtime/executor/graph_executor.h",                 # shared with T1, T17, T35, T113
+    "csrc/src/runtime/executor/graph_executor.cpp",               # shared with T1, T17, T113
 ]
 fork_files = [
     "fork/native/include/surogate_fork/doc_mask_staging.h",       # shared with T17
@@ -785,12 +785,12 @@ switch = "on by default (removes duplicated, discarded work); SUROGATE_FORK_FORC
 # sticky plan ages (ep_plan_refresh_interval), so EP keeps it. Not a defect fix (no errata entry). Speed-up
 # ((2P+U)/(P+U), roadmap ~1.9-2.0x for MoE LoRA) and bit-identity are GPU-unverified: fork/docs/performance.md.
 files = [
-    "csrc/src/binding/py_train.cpp",   # shared with T1, T17
+    "csrc/src/binding/py_train.cpp",   # shared with T1, T17, T120
     "csrc/src/binding/py_train.h",
 ]
 fork_files = [
     "fork/native/include/surogate_fork/full_step_warmup.h",
-    "fork/native/cmake/fork_native.cmake",   # _surogate_fork_attach_binding: fork include root for _surogate (shared with T3, T5, T10, T14–T17, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102)
+    "fork/native/cmake/fork_native.cmake",   # _surogate_fork_attach_binding: fork include root for _surogate (shared with T3, T5, T10, T14–T17, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102, T113)
     "fork/patches/tests/native/test_full_step_warmup.py",
 ]
 tests = ["fork/patches/tests/native/test_full_step_warmup.py"]
@@ -839,7 +839,7 @@ files = [
     "csrc/src/utilities/safetensors.cpp",
 ]
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # compiles src/cpu_adamw_checkpoint.cpp into surogate-common (shared with T3, T5, T10, T14–T17, T20, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102)
+    "fork/native/cmake/fork_native.cmake",   # compiles src/cpu_adamw_checkpoint.cpp into surogate-common (shared with T3, T5, T10, T14–T17, T20, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102, T113)
     "fork/native/include/surogate_fork/cpu_adamw_checkpoint.h",
     "fork/native/include/surogate_fork/pageable_host.h",
     "fork/native/src/cpu_adamw_checkpoint.cpp",
@@ -1003,7 +1003,7 @@ files = [
     "csrc/src/recipes/nvfp4/kernels/quant_nvfp4_cutlass.cu",   # graphs: the standard SR kernels take the generation
 ]
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # compiles src/nvfp4_4o6.cu, attaches the GPU test (shared with T3, T5, T10, T14–T17, T20, T21, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102)
+    "fork/native/cmake/fork_native.cmake",   # compiles src/nvfp4_4o6.cu, attaches the GPU test (shared with T3, T5, T10, T14–T17, T20, T21, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102, T113)
     "fork/native/include/surogate_fork/nvfp4_4o6.h",
     "fork/native/include/surogate_fork/nvfp4_4o6_arith.h",
     "fork/native/include/surogate_fork/sr_graph_generation.cuh",
@@ -1422,7 +1422,7 @@ files = [
     "csrc/src/serve/ops/attn_input_proj/nvfp4/nvfp4_attn_input_plan.cpp",
 ]
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # _surogate_fork_attach_serve: the unit and the GPU test (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T58, T62, T63, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102)
+    "fork/native/cmake/fork_native.cmake",   # _surogate_fork_attach_serve: the unit and the GPU test (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T58, T62, T63, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102, T113)
     "fork/native/include/surogate_fork/nvfp4_generic_gemv_fused.h",
     "fork/native/include/surogate_fork/nvfp4_generic_gemv_outputs.cuh",
     "fork/native/serve/nvfp4_generic_gemv_fused.cu",
@@ -1460,7 +1460,7 @@ switch = "SUROGATE_FORK_SERVE_SKIP_EMBED_PROJECTION=1 (default off: upstream's 1
 # fork/docs/performance.md.
 files = ["csrc/src/serve/targets/registry.cpp"]   # shared with T68
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # _surogate_fork_attach_serve: fork include directory on sinfer_engine (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T67, T68, T70, T71, T82, T86, T89, T95–T97, T102)
+    "fork/native/cmake/fork_native.cmake",   # _surogate_fork_attach_serve: fork include directory on sinfer_engine (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T67, T68, T70, T71, T82, T86, T89, T95–T97, T102, T113)
     "fork/native/include/surogate_fork/serve_derived_projection.h",
     "fork/patches/tests/native/test_serve_derived_projection.py",
     "fork/patches/bench/serve_greedy_diff.py",   # greedy outputs with and without the switch (5090 check)
@@ -1587,7 +1587,7 @@ switch = "SUROGATE_FORK_GGML_FUSED_PROJECTIONS=1 (default off, read once per pro
 # launch counts are GPU-unverified; the 5090 measurement is in fork/docs/performance.md ("GGUF 解码的融合启动").
 files = ["csrc/src/serve/ops/linear/ggml/ggml_dispatch.cpp"]   # shared with T63
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # compiles serve/ggml/ggml_decode_fusion.cu into sinfer_ops, builds the GPU test (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T63, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102)
+    "fork/native/cmake/fork_native.cmake",   # compiles serve/ggml/ggml_decode_fusion.cu into sinfer_ops, builds the GPU test (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T63, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102, T113)
     "fork/native/include/surogate_fork/ggml_decode_fusion.h",   # shared with T63
     "fork/native/include/surogate_fork/ggml_decode_ranges.h",   # admission, launch table, row selection (host-checked)
     "fork/native/serve/ggml/ggml_decode_fusion.cu",   # shared with T63, T82, T89
@@ -1643,7 +1643,7 @@ files = [
     "csrc/src/serve/family/impl/runtime/text_context_impl.h",
 ]
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # adds the fork include directory to sinfer_engine (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102)
+    "fork/native/cmake/fork_native.cmake",   # adds the fork include directory to sinfer_engine (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102, T113)
     "fork/native/include/surogate_fork/ggml_decode_fusion.h",   # shared with T62
     "fork/native/include/surogate_fork/ggml_norm_q8.h",   # window, binding, kernel choice (host-checked)
     "fork/native/include/surogate_fork/ggml_q8_planes_arith.h",
@@ -1706,7 +1706,7 @@ fork_files = [
     "fork/native/serve/ggml_columns_kernels.cuh",
     "fork/native/serve/ggml_dense_columns.cu",
     "fork/native/serve/ggml_swiglu_columns.cu",
-    "fork/native/cmake/fork_native.cmake",   # sinfer_ops sources, three ctest entries, the bench target (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T62, T63, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102)
+    "fork/native/cmake/fork_native.cmake",   # sinfer_ops sources, three ctest entries, the bench target (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T62, T63, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102, T113)
     "fork/native/bench/ggml-columns/ggml_columns_bench.cu",
     "fork/native/bench/ggml-columns/run.sh",
     "fork/patches/tests/native/test_ggml_decode_columns.py",
@@ -1937,7 +1937,7 @@ files = [
     "surogate/core/config/sft_config.py",                    # start-up note
 ]
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # attaches the GPU test (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T71, T82, T86, T89, T95–T97, T102)
+    "fork/native/cmake/fork_native.cmake",   # attaches the GPU test (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T71, T82, T86, T89, T95–T97, T102, T113)
     "fork/native/include/surogate_fork/adamw8_sr_master.h",
     "fork/native/include/surogate_fork/bf16_sr_store.cuh",
     "fork/native/tests/host/bf16_sr_store_check.cpp",
@@ -1981,7 +1981,7 @@ switch = "SUROGATE_FORK_KD_TAIL_BUCKET=1 (default off, read once per process; of
 # shuffles, K = 96 and 300) equals the one-thread run and the oracle. Benefit unmeasured (no A/B on a card).
 files = [
     "csrc/src/kernels/kernels.h",                  # KdBackwardArgs::tail_ratio
-    "csrc/src/kernels/fused_classifier.cu",        # kTail instantiations and their launch (shared with T23)
+    "csrc/src/kernels/fused_classifier.cu",        # kTail instantiations and their launch (shared with T23, T120)
     "csrc/src/runtime/ops/fused_lm_head_loss.cpp", # the row pass before the KD backward
 ]
 fork_files = [
@@ -2037,7 +2037,7 @@ fork_files = [
     "fork/native/serve/ggml_dense_columns.cu",   # T58's hook hands one column to T82 (shared with T58)
     "fork/native/include/surogate_fork/ggml_decode_columns.h",   # the hook's comment (shared with T58)
     "fork/native/serve/ggml/ggml_decode_fusion.cu",   # T62's grid at one column (shared with T62, T63, T89)
-    "fork/native/cmake/fork_native.cmake",   # sinfer_ops source, seven ctest entries (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T86, T89, T95–T97, T102)
+    "fork/native/cmake/fork_native.cmake",   # sinfer_ops source, seven ctest entries (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T86, T89, T95–T97, T102, T113)
     "fork/native/bench/ggml-columns/ggml_columns_bench.cu",   # rows variants and the other formats' shapes (shared with T58)
     "fork/native/bench/ggml-columns/run.sh",   # (shared with T58)
     "fork/native/bench/ggml-columns/occupancy_model.py",
@@ -2248,7 +2248,7 @@ files = [
     "csrc/src/serve/runtime/engine/concurrent_executor.h",
 ]
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # include directory for sinfer_executor_failure_lock_test (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82, T89, T95–T97, T102)
+    "fork/native/cmake/fork_native.cmake",   # include directory for sinfer_executor_failure_lock_test (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82, T89, T95–T97, T102, T113)
     "fork/native/include/surogate_fork/mtp_packed_prefill.h",
     "fork/patches/tests/native/test_mtp_packed_prefill.py",
     "fork/patches/bench/mtp_burst_ttft.py",   # burst TTFT and greedy capture for the 5090 check
@@ -2292,7 +2292,7 @@ files = [
     "csrc/src/serve/ops/linear/ggml/ggml_swiglu.cu",   # shared with T58, T63
 ]
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # adds decode_pdl.cu to sinfer_ops, the GPU test and the SASS ctest (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82, T86, T95–T97, T102)
+    "fork/native/cmake/fork_native.cmake",   # adds decode_pdl.cu to sinfer_ops, the GPU test and the SASS ctest (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82, T86, T95–T97, T102, T113)
     "fork/native/include/surogate_fork/decode_pdl.h",
     "fork/native/include/surogate_fork/decode_pdl.cuh",
     "fork/native/include/surogate_fork/decode_pdl_policy.h",   # host-checked
@@ -2509,7 +2509,7 @@ switch = "SUROGATE_FORK_FP4_SCHED=dp|sk|auto|dp128 (default dp, also unset or an
 # outside the MMA loop. Speed and bits are GPU-unverified: fork/native/bench/fp4-streamk and the card entries.
 files = ["csrc/src/recipes/nvfp4/kernels/matmul_cutlass_fp4_sm120.cu"]
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # surogate_fork_configure_common: the stream-K unit (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82, T86, T89, T95, T96, T102)
+    "fork/native/cmake/fork_native.cmake",   # surogate_fork_configure_common: the stream-K unit (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82, T86, T89, T95, T96, T102, T113)
     "fork/native/include/surogate_fork/nvfp4_fp4_sched.h",
     "fork/native/include/surogate_fork/nvfp4_sm120_streamk.h",
     "fork/native/include/surogate_fork/nvfp4_sm120_streamk_kernel.cuh",
@@ -2719,7 +2719,7 @@ conflict_history = []
 [[topic]]
 id = "T118"
 title = "native co-located MoE GRPO: opt-in replayed routing with importance correction instead of bitwise rollout parity"
-commits = []
+commits = ["cd6bdcf9"]
 switch = "SUROGATE_FORK_MOE_ROLLOUT_POLICY=r3_corrected (default exact, also when unset: upstream sets moe_rollout_parity for every MoE model); r3_corrected leaves moe_rollout_parity off for the run (rollout decode, scoring, training forward and recompute run the ordinary FlashAttention, cuBLAS and grouped-LoRA kernels), requires orch routing_replay: true and refuses GLM (glm_rollout_parity keeps the fixed-reduction GEMMs) and models whose top-k uses a correction bias or index sorting (laguna, lfm2_moe, nemotron_h, deepseek_v4, gpt_oss: moe_topk.cpp skips their replay without counting it); the trainer replays the rollout's experts in every training forward (existing R3 plumbing) and GRPO's importance ratio against inference_logprobs (ratio_clip, IPO mask) corrects the remaining arithmetic mismatch; the training-path DecodeScheduler gets a trainer wrapper that keeps each cached prefix's routing rows and prepends them to restored sessions (exact: those experts produced the cached KV) and drops them when begin_training invalidates the prefixes; SampleRouting lets a later request's prefill rows fill generated positions still at -1 (each earlier turn's final sampled token, which only the next turn runs); a coverage gate stops the run before a micro-batch's forward when more than SUROGATE_FORK_R3_MAX_UNROUTED (default 0.01) of its positions that reach a loss token have no recorded routing, and after a step whose native replay reported shape mismatches or out-of-range expert ids (r3_bad_rows); results differ from exact mode (other kernels, so other samples, logprobs and updates): a training-quality switch, off by default"
 # train-native #3, python-rl R13. native_colocate.py keeps one hunk for it: parity_for(config, orch_config, logger)
 # in place of `moe_rollout_parity = True`, and moe_rollout_policy.install(trainer, config, logger) next to T120's
@@ -2750,7 +2750,7 @@ conflict_history = []
 [[topic]]
 id = "T119"
 title = "native co-located GRPO: opt-in KV cache dtype for the SharedServer, priced by T94"
-commits = []
+commits = ["cd6bdcf9"]
 switch = "SUROGATE_FORK_COLOCATE_KV_DTYPE (default unset: nothing is passed, the engine's Auto applies and infer.kv_cache_dtype stays ignored as upstream does); infer passes infer.kv_cache_dtype, auto|bf16|fp8|fp8_e4m3 pass that value (fp8 = fp8_e4m3); int8 and fp8_e5m2 are refused, and so is the training execution path (no SharedServer there); the binding maps settings['kv_cache_dtype'] to ServeOptions::kv_cache; T94's auto lanes price an e4m3 token at 1 byte per K/V element; fp8 results differ (K and V rounded to e4m3, so other samples and sampler logprobs): a training-quality switch, off by default; auto and bf16 on Qwen3 dense select upstream's BF16 storage (identical)"
 # python-rl R17. native_colocate.py keeps one hunk: apply_kv_dtype(settings, infer_config, execution, logger) right
 # after shared_execution(), before the trainer is built (a refused value fails before any allocation) and before
@@ -2774,7 +2774,7 @@ conflict_history = []
 [[topic]]
 id = "T120"
 title = "native GRPO: share of tokens with importance ratio > 2 in the native metrics, and a per-step mismatch line in co-located runs"
-commits = []
+commits = ["cd6bdcf9"]
 switch = "always on, results identical: the native dloss kernel counts loss tokens with ratio > 2 in a twelfth metric slot (GRPO_METRIC_RATIO_GT2; dloss and every other metric unchanged; 4 bytes more per packed sample slot of grpo_sample_metrics, 8 KiB at 2048 tokens), get_grpo_native_metrics returns ratio_gt2 and the metrics row gets train/ratio_gt2 in co-located runs; native_colocate installs a [grpo mismatch] log line (mismatch_kl to 4 significant digits, ratio_gt2, is_masked, T118's unrouted count, policy, KV storage) printed on logged steps of every co-located run so both sides of an A/B print it"
 # The measure the R13/R17/train-native #3 A/Bs read. fused_classifier.cu: enum slot, a per-thread count, its
 # reduction row and one atomicAdd of the per-sample mean; grpo_custom_dloss_kernel 1298 -> 1378 SASS instructions,
@@ -2807,7 +2807,7 @@ conflict_history = []
 [[topic]]
 id = "T113"
 title = "LoRA on fp8-hybrid / CUTLASS nvfp4: opt-in resident quantized frozen base, the BF16 copy of every eligible frozen block weight freed after its images are built"
-commits = []
+commits = ["ce1830e8"]
 switch = "SUROGATE_FORK_FROZEN_BASE_STORAGE=quantized_resident (default unset or bf16: upstream); read once per process, any other value than bf16, quantized_resident, quantized_resident_lean (T114) throws std::invalid_argument naming the variable. Results bit-identical to upstream with both weight caches primed (the GEMMs read the images upstream's priming writes, built by the same functions get_fp8_cached_weight(_transposed) / get_fp4_cached_weight(_transposed)), and by the T34/T35 equivalences to upstream's on-the-fly path where upstream's Auto rule primes nothing (Qwen3-8B fp8-hybrid). Off by default because the parameters then stay out of the persistent arena (one allocation each) and the memory and step time are not measured. Refused with std::invalid_argument at the conversion without LoRA, with QLoRA, with a weight manager (offload_master, cpu_training, sharded weights, master dtype), on a recipe other than fp8-hybrid or nvfp4 with fp4_backend cutlass, with fp8_weight_cache: off, with SUROGATE_DISABLE_FP4_WEIGHT_CACHE_T, with tiled MLP, and when the conversion would run inside a stream capture; GRPO's shared base (shared_base_weights) refuses in any mode but bf16"
 # Roadmap train-native item 16. In LoRA on a quantized recipe the BF16 copy of each frozen block weight stays on the
 # card beside its FP8 or NVFP4 images, although after priming no GEMM reads it: Qwen3-8B 13.89 GB (12.35 GB with
@@ -2871,7 +2871,7 @@ conflict_history = []
 [[topic]]
 id = "T114"
 title = "fp8-hybrid LoRA: opt-in lean resident frozen base, forward FP8 images only and the dgrad transposing them per call"
-commits = []
+commits = ["ce1830e8"]
 switch = "SUROGATE_FORK_FROZEN_BASE_STORAGE=quantized_resident_lean (default unset: upstream); T113's conversion and guards, but a W^T image is built only for a square weight, and the dgrad of a released weight without one reads its forward image, which FP8HybridRecipe::backward_matmul transposes per call (the lookup T35 uses, now also taken for these weights without SUROGATE_FORK_FP8_CACHE_TIERS). Results bit-identical (T35's equivalence of a per-call transpose of the forward image with the W^T image; a square weight keeps W^T because the recipe would read its forward image as W^T). Off until measured: it trades 1 B/param of resident images for a transpose of 2 B/param per dgrad. fp8-hybrid only: refused with nvfp4 (an NVFP4 W^T rebuilt from the forward blob is not the W^T of the BF16 weight)"
 # Qwen3-8B: 7.55 GB of FP8 images instead of 13.89 (q/k/v, gate/up and down are not square; o_proj 4096 x 4096 keeps
 # its W^T, 0.60 GB), so the resident weights drop by 6.34 GB against upstream's fp8-hybrid run, which primes no
