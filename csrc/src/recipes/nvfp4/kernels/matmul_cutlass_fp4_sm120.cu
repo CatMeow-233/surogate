@@ -29,6 +29,8 @@
 
 #include "cute/tensor.hpp"
 
+#include "surogate_fork/nvfp4_sm120_streamk.h"  // fork T97: SUROGATE_FORK_FP4_SCHED
+
 #if defined(CUTLASS_ARCH_MMA_SM120_SUPPORTED) || defined(CUTLASS_ARCH_MMA_SM121_SUPPORTED)
 
 namespace {
@@ -596,7 +598,24 @@ void matmul_cutlass_fp4_sm120_alpha(nv_bfloat16* d,
                                     int K,
                                     cudaStream_t stream) {
     // Alpha-scaled BF16 output via device pointer (no FP32 intermediate needed)
-    if (M < 512) {
+    // fork T97: SUROGATE_FORK_FP4_SCHED may pick stream-K or the 128 tile per shape; unset, the rule below.
+    const auto fork_kernel = surogate_fork::fp4_sched::kernel_for(M, N, K);
+    if (fork_kernel == surogate_fork::fp4_sched::Kernel::Sk256 &&
+        surogate_fork::fp4_sched::matmul_sm120_alpha_streamk(d,
+                                                             a,
+                                                             b,
+                                                             scale_a,
+                                                             scale_b,
+                                                             alpha_ptr,
+                                                             workspace,
+                                                             workspace_size,
+                                                             M,
+                                                             N,
+                                                             K,
+                                                             stream)) {
+        return;
+    }
+    if (M < 512 || fork_kernel == surogate_fork::fp4_sched::Kernel::Dp128) {
         sm120_fp4::run_gemm_alpha_ptr<sm120_fp4::alpha_ptr::small::Gemm>(d,
                                                                          a,
                                                                          b,

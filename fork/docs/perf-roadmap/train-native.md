@@ -433,6 +433,7 @@ Other hardware facts:
 - **Success.** Grouped FP8 ≥2.5x the in-tree BF16 grouped TFLOPS at R=16k; W-B FP8 step −≥15%.
 
 ### 15. Stream-K for the SM120 NVFP4 GEMM
+**Status: implemented (T97), default off: `SUROGATE_FORK_FP4_SCHED=dp|sk|auto|dp128`. The premise holds in the current code (the `void` scheduler is `PersistentTileSchedulerSm100` on SM120). CUTLASS's heuristic decomposition keeps a single partial wave data-parallel, so the fork asks for StreamK; the probe (fork/native/bench/fp4-streamk) found the stream-K workspace at most 43 MB on the Qwen3 shapes. Estimated NVFP4 GEMM time under auto at 4096 tokens: 8B 0.86-0.90x, 1.7B 0.87x, 4B 0.99x (only o dgrad qualifies), 0.6B 0.82-0.94x; unmeasured, see [performance.md](../performance.md#训练-nvfp4-gemm-的按形状-stream-kledger-t97).**
 - **Evidence.**
   - 256×128×128 tiles with `StageCountAutoCarveout` (one CTA per SM) and the `void` scheduler, which maps to data-parallel persistent scheduling.
   - At M=4096, 512 tiles take 4 waves, ~75% utilization. FLOP-weighted efficiency is 0.876/0.792/0.915 (fwd/dgrad/wgrad) at 8B and 0.813/0.753/0.59 at 0.6B.

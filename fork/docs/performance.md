@@ -2221,3 +2221,124 @@ fork/dev card run --ids T95-ctest,T96-ctest,T95-bench-d512-h16-kv2-1,T96-bench-d
 - 证实 T95：第 0 步通过；d512-h16-kv2 B=1 32K 至少快 20%（估计 187 → 79 µs），2K 不变；Gemma 4 12B 32K 的 tok/s 至少 1.2 倍（路线图的标准），显存峰值的增加不超过上面的表。
 - 否定 T95：32K 不快（每 tile 时间或在途字节的估计错了）；或 B=8 慢了 7% 以上，这时只在一个用户的长上下文服务中打开。
 - 证实 T96：0 步通过、ALL-ring-06b 的 greedy 逐字相同，d256-h16-kv2 B=1 2K–8K 变快。否定：任何比较不同（缺陷，停用并报告），或变慢（每 SM 少一个 CTA 的代价更大）。
+
+## 训练 NVFP4 GEMM 的按形状 stream-K（ledger T97）
+
+路线图 train-native #15。NVFP4 配方的每个量化矩阵乘（前向、输入梯度、权重梯度）在 SM 12.x 上调用 `matmul_cutlass_fp4_sm120_alpha`：M ≥ 512 时是 256×128×128 tile、每 SM 一个 CTA（`StageCountAutoCarveout` 占满共享内存）、cooperative schedule 与 `void` scheduler（SM120 上是 `PersistentTileSchedulerSm100`，数据并行）。tile 数 = ⌈M/256⌉·⌈N/128⌉，按 170 个 SM 一波：512 个 tile 要 4 波，最后一波只有 2 个 tile，SM 时间只用了 512/680 = 75.3%。核对代码后这一条成立；Qwen3 的各形状见下表。
+
+`SUROGATE_FORK_FP4_SCHED`（进程内读一次）：
+
+- `dp`（默认；不设或其他值相同）：上游的 kernel，逐位相同，不多一次检查以外的任何工作。
+- `sk`：M ≥ 512 的每个形状改用 fork 的 stream-K kernel（`fork/native/src/nvfp4_sm120_streamk.cu`）：上游 `alpha_ptr::large` 的同一 tile、mainloop 与 epilogue，只换两个模板参数（mainloop schedule 写成 `KernelTmaWarpSpecializedCooperative`，即上游 `KernelScheduleAuto` 在这个 builder 中解析成的那个；scheduler 换成 `cutlass::gemm::StreamKScheduler`，SM120 上是 `PersistentTileSchedulerSm100StreamK`）。分解写明 `StreamK`：CUTLASS 的默认启发式在最后一波过半时一律退回数据并行（`get_num_sk_tiles`），128 个 tile 的单个不满波就属于这种，指定 `StreamK` 后它把最后一到两波的 tile 的 k-block 分给全部 SM，整波或每个 tile 不超过 8 个 k-block 时仍是数据并行。归约是确定的（`Deterministic`，写明）。
+- `auto`：只在 256×128 网格的 SM 忙碌比例不超过 85%、且估计（见下）按 5 个 k-block 的 fixup 计仍快至少 5% 时用 stream-K，否则上游的 kernel。
+- `dp128`：每个形状都用上游的 128×128×128 kernel（M < 512 时上游用的那个），只为测量这个 tile；auto 不会选它。
+
+M < 512 在每个设置下都是上游的小 kernel。stream-K 用调用者的工作区（`CuBlasWorkspace`，SM 12.x 上 128 MiB，与同一 stream 上的 cuBLASLt 共用）；CUTLASS 要的工作区大于它或 `can_implement` 拒绝时，这次调用回到上游的 kernel。非默认设置下进程打印一行 `[fork T97] SUROGATE_FORK_FP4_SCHED=…`，每个不同的 (M, N, K) 再打印一行所选的 kernel 与网格（`picks …`）；选了 stream-K 而启动器拒绝时，同一形状再打印一行 `stream-K declined (原因…), runs data-parallel 256x128x128`（工作区不够时写出需要与现有的字节数，例如 `SUROGATE_CUBLAS_WS_MB` 调小时）。所以判断某个形状实际跑了什么，要看这两种行，不能只看 `picks`。
+
+### 结果是否相同
+
+- `dp`：逐位相同（同一个 kernel）。
+- `sk`、`auto`：被分割的 tile 由 2 到 4 个单元的 FP32 部分和按固定顺序相加（CUTLASS 的分解：例如 0.6B o wgrad 每个 tile 32 个 k-block、每个单元 12 个，一个 tile 最多跨 4 个单元），与数据并行的结果在 FP32 重结合的误差内不同（输出 BF16）；同一形状在同样的 SM 数上每次运行逐位相同（确定的归约）。没有分割的形状（整波、短 K）与 `dp` 的累加顺序相同，但走的是另一个 kernel，未验证逐位相同。所以默认关闭。
+- `dp128`：每个输出元素按同样顺序累加同样的 k-block，预期与 `dp` 逐位相同，未在卡上验证（T97-dp128 与 bench 的 `dp128_bit_identical` 检查它）。
+
+### 每个形状的预测（估计，不是测量）
+
+`fork/native/bench/fp4-streamk/run.sh probe <构建目录> 2048 4096 8192`（不需要 GPU）用 CUTLASS v4.6.1 自己的调度参数给出每个形状的分解与工作区，并检查 `surogate_fork/nvfp4_fp4_sched.h` 的分解模型与它一致（本机：Qwen3 0.6B/1.7B/4B/8B 在 2048、4096、8192、16384 token 下 48×4 个形状全部一致）。时间模型以一个 CTA 的一个 256×128×128 k-block 为单位：数据并行 = 波数 × 每 tile 的 k-block；stream-K = 数据并行的那几波 + 最大的 stream-K 单元 + 分割 tile 的 fixup（256×128 的 FP32 部分和 128 KiB，一个单元写、收尾的单元读，记作 2 到 5 个 k-block）。模型不计 tile 内效率、L2 与 DRAM、每次调用 `initialize()` 清零屏障标志的那个 memset（graph 中多一个节点，约 1–2 µs；0.6B 的 GEMM 只有几十 µs，这一项可达几个百分点）。
+
+4096 token（`qwen3-lora-fp4.yaml` 的 `per_device_train_batch_size: 2` × `sequence_len: 2048`），auto 选 stream-K 的形状（数据并行时间 ÷ stream-K 时间，fixup 2 / 5 个 k-block）：
+
+| 模型 | 形状（pass） | 忙碌比例 | 预测加速 |
+|---|---|---|---|
+| 0.6B | qkv dgrad、qkv wgrad（128 个 tile，K = 4096） | 0.753 | 1.19 / 1.07 |
+| 0.6B | o wgrad（64 个 tile） | 0.376 | 2.13 / 1.78 |
+| 0.6B | gate_up dgrad（K = 6144）；gate_up wgrad、down wgrad（192、96 个 tile） | 0.753；0.565 | 1.23 / 1.14；1.64 / 1.52、1.52 / 1.33 |
+| 1.7B | qkv 三个 pass、o 三个 pass、gate_up dgrad、down fwd 与 wgrad | 0.753 | 1.19–1.31 / 1.07–1.28 |
+| 4B | o dgrad（512 个 tile） | 0.753 | 1.27 / 1.21 |
+| 8B | qkv dgrad、o 三个 pass、gate_up dgrad、down fwd（都是 512 个 tile） | 0.753 | 1.29–1.32 / 1.26–1.32 |
+
+其余形状 auto 保持上游：忙碌比例 0.90–0.99（例如 8B gate_up fwd 3072 个 tile、19 波，0.951），或每个 tile 只有 8 个 k-block（K = 1024 的 0.6B qkv fwd、o dgrad、gate_up fwd、down dgrad，CUTLASS 本来就不分割）。按模型合计的 NVFP4 GEMM 时间（auto ÷ dp，fixup 2 个 k-block；括号里是 `sk` 全开、fixup 5 个 k-block）：
+
+| token | 0.6B | 1.7B | 4B | 8B |
+|---|---|---|---|---|
+| 2048，全参（三个 pass） | 0.686（0.773） | 0.884（0.926） | 0.980（0.986） | 0.890（0.872） |
+| 4096，全参 | 0.816（0.867） | 0.868（0.873） | 0.991（0.970） | 0.895（0.869） |
+| 4096，LoRA（前向 + 输入梯度） | 0.940（0.974） | 0.858（0.867） | 0.986（0.960） | 0.858（0.842） |
+| 8192，全参 | 0.771（0.802） | 0.868（0.854） | 1.000（0.967） | 0.992（0.915） |
+
+结论：4B 在 auto 下几乎不变（4096 token 时只有 o dgrad，GEMM 时间约 −1%，在“最好情况不到约 1%”的边上），收益集中在 8B、1.7B 与小 batch；8192 token 时 8B 的形状都在 0.90 以上，auto 不再选 stream-K，`sk` 的估计 −9% 来自 0.90–0.95 忙碌的形状，其中 fixup 的真实代价决定输赢，只有实测能定。步时间中 NVFP4 GEMM 的份额没有在这里测，所以不给步时间的预测；路线图写的 D8 FP4 −3–10% 是它的估计。
+
+### 资源与本机编译
+
+- 工作区：探针给出的最大值是 43,256,448 字节（4B gate_up wgrad，1520 个 tile，330 个 stream-K tile），在 128 MiB 之内；512 个 tile 的形状是 22,545,792 字节。不另外分配显存。
+- 编译（nvcc 13.5.79，`-gencode arch=compute_120a,code=sm_120a -O3`，与 surogate-common 相同的 include 与 CUTLASS 4.6.1，一个任务）：fork 的单元两次 67 s 与 76 s、峰值 RSS 6.1 GB，一个 kernel；上游的 `matmul_cutlass_fp4_sm120.cu`（4 个 kernel，BF16 存储与 alpha 共用同一个实例）两次 76 s 与 82 s、7.1 GB（4 核主机上与其他任务共用，墙钟有波动）。整个构建多一个约同样耗时的单元，可与其他单元并行。
+- 大小：fork 单元的 cubin 1.10 MB（`-lineinfo`），其中 kernel 的 SASS 段 0x21c00 = 138 KB；上游 256 tile BF16 kernel 的 SASS 段 0xdb00 = 56 KB，上游整个单元的 cubin 2.05 MB。
+- SASS：168 个寄存器（与上游的 256 tile kernel 相同），栈 40 B（上游 8 B），128 条 `OMMA.SF.16864.F32.E2M1.E2M1.UE4M3.4X`，14 条本地内存读写，全部在第一条与最后一条 MMA 之外（上游的 256 tile kernel 有 20 条）；归约路径用 `STG`/`LDG.E.STRONG.GPU` 与标志的 `REDG`，同一个 kernel 里也编进了 CUTLASS 的原子归约路径（`ATOMG.E.ADD.F32`），确定模式下不走它。
+
+### 与已有开关的组合
+
+- T24（4/6 量化与 SR 的修正）、T70、T71：只改操作数或优化器，与 GEMM 的调度无关，组合后各自的结论不变。
+- T93（`recompute: auto`）：探测训练器同样走这里，`sk`/`auto` 下探测的 GEMM 也会打印 `[fork T97]` 行；探测与真正的训练器用同一个工作区大小，没有新的显存。
+- CUDA graph：stream-K 的 `initialize()` 在捕获中记录一个清零屏障标志的 memset 节点，工作区指针在整个运行中不变，重放时每次都先清零。
+- LoRA 的 BF16 GEMM、cuBLASLt 与 MoE 的 grouped GEMM 不经过这里。
+
+### RTX 5090 上的测量
+
+1. kernel：`fork/native/bench/fp4-streamk/run.sh bench csrc/build`（训练构建之后；目录卡上的 T97-bench）。先看 dp 的 4096×4096×24576（512 个 tile）对 4096×3840×24576（480 个 tile）：数据并行预测 1.33 倍时间对 1.067 倍工作量；只有约 1.07 倍时说明尾波不是瓶颈，T97 没有意义。再看每个 VERDICT 行：`sk_speedup` 在 512 tile 的形状上应至少 1.10（路线图标准），auto 不选的形状上 `sk` 慢不超过 2%；`stream_k_ok` 必须是 1（两次 stream-K 逐位相同，与 dp 的相对误差 ≤ 1e-2）；`dp128_bit_identical` 记下。
+2. 训练：`Qwen/Qwen3-8B` 与 `Qwen/Qwen3-0.6B` 的 `qwen3-lora-fp4.yaml`，50 步，A 不设开关，B 分别为 `auto` 与 `sk`（T97-qwen3-8b-auto 等）。8B 的步时间应至少短 3%；0.6B 不应变慢。loss 与 A 不逐位相同，在 SR 噪声内即可。
+3. `dp128`：T97-dp128-qwen3-0_6b 检查 loss 序列是否与上游逐位相同；相同且某些形状更快时，可以另做一个逐位相同、默认可开的选项（没有做）。
+4. 否定：512 tile 上 `sk` 快不到 3%，或 8B 步时间不变，就说明 fixup 与 memset 吃掉了尾波的收益，T97 保持关闭。
+
+## 服务端 SM 12.0 的 NVFP4 tile 表（ledger T98）
+
+路线图 serve R4。通用 NVFP4 形状（`is_nvfp4_generic_problem`：没有注册 geometry 的权重，例如 Qwen3.5-9B 的 o、down、融合的 q|k|gate|v 与 qkv|z，Gemma 3/4 的投影）从 2 个 token 起走 W4A4 的 `nvfp4_cublaslt_gemm`（融合的两个输入投影按分段各调用一次：`nvfp4_attn_input_w4a4_launch` 与 `nvfp4_gdn_input_w4a4_launch` 的通用分支，所以 9B 问表的是 q 与 gate 的 4096 行、k 与 v 的 1024 行、qkv 的 8192 行与 z 的 4096 行，不是 10240 或 12288 行的父矩阵），由 `nvfp4_cutlass_tile_for` 选 CUTLASS tile 或 cuBLASLt。核对代码：GB10（12.1）有自己实测的规则，其他卡（5090 是 12.0）是 `rows >= 4096 ? 256 tile : cuBLASLt`，这条规则只在 prompt 轮上测过。
+
+由 CTA 数推出（不是照搬 GB10 的表）：不到 128 个 token 时 `nvfp4_cutlass_gemm` 的每个 tile 都只有一个 token tile，网格只是权重的行 tile 数：128、256、128swap 是 ⌈行/128⌉ 个 CTA，256swap 是 ⌈行/256⌉ 个，128sk 与 256sk 是 ⌈行/128⌉ 个输出 tile、k-block 可能由 CUTLASS 的 stream-K 分给所有 SM（它的默认启发式：最后一波不到一半、每个 tile 多于 8 个 k-block 时）。每 SM 一个 CTA。于是 4096 行的权重在 170 个 SM 上只有 32 个 CTA（19%），而且每个 k-block 都算满 128 或 256 行的 token tile（最多 63 个真 token）：256 tile 每个 k-block 的 MMA 是 128 tile 的两倍。GB10 只有 48 个 SM，同样的 16 到 32 个 CTA 占了三分之一以上，所以它的表（256swap 用于中等权重）在 5090 上不成立。
+
+`SUROGATE_SERVE_NVFP4_SM120_RULE=table`（进程内读一次；默认 `rows`，其他值也是 `rows`）：SM 12.0 的卡、`SUROGATE_SERVE_NVFP4_CUTLASS` 不设、2–63 个 token 时，`nvfp4_cutlass_tile_for` 用 `surogate_fork/nvfp4_sm120_tile_rule.h` 的答案：
+
+- 实测行（`nvfp4_sm120_tile_rows.inc`，按 (行, K, token 区间)，只在 170 个 SM 的卡上用）优先；现在是空的。
+- 否则推导：行数小于 4096 的权重保持 cuBLASLt（行规则本来就给它 cuBLASLt）；4096 行以上，128 行 tile 的网格占满波次的 85% 以上时用 128swap（数据并行，MMA 是 256 tile 的一半），否则 CUTLASS 的启发式会分割时用 128sk，不会分割时用 128swap。
+- 1 个 token 与 64 个以上 token 保持行规则：1 个 token 是 T46 的 GEMV（开关打开时）或上游的路由，两者都不经过表；prompt 轮维持已测过的规则。
+
+`SUROGATE_SERVE_NVFP4_CUTLASS=<tile>|off|rows` 照旧优先于表。表打开时 `nvfp4_cublaslt_prewarm`（每次捕获之前调用）另外为调用线程建立 stream-K 工作区（64 MiB，`w4fp4_cutlass_gemm.cu` 的 `streamk_workspace`）；没有它，捕获中的第一次 stream-K 启动拿不到工作区，会退回 cuBLASLt。打开后进程打印一行 `[fork T98] SUROGATE_SERVE_NVFP4_SM120_RULE=table: …`（卡、SM 数、是否用实测行）。
+
+数值：换 tile 改变累加顺序，stream-K tile 还分割 K，结果与行规则不同（不是逐位相同），所以默认关闭。
+
+### 推导的结果与估计
+
+`python3 -I fork/tools/nvfp4_sm120_table.py derive <N K ...>` 打印每个形状与 token 数的选择和一个估计（模型，不是测量：每 SM 的 FP4 速率取 813 TFLOP/s ÷ 170（CUTLASS 128 tile 在 4B prompt 形状上的实测最好值）或 1676 TFLOP/s ÷ 170（稠密峰值）；权重按 1.509 TB/s 读（fork 对 5090 解码行的拟合）；每个 kernel 加 1.86 µs 的固定开销；stream-K 加 1 µs fixup）。2–63 个 token 时（与 token 数无关，因为 token tile 只有一个）：
+
+| 形状（行 × K） | 表 | 128 行 tile 的 CTA（忙碌） | 估计 µs：表 / 256 tile（813 速率） | 同上（峰值速率） |
+|---|---|---|---|---|
+| 4096 × 4096（9B o，注意力的 q、gate 段，GDN 的 z 段） | 128sk | 32（0.188） | 9.9 / 58.0 | 8.1 / 29.1 |
+| 4096 × 12288（9B down） | 128sk | 32（0.188） | 20.6 / 170.3 | 20.6 / 83.5 |
+| 8192 × 4096（9B GDN 的 qkv 段） | 128sk | 64（0.376） | 14.4 / 58.0 | 14.4 / 29.1 |
+| 24576 × 4096（9B gate/up） | 128sk | 192（0.565） | 39.4 / 114.1 | 39.4 / 56.3 |
+| 4096 × 3840（Gemma 3 12B q） | 128sk | 32（0.188） | 9.9 / 54.5 | 7.7 / 27.4 |
+| 30720 × 3840（Gemma 3 12B gate/up） | 128sk | 240（0.706） | 45.8 / 107.1 | 45.8 / 52.9 |
+| 1024 行（9B 注意力的 k、v 段）；2048、3840 行（Gemma 3 12B k/v、o、down） | cuBLASLt（不变） | — | — | — |
+
+估计里 256 tile 在 o 与 down 上慢 4–8 倍，主要是它对 63 个以下 token 仍算 256 行、又只有 32 个 CTA；但 cuBLASLt 没有模型，GB10 上它在这一区间比 256 tile 快约 1.9 倍，所以真正的对手可能是 cuBLASLt 而不是 256 tile，只有 route bench 能定。引擎级的预测是路线图的 +20–40%（GB10 的类比实测 +32%），这里没有更好的数字。
+
+### 一次运行填满表
+
+`sinfer_nvfp4_route_bench bench <形状>`（卡上目录的 T98-route-bench，`SUROGATE_NVFP4_BENCH_T=2,3,4,6,8,12,16,24,32,48,63,64,256`）在 Qwen3.5-9B 与 Gemma 3 12B 引擎实际调用的 GEMM（4096×4096、4096×12288、8192×4096、1024×4096、24576×4096、4096×3840、2048×3840、3840×4096、30720×3840、3840×15360；注意力与 GDN 按分段）上为每个宽度计时 cuBLASLt 与六个 CUTLASS tile。它只在 T = 8、32、128 对 cuBLASLt 检查结果，其余宽度只计时；所以卡上目录的这一项先跑 fork 的 `sinfer_fork_nvfp4_sm120_widths_test`（`fork/native/tests/test-fork-nvfp4-sm120-widths.cpp`，serve 测试，ctest 同名）：同样的十个形状、2–63 的每个宽度，六个 tile 都与 cuBLASLt 比较（相对误差 ≤ 1e-2，与 route bench 相同的界），表在这张卡上选的 tile 标为 `<- table`，有 `WRONG` 时退出码 1，这一项就失败。另外，route bench 的计时循环不在 graph 里，每次直接调用 `nvfp4_cutlass_gemm`：每次都在主机上做 `can_implement`/`initialize`，stream-K tile 还要取工作区并排一个清零屏障标志的 memset。引擎在捕获的解码 graph 里只重放 kernel 与 memset 节点，不付主机那一份。主机这一份比 kernel 短时被异步队列盖住，比 kernel 长时算进了每格的 µs（没有在这里测）；所以只差几微秒的格（尤其 128sk 对 128swap）以引擎 A/B 为准。然后：
+
+```sh
+python3 -I fork/tools/nvfp4_sm120_table.py from-bench <运行目录>/stdout.txt \
+    --write fork/native/include/surogate_fork/nvfp4_sm120_tile_rows.inc
+```
+
+工具对每个 (形状, 宽度) 取最快的路由（推导的 tile 在 3% 之内时保留它），把宽度扩成到下一个测量宽度之前的区间（第一个从 2 开始，最后一个到 63），合并相邻的相同选择，写出 C++ 行，并打印每个形状在所测宽度上行规则、推导、表与逐格最优的时间和（`SUMMARY … derived_speedup=… table_speedup=…`）。bench 反复计时同一个权重，这些权重都小于 96 MB 的 L2，所以是 L2 热的数字，引擎里会更慢；重新编译 serve 后用引擎 A/B 定论。
+
+### 与已有开关的组合
+
+- T46（`SUROGATE_SERVE_NVFP4_GENERIC_GEMV_FUSED=1`）：只管 1 个 token，表从 2 个 token 起，两者不重叠；一起打开时 1 个 token 走 GEMV、2–63 个 token 走表。
+- `SUROGATE_SERVE_NVFP4_CUBLASLT_MIN_TOKENS` 调低时，注册形状在 64 个 token 以下也会进入 `nvfp4_cublaslt_gemm`，表同样作用于它们（推导只按行数与 K）；`SUROGATE_SERVE_NVFP4_CUBLASLT=0` 只关掉注册形状的这条路由，通用形状照旧经过表。
+- MTP 验证轮（2–4 个 token）与多用户解码都在表的区间里；prompt 轮（≥ 64 个 token）与 GB10 不受影响。
+
+### RTX 5090 上的测量
+
+1. T98-route-bench（先过 widths 检查：2–63 每个宽度上没有 `WRONG`），然后用上面的命令写出实测行，记下 SUMMARY（行规则对表的时间和）。否定：256 tile 在多数格上最快，或 cuBLASLt 在所有 4096 行以上的格上都最快（推导不成立，表只应放实测行）。
+2. 重新编译 serve，跑 T98-u1 到 T98-u16（Qwen3.5-9B NVFP4，A 不设开关，B 为 `table`）：4–16 用户生成 tok/s 至少 1.2 倍（路线图标准），1 用户与 A 相同（不经过表），512 token prompt 的 TTFT 不变；显存峰值多约 64 MiB（每个捕获线程一份 stream-K 工作区）。
+3. nsys：一轮内 CUTLASS kernel 的个数与 memset 节点（stream-K 每次调用清零屏障标志）；memset 节点使小形状变慢时，把那些形状的实测行改成 128swap 或 cuBLASLt。

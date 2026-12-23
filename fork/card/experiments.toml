@@ -3490,3 +3490,188 @@ excluded = [
 ]
 priority = 8
 est_s = 240
+
+# -- T97：训练 SM120 NVFP4 GEMM 的按形状 stream-K；T98：服务端 SM 12.0 的 2–63 token NVFP4 tile 表 ----------------
+[tool.fp4_streamk_run]
+candidates = [["fork/native/bench/fp4-streamk/run.sh"]]
+[tool.nvfp4_route_bench]
+candidates = [["csrc/build-serve/serve_tests/sinfer_nvfp4_route_bench"], ["csrc/build-serve/serve_bench/sinfer_nvfp4_route_bench"]]
+
+# run.sh bench：按 SUROGATE_FORK_FP4_SCHED 的四个取值各起一个进程，同一进程里再直接调用 stream-K kernel；VERDICT 行给出每个形状的
+# dp/sk/auto/dp128 时间、sk 的加速、dp128 与 dp 是否逐位相同、stream-K 是否确定且在 1e-2 内。OUT 只从环境变量取，经 env(1) 给出。
+[workload.fp4-streamk-bench]
+kind = "command"
+domain = "train"
+desc = "fork/native/bench/fp4-streamk/run.sh bench（T97，链接 csrc/build 的 libsurogate-common.so）"
+cmd = ["env", "OUT={work}/fp4-streamk", "{tool.fp4_streamk_run}", "bench", "{root}/csrc/build"]
+compare = false
+warmup_runs = 0
+est_s = 300
+[workload.fp4-streamk-bench.metrics]
+sk_speedup_512 = { reader = "regex", pattern = 'VERDICT M=4096 N=4096 K=24576 .*?sk_speedup=([\d.]+)', better = "higher", kind = "speed", unit = "×", label = "sk/dp 加速（4096×4096×24576，512 个 tile）" }
+sk_speedup_480 = { reader = "regex", pattern = 'VERDICT M=4096 N=3840 K=24576 .*?sk_speedup=([\d.]+)', better = "higher", kind = "speed", unit = "×", label = "sk/dp 加速（4096×3840×24576，480 个 tile）" }
+sk_speedup_8b_o = { reader = "regex", pattern = 'VERDICT M=4096 N=4096 K=4096 .*?sk_speedup=([\d.]+)', better = "higher", kind = "speed", unit = "×", label = "sk/dp 加速（8B o，4096³）" }
+dp_us_512 = { reader = "regex", pattern = 'VERDICT M=4096 N=4096 K=24576 dp_us=([\d.]+)', better = "lower", kind = "speed", unit = "µs", label = "dp（512 个 tile）" }
+dp_us_480 = { reader = "regex", pattern = 'VERDICT M=4096 N=3840 K=24576 dp_us=([\d.]+)', better = "lower", kind = "speed", unit = "µs", label = "dp（480 个 tile）" }
+dp128_identical = { reader = "regex", pattern = 'dp128_bit_identical=1', agg = "count", better = "none", kind = "info", label = "dp128 与 dp 逐位相同的形状数（共 10）" }
+stream_k_ok = { reader = "regex", pattern = 'stream_k_ok=1', agg = "count", better = "none", kind = "info", label = "stream-K 确定且在 1e-2 内的形状数（共 10）" }
+
+# sinfer_nvfp4_route_bench 在 Qwen3.5-9B 与 Gemma 3 12B 引擎实际调用的 GEMM（attn/GDN 按分段，不是父矩阵）上逐宽度计时 cuBLASLt 与六个 CUTLASS tile；
+# 宽度取 2–63 内的 11 个点与两个 prompt 宽度。fork/tools/nvfp4_sm120_table.py from-bench 把 stdout.txt 变成 T98 的实测行。
+[workload.nvfp4-route-bench]
+kind = "command"
+domain = "serve"
+desc = "sinfer_nvfp4_route_bench bench（T98 的表）"
+cmd = ["{tool.nvfp4_route_bench}", "bench", "4096", "4096", "4096", "12288", "8192", "4096", "1024", "4096", "24576", "4096", "4096", "3840", "2048", "3840", "3840", "4096", "30720", "3840", "3840", "15360"]
+env = { SUROGATE_NVFP4_BENCH_T = "2,3,4,6,8,12,16,24,32,48,63,64,256" }
+compare = false
+warmup_runs = 0
+est_s = 600
+[workload.nvfp4-route-bench.metrics]
+wrong = { reader = "regex", pattern = 'tile checks WRONG', agg = "count", better = "lower", kind = "info", label = "与 cuBLASLt 不符的形状数" }
+best_128sk = { reader = "regex", pattern = 'T=\s*(?:[2-9]|[1-5]\d|6[0-3])  best cutlass_128sk ', agg = "count", better = "none", kind = "info", label = "2–63 token 中 128sk 最快的格数" }
+best_256 = { reader = "regex", pattern = 'T=\s*(?:[2-9]|[1-5]\d|6[0-3])  best cutlass_256 ', agg = "count", better = "none", kind = "info", label = "2–63 token 中 256（行规则的 tile）最快的格数" }
+
+[[experiment]]
+id = "T97-bench"
+topic = "T97"
+title = "训练 NVFP4 GEMM 的 stream-K：kernel 时间、确定性与 dp128 的逐位比较"
+source = "fork/docs/performance.md#训练-nvfp4-gemm-的按形状-stream-kledger-t97"
+mode = "record"
+workload = "fp4-streamk-bench"
+class = "different"
+checks = [{ name = "probe", cmd = ["{tool.fp4_streamk_run}", "probe", "{root}/csrc/build", "2048", "4096"], reject = 'header_matches=0' }]
+reads = ["sk_speedup_512", "sk_speedup_480", "sk_speedup_8b_o", "dp_us_512", "dp_us_480", "dp128_identical", "stream_k_ok"]
+pass = "probe 退出码 0（头文件与 CUTLASS 的分解一致）。dp 的 512 个 tile 约为 480 个 tile 的 1.33 倍时间（数据并行的波次预测）；sk 在 512 tile 的两个形状上至少快 10%（路线图标准），在 480 tile 与 auto 不选的形状上慢不超过 2%；10 个形状 stream_k_ok 都是 1。dp128 逐位相同的数记下：10 个都相同时 dp128 可作为逐位相同的候选另测速度。"
+refute_text = "512 tile 只比 480 tile 慢 1.1 倍以内（尾波不是瓶颈，T97 无用），或 sk 在 512 tile 上快不到 3%：fixup 吃掉了收益，auto 的门槛要提高。stream_k_ok 为 0：不确定或误差过大，开关不能用。"
+reads_text = "每个 VERDICT 行的 auto_us 应等于 dp_us 或 sk_us 中 auto 选的那个；各进程 *.stderr 的 [fork T97] 行写出每个形状的选择：人工。"
+priority = 3
+est_s = 400
+
+[[experiment]]
+id = "T97-qwen3-8b-{s}"
+topic = "T97"
+title = "训练 NVFP4 GEMM 的按形状 stream-K：LoRA FP4 步时间（SUROGATE_FORK_FP4_SCHED）"
+source = "fork/docs/performance.md#训练-nvfp4-gemm-的按形状-stream-kledger-t97"
+workload = "sft"
+model = "qwen3-8b"
+class = "different"
+matrix = { s = ["auto", "sk"] }
+id_format = "T97-qwen3-8b-{s}"
+vars = { base_yaml = "examples/sft/qwen3/qwen3-lora-fp4.yaml", steps = "50" }
+b = { env = { SUROGATE_FORK_FP4_SCHED = "{s}" } }
+b_expect = ['\[fork T97\] SUROGATE_FORK_FP4_SCHED=']
+compare = false
+primary = "step_ms"
+reads = ["step_ms", "tok_s", "peak_mib"]
+expect = [{ metric = "step_ms", max_ratio = 0.97 }]
+refute = [{ metric = "step_ms", verdict = "worse" }]
+pass = "8B 的步时间至少短 3%（路线图标准；LoRA 只有前向与输入梯度的 GEMM 用 NVFP4，探针估计 auto 的 GEMM 时间约 0.85–0.90 倍，步时间的份额未测）。显存峰值不变（工作区是已有的 128 MiB）。loss 与 A 不逐位相同，在 SR 噪声内即可。"
+refute_text = "步时间不变或变长：看 nsys 的 GEMM kernel 时间，确认 [fork T97] 行里 auto 选了哪些形状。"
+reads_text = "B 侧日志里每个形状一行 [fork T97] FP4 GEMM M=… 的选择；loss 曲线与 A 的差：人工。"
+priority = 4
+est_s = 900
+
+[[experiment]]
+id = "T97-qwen3-0_6b-{s}"
+topic = "T97"
+title = "训练 NVFP4 GEMM 的按形状 stream-K：0.6B LoRA FP4 步时间不变（SUROGATE_FORK_FP4_SCHED）"
+source = "fork/docs/performance.md#训练-nvfp4-gemm-的按形状-stream-kledger-t97"
+workload = "sft"
+model = "qwen3-0_6b"
+class = "different"
+matrix = { s = ["auto", "sk"] }
+id_format = "T97-qwen3-0_6b-{s}"
+vars = { base_yaml = "examples/sft/qwen3/qwen3-lora-fp4.yaml", steps = "50" }
+b = { env = { SUROGATE_FORK_FP4_SCHED = "{s}" } }
+b_expect = ['\[fork T97\] SUROGATE_FORK_FP4_SCHED=']
+compare = false
+primary = "step_ms"
+reads = ["step_ms", "tok_s", "peak_mib"]
+expect = [{ metric = "step_ms", max_ratio = 1.01 }]
+refute = [{ metric = "step_ms", verdict = "worse" }]
+pass = "0.6B 不慢（B/A ≤ 1.01；探针估计 auto 的 LoRA GEMM 时间约 0.94 倍，小 GEMM 上每次 stream-K 调用的 memset 节点未计入，步时间的份额未测，所以这里不要求 3%）。显存峰值不变（工作区是已有的 128 MiB）。loss 与 A 不逐位相同，在 SR 噪声内即可。"
+refute_text = "步时间不变或变长：看 nsys 的 GEMM kernel 时间，确认 [fork T97] 行里 auto 选了哪些形状。"
+reads_text = "B 侧日志里每个形状一行 [fork T97] FP4 GEMM M=… 的选择；loss 曲线与 A 的差：人工。"
+priority = 4
+est_s = 900
+
+[[experiment]]
+id = "T97-dp128-{m}"
+topic = "T97"
+title = "训练 NVFP4 GEMM 全用 128×128 tile：是否与上游逐位相同"
+source = "fork/docs/performance.md#训练-nvfp4-gemm-的按形状-stream-kledger-t97"
+workload = "sft"
+model = "{m}"
+class = "identical"
+matrix = { m = ["qwen3-0_6b"] }
+id_format = "T97-dp128-{m}"
+vars = { base_yaml = "examples/sft/qwen3/qwen3-lora-fp4.yaml", steps = "30" }
+b = { env = { SUROGATE_FORK_FP4_SCHED = "dp128" } }
+b_expect = ['\[fork T97\] SUROGATE_FORK_FP4_SCHED=dp128']
+primary = "step_ms"
+reads = ["step_ms", "tok_s"]
+pass = "loss 与 norm 序列逐位相同（输出比较通过）：128 tile 与 256 tile 对每个输出元素做同样顺序的 MMA。步时间只记录。"
+refute_text = "序列不同：两个 tile 的累加顺序不同，dp128 只能当作不同结果的选项。"
+priority = 6
+est_s = 600
+
+[[experiment]]
+id = "T98-route-bench"
+topic = "T98"
+title = "SM 12.0 NVFP4 tile 表：2–63 token 的路由表（一次运行填满表）"
+source = "fork/docs/performance.md#服务端-sm-120-的-nvfp4-tile-表ledger-t98"
+mode = "record"
+workload = "nvfp4-route-bench"
+class = "different"
+checks = [{ name = "widths", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_fork_nvfp4_sm120_widths_test$", "--output-on-failure"], reject = 'No tests were found|\*\*\*Skipped|The following tests did not run|WRONG' }]
+reads = ["wrong", "best_128sk", "best_256"]
+pass = "widths 检查通过（sinfer_fork_nvfp4_sm120_widths_test：六个 tile 在 2–63 的每个宽度上与 cuBLASLt 一致；route bench 自己只在 T = 8、32、128 检查）；wrong 为 0。2–63 token 中 256 tile（行规则）几乎从不最快，128sk 或 128swap 在 4096 行以上的权重上最快（由 CTA 数推出的估计：o 与 down 上快 4–8 倍，见 performance.md）。"
+refute_text = "256 tile 在多数格上最快，或 cuBLASLt 在所有 4096 行以上的格上最快：推导不成立，表应只放实测行。"
+reads_text = "python3 -I fork/tools/nvfp4_sm120_table.py from-bench <运行目录>/stdout.txt --write fork/native/include/surogate_fork/nvfp4_sm120_tile_rows.inc：写出实测行并打印每个形状行规则、推导、表与最优的时间和（SUMMARY 行）；注意这些权重都小于 96 MB 的 L2，bench 反复计时同一个权重，各格的 µs 是 L2 热的数字，引擎里一轮读过所有层的权重时会更慢，以引擎 A/B 为准。重新编译 serve 后跑 T98-u1 到 T98-u16：人工。"
+priority = 3
+est_s = 600
+
+[[experiment]]
+id = "T98-u{u}"
+topic = "T98"
+title = "SM 12.0 NVFP4 tile 表：Qwen3.5-9B NVFP4 的解码（SUROGATE_SERVE_NVFP4_SM120_RULE=table）"
+source = "fork/docs/performance.md#服务端-sm-120-的-nvfp4-tile-表ledger-t98"
+workload = "serve-board"
+model = "q35-9b-nvfp4"
+class = "different"
+matrix = { u = [4, 8, 16] }
+id_format = "T98-u{u}"
+vars = { users = "{u}" }
+b = { env = { SUROGATE_SERVE_NVFP4_SM120_RULE = "table" } }
+b_expect = ['\[fork T98\] SUROGATE_SERVE_NVFP4_SM120_RULE=table: 2-63 token']
+primary = "decode_tok_s"
+reads = ["decode_tok_s", "ttft_p50_ms", "peak_mib", "runtime_mib"]
+expect = [{ metric = "decode_tok_s", min_ratio = 1.2 }]
+refute = [{ metric = "decode_tok_s", max_ratio = 1.0 }, { metric = "ttft_p50_ms", verdict = "worse" }]
+pass = "4–16 用户的生成 tok/s 至少 1.2 倍（路线图 R4 标准）；1 用户见 T98-u1；512 token prompt 的 TTFT 不变（64 token 以上不经过表）。显存峰值多出约 64 MiB（每个捕获线程的 stream-K 工作区）。"
+refute_text = "4–16 用户不快：先看 T98-route-bench 的表；cuBLASLt 若已经接近最优，推导出的 tile 就没有空间。"
+reads_text = "greedy 输出比较的不同从第一处分歧起是预期的（其他 tile、其他累加顺序）；nsys 一轮内 CUTLASS kernel 与 memset 节点的数目：人工。"
+priority = 4
+est_s = 1800
+
+[[experiment]]
+id = "T98-u1"
+topic = "T98"
+title = "SM 12.0 NVFP4 tile 表：Qwen3.5-9B NVFP4 单用户解码不变（SUROGATE_SERVE_NVFP4_SM120_RULE=table）"
+source = "fork/docs/performance.md#服务端-sm-120-的-nvfp4-tile-表ledger-t98"
+workload = "serve-board"
+model = "q35-9b-nvfp4"
+class = "different"
+vars = { users = "1" }
+b = { env = { SUROGATE_SERVE_NVFP4_SM120_RULE = "table" } }
+b_expect = ['\[fork T98\] SUROGATE_SERVE_NVFP4_SM120_RULE=table: 2-63 token']
+primary = "decode_tok_s"
+reads = ["decode_tok_s", "ttft_p50_ms", "peak_mib", "runtime_mib"]
+expect = [{ metric = "decode_tok_s", min_ratio = 0.98 }]
+refute = [{ metric = "decode_tok_s", verdict = "worse" }, { metric = "ttft_p50_ms", verdict = "worse" }]
+pass = "1 用户的生成 tok/s 与 A 相同（B/A ≥ 0.98）：一轮 1 个 token，不经过表（表从 2 个 token 起，推测解码默认关）；512 token prompt 的 TTFT 不变。显存峰值多出约 64 MiB（每个捕获线程的 stream-K 工作区）。"
+refute_text = "1 用户变慢：表外的代价（预热的工作区、日志或路由判断）进了每轮解码；看 nsys 里 1 token 轮是否出现 CUTLASS kernel。"
+reads_text = "greedy 输出预期与 A 相同（1 token 的解码轮不经过表）；若有分歧，查哪一轮的 token 数落在 2–63：人工。"
+priority = 4
+est_s = 1800

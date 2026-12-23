@@ -216,4 +216,7 @@ bool nvfp4_cutlass_gemm(const std::uint8_t* act_codes, const std::uint8_t* act_s
     }
 }
 
+// fork T98: this thread's stream-K workspace, built before a graph capture can need it.
+void nvfp4_cutlass_streamk_prewarm() { (void)streamk_workspace(0, nullptr); }
+
 } // namespace sinfer::ops::detail

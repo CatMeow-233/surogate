@@ -23,6 +23,8 @@ function(surogate_fork_configure_common target)
         "${SUROGATE_FORK_NATIVE_DIR}/src/fp8_frozen_direct.cu"
         "${SUROGATE_FORK_NATIVE_DIR}/src/fp8_frozen_dispatch.cpp")
     target_sources(${target} PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/src/kd_tail_bucket.cu")   # T71: the tail-bucket row pass
+    # T97: the stream-K training NVFP4 GEMM and SUROGATE_FORK_FP4_SCHED (matmul_cutlass_fp4_sm120.cu calls both)
+    target_sources(${target} PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/src/nvfp4_sm120_streamk.cu")
     surogate_fork_add_cpu_step_kernels(${target})
 endfunction()
 
@@ -335,6 +337,30 @@ function(_surogate_fork_attach_serve)
                 "$<FILTER:$<TARGET_OBJECTS:sinfer_ops>,INCLUDE,/decode_pdl\\.cu\\.o$>"
                 "$<FILTER:$<TARGET_OBJECTS:sinfer_ops>,INCLUDE,/ggml_decode_fusion\\.cu\\.o$>")
         endif()
+    endif()
+    # T98's GPU check (serve tests only): tests/test-fork-nvfp4-sm120-widths.cpp runs every CUTLASS tile against
+    # cuBLASLt at each width 2..63 the SM 12.0 tile table answers (upstream's route bench checks 8, 32 and 128). It
+    # takes upstream's route bench's sources for the weight generator (linear_test_common.cpp), its include
+    # directories, options and libraries, adds the fork include root, lands beside it and joins serve-tests.
+    if(TARGET sinfer_nvfp4_route_bench)
+        get_target_property(_t98_dir sinfer_nvfp4_route_bench SOURCE_DIR)
+        add_executable(sinfer_fork_nvfp4_sm120_widths_test EXCLUDE_FROM_ALL
+            "${SUROGATE_FORK_NATIVE_DIR}/tests/test-fork-nvfp4-sm120-widths.cpp"
+            "${_t98_dir}/ops/linear/linear_test_common.cpp")
+        foreach(property INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS LINK_LIBRARIES)
+            get_target_property(value sinfer_nvfp4_route_bench ${property})
+            if(value)
+                set_property(TARGET sinfer_fork_nvfp4_sm120_widths_test PROPERTY ${property} "${value}")
+            endif()
+        endforeach()
+        target_include_directories(sinfer_fork_nvfp4_sm120_widths_test PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/include")
+        get_target_property(test_dir sinfer_nvfp4_route_bench BINARY_DIR)
+        set_target_properties(sinfer_fork_nvfp4_sm120_widths_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${test_dir}")
+        if(TARGET serve-tests)
+            add_dependencies(serve-tests sinfer_fork_nvfp4_sm120_widths_test)
+        endif()
+        add_test(NAME sinfer_fork_nvfp4_sm120_widths_test COMMAND sinfer_fork_nvfp4_sm120_widths_test)
+        set_tests_properties(sinfer_fork_nvfp4_sm120_widths_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
     endif()
 endfunction()
 cmake_language(DEFER DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" CALL _surogate_fork_attach_serve)

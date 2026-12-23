@@ -478,6 +478,20 @@ git log --oneline HEAD..MERGE_HEAD -- <文件>                # 上游改了什�
 - 解决：以上游为准，再把各处放回。上游改了分区表（任何一张）时，把新表放进 `_in` 形式，表 2 仍是“表 1 到 64K、之后 512 键”，并改 `test_upstream_tables_unchanged` 与 host check 里引用的数值；上游在设备代码里新增对单参数 `gqa_key_partition` 的调用时，改成 `_in(…, partition_table)` 并把表传进去（`test_kernels_read_only_the_table_they_are_given` 只查这两个 kernel）。上游给 partial kernel 或 reducer 加参数、改 staging 循环（`stage_cache_pair`、`from_new` 的条件、零填充）或共享内存布局（`GqaSmallTTcSmem`、`GqaSmallTTcResidentSmem`）时，`ring_stage` 跟着改成同样的加载，`test_ring_issues_the_plain_loads_and_skips_only_the_synchronous_stage` 的 pin 会失败；循环的槽与等待仍按 `ring_slot_k` 与 `kb + 1 < key_blocks` 写（pin 与 host check 的调度重放检查这两处）。上游自己让 sm_120 用细分区或给 BF16 tile 做多级流水时，比较两种做法，再决定是否删去 T95 或 T96。
 - 测试：`fork/patches/tests/native/test_gqa_decode_partitions.py`（host check 与 SASS 需要 nvcc，不需要 GPU）；GPU 主机上 `ctest -R '^sinfer_gqa_(attention|long_context)_((fine|long)_partitions|decode_ring)_on_test$'`。
 
+### T97 训练 SM120 NVFP4 GEMM 的按形状 stream-K（`SUROGATE_FORK_FP4_SCHED`，默认 `dp`）
+
+- 文件：`csrc/src/recipes/nvfp4/kernels/matmul_cutlass_fp4_sm120.cu`，两处：`cute/tensor.hpp` 之后 include `surogate_fork/nvfp4_sm120_streamk.h`；`matmul_cutlass_fp4_sm120_alpha` 开头调用 `kernel_for(M, N, K)`，答 `Sk256` 且 fork 的启动成功时返回，`M < 512` 或答 `Dp128` 时走上游的小 kernel。BF16 存储与 FP32 的入口不动。kernel 在 `fork/native/src/nvfp4_sm120_streamk.cu`（类型在 `nvfp4_sm120_streamk_kernel.cuh`），原因与 5090 检查见 [performance.md](performance.md#训练-nvfp4-gemm-的按形状-stream-kledger-t97)。
+- 反向回放：还没有做；照“测量依据”的方法补上，记进 T97 的 `conflict_history`。
+- 解决：以上游为准，再把两处放回。fork 的 kernel 复制了上游 `alpha_ptr::large` 的构建参数：`test_fp4_sched.py` 对上游 `namespace alpha_ptr` 做摘要 pin，并逐项比较元素类型、布局、对齐与两个 builder 的参数（只允许 schedule 与 scheduler 不同）。pin 失败时按上游的新参数改 `nvfp4_sm120_streamk_kernel.cuh`，再更新摘要。头文件里 stream-K 分解的模型照 CUTLASS v4.6.1（`tile_scheduler_params.h` 的 `get_num_sk_tiles`、`get_num_sk_units`）写成：上游升级 CUTLASS 时在有 nvcc 的主机上跑 `fork/native/bench/fp4-streamk/run.sh probe <构建目录>`，`header_mismatches` 不为 0 就按新版改头文件与主机检查里的已知答案。上游自己给 SM120 NVFP4 GEMM 加 stream-K 或按形状选 tile 时，比较两种做法，再决定是否删去 T97。
+- 测试：`fork/patches/tests/native/test_fp4_sched.py`（`fork/dev test patches`，不需要 GPU；找到 nvcc 与 CUTLASS 时还跑探针）；GPU 上 `fork/native/bench/fp4-streamk/run.sh bench csrc/build`。
+
+### T98 服务端 SM 12.0 的 2–63 token NVFP4 tile 表（`SUROGATE_SERVE_NVFP4_SM120_RULE=table`，默认 `rows`）
+
+- 文件：`csrc/src/serve/ops/linear/nvfp4/nvfp4_cublaslt.cpp`，三处：include `surogate_fork/nvfp4_sm120_tile_rule_device.h`；`nvfp4_cublaslt_prewarm` 在表打开时调用 `nvfp4_cutlass_streamk_prewarm`；`nvfp4_cutlass_tile_for` 在 GB10 的规则之后、行规则之前问表。`csrc/src/serve/ops/linear/w8a8/w4fp4_cutlass_gemm.h` 与 `.cu` 各一处：声明与定义 `nvfp4_cutlass_streamk_prewarm()`（为调用线程建立 stream-K 工作区）。表在 `fork/native/include/surogate_fork/nvfp4_sm120_tile_rule.h`，实测行在 `nvfp4_sm120_tile_rows.inc`（由 `fork/tools/nvfp4_sm120_table.py` 生成），原因与 5090 检查见 [performance.md](performance.md#服务端-sm-120-的-nvfp4-tile-表ledger-t98)。
+- 反向回放：还没有做；照“测量依据”的方法补上，记进 T98 的 `conflict_history`。
+- 解决：以上游为准，再把各处放回；表必须排在显式的 `SUROGATE_SERVE_NVFP4_CUTLASS` 与 GB10 规则之后。`test_nvfp4_sm120_table.py` pin 住上游的 tile 编号（`cutlass_tile_setting` 的解析与 `bench_nvfp4_routes.cpp` 的表）、stream-K tile 用 CUTLASS 的默认分解（头文件的 `stream_k_spreads` 照它写成）与 `streamk_workspace` 的存在。上游改 tile 编号、增加 tile、改 stream-K 的分解或工作区时，按新代码改头文件与工具；上游自己给 SM 12.0 做了按形状的小 token 规则时，比较两种做法，再决定是否删去 T98。实测行与上游无关，但 tile 编号变了要重新跑一次 route bench。
+- 测试：`fork/patches/tests/native/test_nvfp4_sm120_table.py`（`fork/dev test patches`，不需要 GPU）；GPU 上 ctest `sinfer_fork_nvfp4_sm120_widths_test`（`fork/native/tests/test-fork-nvfp4-sm120-widths.cpp`，serve 测试：六个 tile 在 2–63 的每个宽度上对 cuBLASLt）。它沿用 route bench 的 `Operands` 写法与 `linear_test_common.cpp` 的权重生成；上游改了这两处或让 route bench 自己检查所有宽度时（pin 住的是 `{8, 32, 128}` 那一行），按新代码改它或删去它。
+
 ### 移动过的上游笔记与删除的文件
 
 - 上游修改已移动的笔记：没有冲突，修改合入 `docs/upstream-notes/` 中的文件。

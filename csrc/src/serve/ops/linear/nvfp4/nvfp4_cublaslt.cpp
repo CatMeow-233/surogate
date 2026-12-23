@@ -3,6 +3,7 @@
 
 #include "core/device.h"
 #include "core/engine_context.h"
+#include "surogate_fork/nvfp4_sm120_tile_rule_device.h" // fork T98: SUROGATE_SERVE_NVFP4_SM120_RULE
 
 #include <cublasLt.h>
 
@@ -168,7 +169,11 @@ const Plan& plan_for(DeviceState& state, const PlanKey& key, const void* a_scale
 
 } // namespace
 
-void nvfp4_cublaslt_prewarm() { (void)state_for_current_device(); }
+void nvfp4_cublaslt_prewarm() {
+    (void)state_for_current_device();
+    // fork T98: the table picks the stream-K tiles, whose workspace a capture cannot allocate.
+    if (surogate_fork::nvfp4_sm120::table_sm_count() > 0) { nvfp4_cutlass_streamk_prewarm(); }
+}
 
 bool nvfp4_cublaslt_route(std::int32_t tokens) {
     static const bool enabled = [] {
@@ -246,6 +251,14 @@ int nvfp4_cutlass_tile_for(std::int32_t rows, std::int32_t k, std::int32_t token
     const int setting = cutlass_tile_setting();
     if (setting != kCutlassPolicy && setting != kRowsPolicy) { return setting; }
     if (setting == kCutlassPolicy && device_is_gb10()) { return gb10_tile(rows, k, tokens); }
+    // fork T98: SUROGATE_SERVE_NVFP4_SM120_RULE=table answers 2-63 tokens on SM 12.0 (default:
+    // the rows rule).
+    if (setting == kCutlassPolicy) {
+        if (const int tile = surogate_fork::nvfp4_sm120::rule_tile(rows, k, tokens);
+            tile != surogate_fork::nvfp4_sm120::kNoChoice) {
+            return tile;
+        }
+    }
     return rows >= 4096 ? 1 : -1;
 }
 

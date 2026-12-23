@@ -43,6 +43,11 @@ bool nvfp4_cutlass_gemm(const std::uint8_t* act_codes, const std::uint8_t* act_s
                         void* residual_bf16, void* out_bf16, std::int32_t tokens, std::int32_t n,
                         std::int32_t k, int tile, cudaStream_t stream);
 
+// fork T98: allocate the calling thread's stream-K workspace (tiles 2 and 3) now, outside any
+// capture; the SM 12.0 tile table (SUROGATE_SERVE_NVFP4_SM120_RULE=table) calls it from
+// nvfp4_cublaslt_prewarm.
+void nvfp4_cutlass_streamk_prewarm();
+
 bool w4fp4_cutlass_gemm_residual(const std::uint8_t* act_codes, const std::uint8_t* act_sf_atom,
                                  const std::uint8_t* w_codes, const std::uint8_t* w_sf_atom,
                                  const float* alpha_one, void* residual_bf16, std::int32_t tokens,

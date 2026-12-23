@@ -206,6 +206,8 @@ Dependencies:
 
 ### R4. A 5090 size rule for generic NVFP4 from existing tiles
 
+**Status: implemented (T98), default off: `SUROGATE_SERVE_NVFP4_SM120_RULE=table|rows`. The table is derived from CTA counts on the card's SMs (128sk where CUTLASS's stream-K heuristic splits a >= 4096-row weight's 128-row tiles, else 128swap; narrower weights keep cuBLASLt), measured rows from one route-bench run override it (fork/tools/nvfp4_sm120_table.py), and the stream-K workspace is prewarmed before captures. Unmeasured; see [performance.md](../performance.md#服务端-sm-120-的-nvfp4-tile-表ledger-t98).**
+
 - **Evidence.**
   - `nvfp4_cutlass_tile_for` returns `rows >= 4096 ? 1 : -1` off GB10. `device_is_gb10` checks 12.1, so the 5090 (12.0) keeps the rows rule, which #134 measured on prompt rounds only.
   - On GB10, below 64 tokens, tile 1 took 1.9× cuBLASLt's time (3.5× the best tile). Gemma 4 12B at 8 users went from 131.2 to 172.8 tok/s.
