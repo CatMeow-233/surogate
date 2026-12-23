@@ -4611,3 +4611,101 @@ excluded = [
 ]
 priority = 8
 est_s = 1500
+
+# T110–T112：FP8 矩阵指令的速率（train-native #13、#14，零代码实验 Z7）----------------------------------------
+# 先跑 T111-probe：它决定 T110 值不值得在整步上测（判据见 performance.md 的“FP8 矩阵指令的速率”一节）。
+
+[tool.fp8_rate_run]
+candidates = [["fork/native/bench/fp8-rate/run.sh"]]
+
+[workload.fp8-rate]
+kind = "command"
+domain = "train"
+desc = "fork/native/bench/fp8-rate/run.sh csrc/build（编译探针，再跑一遍，有 nsys 与 cuobjdump 时给 cuBLASLt 的 kernel 命名并数 QMMA 的形式）"
+cmd = ["{tool.fp8_rate_run}", "{root}/csrc/build", "{work}/fp8-rate"]
+compare = false
+est_s = 900
+[workload.fp8-rate.metrics]
+ceiling_plain = { reader = "regex", pattern = 'ceiling form=plain_fp8_f32acc \S+ tflops=([\d.]+)', agg = "last", better = "none", kind = "info", unit = "TFLOP/s", label = "普通 FP8 指令（f32 累加）的速率上限" }
+ceiling_unit = { reader = "regex", pattern = 'ceiling form=unit_scale_fp8_f32acc \S+ tflops=([\d.]+)', agg = "last", better = "none", kind = "info", unit = "TFLOP/s", label = "block-scaled 单位 scale 指令的速率上限" }
+ceiling_ratio = { reader = "regex", pattern = 'ceiling_ratio unit_scale_over_plain=([\d.]+)', agg = "last", better = "none", kind = "info", label = "两种指令的速率比（约 2 才说明 GeForce 上普通形式是半速）" }
+cube_fwd_lt = { reader = "regex", pattern = 'gemm model=cube op=8192 pass=fwd \S+ \S+ \S+ backend=cublaslt_tuned tflops_cold=([\d.]+)', agg = "last", better = "none", kind = "info", unit = "TFLOP/s", label = "8192³ 前向：cuBLASLt（autotune 会选的算法）" }
+cube_dgrad_lt = { reader = "regex", pattern = 'gemm model=cube op=8192 pass=dgrad \S+ \S+ \S+ backend=cublaslt_tuned tflops_cold=([\d.]+)', agg = "last", better = "none", kind = "info", unit = "TFLOP/s", label = "8192³ 输入梯度（E4M3×E5M2）：cuBLASLt" }
+cube_fwd_bs = { reader = "regex", pattern = 'gemm model=cube op=8192 pass=fwd \S+ \S+ \S+ backend=cutlass_bs_128x128x128_coop tflops_cold=([\d.]+)', agg = "last", better = "none", kind = "info", unit = "TFLOP/s", label = "8192³ 前向：T110 的 kernel" }
+cube_fwd_plain = { reader = "regex", pattern = 'gemm model=cube op=8192 pass=fwd \S+ \S+ \S+ backend=cutlass_plain_128x128x128_coop tflops_cold=([\d.]+)', agg = "last", better = "none", kind = "info", unit = "TFLOP/s", label = "8192³ 前向：同一 kernel 换成普通指令" }
+est_lt_ms = { reader = "regex", pattern = 'estimate model=8b tokens=\d+ backend=cublaslt_tuned gemm_ms_lora=[\d.]+ gemm_ms_lora_recompute=([\d.]+)', agg = "last", better = "none", kind = "info", unit = "ms", label = "8B LoRA micro-step（重计算）的 FP8 GEMM 时间：cuBLASLt（kernel 计时之和，不是步时间）" }
+est_bs_ms = { reader = "regex", pattern = 'estimate model=8b tokens=\d+ backend=cutlass_bs_library gemm_ms_lora=[\d.]+ gemm_ms_lora_recompute=([\d.]+)', agg = "last", better = "none", kind = "info", unit = "ms", label = "同上：T110 的 kernel" }
+est_best_ms = { reader = "regex", pattern = 'estimate model=8b tokens=\d+ backend=cutlass_best_variant gemm_ms_lora=[\d.]+ gemm_ms_lora_recompute=([\d.]+)', agg = "last", better = "none", kind = "info", unit = "ms", label = "同上：每个形状最快的 CUTLASS 变体" }
+not_plain = { reader = "regex", pattern = '^verdict .* form=not_plain_only', agg = "count", better = "none", kind = "info", label = "cuBLASLt 超过普通指令上限 1.05 倍的形状数（不可能只用普通指令）" }
+plain_like = { reader = "regex", pattern = '^verdict .* form=consistent_with_plain', agg = "count", better = "none", kind = "info", label = "cuBLASLt 不超过普通指令上限的形状数" }
+bits_identical = { reader = "regex", pattern = '^bits .*identical=1', agg = "count", better = "none", kind = "info", label = "单位 scale 与普通指令逐位相同的形状数" }
+bits_differ = { reader = "regex", pattern = '^bits .*identical=0', agg = "count", better = "none", kind = "info", label = "两种指令结果不同的形状数（应为 0）" }
+oracle_bad = { reader = "regex", pattern = '_violations=[1-9]', agg = "count", better = "none", kind = "info", label = "fp64 oracle 界之外的行数（应为 0）" }
+moe_m10_gate_up_x = { reader = "regex", pattern = 'moe layer=m10 op=gate_up experts=32 rows=16384 n=\d+ k=\d+ routing=uneven .*?fp8_bs_speedup_cold=([\d.]+)', agg = "last", better = "none", kind = "info", label = "M10 gate_up、16k 行：FP8 分组 GEMM 对 BF16 的倍数（只算 GEMM）" }
+moe_wa_gate_up_x = { reader = "regex", pattern = 'moe layer=w-a op=gate_up experts=128 rows=16384 n=\d+ k=\d+ routing=uneven .*?fp8_bs_speedup_cold=([\d.]+)', agg = "last", better = "none", kind = "info", label = "W-A gate_up、16k 行：FP8 分组 GEMM 对 BF16 的倍数（只算 GEMM）" }
+moe_m10_gate_up_op_x = { reader = "regex", pattern = 'moe layer=m10 op=gate_up experts=32 rows=16384 n=\d+ k=\d+ routing=uneven backend=fp8_bs_with_quant .*?fp8_bs_op_speedup_cold=([\d.]+)', agg = "last", better = "none", kind = "info", label = "M10 gate_up、16k 行：T112 的整个 op（激活量化加分组 GEMM）对 BF16 的倍数" }
+moe_wa_gate_up_op_x = { reader = "regex", pattern = 'moe layer=w-a op=gate_up experts=128 rows=16384 n=\d+ k=\d+ routing=uneven backend=fp8_bs_with_quant .*?fp8_bs_op_speedup_cold=([\d.]+)', agg = "last", better = "none", kind = "info", label = "W-A gate_up、16k 行：T112 的整个 op（激活量化加分组 GEMM）对 BF16 的倍数" }
+sass_sf = { reader = "regex", pattern = '^sass kernel=.* mma=.*QMMA\.SF\.', agg = "count", better = "none", kind = "info", label = "cuBLASLt 用到的 kernel 中含 block-scaled 指令的个数" }
+sass_plain = { reader = "regex", pattern = '^sass kernel=.* mma=(QMMA\.16832\.F32|.*,QMMA\.16832\.F32)', agg = "count", better = "none", kind = "info", label = "cuBLASLt 用到的 kernel 中含普通 FP8 指令的个数" }
+
+[[experiment]]
+id = "T111-probe"
+topic = "T111"
+title = "FP8 矩阵指令：cuBLASLt 在 Qwen3 形状上达到哪种指令的速率（对比单位 scale 的 CUTLASS kernel）"
+source = "fork/docs/performance.md#fp8-矩阵指令的速率ledger-t110t112"
+mode = "record"
+workload = "fp8-rate"
+needs = ["csrc/build/compile_commands.json"]
+reads = ["ceiling_plain", "ceiling_unit", "ceiling_ratio", "cube_fwd_lt", "cube_dgrad_lt", "cube_fwd_bs", "cube_fwd_plain", "est_lt_ms", "est_bs_ms", "est_best_ms", "not_plain", "plain_like", "bits_identical", "bits_differ", "oracle_bad", "moe_m10_gate_up_x", "moe_wa_gate_up_x", "moe_m10_gate_up_op_x", "moe_wa_gate_up_op_x", "sass_sf", "sass_plain"]
+pass = "ceiling_ratio 约 2（普通 FP8 指令在这张卡上是半速）且 cube_fwd_lt 或 cube_dgrad_lt 低于约 600 TFLOP/s（路线图的门槛）、plain_like 多于 not_plain：cuBLASLt 用的是慢的形式，接着跑 T110-8b-lora（路线图估计 8B 步 −12–18%，算术见 performance.md）。bits_differ 与 oracle_bad 都是 0。"
+refute_text = "ceiling_ratio 接近 1（这张卡上没有半速，#13 的前提不成立），或 cuBLASLt 在所有形状上都超过普通指令上限（not_plain 等于形状数）且 est_bs_ms 不低于 est_lt_ms：T110 不带来速度，保持默认 cublaslt。bits_differ > 0 说明单位 scale 的指令不给出普通指令的位（比较的是只差 MMA atom 的孪生 kernel），T110 的说明要改。moe_*_op_x（含激活量化的整个 op）低于约 1.3：T112-moe 大概率看不出，可以不跑。"
+reads_text = "probe.txt 里每个形状的 algo 行（cuBLASLt 的 tile、stages、split-K）、kernels.txt 的 kernel 名字与 sass 行的 QMMA 形式、moe 行的 quant_ms_cold 与 routing=empty4 的行（零行的组）：人工。moe_*_x 只算 GEMM，路线图 2.5 倍的门槛指它；整个 op 看 moe_*_op_x（估计：GEMM 2.5 倍时 op 约 2.0 倍，算术见 performance.md）。cuBLASLt 不在 cuobjdump 能列出的 cubin 里的 kernel 写成 not_in_visible_cubins，这时只能按速率判断。"
+priority = 2
+est_s = 900
+
+[[experiment]]
+id = "T110-8b-lora"
+topic = "T110"
+title = "fp8-hybrid 的 FP8 矩阵乘走单位 scale 的 block-scaled CUTLASS kernel（Qwen3-8B LoRA）"
+source = "fork/docs/performance.md#fp8-矩阵指令的速率ledger-t110t112"
+workload = "sft"
+model = "qwen3-8b"
+class = "tolerance"
+vars = { base_yaml = "examples/sft/qwen3/qwen3-lora-fp8.yaml", steps = "50" }
+b = { env = { SUROGATE_FORK_FP8_GEMM = "cutlass_bs", SUROGATE_FORK_FP8_GEMM_TRACE = "1" } }
+b_expect = ['\[fp8 gemm\] cutlass_bs ran']
+b_reject = ['\[fp8 gemm\] cuBLASLt kept: the kernel declined', '\[fp8 gemm\] cuBLASLt kept: no sm_120a/sm_120f image']
+compare = { kind = "series", series = ["loss"], rtol = 1e-2 }
+primary = "step_ms"
+reads = ["step_ms", "tok_s", "peak_mib"]
+expect = [{ metric = "step_ms", verdict = "better" }]
+refute = [{ metric = "step_ms", verdict = "worse" }]
+pass = "loss 曲线在 1e-2 的相对容差内（估计的界：不同的累加顺序与 BF16 舍入）；步时间短于 cuBLASLt。估计（未测量）：T111 显示 cuBLASLt 是普通指令（约 510 TFLOP/s）时，8B 每 micro-step 少约 134 ms（759 ms 的 18%，重计算）；cuBLASLt 已在 700 TFLOP/s 时只少约 43 ms（6%）。峰值显存应不变（kernel 不分配）。"
+refute_text = "步时间不变或更长：T111 的数字会说明是 cuBLASLt 已用快的形式，还是这个 tile（128×128×128，两级流水）喂不饱；后者先换 T111 里更快的变体再测。"
+reads_text = "日志中的 [fp8 gemm] 行：每个形状一次 cutlass_bs ran，以及留给 cuBLASLt 的原因（应只有带 bias 的调用）：人工。"
+priority = 3
+est_s = 1200
+
+[[experiment]]
+id = "T112-moe"
+topic = "T112"
+title = "冻结的路由专家前向走单位 scale 的 FP8 分组 GEMM（LFM2-8B-A1B LoRA，M10 一类）"
+source = "fork/docs/performance.md#fp8-矩阵指令的速率ledger-t110t112"
+workload = "sft"
+model = "lfm2-8b-a1b"
+class = "different"
+vars = { base_yaml = "examples/sft/lfm2/lfm25-lora-bf16.yaml", steps = "50" }
+set = { per_device_train_batch_size = "2", gradient_accumulation_steps = "4" }
+b = { env = { SUROGATE_FORK_MOE_EXPERT_GEMM = "fp8_bs", SUROGATE_FORK_MOE_EXPERT_GEMM_TRACE = "1", SUROGATE_FP8_MOE_WEIGHT_CACHE = "1", SUROGATE_FP8_MOE_CACHE_BUDGET_MB = "12288" } }
+b_expect = ['\[moe fp8\] fp8_bs ran']
+b_reject = ['\[moe fp8\] BF16 kept: no sm_120a/sm_120f image']
+compare = false
+primary = "step_ms"
+reads = ["step_ms", "tok_s", "peak_mib"]
+expect = [{ metric = "step_ms", verdict = "better" }]
+refute = [{ metric = "step_ms", verdict = "worse" }]
+pass = "步时间更短（路线图估计专家前向加回放每层每 micro-batch 7.0→约 4.1 ms，约 −60 ms/micro-batch；未测量）；50 步 loss 与 BF16 的曲线接近（FP8 前向，结果不同，只记录）；峰值显存多出专家 FP8 图像（每个 MoE 层 E×3×I×H 字节，这个模型约 8 GB，见 performance.md）。"
+refute_text = "步时间不变或更长，或 B 侧 OOM：看 T111-probe 的 moe 行（分组 kernel 本身是否比 BF16 快）与日志中的 [moe fp8] BF16 kept 原因（预算不够时整层留在 BF16）。"
+reads_text = "日志中 [moe fp8] 的行（每个形状一次 fp8_bs ran，没有 BF16 kept）、nsys 里每层前向的 GemmGrouped 由 BF16 换成 FP8：人工。"
+priority = 4
+est_s = 1500

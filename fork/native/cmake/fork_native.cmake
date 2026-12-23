@@ -33,6 +33,14 @@ function(surogate_fork_configure_common target)
         "${SUROGATE_FORK_NATIVE_DIR}/src/lmhead_dispatch.cpp"
         "${SUROGATE_FORK_NATIVE_DIR}/src/lmhead_passes.cu")
     target_sources(${target} PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/src/keep_attention_dispatch.cpp")   # T117: kept att/lse
+    # T110: per-tensor FP8 GEMM on the unit-scale block-scaled instruction (kernels.cpp's dispatcher calls it)
+    target_sources(${target} PRIVATE
+        "${SUROGATE_FORK_NATIVE_DIR}/src/fp8_bs_gemm.cu"
+        "${SUROGATE_FORK_NATIVE_DIR}/src/fp8_bs_dispatch.cpp")
+    # T112: frozen routed experts on the same instruction (the gate_up/down forwards call it)
+    target_sources(${target} PRIVATE
+        "${SUROGATE_FORK_NATIVE_DIR}/src/moe_fp8_bs_gemm.cu"
+        "${SUROGATE_FORK_NATIVE_DIR}/src/moe_fp8_bs_dispatch.cpp")
     surogate_fork_add_cpu_step_kernels(${target})
     # T115: the integer-grid dQ backward of FA2 varlen (static library plus the backend source)
     surogate_fork_add_flash_intgrid(${target})

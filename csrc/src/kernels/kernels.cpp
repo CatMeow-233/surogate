@@ -6,6 +6,7 @@
 #include "kernels.h"
 
 #include "utilities/tensor.h"
+#include "surogate_fork/fp8_bs_dispatch.h"  // fork ledger T110
 #include <cstdio>
 
 /**
@@ -1927,6 +1928,11 @@ void matmul(Tensor& c,
             EMMTranspose mode,
             bool accumulate,
             cudaStream_t stream) {
+    // fork ledger T110: SUROGATE_FORK_FP8_GEMM=cutlass_bs runs FP8 x FP8 on the unit-scale block-scaled kernel.
+    if (surogate_fork::fp8_bs::try_tensor_matmul(
+            c, a, b, bias.has_value(), scale_a, scale_b, M, N, K, mode, accumulate, stream)) {
+        return;
+    }
     std::byte* ws = workspace.get<std::byte>();
     std::size_t ws_size = workspace.bytes();
 

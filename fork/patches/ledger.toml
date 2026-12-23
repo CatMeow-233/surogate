@@ -3160,3 +3160,111 @@ fork_files = [
 ]
 tests = ["fork/patches/tests/native/test_keep_attention.py"]
 conflict_history = []
+
+[[topic]]
+id = "T110"
+title = "per-tensor FP8 matmuls on the sm_120 block-scaled instruction with unit scales"
+commits = []
+switch = "SUROGATE_FORK_FP8_GEMM=cublaslt|cutlass_bs (default cublaslt, also unset or empty: upstream's cuBLASLt path unchanged; any other value warns once and keeps cuBLASLt); read once per process; SUROGATE_FORK_FP8_GEMM_TRACE=1 prints each shape it ran and each fallback reason once; within tolerance of cuBLASLt (another tile shape and K order, the same per-tensor scale arithmetic), not bit-identical, hence off"
+# train-native #13. matmul(Tensor&, ..., bool accumulate) in kernels.cpp is where every FP8 x FP8 call of
+# fp8_hybrid_recipe.cpp lands (forward E4M3 x E4M3 -> BF16, input gradient and weight gradient E4M3 x E5M2 -> BF16,
+# accumulating), all TN with scalar scale pointers. One hook before the dtype chain: surogate_fork::fp8_bs::
+# try_tensor_matmul maps the Tensors to a Problem and, when eligible (TN, no bias, K % 16 == 0, M a multiple of the
+# output's 16-byte vector, 16-byte aligned pointers, E4M3 x E4M3 -> BF16/FP32 or E4M3 x E5M2 -> BF16, a 12.x device),
+# launches a CUTLASS 4.6 sm_120 TMA warp-specialized GEMM (128 x 128 x 128, cooperative, persistent, no workspace)
+# whose MMA atom (surogate_fork/fp8_unit_scale_mma.cuh) is mma.sync kind::mxf8f6f4.block_scale with every UE8M0 scale
+# byte 0x7F, and the epilogue D = (scale_a * scale_b) * acc + beta * C (Sm90ScalarBroadcast with two pointers; beta 0
+# loads no source). Anything else returns false and the cuBLASLt chain below runs unchanged. Capture-safe (no
+# allocation, no synchronization; TMA descriptors are encoded on the host per call). Covers every FP8 x FP8 Tensor
+# matmul, not only fp8-hybrid's (the same dtype combinations). The roadmap's evidence that it pays is unmeasured for
+# training: serve PATCHES.md #78 measured cuBLASLt E4M3 x E4M3 (scalar scales, FP32 out) at 651-750 TFLOP/s on a 5090,
+# above the plain-instruction ceiling (~510), so the forward may already run the fast form; T111 measures it first.
+# Before the first launch per device it also requires the image the driver loaded for this translation unit to carry
+# the real sm_120 kernels (fp8_bs_arch.cuh: a marker kernel compiled under CUTLASS's own arch condition, read with
+# cudaFuncGetAttributes): a build with only older PTX (e.g. CMAKE_CUDA_ARCHITECTURES=89) would JIT CUTLASS's trapping
+# stubs on a 5090. The kernels' own strides are evaluated as CuTe layouts against the callers' addressing by
+# fork/native/tests/host/fp8_bs_layout_check.cu (nvcc, host only).
+# SASS (nvcc 13.5, sm_120a): the three kernels issue only QMMA.SF.16832.F32.E4M3.{E4M3,E5M2}.E8 with the scale
+# register MOV 0x7f7f7f7f, 168 registers, no local memory. GPU-unverified.
+files = ["csrc/src/kernels/kernels.cpp"]
+fork_files = [
+    "fork/native/include/surogate_fork/fp8_unit_scale_mma.cuh",
+    "fork/native/include/surogate_fork/fp8_bs_gemm.h",
+    "fork/native/include/surogate_fork/fp8_bs_gemm_kernel.cuh",
+    "fork/native/include/surogate_fork/fp8_bs_arch.cuh",
+    "fork/native/include/surogate_fork/fp8_bs_dispatch.h",
+    "fork/native/src/fp8_bs_gemm.cu",
+    "fork/native/src/fp8_bs_dispatch.cpp",
+    "fork/native/cmake/fork_native.cmake",
+    "fork/native/tests/host/fp8_bs_check.cpp",
+    "fork/native/tests/host/fp8_bs_layout_check.cu",
+    "fork/patches/tests/native/test_fp8_matrix_rate.py",
+]
+tests = ["fork/patches/tests/native/test_fp8_matrix_rate.py"]
+conflict_history = []
+
+[[topic]]
+id = "T111"
+title = "FP8 matrix-rate probe: which instruction rate cuBLASLt reaches at the Qwen3 shapes, against the unit-scale CUTLASS kernel"
+commits = []
+switch = "none: a stand-alone tool (fork/native/bench/fp8-rate/run.sh BUILD_DIR), changes no training run"
+# train-native #13/#14, zero-code experiment Z7. Measures from registers the rate of the plain FP8 instruction with f32
+# accumulation, the unit-scale block-scaled one, plain FP8 with f16 accumulation and BF16; times cuBLASLt with
+# matmul_cublaslt's descriptors (reference heuristic, fastest bit-identical algorithm = what the default autotune
+# picks, fastest of all) and four CUTLASS variants (the T110 kernel, its plain-instruction twin, a K=64 tile and a
+# 128 x 64 ping-pong) at the Qwen3 0.6B-8B dense shapes for forward, input and weight gradient, plus 8192^3, L2
+# flushed per launch; compares the unit-scale and plain twins bit for bit, both backends against an fp64 oracle;
+# times T112's grouped kernel at W-A and M10 expert shapes (8k/16k/32k routed rows) and, linked against
+# libsurogate-common, upstream's BF16 grouped GEMM. run.sh then names the cuBLASLt kernels with nsys and counts their
+# QMMA forms with cuobjdump. Found here, without a GPU: the sm_120 cubins cuobjdump lists in libcublasLt 13.8.2
+# (pip nvidia-cublas 13.8.2.12, all 1608 disassembled) hold FP8 GEMMs only as sm89_xmma_gemm_* kernels: 11,600 plain
+# QMMA.16832.F32 and not one QMMA.SF/OMMA, only 1,024 HMMA.16816.F32.BF16, and no NVFP4 GEMM at all although cuBLASLt
+# runs NVFP4 on the 5090, so the library's main sm_120 kernels are stored where
+# cuobjdump does not list them: the static view cannot decide, the probe's rates can. GPU-unverified.
+files = []
+fork_files = [
+    "fork/native/bench/fp8-rate/run.sh",
+    "fork/native/bench/fp8-rate/fp8_rate_probe.cu",
+    "fork/native/bench/fp8-rate/fp8_rate_oracle.h",
+]
+tests = ["fork/patches/tests/native/test_fp8_matrix_rate.py"]
+conflict_history = []
+
+[[topic]]
+id = "T112"
+title = "frozen routed experts: forward on one unit-scale FP8 grouped GEMM"
+commits = []
+switch = "SUROGATE_FORK_MOE_EXPERT_GEMM=bf16|fp8_bs (default bf16, also unset or empty: upstream's BF16 grouped GEMM; any other value warns once and keeps BF16); needs upstream's SUROGATE_FP8_MOE_WEIGHT_CACHE=1 and a SUROGATE_FP8_MOE_CACHE_BUDGET_MB that holds the expert images (default 1024); SUROGATE_FORK_MOE_EXPERT_GEMM_TRACE=1 prints what ran and why not; results differ from BF16 (E4M3 operands), hence off"
+# train-native #14. The gate_up/down forwards build a MoeMatmulContext without inp_quant, so every recipe runs the
+# BF16 grouped GEMM (FP8HybridRecipe::forward_moe_matmul's path 2 needs inp_quant; the BF16 and NVFP4 recipes have no
+# FP8 path). One hook in each op's recipe branch, after attach_moe_fp8_cache: surogate_fork::moe_fp8::try_forward
+# returns true when it computed ctx.out, else the recipe's forward_moe_matmul runs unchanged. It uses upstream's MoE
+# FP8 image (refused for trainable weights by T26, reset by QLoRA refresh), fills it on first use with
+# ensure_moe_fp8_weight_cache's arithmetic, quantizes the permuted rows to E4M3 per tensor (abs_max +
+# quantize_with_abs_max), builds per-expert shapes/pointers/strides on the device from expert_offsets and launches one
+# CUTLASS sm_120 ptr-array grouped GEMM (128 x 128 x 128 cooperative, unit-scale atom of T110, epilogue
+# (scale_w[e] * scale_in) * acc to BF16, device problem shapes only, so no host offsets and no sync). Declines (BF16 runs):
+# no image (env unset, trainable, over budget), compacted weights, a weight-only FP8/FP4 image set, the op descriptor
+# without FP8GroupedEligible, K % 16, N % 8, no rows, not 12.x, or an image without the real sm_120 kernel (only
+# older PTX; checked before the image is filled, fp8_bs_arch.cuh). The input gradient stays BF16 (roadmap: BF16 dgrad first),
+# recompute replays run the same forward. Memory: the image (experts x N x K bytes + 8 per expert per weight) for the
+# run, per call total_tokens x K bytes + 64 KiB of arguments + CUTLASS's tensor-map workspace from the run-state stack.
+# SASS (nvcc 13.5, sm_120a): only QMMA.SF.16832.F32.E4M3.E4M3.E8, 168 registers, a 16-byte stack used outside the
+# K loop. GPU-unverified.
+files = [
+    "csrc/src/runtime/ops/moe_grouped_gemm_gate_up.cpp",
+    "csrc/src/runtime/ops/moe_grouped_gemm_down.cpp",
+]
+fork_files = [
+    "fork/native/include/surogate_fork/moe_fp8_bs_gemm.h",
+    "fork/native/include/surogate_fork/moe_fp8_bs_gemm_kernel.cuh",
+    "fork/native/include/surogate_fork/moe_fp8_bs_dispatch.h",
+    "fork/native/src/moe_fp8_bs_gemm.cu",
+    "fork/native/src/moe_fp8_bs_dispatch.cpp",
+    "fork/native/cmake/fork_native.cmake",
+    "fork/native/tests/host/fp8_bs_check.cpp",
+    "fork/native/tests/host/fp8_bs_layout_check.cu",
+    "fork/patches/tests/native/test_fp8_matrix_rate.py",
+]
+tests = ["fork/patches/tests/native/test_fp8_matrix_rate.py"]
+conflict_history = []

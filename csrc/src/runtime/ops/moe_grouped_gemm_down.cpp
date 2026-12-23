@@ -21,6 +21,7 @@
 #include "runtime/lora/lora_weights_manager.h"
 #include "utilities/tensor.h"
 #include "surogate_fork/gpt_oss_prequant_dgrad.h"
+#include "surogate_fork/moe_fp8_bs_dispatch.h"  // fork ledger T112
 
 namespace dsl {
 namespace {
@@ -265,7 +266,9 @@ void CompiledExecutor::dispatch_moe_grouped_gemm_down(const CompiledOp& op) {
         ctx.num_active = num_active;
         ctx.weight_is_compact = weight_is_compact;
         attach_moe_fp8_cache(ctx, op.inputs[1].name);
-        mRecipe->forward_moe_matmul(ctx);
+        if (!surogate_fork::moe_fp8::try_forward(ctx)) {  // fork ledger T112: frozen experts on FP8 (opt-in)
+            mRecipe->forward_moe_matmul(ctx);
+        }
     } else if (inp.DType == ETensorDType::BF16) {
         moe_grouped_gemm_down(out.get<nv_bfloat16>(),
                               inp.get<nv_bfloat16>(),

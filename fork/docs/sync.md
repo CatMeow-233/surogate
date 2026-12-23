@@ -576,6 +576,25 @@ git log --oneline HEAD..MERGE_HEAD -- <文件>                # 上游改了什�
 - 解决：以上游为准，再放回这些位置；restore 只能替换非 parity 分支的 `backend.forward`，record 必须在 sinks 之后（sinks 层本来就不保留）。上游改了 `att`/`lse` 的共享策略（`surogate/dsl/modules/attention.py`，pin 住）、让回放跳过注意力 op、或让某个 producer 设置 `FP8Ready_Att` 时，重新判断逐位相同；上游自己保留注意力输出时删去 T117。
 - 测试：`fork/patches/tests/native/test_keep_attention.py`（不需要 GPU）。
 
+### T110 FP8 矩阵乘走单位 scale 的 block-scaled 指令（`SUROGATE_FORK_FP8_GEMM=cutlass_bs`，默认关闭）
+
+- 文件：`csrc/src/kernels/kernels.cpp`，两处：include `surogate_fork/fp8_bs_dispatch.h`；`matmul(Tensor&, …, bool accumulate, cudaStream_t)` 的第一条语句调用 `surogate_fork::fp8_bs::try_tensor_matmul`，返回 true 时直接返回。kernel 在 `fork/native/src/fp8_bs_gemm.cu` 与 `fork/native/include/surogate_fork/fp8_bs_gemm_kernel.cuh`，atom 在 `fp8_unit_scale_mma.cuh`。原因与 5090 检查见 [performance.md](performance.md#fp8-矩阵指令的速率ledger-t110t112)。
+- 反向回放：还没有做；照“测量依据”的方法补上，记进 T110 的 `conflict_history`。
+- 解决：以上游为准，再把这一处放回函数开头（在任何 cuBLASLt 调用之前）。`test_fp8_matrix_rate.py` 固定这条语句和函数签名：上游改了分派函数的参数时，hook 跟着改，`fp8_bs::Problem` 的映射（TN、lda = k、ldb = k、ldc = m）由 `fork/native/tests/host/fp8_bs_layout_check.cu` 检查：它用 nvcc 编译，取 kernel 自己的 `DenseGemm::strides` 与 `GroupedGemm::expert_args`，当作 CuTe layout 逐元素对照调用方的寻址。上游在 `matmul_cublaslt` 中加了别的 FP8 epilogue（例如 amax 或 FP8 输出）或新的 FP8 类型组合时，`eligibility()` 要把它们留给 cuBLASLt。CUTLASS 升级时有 nvcc 的 pytest 重新检查 SASS（只有 `QMMA.SF…E8`、scale 寄存器为 0x7f7f7f7f、稠密 kernel 没有局部内存），并检查 `fp8_bs_arch.cuh` 的标记条件仍是 CUTLASS kernel 自己的 arch 条件（`ENABLE_SM90_KERNEL_LEVEL` 的那一行）：CUTLASS 改了这个条件时照着改标记；sm_120 的 mainloop 或 builder 的 helper（`sm120_rr_smem_selector`、`sm120_rr_smem_copy_selector_A/B`、`sm100_compute_stage_count_or_override`）改名时照新的 `sm120_mma_builder.inl` 改 `fp8_bs_gemm_kernel.cuh`。
+- 测试：`fork/patches/tests/native/test_fp8_matrix_rate.py`（`fork/dev test patches`，不需要 GPU；需要 CUTLASS 头文件：`CUTLASS_DIR` 或配置过的 `csrc/build*/_deps/cutlass-src`）。
+
+### T111 FP8 矩阵速率探针（只是工具，没有上游文件）
+
+- 文件：没有上游文件。`fork/native/bench/fp8-rate/run.sh` 从 `compile_commands.json` 取 `fork/native/src/fp8_bs_gemm.cu` 的编译命令；上游改构建方式时这里跟着改。上游改了 `matmul_cublaslt` 的描述符（计算类型、scale 模式、workspace 上限、启发式个数）时，`fp8_rate_probe.cu` 的 `make_lt_call` 要照着改，否则探针测的不是训练调用的东西。
+- 测试：`test_fp8_matrix_rate.py`（主机部分检查探针的 oracle 与形状表）。
+
+### T112 冻结专家的前向走 FP8 分组 GEMM（`SUROGATE_FORK_MOE_EXPERT_GEMM=fp8_bs`，默认关闭）
+
+- 文件：`csrc/src/runtime/ops/moe_grouped_gemm_gate_up.cpp` 与 `moe_grouped_gemm_down.cpp`，各两处：include `surogate_fork/moe_fp8_bs_dispatch.h`；配方分支中 `attach_moe_fp8_cache(ctx, op.inputs[1].name);` 之后，`mRecipe->forward_moe_matmul(ctx);` 改为只在 `surogate_fork::moe_fp8::try_forward(ctx)` 返回 false 时调用。与 T25 共用这两个文件，hook 不相邻。代码在 `fork/native/src/moe_fp8_bs_gemm.cu`、`moe_fp8_bs_dispatch.cpp`。原因与 5090 检查见 [performance.md](performance.md#fp8-矩阵指令的速率ledger-t110t112)。
+- 反向回放：还没有做；照“测量依据”的方法补上，记进 T112 的 `conflict_history`。
+- 解决：以上游为准，再把两处放回配方分支里、`attach_moe_fp8_cache` 之后。图像的填法照抄 `fp8_hybrid_recipe.cpp` 的 `ensure_moe_fp8_weight_cache`（pytest 对两边的调用做 pin）：上游改了那里的量化（例如按块 scale）时一起改。上游自己让 gate_up/down 设 `inp_quant`、走 FP8 分组路径，或给 BF16 配方加了专家的 FP8 前向时，比较两种做法，再决定是否删去 T112。上游改了 MoE FP8 缓存的结构（`MoEFP8WeightCacheEntry`、`moe_fp8_cache_entry_bytes`）时，`moe_fp8_image_bytes` 与主机检查一起改。
+- 测试：`fork/patches/tests/native/test_fp8_matrix_rate.py`。
+
 ### 移动过的上游笔记与删除的文件
 
 - 上游修改已移动的笔记：没有冲突，修改合入 `docs/upstream-notes/` 中的文件。

@@ -35,6 +35,9 @@
 | #16 | implemented, off by default: `SUROGATE_FORK_FROZEN_BASE_STORAGE=quantized_resident` (fp8-hybrid and CUTLASS nvfp4 LoRA) and `quantized_resident_lean` (fp8-hybrid, forward images only, W^T for square weights); bit-identical; the in-place stream blob is not built (a slab or a cudaMalloc cannot be freed in part); not measured | uncommitted | T113, T114 | [performance.md](../performance.md#常驻的量化冻结-baset113t114) |
 | #33 | the replay stats skip landed with C10's fix; the counting sort is open | 66647915 | T19 | |
 | #3 | implemented, opt-in: `SUROGATE_FORK_MOE_ROLLOUT_POLICY=r3_corrected`; prefix-restored sessions now report their prompt rows, and a coverage gate (`SUROGATE_FORK_R3_MAX_UNROUTED`, default 1%) stops a run with unrouted positions; the `np`-per-tile option for exact mode not done; not measured on a GPU | uncommitted | T118, T120 | [performance.md](../performance.md#moe-的-r3_corrected-路由回放ledger-t118) |
+| #13 | implemented behind a switch, default off (`SUROGATE_FORK_FP8_GEMM=cutlass_bs`): every per-tensor FP8 x FP8 Tensor matmul on a CUTLASS sm_120 GEMM whose atom is the block-scaled instruction with constant unit scales; tolerance class; whether it pays waits for the probe (T111), since serve PATCHES.md #78 measured cuBLASLt E4M3 x E4M3 at 651-750 TFLOP/s on a 5090 | none | T110, T111 | [performance.md](../performance.md#fp8-矩阵指令的速率ledger-t110t112) |
+| #14 | forward of frozen routed experts implemented behind a switch, default off (`SUROGATE_FORK_MOE_EXPERT_GEMM=fp8_bs`, with upstream's MoE FP8 image); BF16 dgrad kept; results differ | none | T112 | [performance.md](../performance.md#fp8-矩阵指令的速率ledger-t110t112) |
+| #21 | not built: the premise holds in the code (128x128x32, 4 stages, 64 KiB, one CTA per SM), but it needs an upstream edit of moe_grouped_gemm_cutlass.cu under a topic outside this batch's block, and with #14 on it covers only the dgrad and trainable experts | none | none | [performance.md](../performance.md#fp8-矩阵指令的速率ledger-t110t112) |
 
 Scope: the native training path on one RTX 5090 32 GB. It covers the executor and DSL, attention and long context, kernels and loss, MoE, LoRA/QLoRA, low-precision recipes, and optimizer/offload. Workloads are the ones the owner targets: dense 0.5-8B LoRA/QLoRA/FFT, ~10B-total MoE, and GRPO.
 
@@ -412,6 +415,7 @@ Other hardware facts:
 - **Success.** −≥90 ms per micro-step at GA=4.
 
 ### 13. Dense FP8 GEMM instruction rate (cross-cutting, derived)
+- **Status: implemented behind `SUROGATE_FORK_FP8_GEMM=cutlass_bs`, default off (T110); the probe is T111.** Re-check before building: serve PATCHES.md #78 measured cuBLASLt E4M3 x E4M3 (scalar scales) at 651-750 TFLOP/s on a 5090, above the plain ceiling, so the forward may already be on the fast form; the E4M3 x E5M2 gradients have no 5090 number. The visible sm_120 cubins of libcublasLt 13.8.2 hold only plain-QMMA `sm89_xmma_gemm_*` FP8 kernels and no NVFP4 GEMM, so the static view cannot decide. Run T111 first.
 - **Evidence.** On GeForce, plain FP8 `mma.sync` with f32 accumulate is half rate (~510 TF). The block-scaled form with unit scales is ~1014 TF and bit-identical (CUTLASS #3732: 1.55-1.72x in full GEMMs at M≥4096 on a 5080). The published 8B FP8/BF16 ratio (5.4k/3.8k = 1.42x) is consistent with plain-rate FP8, but which instruction cuBLASLt issues for fp8-hybrid on sm_120 is unknown.
 - **Boundary / switch.** A CUTLASS SM120 per-tensor FP8 GEMM using the block-scaled atom with constant UE8M0=0x7F scales, with the per-tensor scales folded into the epilogue. Put it in a fork/native/src TU called from the fp8_hybrid forward/backward matmul, with cuBLASLt as the fallback. `SUROGATE_FORK_FP8_GEMM=cublaslt|cutlass_bs`.
 - **Measure.**
@@ -421,6 +425,7 @@ Other hardware facts:
 - **Success.** Promote this item only if cuBLASLt runs below ~600 TF at 8192³. Target ≥1.4x FP8 GEMM throughput and −≥12% D8 FP8 step.
 
 ### 14. Low-precision routed-expert GEMMs
+- **Status: the frozen-expert forward is implemented behind `SUROGATE_FORK_MOE_EXPERT_GEMM=fp8_bs`, default off (T112):** one unit-scale FP8 ptr-array grouped GEMM over upstream's MoE FP8 image, device-built arguments; BF16 dgrad kept.
 - **Evidence.**
   - The gate_up/down ops build `MoeMatmulContext` without `inp_quant`, and `weights_fp8`/`weights_fp4` are never written. Every recipe therefore runs the CUTLASS 2.x Sm80 BF16 grouped kernel: 141-153 TF at ~35k rows, 77-84 TF at 8k.
   - CUTLASS v4.6.0+ (the pinned version is v4.6.1) ships SM120 ptr-array FP8 grouped GEMM (tensor/token-scaled), 87c groupwise, and 79d NVFP4 grouped.
@@ -537,6 +542,7 @@ Other hardware facts:
 - **Success.** −≥4% step; router-gradient rel error ≤1e-2; loss parity over 500 steps.
 
 ### 21. MoE grouped-GEMM tile variant
+- **Status: not built in the T110-T112 batch** (an upstream edit of moe_grouped_gemm_cutlass.cu needs its own topic; with #14 on, only the dgrad and trainable experts remain on this kernel). The premise still holds in the code.
 - **Evidence.**
   - Every expert pads to the 128-token tile, wasting ~E·64 rows, and 64 KB of shared memory allows 1 CTA/SM.
   - 128×64×32 at 4 stages (48 KB) or 128×128×32 at 3 stages (48 KB) both give 2 CTAs/SM with an unchanged K order, so packing invariance should hold.
