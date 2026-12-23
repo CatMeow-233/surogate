@@ -142,9 +142,9 @@ Other hardware facts:
 | 14 | moe / recipes | moe-1/H4: routed experts run BF16 grouped GEMMs under every recipe | Unit-scale block-scaled FP8 (or MXFP8) grouped GEMM for frozen experts, BF16 dgrad first | 2506.08027, 2603.07685 | Expert fwd+replay 7.0→~4.1 ms/layer, ~−60 ms/micro-batch (~20%, M10 FP8); needs +8 GB or #16 | M | L | 3.3 | Grouped microbenchmark at R=8k/16k/32k |
 | 15 | recipes | H2: NVFP4 256×128 data-parallel tiles give 75% wave efficiency on 512-tile shapes | StreamKScheduler variant plus a per-shape selector (128×128 fallback) | 2301.03598 | −3-10% (D8 FP4) | M | S | 3 | N=4096 vs N=3840 microbenchmark |
 | 16 | recipes / executor | H8: BF16 frozen base stays resident beside the FP8/FP4 caches | Resident quantized masters (reuse the stream_fp8/fp4 blobs, read in place); reload for export | 2603.07685 §5.3.5, 2610.25048 | −12.4-13.9 GB peak (D8); completes #8 (−79 ms) or enables recompute off or a larger B | M | M | 3 | Z6 |
-| 17 | kernels-loss | KL1: backward recomputes the LM-head logits GEMM | (a) reuse the still-resident last chunk (bit-identical); (b) forward_grad: U=G·W in the forward | 2410.10989, 2511.17599 | (a) 0.7-1.9%; (b) 6.4-7.7% (D0.6 BF16/NVFP4), 3-5.5% (D8) | H | S / M | 3 | nsys logits-GEMM count in backward |
-| 18 | executor / kernels-loss | SFT runs the LM head on prompt rows; opt-in compaction disables graphs and syncs | Capture-safe compaction: host-side n_valid plus a bucketed or eager head segment | 2411.09009 (App B) | ~9% of D0.6 FLOPs at 50% masked tokens (~3% D8); scales with the masked fraction | M | M | 2.7 | Z12, then A/B `lmhead_drop_ignored_rows` |
-| 19 | kernels-loss | KL3: GRPO pays three no-op temperature passes, unfused softcap, and an unused argmax pass | Null `inv_temperature` when all are 1; `compute_accuracy` off for GRPO/DPO; argmax inside the chunk max | 1805.02867, 2410.10989 | −2.5% learner step (G0.6), bit-identical part | H | S | 2.5 | nsys `scale_logits_rows`/argmax sums |
+| 17 | kernels-loss | KL1: backward recomputes the LM-head logits GEMM | **Status: implemented (T107): (a) on by default, (b) opt-in; GPU-unverified.** (a) reuse the still-resident last chunk (bit-identical); (b) forward_grad: U=G·W in the forward | 2410.10989, 2511.17599 | (a) 0.7-1.9%; (b) 6.4-7.7% (D0.6 BF16/NVFP4), 3-5.5% (D8) | H | S / M | 3 | nsys logits-GEMM count in backward |
+| 18 | executor / kernels-loss | SFT runs the LM head on prompt rows; opt-in compaction disables graphs and syncs | **Status: implemented (T109), default off; GPU-unverified.** Capture-safe compaction: host-side n_valid plus a bucketed or eager head segment | 2411.09009 (App B) | ~9% of D0.6 FLOPs at 50% masked tokens (~3% D8); scales with the masked fraction | M | M | 2.7 | Z12, then A/B `lmhead_drop_ignored_rows` |
+| 19 | kernels-loss | KL3: GRPO pays three no-op temperature passes, unfused softcap, and an unused argmax pass | **Status: the bit-identical part implemented (T108), on by default; softcap fusion and the argmax-in-max fusion not built.** Null `inv_temperature` when all are 1; `compute_accuracy` off for GRPO/DPO; argmax inside the chunk max | 1805.02867, 2410.10989 | −2.5% learner step (G0.6), bit-identical part | H | S | 2.5 | nsys `scale_logits_rows`/argmax sums |
 | 20 | moe | moe-4: replay runs the down GEMM, down LoRA and unpermute only to get d_w | d_w = ⟨dA′, SwiGLU(H)⟩ in swiglu backward; prune via #11 | 2512.14080, 2603.07685 §4.1.2 | −51 ms/micro-batch (~7%, W-A); −22 ms (M10); not Gemma-4 | M | M | 2.4 | `SUROGATE_OP_TRACE=1` replay list; GemmGrouped count 4→3 |
 | 21 | moe | moe-6: a single 128×128×32 4-stage tile (1 CTA/SM, padding) | 128×64×32 or 3-stage 128×128×32, chosen by mean rows per expert | 2607.23099 (EP=1 caveat) | ≤10% of expert GEMM at ~256 rows/expert; ≤15-20% at ~64 (GRPO MoE) | M-L | S | 2 | Tile microbenchmark plus packing parity test |
 | 22 | optim-offload | H2: the CPU update is serialized after backward | Version-gated, layer-pipelined update into the next forward (exact clipping kept) | 2609.34162, 2604.27085 | Hides ~1-2 s/step once #9 lands (F8, GA=1) | M | L | 1.5 | Per-layer update timestamps vs forward waits |
@@ -468,6 +468,7 @@ Other hardware facts:
 - **Success.** −≥12 GB resident; no released-weight access over a full run including checkpoint and export.
 
 ### 17. LM-head logits reuse, then forward_grad
+- **Status.** Implemented as ledger T107: `SUROGATE_FORK_LMHEAD_GRAD=reuse` (default), `recompute` (upstream), `forward_grad` (opt-in, exact form only: SFT's constant d_loss, frozen head, no temperatures, no FP8 head, and only inside `train_step_graphed`'s full-step capture; eager runs and GraphExecutor's own graphs get reuse, because a backward graph captured on its own replays its captured plan). The U buffer is B·T×C in d_xF's dtype (BF16: 8 MiB at 0.6B, 32 MiB at 8B), not FP32. GRPO's row-scaled variant (U·dloss after the GEMM, within tolerance) is not built. Measurement: [performance.md](../performance.md#lm-头的-logits-复用与-forward_gradt107).
 - **Evidence.**
   - The backward reruns `lm_head_logits_matmul` per chunk (fused_lm_head_loss.cpp:642, 1173), even with `recompute=false`.
   - (a) Walking chunks in reverse reuses the resident chunk bit-identically: 0.7-0.9% on 0.6B bf16/nvfp4 (8 chunks), 1.9% on 0.6B fp8 (2 chunks), 1.1% on 8B fp8.
@@ -487,6 +488,7 @@ Other hardware facts:
 - **Success.** (a) bitwise with one fewer GEMM; (b) −≥5% on D0.6 BF16/NVFP4.
 
 ### 18. Capture-safe LM-head row compaction for SFT
+- **Status.** Implemented as ledger T109 (`SUROGATE_FORK_LMHEAD_COMPACT=graph_safe`, default off): one graph whose row count is the largest valid count seen so far, rounded to a 256-row granule, recaptured only when a step needs more; not per-bucket graphs and not an eager head segment. The gain therefore follows the largest micro-step, not the mean. Measurement: [performance.md](../performance.md#sft-的-lm-头行压缩保留-cuda-grapht109).
 - **Evidence.**
   - `lmhead_drop_ignored_rows` defaults off in SFT (sft_config.py:401). When enabled it disables graphs (1186-1191) and reads `n_valid` back to the host with a sync (fused_lm_head_loss.cpp:860-868).
   - The host knows the targets before `cudaGraphLaunch`.
@@ -501,6 +503,7 @@ Other hardware facts:
 - **Success.** Net gain ≥ 0.6 × masked fraction × LM-head share, with graphs still captured.
 
 ### 19. GRPO cross-entropy passes
+- **Status.** The bit-identical part is ledger T108 (`SUROGATE_FORK_LMHEAD_SKIP_NOOP`, default on): the temperature passes go when every uploaded value is exactly 1.0f and there is no softcap; the argmax goes in every training forward (no evaluation loss reduction), not only in GRPO/DPO. With a softcap the passes stay (a null temperature would fuse the softcap: other bits). Measurement: [performance.md](../performance.md#温度为-1-的-pass-与训练前向的-accuracyt108).
 - **Evidence.**
   - Rollouts default to T=1.0, yet `temperatures` are always uploaded, so three `scale_logits_rows` passes run as `x*1.0f` and softcap is un-fused.
   - Nulling `inv_temperature` when all values are 1 is a ~5-line change, bit-identical, and removes ~6u·n_valid/BT (≈2.9 ms at 0.6B with 70% valid tokens).

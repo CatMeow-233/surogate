@@ -2636,3 +2636,93 @@ grep -h "fork frozen base\|fp8 weight cache\|FP4 cache\] Primed\|released the BF
 - 新近可行：`T113-fp4-8b-norecompute` 中上游一侧按算术应显存不足，T113 一侧跑完。
 
 本机（无 GPU）做过的：受影响的翻译单元（`matmul.cpp`、`graph_executor.cpp`、`graph_executor_weight_cache.cpp`、`dsl_model_weights.cpp`、`fp8_hybrid_recipe.cpp` 与 `frozen_base_storage.cpp`）按 `surogate-common` 的编译参数（g++ 13，`-std=gnu++20 -fopenmp`）编译通过、没有新的警告（`-Wall -Wextra`），新增的调用都能在 `frozen_base_storage.o` 中找到定义；`fork/patches/tests/native/test_frozen_base_storage.py` 通过（主机检查 13 项，决定表有限处穷举，包括调用点读出的事实（`serve_facts`）与消费者分类（`consumer_scan`）；pin 住策略复述或依赖的每一处上游代码、转换在 arena 分配之前、释放之前同步 stream）。
+
+## LM 头的 logits 复用与 forward_grad（T107）
+
+路线图 train-native #17。融合 LM 头（`fused_lm_head_loss.cpp`）的反向按块重算 logits GEMM（每块 2 × 块行数 × C × V flops），`recompute: false` 时也一样；而前向结束时 logits 缓冲（`rs.non_block_activations().output`，常驻，只有 LM 头的 dispatch 写它）里还放着最后一块的 logits。
+
+`SUROGATE_FORK_LMHEAD_GRAD`（每个进程读一次；其他值抛出 `std::invalid_argument` 并写出变量名）：
+
+- `reuse`（不设时就是它，默认开启）：反向先算最后一块，跳过它的 logits GEMM 和交叉熵反向之前的温度缩放，再按顺序算其余各块。缓冲里正是反向的 GEMM、未融合的 softcap 与温度缩放会写出的内容，前提是同一形状的 GEMM 结果可复现——上游的反向从 scratch 读前向的 logsumexp，依赖的也是这个前提。各块写 d_xF 互不相交的行，所以顺序不改变任何一位。不用于：可训练的 head（dW 按块顺序累加：全参训练、T10 的 tied head）、蒸馏（KD 路径）、softcap 加逐 token 温度（反向要缩放之前的 capped logits，缓冲里已经没有了）。
+- `recompute`：上游。
+- `forward_grad`（需要显式打开）：前向在每块的交叉熵之后接着做反向的那部分：`d_loss = 1` 的交叉熵反向（原地）和输入梯度 GEMM，写进一块 B·T × C 的 fork 缓冲（dtype 取上一次反向的 d_xF 的 dtype）；反向只把它拷进 d_xF，不再有 LM 头的 GEMM。只在结果确定相同的地方用：SFT 的常数 d_loss（`fill_constant(1)`，没有自定义 d_loss）、冻结的 head、没有逐 token 温度、没有 FP8 LM 头（它的转置缓存由反向准备），以及这个缓冲之前已经跑过一次反向（第一个 micro-step 学到 d_xF 的 dtype，graph 捕获之前的预热步就是这一次）。事实不符时反向照常重算，所以 GRPO、DPO 下打开它只会白做前向的那部分工作。多占 B·T × C × 2 字节（4096 行时 0.6B 为 8 MiB、8B 为 32 MiB），因此默认关闭。
+
+  forward_grad 只在 `train_step_graphed` 的整步捕获里用（流正在捕获、而且不是 GraphExecutor 自己的前向或反向 graph：`CompiledExecutor::mCapturing` 为假），反向也只在与前向同一次捕获里拷贝（比较两边的捕获 id）。整步捕获把前向和它的反向录进同一个 graph，重放时两边一起重复捕获时的决定。GraphExecutor 自己的反向 graph 却是在第一次反向时单独捕获的，重放时不跑任何主机代码：前向照常（例如 ZeRO-3 的块 gather 让前向 graph 关着）而反向重放时，反向重复的是捕获那一刻的 reuse，前向若改成 forward_grad 把缓冲换成了梯度，重放就在梯度上做交叉熵反向，结果是错的（多机 `surogate/train/distributed.py` 的 train_vision 路径就是这样：`step()`、graph 开着）。所以 eager 前向与执行器自己的 graph 一律只做 reuse；eager 前向总是留下最后一块的 logits，正是重放的 reuse 或 recompute 所需要的。前向从不分配，缓冲只由捕获之外的反向分配。
+
+fork 缓冲由捕获之外的反向按 d_xF 的大小分配（前向和捕获中都不分配，太小就只做 reuse），一直保留到进程结束；`SUROGATE_DSL_GRAPH_SKIP_WARMUP=1` 让 graph 在第一次反向之前就捕获，这样的运行只得到 reuse。T93 的探测训练器也会留下一块（8–32 MiB）。
+
+记录按 logits 缓冲区分，比较 targets 指针、行数、块行数、V、C、softcap 和逆温度指针；xF 的指针故意不比较（xF 被强制持久化，反向读的可能是副本）。每个 LM 头前向的 dispatch 先忘掉缓冲里原来的东西，所以反向只与最近一次 LM 头前向配对，与上游的 logsumexp scratch 相同。每个进程第一次复用、第一次拷贝与第一次退回重算各打印一行 `[fork lmhead] SUROGATE_FORK_LMHEAD_GRAD=…`（三类各自只打一次：forward_grad 下预热步是 reuse，之后捕获的步才是拷贝）。
+
+数值：三个值都按构造逐位相同（上面的前提）。forward_grad 的输入梯度 GEMM 写进另一块缓冲：cuBLASLt 若因输出指针的对齐选了别的算法，结果可能不同；两块缓冲都至少 256 字节对齐，这一点要在卡上确认（下面第 2 步）。
+
+估计（按 FLOP 计算，未测量；GEMM 速率按 BF16 150–222 TF/s，222 是在 RTX 5090 上量到的 BF16 cuBLASLt 速率（n=34816、k=5120、T=2048），LM 头的 K=1024 更小，实际多半在它之下；FP8 的 400–500 TF/s 是假设，没有量过；步时间用路线图引用的已发布数字：0.6B bf16 LoRA 每 4096 token 的 micro-step 136 ms、fp8 114 ms，8B bf16 1078 ms、fp8 759 ms、nvfp4 594 ms）：
+
+| 负载 | LM 头分块 | reuse 省下的 | forward_grad 省下的 |
+|---|---|---|---|
+| 0.6B bf16 LoRA，recompute | 8 块 × 512 行 | 159 GF，0.72–1.06 ms，0.5–0.8% | 1.27 TF，5.7–8.5 ms，4.2–6.2% |
+| 0.6B fp8-hybrid LoRA | 2 块 × 2048 行 | 637 GF（FP8，约 400–500 TF/s），1.3–1.6 ms，1.1–1.4% | 不适用（FP8 LM 头） |
+| 0.6B bf16 LoRA，recompute: false | 1 块（不自动分块） | 整个重算 1.27 TF，5.7–8.5 ms，4–7%（不重算时步时间短于 136 ms） | 同 reuse |
+| 8B bf16 LoRA | 8 块 × 512 行 | 637 GF，2.9–4.2 ms，0.27–0.39% | 5.1 TF，23–34 ms，2.1–3.2% |
+| 8B nvfp4 LoRA（LM 头 BF16） | 8 块 | 同上，0.48–0.72% | 23–34 ms，3.9–5.7% |
+| W-0.6B-GRPO（压缩到约 1434 行） | 256 行一块 | 最后一块 154 行，48 GF，0.2–0.3 ms | 不适用（自定义 d_loss） |
+
+forward_grad 一栏包含 reuse 已省下的那一块。
+
+本机检查（没有 GPU）：`fork/patches/tests/native/test_lmhead_passes.py` 把头文件、真实的 `src/lmhead_passes.cpp` 与 `src/lmhead_dispatch.cpp`（CUDA runtime、Tensor、cuBLASLt 与 kernel 的声明用桩，交叉熵反向与 GEMM 由测试按模型实现并检查参数）与从源码中取出的上游 kernel（分块交叉熵的前向与反向、温度缩放、softcap、有序压缩、gather、scatter）编译成主机程序，按 dispatch 的步骤建模（GEMM 用固定求和顺序代替 cuBLASLt 的确定性）。在 1–4 块 × softcap 0/5 × 温度（无、全 1、混合）× 不压缩、上游压缩、T109 的定行压缩 × T108 开与关下，三个值给出相同的 d_xF、loss 和 logsumexp 比特；反向的 logits GEMM 数分别是块数、块数 − 1 和 0（forward_grad 的输入梯度 GEMM 全在前向）；可训练的 head、蒸馏、中间插入一次评估前向或第二次反向时退回重算；d_xF 与 float64 的参照相差小于最大分量的 2.5e-2。模型按三种时间表跑：`train_step_graphed`（eager 预热、整步捕获、重放）、全部 eager、执行器自己捕获反向 graph（之后前向 eager、反向重放）；后两种下 forward_grad 只做 reuse，比特与 recompute 相同。挂钩里每个 fork 调用的完整文本都钉住（模型用同样的参数调用同一批函数），每块是否复用由挂钩与模型共用的 `reused_chunk`、`reused_compact_chunk` 判断。本机做过的变异检查（每次植入一处错，测试都失败，20 处）：反向复用第 0 块、压缩时复用起点为 0 的块（在共用函数里和在挂钩里）、太小的捕获缓冲仍声称持有梯度、只拷贝一半的 d_xF、forward_grad 的 softcap 传 0（挂钩里和 dispatch 里）、dX GEMM 写到第 0 行、拷贝的日志与复用共用一个标志、恢复原来的前向（eager 也做 forward_grad 并在前向里分配）、把执行器的捕获当作整步捕获、不比较捕获 id、在已失效的捕获中分配缓冲、清计划的函数什么也不做、挂钩里去掉清计划或栈余量、每行余量少算。`fused_lm_head_loss.cpp`、`py_train.cpp`、`src/lmhead_passes.cpp`、`src/lmhead_dispatch.cpp` 用训练库的编译命令编译通过；GPU 上没有运行过。
+
+在 RTX 5090 上测量（目录表 `fork/card/experiments.toml` 的 T107-*）：
+
+1. 逐位：`examples/sft/qwen3/qwen3-lora-fp8.yaml`（Qwen3-0.6B，fp8-hybrid，2 块）与 `qwen3-lora-bf16.yaml` 加 `recompute: false`（1 块）各跑 50 步：`SUROGATE_FORK_LMHEAD_GRAD=recompute` 与不设，每步 loss 与梯度范数逐位相同；B 侧日志有 `the backward reuses the logits of the last forward chunk`。
+2. forward_grad：`qwen3-lora-bf16.yaml`（0.6B，8 块）、`qwen3-lora-fp4.yaml`（nvfp4）与 8B 的 bf16，不设与 `=forward_grad`（CUDA graph 开着，走整步捕获）：逐位相同，日志先有预热步的 `the backward reuses the logits of the last forward chunk`、再有 `the backward copies the input gradient the forward computed`，没有 `the backward recomputes`。有一位不同时设 `SUROGATE_DEBUG_MATMUL_HEURISTICS=1` 看两次 dX GEMM 选的算法。
+3. 速度：第 6 步起步时间的中位数，每侧 3 次；`nsys stats --report cuda_gpu_kern_sum` 中反向的 LM 头 GEMM 数应为块数 − 1（reuse）或 0（forward_grad）。省下的时间明显少于上表时，用 ncu 看这块 GEMM 实际的速率。
+4. 显存：forward_grad 的峰值多出 B·T × C × 2 字节，reuse 不变。
+
+与已有开关的组合：`use_cuda_graphs: false`（以及关掉 graph 的配置：QLoRA、offload、dispatch_pp、sequence_chunks 等）时 forward_grad 只做 reuse；T71（KD 尾桶）与蒸馏不复用；T10 的 tied head 在全参训练中有梯度，不复用；T92（cpu_training）是全参训练，不复用，LoRA 的 cpu_training 照常复用；T23 的 64 位下标不受影响；T35 的 FP8 缓存分层：前向与反向的 logits GEMM 用同一个 FP8 前向图像，复用照常；T109 压缩时复用最后一个压缩块，forward_grad 写压缩的行，由上游的 scatter 放回；T108 把全 1 的温度去掉之后，softcap 加温度的排除不再适用（没有温度了）。
+
+## 温度为 1 的 pass 与训练前向的 accuracy（T108）
+
+路线图 train-native #19（python-rl KL3）。rollout 默认 T = 1，但只要 rollout 带着温度，训练器就按 token 上传 1/t（`dsl_model_execution.cpp` 的 `upload_inv_temperature_scratch` 与 `grpo_native_upload_full`），于是每块有三遍 `scale_logits_rows`（前向一遍，反向在交叉熵前后各一遍），全是 `x * 1.0f`。`compute_accuracy` 在 LM 头的 DSL 模块里写死为 True（`embedding.py`），每次前向都跑一遍 argmax（`argmax_correct_kernel`），而 CorrectCount 只在 `execute_eval` 的 loss 规约里到达主机，训练前向的结果没有人读。
+
+`SUROGATE_FORK_LMHEAD_SKIP_NOOP`（每个进程读一次）：不设或 `1` 两部分都开（默认）；`0` 恢复上游；其他值抛出 `std::invalid_argument`。
+
+- 温度：两处上传在 `cudaMemcpyAsync` 之后各加一行，在主机上记下这次写入的设备区间里的值是否全是 1.0f（任何重叠的新上传替换旧记录，所以记录跟着设备内容走）。LM 头的前向与反向 dispatch 开一个作用域：读的区间落在全 1 的上传里、且没有 softcap 时，这次 dispatch 期间把 `mInvTemperatureGpu` 置空，返回时恢复；压缩路径在同一个作用域里。有 softcap 时保留：空的温度会让 softcap 融进交叉熵（FP32，不经过 BF16 的舍入），结果不同，这一种没有做。
+- accuracy：请求没有 `reduce_loss_on_completion`（训练前向：SFT、GRPO、DPO）时五处调用都传空指针；评估保留。
+
+数值：逐位相同，但理由要说完整。CUDA 用 `--use_fast_math` 编译（`csrc/CMakeLists.txt`），也就是 flush-to-zero：`x * 1.0f` 对正规数等于 x，对次正规数得 ±0；BF16 值转 float 再转回是精确的。所以跳过这一遍后，缓冲里会留下上游本来会清零的 BF16 次正规 logits。读这块缓冲的都是同样 FTZ 的浮点运算（交叉熵的前向与反向、logprob 的提取），会把同样的输入当作 0；交叉熵反向写出的值不会是次正规数（FTZ 的结果舍入到 BF16 是正规数或 0），反向第二遍缩放也就精确。于是 loss、梯度、logprob 和评估的 accuracy 都不变。本机的模型是主机浮点（不 FTZ），只说明正规数的部分；次正规数这一点要在卡上的逐位比较里确认。
+
+估计（按字节计算，未测量）：W-0.6B-GRPO（`examples/grpo/train.yaml`：2048 行，压缩到约 70% 的有效行，1434 行）每遍缩放读写 1434 × 151936 × 2 B = 436 MB，三遍 2.6 GB，按 1.6 TB/s 约 1.6 ms（256 行一块是 78 MB，刚写完时还在 96 MB 的 L2 里，实际可能更少）；argmax 读 436 MB，约 0.27 ms；合计约为一个学习器 micro-step（2048 token，按已发布的约 30k tok/s 约 68 ms）的 2.9%。SFT（D0.6，4096 行，没有温度）只省 argmax：1.24 GB，约 0.75 ms / 136 ms，0.55%，是上限。
+
+accuracy 的 argmax 单独算在每个负载里都低于 1%（SFT 0.55% 是上限；GRPO 0.27 ms / 68 ms，约 0.4%），按本批的规则不该单独做。它保留在 T108 里，因为它与温度部分共用同一个开关和同一处判断（`want_accuracy`），不增加要量的路径；`SUROGATE_FORK_LMHEAD_SKIP_NOOP=0` 把两部分一起恢复成上游。卡上量不出它的收益时，可以把这一部分删掉（五处 `fork_accuracy` 换回 `op.attrs.compute_accuracy`），温度部分不受影响。
+
+本机检查：同一个测试（见 T107）检查上传记录（区间内的窗口、越过末尾、重叠的上传、0.99999994、NaN）、作用域、accuracy 规则的全部输入组合，以及模型中全 1 温度在开关开与关时比特相同、每块的缩放从 3 遍变成 0 遍。
+
+在 RTX 5090 上测量：
+
+1. SFT（`qwen3-lora-bf16.yaml`，50 步）：`SUROGATE_FORK_LMHEAD_SKIP_NOOP=0` 与 `=1`，每步 loss、梯度范数与评估 loss 逐位相同；nsys 中训练前向没有 `argmax_correct_kernel`，评估中仍有。
+2. GRPO（W-0.6B-GRPO 的三个配置，`surogate grpo-colocate`）：两种设置各 30 步，读周期与训练阶段的 `train/duration_ms`；nsys 中训练阶段的 `scale_logits_rows_kernel` 与 `argmax_correct_kernel` 次数在 `=1` 时为 0。逐位：GRPO 负载没有自动的输出比较，用同一批 rollout 人工比较：固定种子跑第 1 步，比较 `forward_for_grpo` 返回的 logprob 与梯度范数。
+
+## SFT 的 LM 头行压缩保留 CUDA graph（T109）
+
+路线图 train-native #18、python-rl R21。上游的 `lmhead_drop_ignored_rows` 跳过 target 为 −100 的行（提示 token）的 LM 头 GEMM 与交叉熵，但在前向中途把有效行数读回主机（一次 stream 同步），所以 SFT 打开它时会关掉 CUDA graph（`sft_config.py`），默认就不压缩。主机在启动 graph 之前就有每个 micro-step 的 targets（锁页内存）。
+
+`SUROGATE_FORK_LMHEAD_COMPACT=graph_safe`（默认不设或 `off`：上游）与 `lmhead_drop_ignored_rows: true` 一起用；`SUROGATE_FORK_LMHEAD_COMPACT_GRANULE`（默认 256 行）、`SUROGATE_FORK_LMHEAD_COMPACT_ROWS`（默认 0：按数据；> 0：固定行数）。
+
+- `sft_config.py`：关掉 graph 的那个条件多问一句 `surogate/_fork/lmhead_compact.py`，`graph_safe` 时 graph 保持打开并打印一行。
+- `py_train.cpp` 的 `train_step_graphed` 在决定是否捕获之前调用一次 `plan_graph_step_tensors`：数每个 micro-step 的有效 targets（graph 中的 H2D 拷贝读的就是这些锁页缓冲），把最大的数按粒度向上取整（至少一个粒度，至多 B·T）；graph 已经捕获、而这一步需要更多行时重新捕获（`gs.reset_capture()`）。行数只增不减，每次计划捕获打印一行 `[fork lmhead] SUROGATE_FORK_LMHEAD_COMPACT=graph_safe: capture with M of B·T LM-head rows (…)`。
+- 捕获中的压缩前向保留上游的有序压缩 `compact_valid_indices`，用 `pad_compact_indices`（`fork/native/src/lmhead_passes.cu`，一个 1024 线程的 block）代替读回：有效行之后到 M 为止的槽位都指向第一个 target 为 −100 的行，它的 loss 不动、梯度行为零，上游的 scatter 本来就把它清零；前向与反向 gather xF 之后，`zero_pad_rows_bf16` 把这些槽位的隐藏状态置零（FP8 LM 头按块取 amax，不让它们参与）。之后的一切都按 M 行运行。没有计划的捕获（评估、执行器内部的 graph）用全部 B·T 行，不会溢出。
+- 一次启动的有效行多于 M（主机的计数与设备不一致；只要 graph 拷贝的就是主机数过的 targets，就不会发生）时，kernel 设置一个映射的锁页标志，下一次 `plan_graph_step` 抛出 `std::runtime_error`。
+- 栈：预热步之后栈只收缩一次（高水位加 `SUROGATE_FULLSTEP_STACK_SHRINK_SAFETY_MB`，默认 512 MiB）。预热按这一步最大的有效行数跑压缩的 LM 头，之后的重新捕获不再预热，却可能用到 B·T 行。所以 `graph_safe` 加 `lmhead_drop_ignored_rows` 时收缩多留 (B·T − 预热的最大有效行数) × (6C + 16) 字节（每行：gather 的 BF16 隐藏行、至多 FP32 的压缩输入梯度、三个 4 字节的值；这是上限），打印一行 `the stack keeps N MiB more after the warmup`。例：0.6B（C 1024）4096 行、第一步 30% 有效时约 17 MiB；8B（C 4096）4096 行时约 67 MiB，32768 行时约 538 MiB。
+- 行计划按 run state 的地址记，`train_step_graphed` 新建整步 graph 状态时清掉这个地址上的计划：T93 的 `recompute: auto` 探测训练器在同一进程里按全部有效行计划过，真正的训练器的 run state 若恰好落在同一地址，不会从它的 B·T 行起步。
+
+数值：与不压缩的 LM 头在容差内（GEMM 的 M 不同，cuBLASLt 可能选别的算法），与上游的压缩一样。GRPO、DPO 自己关掉 graph，开关到不了那里。与 T107 组合：reuse 复用最后一个压缩块，forward_grad 写压缩的行；与 T108 无关。
+
+估计（未测量，GEMM 速率同 T107，150–222 TF/s）：0.6B 每个 micro-step 的三个 LM 头 GEMM 是 3 × 2 × 4096 × 1024 × 151936 = 3.8 TF，约 17–25 ms / 136 ms；最大的 micro-step 有 75% 有效行（加上粒度取整）时省下四分之一的 GEMM 与交叉熵流量：3.1–4.7%；按路线图 GSM8K 类数据 34.6% 被忽略、且最大的 micro-step 也是 65% 时为 4.4–6.5%。8B：15.3 TF，69–102 ms / 1078 ms，1.6–3.3%。收益取决于最大的 micro-step，不是平均值；路线图的 Z12（数据中被忽略的 target 的比例）先要量。
+
+本机检查：同一个测试（见 T107）检查行数规则、计划（只增不减、只在需要更多行时重新捕获、评估与没有计划的捕获用全部行、溢出标志抛出、开关关闭时什么也不做）、pad kernel（32、64、1024 线程；行数等于、多一行、多一个粒度、全部、少于有效行时标记溢出且不写）、zero kernel 的 16 字节与标量两条路径，以及模型中定行压缩与上游压缩比特相同（卡上 GEMM 的 M 不同，只在容差内）。nvcc 13.5、sm_120a：`pad_compact_indices_kernel` 22 个寄存器、`zero_pad_rows_kernel` 10 个，没有溢出，没有调用（`cuobjdump -sass`）。`fork/native/tests/test-fork-lmhead-passes.cu`（integration-tests 的 `[lmhead-passes]`，需要 GPU）在上游压缩之后运行两个 launcher，也在 CUDA graph 中捕获后换 targets 重放。
+
+在 RTX 5090 上测量（`qwen3-lora-bf16.yaml` 的数据是 `OpenLLM-Ro/ro_gsm8k`，`type: auto`，提示 token 被忽略）：
+
+1. 先量 Z12：B 侧日志的 capture 一行给出这一步最大的有效行数；`fork/card` 的 T109-06b-bf16 与 T109-8b-bf16 跑 50 步。
+2. 正确性：loss 曲线在 5e-3 相对误差内；日志有 `CUDA graphs stay on`，没有 `disabling CUDA graphs (n_valid varies`；recapture 行的次数（只增不减，应只有几次）。
+3. 速度：对照默认（不压缩、graph 开）与 T109-eager-06b（上游压缩、graph 关）。三者一起说明压缩省下的和关掉 graph 损失的各是多少；比默认慢时看 capture 一行的 M 是否接近 B·T。
+4. GPU 测试：`csrc/build/integration-tests "[lmhead-passes]"`。

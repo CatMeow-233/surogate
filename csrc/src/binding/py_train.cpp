@@ -45,6 +45,7 @@
 #include "serve/core/unified_memory.h"
 #include "surogate_fork/doc_mask_staging.h"  // fork T17
 #include "surogate_fork/full_step_warmup.h"  // fork T20
+#include "surogate_fork/lmhead_passes.h"  // fork T109
 
 namespace {
 bool env_enabled(const char* name) {
@@ -1094,6 +1095,7 @@ std::pair<float, float> MultiGPUPyTrainer::train_step_graphed(const std::int32_t
 
         if (!ctx.FullStepGraph) {
             ctx.FullStepGraph = std::make_unique<sFullStepGraphState>();
+            surogate_fork::lmhead::reset_plan(&rs);  // fork T109: no row plan of an earlier trainer at this address
         }
         auto& gs = *ctx.FullStepGraph;
 
@@ -1532,8 +1534,11 @@ std::pair<float, float> MultiGPUPyTrainer::train_step_graphed(const std::int32_t
                 auto* dsl_rs = dynamic_cast<dsl::DslRunState*>(&rs);
                 if (dsl_rs) {
                     const long old_size = static_cast<long>(dsl_rs->Stack.capacity());
-                    const long new_size =
-                        dsl_rs->shrink_stack_to_high_water_mark(safety_mb * 1024 * 1024, min_savings_mb * 1024 * 1024);
+                    // fork T109: graph_safe captures may later run more LM-head rows than this warmup did.
+                    const long fork_margin = static_cast<long>(surogate_fork::lmhead::stack_margin_bytes_tensors(
+                        gs.targets, micro_steps, B * T_step, mConfig->HiddenSize, mOptions.SkipIgnoredLMHeadRows));
+                    const long new_size = dsl_rs->shrink_stack_to_high_water_mark(
+                        safety_mb * 1024 * 1024 + fork_margin, min_savings_mb * 1024 * 1024);
                     if (new_size > 0) {
                         dsl_model->invalidate_cuda_graphs();
                         if (ctx.Communicator && ctx.Communicator->rank() == 0) {
@@ -1605,6 +1610,11 @@ std::pair<float, float> MultiGPUPyTrainer::train_step_graphed(const std::int32_t
             } else {
                 has_doc_boundaries = doc_plan.stage_slices;
             }
+        }
+        // fork T109: under SUROGATE_FORK_LMHEAD_COMPACT=graph_safe the LM-head rows of the capture come from the
+        // host targets; a step that needs more rows than the graph was captured with recaptures.
+        if (surogate_fork::lmhead::plan_graph_step_tensors(&rs, gs.targets, micro_steps, B * T_step, gs.captured)) {
+            gs.reset_capture();
         }
 
         if (!gs.captured) {

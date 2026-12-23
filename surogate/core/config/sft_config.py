@@ -1190,7 +1190,9 @@ class SFTConfig(ModelConfig, TrainDatasetConfig):
             self.use_cuda_graphs = False
             logger.info("[debug_time_breakdown]: disabling CUDA graphs for accurate per-phase timing.")
 
-        if self.lmhead_drop_ignored_rows and self.use_cuda_graphs:
+        from surogate._fork.lmhead_compact import graphs_stay_on  # fork ledger T109
+
+        if self.lmhead_drop_ignored_rows and self.use_cuda_graphs and not graphs_stay_on(logger):
             self.use_cuda_graphs = False
             logger.info(
                 "[lmhead_drop_ignored_rows]: disabling CUDA graphs (n_valid varies per step, "

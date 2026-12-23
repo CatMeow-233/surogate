@@ -2889,3 +2889,171 @@ fork_files = [
 ]
 tests = ["fork/patches/tests/native/test_frozen_base_storage.py"]
 conflict_history = []
+
+[[topic]]
+id = "T107"
+title = "LM head: the backward reuses the last forward chunk's logits; opt-in forward_grad moves the input gradient into the forward"
+commits = []
+switch = "SUROGATE_FORK_LMHEAD_GRAD=reuse or unset (default: the backward walks the chunks last first and skips the last chunk's logits GEMM) | recompute (upstream: every chunk's GEMM again) | forward_grad (opt-in: the forward also runs the per-chunk cross-entropy backward with d_loss = 1 and the input-gradient GEMM into a fork buffer of B*T x C in d_xF's dtype, +8 MiB at 0.6B and +32 MiB at 8B for 4096 rows, and the backward copies it; off by default because it holds that memory); any other value throws std::invalid_argument naming the variable; read once per process. Every value is bit-identical to upstream by construction wherever it applies, provided the logits and input-gradient GEMMs reproduce themselves for the same shapes (the premise of upstream's backward, which reads the forward's logsumexp); not yet confirmed on a GPU. reuse applies to training forwards (no evaluation loss reduction) with a frozen head and no distillation, and not to softcap together with per-token temperatures; forward_grad needs in addition the constant d_loss of SFT (no custom d_loss), no per-token temperatures, no FP8 LM head, one earlier backward of the same buffer (it learns d_xF's dtype there), and train_step_graphed's full-step capture: the stream must be capturing outside GraphExecutor's own graphs (CompiledExecutor::mCapturing false), and the backward copies only inside the same capture (capture ids compared), because a backward graph GraphExecutor captured on its own replays its captured plan without host code; eager forwards and the executor's own graphs get reuse; where a fact differs the backward recomputes, so a GRPO or DPO step under forward_grad pays its forward work for nothing"
+# train-native #17. fused_lm_head_loss.cpp keeps eight hooks: forget() at the forward's entry (every LM-head forward
+# dispatch forgets what the logits buffer held, so a backward pairs only with the latest forward, as upstream's
+# logsumexp scratch does), the forward's plan and hold() after its chunk loop (uncompacted and compacted), the
+# forward_grad call after each chunk's cross-entropy, the backward's take() and plan (copy and return for
+# forward_grad), and the chunk order with the GEMM and the temperature pass before the cross-entropy skipped for the
+# reused chunk (uncompacted: chunk_order; compacted: chunk_starts). The decisions and the per-buffer record are
+# surogate_fork/lmhead_passes.h and src/lmhead_passes.cpp; the tensor-facing calls (gradient buffer, backward
+# plan with the copy, forward_grad_chunk running the backward's chunked_cross_entropy_backward or
+# fused_cross_entropy_backward with a null d_loss, which the kernels read as 1.0f like the seeded buffer, and the
+# BF16 dX matmul) are src/lmhead_dispatch.cpp. Why the order changes no bit: the chunks write disjoint d_xF row
+# ranges, and a trainable head (whose dW accumulates over the chunks in order) is refused. The record is keyed by
+# the logits buffer and compares targets, row counts, chunk rows, V, C, softcap and the inverse-temperature
+# pointer; the hidden-state pointer is left out on purpose (xF is force-persisted, the backward may read a copy).
+# The forward_grad buffer is allocated by a backward outside a capture, sized for d_xF (the forward never allocates; a
+# buffer too small means reuse only), and lives until the process ends. forward_grad is restricted to the full-step
+# capture because GraphExecutor captures its backward graph on the first backward (mBackwardGraph[micro_step > 0])
+# independently of its forward graph, which ZeRO-3 block gathers keep off: an eager forward that switched to
+# forward_grad after that capture would overwrite the logits the replayed reuse reads (reachable through
+# surogate/train/distributed.py's train_vision path, which calls step() with graphs on). The backward notes print once
+# per kind (reuse, copy, fallback): under forward_grad the eager warmup step reuses and the captured steps copy.
+# The GEMM the reuse skips is 2 x chunk rows x C x V flops: at 0.6B (C 1024, V 151936) with the LoRA+recompute
+# carve-out's 8 chunks of 512 rows 159 GF (0.72-1.06 ms at 150-222 TF/s, 222 being the BF16 cuBLASLt rate measured
+# on the RTX 5090 at n=34816, k=5120, T=2048; 0.5-0.8% of the published 136 ms micro-step), with the fp8-hybrid
+# carve-out's 2 chunks 637 GF in FP8, and with recompute false (no carve-out, 1 chunk) the whole 1.27 TF recompute;
+# forward_grad removes all chunks' (estimates, not measured).
+# CPU proof: fork/patches/tests/native/test_lmhead_passes.py compiles the header, the real src/lmhead_passes.cpp and
+# src/lmhead_dispatch.cpp (stub CUDA runtime, Tensor, cuBLASLt and kernel declarations; the probe implements the
+# cross-entropy backward and the GEMM on its model and checks their arguments) with upstream's chunked cross-entropy,
+# temperature, softcap, compaction, gather and scatter kernels extracted from the sources, and models the dispatch:
+# recompute, reuse and forward_grad give the same bits for d_xF, losses and logsumexp over 1-4 chunks x softcap 0/5 x
+# temperatures none/all ones/mixed x uncompacted, eager and padded compaction (T109), with 2 skip settings (T108), and
+# the GEMM counts follow the rule (chunks, chunks - 1, 0); a trainable head, distillation, an evaluation forward or a
+# second backward in between recompute;
+# d_xF within 2.5e-2 of a float64 oracle. The model runs three schedules: train_step_graphed (eager warmup, the
+# full-step capture, its replay), all eager, and an executor-captured backward graph replayed after eager forwards;
+# forward_grad is reuse in the last two with upstream's bits. The hooks' per-chunk reuse tests are the shared
+# reused_chunk/reused_compact_chunk, and every fork call in the hooks is pinned as whole text (the model passes the
+# same arguments). 20 planted faults each fail the suite: reuse of chunk 0, the compacted start 0 (in the shared
+# function and in the hook), a too-small capture buffer still claiming the gradient, half of d_xF copied, softcap 0
+# for forward_grad (hook and dispatch), the dX GEMM into row 0, one note flag for reuse and copy, the first version's
+# forward (eager forward_grad, allocating in the forward), executor captures taken as full-step ones, capture ids not
+# compared, an allocation under an invalidated capture, the rule without the capture fact, a no-op reset_plan, the
+# hook without the reset or the stack margin, and 4C instead of 6C per margin row. Both TUs, fused_lm_head_loss.cpp
+# and py_train.cpp compile with the surogate-common flags (g++ 13, -O3 -std=c++20); GPU-unverified
+# (fork/docs/performance.md "LM 头的 logits 复用与 forward_grad（T107）").
+files = ["csrc/src/runtime/ops/fused_lm_head_loss.cpp"]   # shared with T71, T108, T109
+fork_files = [
+    "fork/native/cmake/fork_native.cmake",   # compiles src/lmhead_passes.{cpp,cu} and src/lmhead_dispatch.cpp (shared, see T70)
+    "fork/native/include/surogate_fork/lmhead_passes.h",   # shared with T108, T109
+    "fork/native/include/surogate_fork/lmhead_dispatch.h",
+    "fork/native/src/lmhead_passes.cpp",   # shared with T108, T109
+    "fork/native/src/lmhead_dispatch.cpp",
+    "fork/patches/tests/native/test_lmhead_passes.py",   # shared with T108, T109
+]
+tests = ["fork/patches/tests/native/test_lmhead_passes.py"]
+conflict_history = [
+    "2026-12-23 three-way merge rehearsal (git merge-file, base the 2026-10-23 sync point 282f9901, the worktree file with and without the T107-T109 hunks against upstream 90/30/14 days back, f7980a9e/52349be1/7076a14a): fused_lm_head_loss.cpp 2/0/0 with the hunks against 0/0/0 without (the KD forward and backward blocks that 87d55b15 and 9cd58353, candidate-set objectives, 2026-09-19/20, rewrote; T71 meets the same blocks)",
+]
+
+[[topic]]
+id = "T108"
+title = "LM head: no temperature passes for all-ones inverse temperatures, no accuracy argmax in training forwards"
+commits = []
+switch = "SUROGATE_FORK_LMHEAD_SKIP_NOOP=1 or unset (default: both parts) | 0 (upstream: three scale_logits_rows passes per chunk whenever temperatures are uploaded, and the accuracy argmax in every forward); any other value throws std::invalid_argument naming the variable; read once per process. Bit-identical: the CUDA build is --use_fast_math (flush to zero), so x * 1.0f is x for normal floats and +-0 for subnormal ones, and the BF16 round trip of a BF16 value is exact; skipping the pass leaves BF16-subnormal logits that upstream flushed, and every reader of the buffer (cross-entropy forward and backward, logprob extraction) is FTZ arithmetic that flushes the same inputs, while the cross-entropy backward writes no subnormal, so a null inverse temperature changes no result while there is no softcap (the subnormal case is to be confirmed by the card's bitwise comparison; the host model does not flush) (with a softcap a null temperature would fuse the softcap into the cross-entropy, so the pass stays); CorrectCount reaches the host only in execute_eval's loss reduction, so training forwards (requests without reduce_loss_on_completion: SFT, GRPO, DPO) skip the argmax and evaluation keeps it; losses, gradients, logprobs and the evaluation accuracy are unchanged"
+# train-native #19, python-rl KL3. Rollouts default to T = 1 and the trainer uploads 1/t per token whenever the
+# rollouts carry temperatures (upload_inv_temperature_scratch and grpo_native_upload_full in
+# dsl_model_execution.cpp); each upload now records on the host (note_inv_temperature, one line after each
+# cudaMemcpyAsync) whether every value it wrote is exactly 1.0f. fused_lm_head_loss.cpp's forward and backward
+# dispatchers open an InvTemperatureScope that nulls mInvTemperatureGpu for the dispatch when the range it reads lies
+# in a recorded all-ones upload and the op has no softcap, and restores it on return; the compacted paths run inside
+# the same scope. The accuracy count becomes `fork_accuracy` at the five call sites (candidate, chunked and fused
+# forward; compacted chunked and fused). The record is per device range, replaced by any overlapping upload, so it
+# follows the device contents in host order (both writers of scratch.inv_temperature go through it). The softcap
+# case (a null temperature with a softcap gives fused FP32 softcap, other bits) is not built.
+# Estimates (not measured): W-0.6B-GRPO (examples/grpo/train.yaml: 2048 rows, compacted to about 70% valid, 1434
+# rows): each scale pass reads and writes 1434 x 151936 x 2 B = 436 MB, three passes 2.6 GB, about 1.6 ms at 1.6 TB/s
+# (less where the 256-row chunk, 78 MB, still sits in the 96 MB L2), plus the argmax reading 436 MB, 0.27 ms: about 2.9%
+# of a learner micro-step of about 68 ms (2048 tokens at the published 30k tok/s). SFT (D0.6, 4096 rows, no
+# temperatures): only the argmax, 4096 x 151936 x 2 B = 1.24 GB, about 0.75 ms of 136 ms, 0.55%, an upper bound.
+# The argmax part alone is under 1% in every workload (SFT 0.55% as an upper bound, GRPO 0.27 ms of 68 ms, about
+# 0.4%), below this batch's threshold for building an item; it is kept on purpose because it shares the switch and
+# the decision (want_accuracy) with the temperature part and adds no path to measure. If the card shows nothing, the
+# five fork_accuracy call sites can go back to op.attrs.compute_accuracy without touching the temperature part.
+# CPU proof: test_lmhead_passes.py (see T107): the upload record (window inside, past the end, overlapping uploads,
+# 0.99999994, NaN), the scope, the accuracy rule over all inputs, and in the model all-ones temperatures with the skip
+# on and off give the same bits with 0 against 3 passes a chunk. Both upstream files compile with the surogate-common
+# flags; GPU-unverified (fork/docs/performance.md "温度为 1 的 pass 与训练前向的 accuracy（T108）").
+files = [
+    "csrc/src/runtime/ops/fused_lm_head_loss.cpp",       # shared with T71, T107, T109
+    "csrc/src/runtime/dsl/dsl_model_execution.cpp",      # the two upload records
+]
+fork_files = [
+    "fork/native/include/surogate_fork/lmhead_passes.h",   # shared with T107, T109
+    "fork/native/src/lmhead_passes.cpp",                   # shared with T107, T109
+    "fork/patches/tests/native/test_lmhead_passes.py",     # shared with T107, T109
+]
+tests = ["fork/patches/tests/native/test_lmhead_passes.py"]
+conflict_history = [
+    "2026-12-23 three-way merge rehearsal (as T107): dsl_model_execution.cpp 1/0/0 with the hunks against 0/0/0 without (90 days back grpo_native_upload_full assigned inv_temperature_gpu where the record now sits); the include sits after the system headers because next to serve/core/unified_memory.h (added since) it conflicted at 30 and 90 days; fused_lm_head_loss.cpp see T107",
+]
+
+[[topic]]
+id = "T109"
+title = "native SFT: LM-head row compaction with CUDA graphs kept on (row count planned from the host targets)"
+commits = []
+switch = "SUROGATE_FORK_LMHEAD_COMPACT=graph_safe (default off or unset: upstream, lmhead_drop_ignored_rows turns CUDA graphs off and reads n_valid back with a stream synchronize) with SUROGATE_FORK_LMHEAD_COMPACT_GRANULE (default 256 rows) and SUROGATE_FORK_LMHEAD_COMPACT_ROWS (default 0: from the data; > 0: a fixed row count); any other value throws std::invalid_argument naming the variable; read once per process (the Python config reads the same variable). Needs lmhead_drop_ignored_rows: true. Results are within tolerance of the uncompacted head (its GEMMs run with another row count, as upstream's eager compaction does); a graph capture without a plan (evaluation, executor-internal graphs) compacts into all B*T rows"
+# train-native #18, python-rl R21. sft_config.py keeps one hunk: the condition that turns graphs off for
+# lmhead_drop_ignored_rows also asks surogate/_fork/lmhead_compact.py, which says graphs stay on (one log line)
+# under graph_safe. py_train.cpp keeps three hunks: reset_plan(&rs) where train_step_graphed creates a context's
+# full-step graph state (plans are keyed by the run-state address; the T93 recompute: auto probe trainer plans every
+# row, and a later trainer at the same address must not start from its row count), the stack margin added to the
+# warmup's one-time shrink (graph_safe with lmhead_drop_ignored_rows: (B*T - this step's largest valid count) x
+# (6 C + 16) bytes, an upper bound of the compacted backward's per-row temporaries, since later recaptures may run up
+# to B*T rows without another warmup; 17 MiB at 0.6B and 67 MiB at 8B for 4096 rows at 30% valid, 538 MiB at 8B for
+# 32768 rows; one log line), and, before its capture decision, a call of
+# plan_graph_step_tensors(&rs, gs.targets, ...): the host counts the valid targets of every micro-step (pinned host
+# buffers the captured H2D copies read), rounds the largest count up to the granule (at least one granule, at most
+# B*T) and recaptures (gs.reset_capture) only when a step needs more rows than the graph was captured with; the
+# row count only grows, and every capture plan prints one line. Under a capture the compacted forward
+# (fused_lm_head_loss.cpp) keeps upstream's ordered compact_valid_indices and replaces the read-back by
+# pad_compact_indices (src/lmhead_passes.cu, one 1024-thread block: slots [n_valid, rows) get the first row whose
+# target is -100, whose loss stays untouched and whose gradient row is zero and zero-filled by upstream's scatter
+# anyway) and zero_pad_rows_bf16 after the gather of xF in the forward and the backward (so an FP8 head's per-chunk
+# amax does not see the padded rows; 340 blocks of 256 threads, 16-byte stores); everything downstream runs with the
+# planned count. A launch with more valid rows than planned (the host count disagreeing with the device; cannot
+# happen while the host targets are the ones the graph copies) sets a mapped pinned flag that the next
+# plan_graph_step turns into std::runtime_error. Composes with T107 (reuse and forward_grad over the planned rows)
+# and T108. GRPO and DPO keep CUDA graphs off themselves, so the switch does not reach them.
+# Estimate (not measured, 150-222 TF/s as T107): at 0.6B the three head GEMMs are 3 x 2 x 4096 x 1024 x 151936 =
+# 3.8 TF a micro-step, 17-25 ms of 136 ms; with the largest micro-step at 75% valid rows (padded to the granule) a
+# quarter of that and of the cross-entropy traffic goes: 3.1-4.7%; at 65% (34.6% ignored, the roadmap's GSM8K figure,
+# as the largest micro-step) 4.4-6.5%. 8B: 15.3 TF, 69-102 ms of 1078 ms, 1.6-3.3%.
+# CPU proof: test_lmhead_passes.py (see T107): the row rule, the plan (monotonic, recapture only when needed,
+# evaluation and unplanned captures get every row, the overflow flag throws, off does nothing, reset_plan forgets
+# an address's plan and clears its flag), the stack margin (formula, off, compaction off), the pad kernel at 32,
+# 64 and 1024 threads (rows equal, one more, a granule more, all, fewer: flagged and unwritten) and the zero kernel on
+# both paths, and in the model the padded compaction gives the eager compaction's bits (on a GPU the GEMMs see another
+# M, so only within tolerance). nvcc 13.5 sm_120a: pad_compact_indices_kernel 22 registers, zero_pad_rows_kernel 10,
+# no spills, no calls (cuobjdump -sass). fork/native/tests/test-fork-lmhead-passes.cu (integration-tests
+# [lmhead-passes], GPU) runs the launchers after upstream's compaction, also captured in a CUDA graph and replayed
+# on new targets. GPU-unverified (fork/docs/performance.md "SFT 的 LM 头行压缩保留 CUDA graph（T109）").
+files = [
+    "csrc/src/runtime/ops/fused_lm_head_loss.cpp",   # shared with T71, T107, T108
+    "csrc/src/binding/py_train.cpp",                 # shared with T1, T17, T20
+    "surogate/core/config/sft_config.py",            # shared with T70, T93
+]
+fork_files = [
+    "fork/native/cmake/fork_native.cmake",   # compiles src/lmhead_passes.cu, attaches the GPU test (shared, see T70)
+    "fork/native/include/surogate_fork/lmhead_passes.h",   # shared with T107, T108
+    "fork/native/src/lmhead_passes.cpp",                   # shared with T107, T108
+    "fork/native/src/lmhead_passes.cu",
+    "fork/native/tests/test-fork-lmhead-passes.cu",
+    "surogate/_fork/lmhead_compact.py",
+    "fork/patches/tests/native/test_lmhead_passes.py",     # shared with T107, T108
+]
+tests = [
+    "fork/patches/tests/native/test_lmhead_passes.py",
+    "fork/native/tests/test-fork-lmhead-passes.cu",
+]
+conflict_history = [
+    "2026-12-23 three-way merge rehearsal (as T107): py_train.cpp 1/1/0 with the hunks and 1/1/0 without (T17's include-line block); sft_config.py 0/0/0; fused_lm_head_loss.cpp see T107; repeated after the reset_plan and stack-margin hunks and the hook changes of T107: py_train.cpp 1/1/0 with and without, fused_lm_head_loss.cpp 2/0/0 against 0/0/0, unchanged",
+]

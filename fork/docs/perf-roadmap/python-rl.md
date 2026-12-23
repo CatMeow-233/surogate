@@ -504,6 +504,7 @@ Ordering notes:
 - **Success.** Round time -10% at B=16; identical tokens.
 
 ### R21. Graph-safe LM-head row compaction (native SFT)
+- **Status: implemented as ledger T109 (`SUROGATE_FORK_LMHEAD_COMPACT=graph_safe`, default off), GPU-unverified.** The static row count comes from the host targets of each step (largest so far, granule 256, recapture on growth) rather than a load-time dataset scan; `SUROGATE_FORK_LMHEAD_COMPACT_ROWS` fixes it. The follow-up lever (no forward logits GEMM) is not built; T107's `forward_grad` removes the backward's GEMM instead. Measurement: [performance.md](../performance.md#sft-的-lm-头行压缩保留-cuda-grapht109).
 - **Evidence.**
   - Training runs three [rows×C]×[C×V] GEMMs per row: forward, the backward logits recompute, and dX. That is 6CV ≈ 0.933 GF/token at 0.6B, about 25% of about 3.77 GF/token.
   - At 34.6% ignored rows this wastes about 5.3 TF per step: about 40-50 ms of 544 ms, plus about 4 ms of CE traffic. 8B: 2.8% (BF16), 5-6% (nvfp4).

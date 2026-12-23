@@ -27,6 +27,10 @@ function(surogate_fork_configure_common target)
     target_sources(${target} PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/src/nvfp4_sm120_streamk.cu")
     target_sources(${target} PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/src/gdn_varlen.cpp")   # T102: varlen gated delta rule
     target_sources(${target} PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/src/frozen_base_storage.cpp")   # T113/T114: resident quantized frozen base
+    target_sources(${target} PRIVATE   # T107-T109: LM-head pass planning and the graph-safe compaction kernels
+        "${SUROGATE_FORK_NATIVE_DIR}/src/lmhead_passes.cpp"
+        "${SUROGATE_FORK_NATIVE_DIR}/src/lmhead_dispatch.cpp"
+        "${SUROGATE_FORK_NATIVE_DIR}/src/lmhead_passes.cu")
     surogate_fork_add_cpu_step_kernels(${target})
 endfunction()
 
@@ -44,6 +48,7 @@ function(_surogate_fork_attach_tests)
             "${SUROGATE_FORK_NATIVE_DIR}/tests/test-fork-nvfp4-4o6.cu"
             "${SUROGATE_FORK_NATIVE_DIR}/tests/test-fork-adamw8-sr.cu"
             "${SUROGATE_FORK_NATIVE_DIR}/tests/test-fork-kd-tail-bucket.cu"
+            "${SUROGATE_FORK_NATIVE_DIR}/tests/test-fork-lmhead-passes.cu"
         )
     endif()
     if(TARGET dsl-run-state-tests)

@@ -40,6 +40,8 @@
 #include <optional>
 #include <vector>
 
+#include "surogate_fork/lmhead_passes.h"  // fork ledger T108
+
 namespace dsl {
 
 namespace {
@@ -95,6 +97,7 @@ const float* upload_inv_temperature_scratch(modules::GrpoNativeScratch& scratch,
                                count * sizeof(float),
                                cudaMemcpyHostToDevice,
                                stream));
+    surogate_fork::lmhead::note_inv_temperature(scratch.inv_temperature.get<float>(), count, inv_temp);  // fork T108
     return scratch.inv_temperature.get<float>();
 }
 }  // namespace
@@ -1603,6 +1606,7 @@ void DslModel::grpo_native_upload_full(const float* inference_logprobs_cpu,
                                    bt * sizeof(float),
                                    cudaMemcpyHostToDevice,
                                    main_stream));
+        surogate_fork::lmhead::note_inv_temperature(scratch.inv_temperature.get<float>(), bt, inv_temp);  // fork T108
     }
     CUDA_CHECK(cudaEventRecord(scratch.host_copy_done[staging_slot], main_stream));
     scratch.host_copy_recorded[staging_slot] = true;

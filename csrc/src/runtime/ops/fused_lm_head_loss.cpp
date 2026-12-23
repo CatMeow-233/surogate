@@ -25,6 +25,7 @@
 #include "utilities/comm.h"
 #include "utilities/dtype.h"
 #include "surogate_fork/kd_tail_bucket.h"  // fork ledger T71
+#include "surogate_fork/lmhead_dispatch.h"  // fork ledger T107-T109
 
 namespace dsl {
 
@@ -241,6 +242,7 @@ bool CompiledExecutor::lm_head_dx_matmul(Tensor& d_xF_slice,
 }
 
 void CompiledExecutor::dispatch_fused_lm_head_loss(const CompiledOp& op) {
+    surogate_fork::lmhead::forget(mRunState.non_block_activations().output.Data);  // fork T107: about to write it
     if (sequence_chunk_kv_sweep()) {
         // KV sweep of the chunked schedule: the loss belongs to the phase-B
         // re-forward/backward pair; computing it here would double-count
@@ -306,6 +308,12 @@ void CompiledExecutor::dispatch_fused_lm_head_loss(const CompiledOp& op) {
         if (!on_gpu) mRunState.Stack.free(logits);
         return;
     }
+
+    // fork T108: a null inverse temperature when the uploaded values are all 1 and there is no softcap.
+    surogate_fork::lmhead::InvTemperatureScope fork_unit_temperature(mInvTemperatureGpu, BT, op.attrs.softcap);
+    const bool fork_accuracy = surogate_fork::lmhead::want_accuracy(
+        op.attrs.compute_accuracy, mExecutionRequest != nullptr,
+        mExecutionRequest && mExecutionRequest->reduce_loss_on_completion);
 
     // Drop rows whose target == -100 before the matmul (lm-head row compaction).
     // Skipped only in logprob-extraction mode or when xF/weight aren't BF16
@@ -399,6 +407,26 @@ void CompiledExecutor::dispatch_fused_lm_head_loss(const CompiledOp& op) {
     const std::size_t lse_stride = get_dtype_size(ETensorDType::FP32);
     const std::size_t chunk_lse_stride = lse_stride * static_cast<std::size_t>(n_chunks);
 
+    // fork T107: what this forward leaves for its backward (the last chunk's logits, or the input gradient).
+    surogate_fork::lmhead::Resident fork_res;
+    fork_res.shape = {mRunState.non_block_activations().output.Data, targets.Data, BT, -1, nano_batch_size,
+                      V, C, op.attrs.softcap, mInvTemperatureGpu};
+    Tensor fork_grad{};
+    {
+        surogate_fork::lmhead::ForwardFacts f;
+        f.mode = surogate_fork::lmhead::grad_mode();
+        f.training_forward = mExecutionRequest && !mExecutionRequest->reduce_loss_on_completion;
+        f.distillation = kd_active() || mKdCandidateOnly;
+        f.temperature = mInvTemperatureGpu != nullptr;
+        f.softcap = op.attrs.softcap > 0.0f;
+        f.fp8_head = fp8_lm_head_enabled(mRecipe);
+        bool accum = false;
+        const Tensor* head_grad = mGrads.get_param_grad(weight_name, accum);
+        f.head_trainable = head_grad && head_grad->Data;
+        fork_grad = surogate_fork::lmhead::forward_gradient_buffer(f, fork_res, BT, C, mCapturing,
+                                                                   mRunState.MainStream);
+    }
+
     for (int nano_step = 0; nano_step < lmhead_chunks; ++nano_step) {
         const long token_offset = static_cast<long>(nano_step) * nano_batch_size;
 
@@ -457,7 +485,7 @@ void CompiledExecutor::dispatch_fused_lm_head_loss(const CompiledOp& op) {
             auto candidate_forward = [&](auto* typed_logits) {
                 candidate_cross_entropy_forward(typed_logits, loss_slice.get<float>(), tgt_slice.get<int>(),
                     ids, mRunState.ValidTokenCount.get<int>(),
-                    op.attrs.compute_accuracy ? mRunState.CorrectCount.get<int>() : nullptr,
+                    fork_accuracy ? mRunState.CorrectCount.get<int>() : nullptr,
                     static_cast<int>(nano_batch_size), V, P, mKdTopK,
                     fuse_softcap_forward ? op.attrs.softcap : 0.0f, mRunState.MainStream, mKdCandidateObjective);
             };
@@ -481,7 +509,7 @@ void CompiledExecutor::dispatch_fused_lm_head_loss(const CompiledOp& op) {
                                           chunk_lse,
                                           tgt_slice,
                                           &mRunState.ValidTokenCount,
-                                          op.attrs.compute_accuracy ? &mRunState.CorrectCount : nullptr,
+                                          fork_accuracy ? &mRunState.CorrectCount : nullptr,
                                           static_cast<int>(nano_batch_size),
                                           V,
                                           P,
@@ -494,13 +522,26 @@ void CompiledExecutor::dispatch_fused_lm_head_loss(const CompiledOp& op) {
                                         logsumexp,
                                         tgt_slice,
                                         &mRunState.ValidTokenCount,
-                                        op.attrs.compute_accuracy ? &mRunState.CorrectCount : nullptr,
+                                        fork_accuracy ? &mRunState.CorrectCount : nullptr,
                                         static_cast<int>(nano_batch_size),
                                         V,
                                         P,
                                         fuse_softcap_forward ? op.attrs.softcap : 0.0f,
                                         mRunState.MainStream);
         }
+
+        if (fork_grad.Data) {  // fork T107 forward_grad: this chunk's backward, with d_loss = 1
+            surogate_fork::lmhead::forward_grad_chunk(logits, logsumexp, tgt_slice, nano_batch_size, V,
+                                                      fuse_softcap_forward ? op.attrs.softcap : 0.0f, weight,
+                                                      fork_grad, token_offset, C, mRunState.CublasLtHandle,
+                                                      mRunState.CuBlasWorkspace, mRunState.MainStream);
+        }
+    }
+
+    if (fork_res.held != surogate_fork::lmhead::Held::Nothing) {  // fork T107
+        fork_res.last_row0 = static_cast<long>(lmhead_chunks - 1) * nano_batch_size;
+        fork_res.last_rows = nano_batch_size;
+        surogate_fork::lmhead::hold(fork_res);
     }
 
     if (need_lm_head) {
@@ -513,6 +554,9 @@ void CompiledExecutor::dispatch_fused_lm_head_loss_backward(const CompiledOp& op
     Tensor& xF_flat = resolve_tensor(op.inputs[1]);
     Tensor& weight = resolve_tensor(op.inputs[2]);
     Tensor& targets = resolve_tensor(op.inputs[3]);
+    // fork T108: the forward's choice, made again from the same upload record.
+    surogate_fork::lmhead::InvTemperatureScope fork_unit_temperature(mInvTemperatureGpu, xF_flat.Sizes[0],
+                                                                     op.attrs.softcap);
 
     // Dispatch to the compact backward only if the matching forward also took
     // that path (signalled by mLmheadCompactNValid >= 0). Forward and backward
@@ -574,6 +618,14 @@ void CompiledExecutor::dispatch_fused_lm_head_loss_backward(const CompiledOp& op
     const int C = static_cast<int>(weight.Sizes[1]);
     const int P = V;
 
+    // fork T107: what the forward left in the logits buffer (taken, so a stray second backward recomputes).
+    const surogate_fork::lmhead::BackwardPlan fork_plan = surogate_fork::lmhead::backward_plan_for(
+        {mRunState.non_block_activations().output.Data, targets.Data, BT, -1,
+         BT / static_cast<long>(std::max(1, mOptions.LMHeadChunks)), V, C, op.attrs.softcap, mInvTemperatureGpu},
+        kd_active() || mKdCandidateOnly, d_weight_ptr != nullptr, d_loss_seeded && !mCustomDLossGpu, d_xF_ptr,
+        mRunState.MainStream);
+    if (fork_plan.copy_gradient) return;
+
     // Knowledge distillation: renormalize the teacher top-K logprobs into a
     // probability distribution at the distillation temperature, once for the
     // full BT (nano-chunks below slice into it by token_offset).
@@ -614,8 +666,10 @@ void CompiledExecutor::dispatch_fused_lm_head_loss_backward(const CompiledOp& op
     const std::size_t lse_stride = get_dtype_size(ETensorDType::FP32);
     const std::size_t dloss_stride = get_dtype_size(d_loss.DType);
 
-    for (int nano_step = 0; nano_step < lmhead_chunks; ++nano_step) {
+    for (int nano_step : surogate_fork::lmhead::chunk_order(lmhead_chunks, fork_plan.reuse_last)) {  // fork T107
         const long token_offset = static_cast<long>(nano_step) * nano_batch_size;
+        // fork T107: the forward left exactly this chunk's logits (after any temperature scaling) in the buffer.
+        const bool fork_reused = surogate_fork::lmhead::reused_chunk(fork_plan, nano_step, lmhead_chunks);
 
         Tensor xF_slice = xF_flat;
         xF_slice.Data = static_cast<std::byte*>(xF_slice.Data) +
@@ -640,7 +694,9 @@ void CompiledExecutor::dispatch_fused_lm_head_loss_backward(const CompiledOp& op
         logits.Sizes[1] = V;
         logits.Rank = 2;
 
-        lm_head_logits_matmul(logits, weight, xF_slice, weight_name, V, C, static_cast<int>(nano_batch_size));
+        if (!fork_reused) {
+            lm_head_logits_matmul(logits, weight, xF_slice, weight_name, V, C, static_cast<int>(nano_batch_size));
+        }
 
         const bool fuse_softcap_backward = (op.attrs.softcap > 0.0f) && (mInvTemperatureGpu == nullptr);
 
@@ -680,7 +736,7 @@ void CompiledExecutor::dispatch_fused_lm_head_loss_backward(const CompiledOp& op
             logsumexp = &logsumexp_view;
         }
 
-        if (mInvTemperatureGpu) {
+        if (mInvTemperatureGpu && !fork_reused) {
             const float* inv_t = mInvTemperatureGpu + token_offset;
             scale_logits_rows(logits, inv_t, static_cast<int>(nano_batch_size), V, P, mRunState.MainStream);
         }
@@ -890,9 +946,24 @@ void CompiledExecutor::dispatch_fused_lm_head_loss_compact(const CompiledOp& op)
                           static_cast<int>(BT),
                           mRunState.MainStream);
     int n_valid = 0;
-    CUDA_CHECK(
-        cudaMemcpyAsync(&n_valid, mLmheadCompactNValidDev, sizeof(int), cudaMemcpyDeviceToHost, mRunState.MainStream));
-    CUDA_CHECK(cudaStreamSynchronize(mRunState.MainStream));
+    // fork T109: under a capture the row count is fixed before the launch (no read-back); padded slots point at an
+    // ignored row and their gathered hidden rows are zeroed below.
+    cudaStreamCaptureStatus fork_capture = cudaStreamCaptureStatusNone;
+    CUDA_CHECK(cudaStreamIsCapturing(mRunState.MainStream, &fork_capture));
+    const surogate_fork::lmhead::GraphRows fork_rows = surogate_fork::lmhead::capture_rows(
+        static_cast<const IRunState*>(&mRunState), fork_capture != cudaStreamCaptureStatusNone,
+        mExecutionRequest && !mExecutionRequest->reduce_loss_on_completion, BT);
+    surogate_fork::lmhead::note_padded(mLmheadCompactValidIdx, fork_rows.rows > 0);
+    if (fork_rows.rows > 0) {
+        surogate_fork::lmhead::pad_compact_indices(mLmheadCompactValidIdx, mLmheadCompactNValidDev, targets.get<int>(),
+                                                   static_cast<int>(BT), static_cast<int>(fork_rows.rows),
+                                                   fork_rows.overflow_device, mRunState.MainStream);
+        n_valid = static_cast<int>(fork_rows.rows);
+    } else {
+        CUDA_CHECK(cudaMemcpyAsync(&n_valid, mLmheadCompactNValidDev, sizeof(int), cudaMemcpyDeviceToHost,
+                                   mRunState.MainStream));
+        CUDA_CHECK(cudaStreamSynchronize(mRunState.MainStream));
+    }
     mLmheadCompactNValid = n_valid;
 
     if (n_valid == 0) {
@@ -928,6 +999,10 @@ void CompiledExecutor::dispatch_fused_lm_head_loss_compact(const CompiledOp& op)
                      n_valid,
                      C,
                      mRunState.MainStream);
+    if (fork_rows.rows > 0) {  // fork T109
+        surogate_fork::lmhead::zero_pad_rows_bf16(xF_compact.Data, mLmheadCompactNValidDev, n_valid, C,
+                                                  mRunState.MainStream);
+    }
     gather_int(targets.get<int>(), mLmheadCompactValidIdx, targets_compact.get<int>(), n_valid, mRunState.MainStream);
     if (has_inv_t_compact) {
         gather_float(mInvTemperatureGpu,
@@ -944,6 +1019,29 @@ void CompiledExecutor::dispatch_fused_lm_head_loss_compact(const CompiledOp& op)
     const std::size_t tgt_stride = get_dtype_size(targets_compact.DType);
     const std::size_t loss_stride = get_dtype_size(losses_compact.DType);
     const std::size_t lse_stride = sizeof(float);
+
+    // fork T107 (see dispatch_fused_lm_head_loss), over the compacted rows.
+    surogate_fork::lmhead::Resident fork_res;
+    fork_res.shape = {mRunState.non_block_activations().output.Data, targets.Data, BT, n_valid, max_nano,
+                      V, C, op.attrs.softcap, mInvTemperatureGpu};
+    Tensor fork_grad{};
+    {
+        surogate_fork::lmhead::ForwardFacts f;
+        f.mode = surogate_fork::lmhead::grad_mode();
+        f.training_forward = mExecutionRequest && !mExecutionRequest->reduce_loss_on_completion;
+        f.temperature = has_inv_t_compact;
+        f.softcap = op.attrs.softcap > 0.0f;
+        f.fp8_head = fp8_lm_head_enabled(mRecipe);
+        bool accum = false;
+        const Tensor* head_grad = mGrads.get_param_grad(weight_name, accum);
+        f.head_trainable = head_grad && head_grad->Data;
+        // sized for every row, so the buffer does not grow with n_valid
+        fork_grad = surogate_fork::lmhead::forward_gradient_buffer(f, fork_res, BT, C, mCapturing,
+                                                                   mRunState.MainStream);
+    }
+    const bool fork_accuracy = surogate_fork::lmhead::want_accuracy(  // fork T108
+        op.attrs.compute_accuracy, mExecutionRequest != nullptr,
+        mExecutionRequest && mExecutionRequest->reduce_loss_on_completion);
 
     for (long start = 0; start < n_valid; start += max_nano) {
         const long nano = std::min<long>(max_nano, static_cast<long>(n_valid) - start);
@@ -1006,7 +1104,7 @@ void CompiledExecutor::dispatch_fused_lm_head_loss_compact(const CompiledOp& op)
                                           chunk_lse,
                                           tgt_slice,
                                           &mRunState.ValidTokenCount,
-                                          op.attrs.compute_accuracy ? &mRunState.CorrectCount : nullptr,
+                                          fork_accuracy ? &mRunState.CorrectCount : nullptr,
                                           static_cast<int>(nano),
                                           V,
                                           P,
@@ -1019,13 +1117,26 @@ void CompiledExecutor::dispatch_fused_lm_head_loss_compact(const CompiledOp& op)
                                         &logsumexp_view,
                                         tgt_slice,
                                         &mRunState.ValidTokenCount,
-                                        op.attrs.compute_accuracy ? &mRunState.CorrectCount : nullptr,
+                                        fork_accuracy ? &mRunState.CorrectCount : nullptr,
                                         static_cast<int>(nano),
                                         V,
                                         P,
                                         fuse_softcap_forward ? op.attrs.softcap : 0.0f,
                                         mRunState.MainStream);
         }
+
+        if (fork_grad.Data) {  // fork T107 forward_grad: this compacted chunk's backward, with d_loss = 1
+            surogate_fork::lmhead::forward_grad_chunk(logits, &logsumexp_view, tgt_slice, nano, V,
+                                                      fuse_softcap_forward ? op.attrs.softcap : 0.0f, weight,
+                                                      fork_grad, start, C, mRunState.CublasLtHandle,
+                                                      mRunState.CuBlasWorkspace, mRunState.MainStream);
+        }
+    }
+
+    if (fork_res.held != surogate_fork::lmhead::Held::Nothing) {  // fork T107
+        fork_res.last_row0 = ((static_cast<long>(n_valid) - 1) / max_nano) * max_nano;
+        fork_res.last_rows = static_cast<long>(n_valid) - fork_res.last_row0;
+        surogate_fork::lmhead::hold(fork_res);
     }
 
     // Scatter losses_compact into loss[BT] (atomicAdd; -100 rows untouched).
@@ -1112,6 +1223,33 @@ void CompiledExecutor::dispatch_fused_lm_head_loss_backward_compact(const Compil
         return;
     }
 
+    // fork T107: see dispatch_fused_lm_head_loss_backward; the forward's gradient rows are compacted.
+    const long fork_max_nano = std::max<long>(1, BT / static_cast<long>(std::max(1, mOptions.LMHeadChunks)));
+    surogate_fork::lmhead::Resident fork_held;
+    const surogate_fork::lmhead::BackwardPlan fork_plan = surogate_fork::lmhead::backward_plan_for(
+        {mRunState.non_block_activations().output.Data, targets.Data, BT, n_valid, fork_max_nano, V, C,
+         op.attrs.softcap, mInvTemperatureGpu},
+        kd_active(), d_weight_ptr != nullptr, d_loss_seeded && !mCustomDLossGpu, d_xF_ptr, mRunState.MainStream,
+        &fork_held);
+    if (fork_plan.copy_gradient) {
+        if (d_xF_ptr) {
+            Tensor grad = *d_xF_ptr;
+            grad.Data = static_cast<std::byte*>(fork_held.gradient);
+            if (d_xF_ptr->DType == ETensorDType::BF16) {
+                scatter_rows_zerofill_bf16(grad.get<nv_bfloat16>(), mLmheadCompactValidIdx,
+                                           d_xF_ptr->get<nv_bfloat16>(), static_cast<int>(BT), n_valid, C,
+                                           mRunState.MainStream);
+            } else if (d_xF_ptr->DType == ETensorDType::FP32) {
+                scatter_rows_zerofill_fp32(grad.get<float>(), mLmheadCompactValidIdx, d_xF_ptr->get<float>(),
+                                           static_cast<int>(BT), n_valid, C, mRunState.MainStream);
+            } else {
+                throw std::runtime_error("fused_lm_head_loss_backward_compact: unsupported d_xF dtype");
+            }
+        }
+        mLmheadCompactNValid = -1;
+        return;
+    }
+
     const bool need_lm_head =
         mWeightManager && (mWeightManager->is_streaming_enabled() || mWeightManager->is_offload_enabled());
     if (need_lm_head && mComm) {
@@ -1151,6 +1289,10 @@ void CompiledExecutor::dispatch_fused_lm_head_loss_backward_compact(const Compil
                      n_valid,
                      C,
                      mRunState.MainStream);
+    if (surogate_fork::lmhead::padded(mLmheadCompactValidIdx)) {  // fork T109: as the forward gathered them
+        surogate_fork::lmhead::zero_pad_rows_bf16(xF_compact.Data, mLmheadCompactNValidDev, n_valid, C,
+                                                  mRunState.MainStream);
+    }
     gather_int(targets.get<int>(), mLmheadCompactValidIdx, targets_compact.get<int>(), n_valid, mRunState.MainStream);
     gather_float(d_loss.get<float>(),
                  mLmheadCompactValidIdx,
@@ -1171,8 +1313,9 @@ void CompiledExecutor::dispatch_fused_lm_head_loss_backward_compact(const Compil
     const std::size_t dxf_stride = has_d_xF ? get_dtype_size(d_xF_compact.DType) : 0;
     const std::size_t lse_stride = sizeof(float);
 
-    for (long start = 0; start < n_valid; start += max_nano) {
+    for (long start : surogate_fork::lmhead::chunk_starts(n_valid, max_nano, fork_plan.reuse_last)) {  // fork T107
         const long nano = std::min<long>(max_nano, static_cast<long>(n_valid) - start);
+        const bool fork_reused = surogate_fork::lmhead::reused_compact_chunk(fork_plan, start, nano, n_valid);
 
         Tensor xF_slice = xF_compact;
         xF_slice.Data = static_cast<std::byte*>(xF_compact.Data) +
@@ -1197,7 +1340,9 @@ void CompiledExecutor::dispatch_fused_lm_head_loss_backward_compact(const Compil
         logits.Sizes[1] = V;
         logits.Rank = 2;
 
-        lm_head_logits_matmul(logits, weight, xF_slice, weight_name, V, C, static_cast<int>(nano));
+        if (!fork_reused) {
+            lm_head_logits_matmul(logits, weight, xF_slice, weight_name, V, C, static_cast<int>(nano));
+        }
 
         const bool fuse_softcap_backward = (op.attrs.softcap > 0.0f) && !has_inv_t_compact;
         if ((op.attrs.softcap > 0.0f) && !fuse_softcap_backward) {
@@ -1225,7 +1370,7 @@ void CompiledExecutor::dispatch_fused_lm_head_loss_backward_compact(const Compil
         logsumexp_view.Sizes[0] = nano;
         logsumexp_view.Rank = 1;
 
-        if (has_inv_t_compact) {
+        if (has_inv_t_compact && !fork_reused) {
             const float* inv_t = inv_t_compact.get<float>() + start;
             scale_logits_rows(logits, inv_t, static_cast<int>(nano), V, P, mRunState.MainStream);
         }

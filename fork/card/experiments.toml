@@ -4176,3 +4176,247 @@ refute = [{ metric = "tok_s", verdict = "worse" }]
 pass = "recompute: false 每 token 少约 31% 的 MAC（路线图 #6 的 8B 数字），估计快 1.1 倍以上（上界约 1.45 倍，只在 GEMM 受限时）；loss 在 1e-3 之内（上游 RecomputeLevel 约定两者梯度相同，NVFP4 的 SR 噪声见 T93 的说明，容差是估计的界）。"
 priority = 3
 est_s = 1200
+
+# -- ledger T107–T109：训练中 LM 头的输出层（路线图 train-native #17、#18、#19，python-rl R21） ------------------
+
+[[experiment]]
+id = "T107-reuse-06b-fp8"
+topic = "T107"
+title = "反向复用前向最后一块的 logits（Qwen3-0.6B fp8-hybrid LoRA，2 块，默认开启，对照 recompute）"
+source = "fork/docs/performance.md#lm-头的-logits-复用与-forward_gradt107"
+workload = "sft"
+model = "qwen3-0_6b"
+class = "identical"
+# fp8-hybrid 的 LoRA+recompute 分块是 2 块（sft_config.py），复用省一半的重算 GEMM。
+vars = { base_yaml = "examples/sft/qwen3/qwen3-lora-fp8.yaml", steps = "50" }
+a = { env = { SUROGATE_FORK_LMHEAD_GRAD = "recompute" } }
+b = {}
+b_expect = ['\[fork lmhead\] SUROGATE_FORK_LMHEAD_GRAD=reuse: the backward reuses the logits of the last forward chunk']
+primary = "step_ms"
+reads = ["step_ms", "tok_s", "peak_mib"]
+expect = [{ metric = "step_ms", verdict = "better" }]
+refute = [{ metric = "step_ms", verdict = "worse" }]
+pass = "每步 loss 与梯度范数逐位相同；默认（B）步时间更短（估计约 1.1–1.4%，见 performance.md 的算式，未测量）；显存峰值不变。"
+refute_text = "任何一步的 loss 或范数不同：设 SUROGATE_FORK_LMHEAD_GRAD=recompute 并报告（说明重算的 GEMM 与前向的不是同一个结果，上游读前向 logsumexp 的前提也就不成立）。"
+reads_text = "nsys stats --report cuda_gpu_kern_sum：反向中 lm_head 的 logits GEMM 每个 micro-step 少一次（2→1）：人工。"
+priority = 3
+est_s = 700
+
+[[experiment]]
+id = "T107-reuse-06b-bf16-norecompute"
+topic = "T107"
+title = "反向复用前向最后一块的 logits（Qwen3-0.6B bf16 LoRA，recompute: false，1 块，对照 recompute）"
+source = "fork/docs/performance.md#lm-头的-logits-复用与-forward_gradt107"
+workload = "sft"
+model = "qwen3-0_6b"
+class = "identical"
+# recompute: false 时 LoRA 不自动分块（1 块，sft_config.py），复用省掉反向唯一的 logits GEMM。
+vars = { base_yaml = "examples/sft/qwen3/qwen3-lora-bf16.yaml", steps = "50" }
+set = { recompute = "false" }
+a = { env = { SUROGATE_FORK_LMHEAD_GRAD = "recompute" } }
+b = {}
+b_expect = ['\[fork lmhead\] SUROGATE_FORK_LMHEAD_GRAD=reuse: the backward reuses the logits of the last forward chunk']
+primary = "step_ms"
+reads = ["step_ms", "tok_s", "peak_mib"]
+expect = [{ metric = "step_ms", verdict = "better" }]
+refute = [{ metric = "step_ms", verdict = "worse" }]
+pass = "每步 loss 与梯度范数逐位相同；默认（B）步时间更短（估计约 4–7%，见 performance.md 的算式，未测量）；显存峰值不变。"
+refute_text = "任何一步的 loss 或范数不同：设 SUROGATE_FORK_LMHEAD_GRAD=recompute 并报告（说明重算的 GEMM 与前向的不是同一个结果，上游读前向 logsumexp 的前提也就不成立）。"
+reads_text = "nsys stats --report cuda_gpu_kern_sum：反向中 lm_head 的 logits GEMM 每个 micro-step 少一次（1→0）：人工。"
+priority = 3
+est_s = 600
+
+[[experiment]]
+id = "T107-fg-06b-bf16"
+topic = "T107"
+title = "forward_grad：输入梯度在前向算出，反向不再有 LM 头的 GEMM（Qwen3-0.6B bf16 LoRA，8 块，对照默认的 reuse）"
+source = "fork/docs/performance.md#lm-头的-logits-复用与-forward_gradt107"
+workload = "sft"
+model = "qwen3-0_6b"
+class = "identical"
+vars = { base_yaml = "examples/sft/qwen3/qwen3-lora-bf16.yaml", steps = "50" }
+b = { env = { SUROGATE_FORK_LMHEAD_GRAD = "forward_grad" } }
+b_expect = ['\[fork lmhead\] SUROGATE_FORK_LMHEAD_GRAD=forward_grad: the backward copies the input gradient the forward computed']
+b_reject = ['SUROGATE_FORK_LMHEAD_GRAD=forward_grad: the backward recomputes']
+primary = "step_ms"
+reads = ["step_ms", "tok_s", "peak_mib"]
+expect = [{ metric = "step_ms", verdict = "better" }]
+refute = [{ metric = "step_ms", verdict = "worse" }]
+pass = "每步 loss 与梯度范数逐位相同；步时间短于默认（估计 约 3.7–5.4%（8 块中默认已省 1 块），未测量）；显存峰值多出 B·T×C×2 字节（0.6B 8 MiB、8B 32 MiB），在噪声之内。forward_grad 只在整步捕获里用（CUDA graph 开着），预热步先打印 reuse 一行。"
+refute_text = "loss 或范数有一位不同（看 cuBLASLt 是否因输出指针的对齐换了算法：SUROGATE_DEBUG_MATMUL_HEURISTICS=1），或步时间不变短。"
+reads_text = "nsys：反向的 lm_head logits 与 dX GEMM 数为 0，前向多出同样数目的 dX GEMM 与交叉熵反向：人工。"
+priority = 4
+est_s = 900
+
+[[experiment]]
+id = "T107-fg-06b-fp4"
+topic = "T107"
+title = "forward_grad：输入梯度在前向算出，反向不再有 LM 头的 GEMM（Qwen3-0.6B LoRA，recipe: nvfp4，LM 头仍是 BF16，对照默认的 reuse）"
+source = "fork/docs/performance.md#lm-头的-logits-复用与-forward_gradt107"
+workload = "sft"
+model = "qwen3-0_6b"
+class = "identical"
+vars = { base_yaml = "examples/sft/qwen3/qwen3-lora-fp4.yaml", steps = "50" }
+b = { env = { SUROGATE_FORK_LMHEAD_GRAD = "forward_grad" } }
+b_expect = ['\[fork lmhead\] SUROGATE_FORK_LMHEAD_GRAD=forward_grad: the backward copies the input gradient the forward computed']
+b_reject = ['SUROGATE_FORK_LMHEAD_GRAD=forward_grad: the backward recomputes']
+primary = "step_ms"
+reads = ["step_ms", "tok_s", "peak_mib"]
+expect = [{ metric = "step_ms", verdict = "better" }]
+refute = [{ metric = "step_ms", verdict = "worse" }]
+pass = "每步 loss 与梯度范数逐位相同；步时间短于默认（估计 约 3.7–5.4%，按 bf16 的步时间算，未测量）；显存峰值多出 B·T×C×2 字节（0.6B 8 MiB、8B 32 MiB），在噪声之内。forward_grad 只在整步捕获里用（CUDA graph 开着），预热步先打印 reuse 一行。"
+refute_text = "loss 或范数有一位不同（看 cuBLASLt 是否因输出指针的对齐换了算法：SUROGATE_DEBUG_MATMUL_HEURISTICS=1），或步时间不变短。"
+reads_text = "nsys：反向的 lm_head logits 与 dX GEMM 数为 0，前向多出同样数目的 dX GEMM 与交叉熵反向：人工。"
+priority = 4
+est_s = 900
+
+[[experiment]]
+id = "T107-fg-8b-bf16"
+topic = "T107"
+title = "forward_grad：输入梯度在前向算出，反向不再有 LM 头的 GEMM（Qwen3-8B bf16 LoRA，对照默认的 reuse）"
+source = "fork/docs/performance.md#lm-头的-logits-复用与-forward_gradt107"
+workload = "sft"
+model = "qwen3-8b"
+class = "identical"
+vars = { base_yaml = "examples/sft/qwen3/qwen3-lora-bf16.yaml", steps = "50" }
+b = { env = { SUROGATE_FORK_LMHEAD_GRAD = "forward_grad" } }
+b_expect = ['\[fork lmhead\] SUROGATE_FORK_LMHEAD_GRAD=forward_grad: the backward copies the input gradient the forward computed']
+b_reject = ['SUROGATE_FORK_LMHEAD_GRAD=forward_grad: the backward recomputes']
+primary = "step_ms"
+reads = ["step_ms", "tok_s", "peak_mib"]
+expect = [{ metric = "step_ms", verdict = "better" }]
+refute = [{ metric = "step_ms", verdict = "worse" }]
+pass = "每步 loss 与梯度范数逐位相同；步时间短于默认（估计 约 1.9–2.8%，未测量）；显存峰值多出 B·T×C×2 字节（0.6B 8 MiB、8B 32 MiB），在噪声之内。forward_grad 只在整步捕获里用（CUDA graph 开着），预热步先打印 reuse 一行。"
+refute_text = "loss 或范数有一位不同（看 cuBLASLt 是否因输出指针的对齐换了算法：SUROGATE_DEBUG_MATMUL_HEURISTICS=1），或步时间不变短。"
+reads_text = "nsys：反向的 lm_head logits 与 dX GEMM 数为 0，前向多出同样数目的 dX GEMM 与交叉熵反向：人工。"
+priority = 4
+est_s = 900
+
+[[experiment]]
+id = "T108-sft-06b"
+topic = "T108"
+title = "训练前向不跑 accuracy 的 argmax（Qwen3-0.6B LoRA，默认开启，对照 0）"
+source = "fork/docs/performance.md#温度为-1-的-pass-与训练前向的-accuracyt108"
+workload = "sft"
+model = "qwen3-0_6b"
+class = "identical"
+vars = { base_yaml = "examples/sft/qwen3/qwen3-lora-bf16.yaml", steps = "50" }
+a = { env = { SUROGATE_FORK_LMHEAD_SKIP_NOOP = "0" } }
+b = { env = { SUROGATE_FORK_LMHEAD_SKIP_NOOP = "1" } }
+primary = "step_ms"
+reads = ["step_ms", "tok_s", "eval_ms", "peak_mib"]
+refute = [{ metric = "step_ms", verdict = "worse" }]
+pass = "每步 loss、梯度范数与评估 loss 逐位相同；步时间不变差（估计 SFT 只省 argmax 一遍，约 0.4–0.55%，可能在噪声内）。"
+refute_text = "任何一位不同：设 SUROGATE_FORK_LMHEAD_SKIP_NOOP=0 并报告。"
+reads_text = "nsys：训练前向的 argmax_correct_kernel 次数为 0、评估中仍有：人工。"
+priority = 4
+est_s = 700
+
+[[experiment]]
+id = "T108-grpo-06b"
+topic = "T108"
+title = "GRPO：温度为 1 时去掉三遍 scale_logits_rows，训练前向不跑 argmax（W-0.6B-GRPO）"
+source = "fork/docs/performance.md#温度为-1-的-pass-与训练前向的-accuracyt108"
+workload = "grpo"
+class = "identical"
+a = { env = { SUROGATE_FORK_LMHEAD_SKIP_NOOP = "0" } }
+b = { env = { SUROGATE_FORK_LMHEAD_SKIP_NOOP = "1" } }
+primary = "cycle_s"
+reads = ["cycle_s", "pack_s", "publish_s", "peak_mib"]
+refute = [{ metric = "cycle_s", verdict = "worse" }]
+pass = "训练阶段每个 micro-step 少约 2 ms（估计：学习器 micro-step 约 2.9%，未测量），周期不变差。逐位相同这里不能自动比较（GRPO 负载没有输出比较）：按 performance.md 第 2 步用固定的 rollout 批人工比较 logprob。"
+refute_text = "固定批上的 logprob 或梯度范数不同，或周期变长。"
+reads_text = "nsys stats：scale_logits_rows_kernel 与 argmax_correct_kernel 的次数（B 侧为 0）与训练阶段的 train/duration_ms：人工。"
+priority = 5
+est_s = 1800
+
+[[experiment]]
+id = "T109-06b-bf16"
+topic = "T109"
+title = "SFT 的 LM 头行压缩保留 CUDA graph（Qwen3-0.6B bf16 LoRA，对照默认：不压缩、graph 开）"
+source = "fork/docs/performance.md#sft-的-lm-头行压缩保留-cuda-grapht109"
+workload = "sft"
+model = "qwen3-0_6b"
+class = "tolerance"
+vars = { base_yaml = "examples/sft/qwen3/qwen3-lora-bf16.yaml", steps = "50" }
+b = { env = { SUROGATE_FORK_LMHEAD_COMPACT = "graph_safe" }, set = { lmhead_drop_ignored_rows = "true" } }
+b_expect = ['CUDA graphs stay on', '\[fork lmhead\] SUROGATE_FORK_LMHEAD_COMPACT=graph_safe: capture with \d+ of \d+ LM-head rows']
+b_reject = ['disabling CUDA graphs \(n_valid varies']
+compare = { kind = "series", series = ["loss"], rtol = 5e-3 }
+primary = "step_ms"
+reads = ["step_ms", "tok_s", "peak_mib"]
+expect = [{ metric = "step_ms", verdict = "better" }]
+refute = [{ metric = "step_ms", verdict = "worse" }]
+pass = "loss 曲线在 5e-3 相对误差内；graph 保持打开；步时间短于默认（估计 3.1–6.5%，取决于最大的 micro-step 有多少有效行，见启动日志的 capture 一行，未测量）；显存峰值至多多出栈余量一行（the stack keeps N MiB more）给出的数。"
+refute_text = "比默认慢：看 capture 一行的行数是否接近 B·T（数据里的提示行太少，或某个 micro-step 几乎全是有效行），或者重捕获太频繁（每行一次 capture/recapture 日志）。"
+reads_text = "启动日志的 capture/recapture 行（行数、最大有效数）、recapture 的次数，以及 T109-eager 的步时间：人工。"
+priority = 3
+est_s = 900
+
+[[experiment]]
+id = "T109-8b-bf16"
+topic = "T109"
+title = "SFT 的 LM 头行压缩保留 CUDA graph（Qwen3-8B bf16 LoRA，对照默认：不压缩、graph 开）"
+source = "fork/docs/performance.md#sft-的-lm-头行压缩保留-cuda-grapht109"
+workload = "sft"
+model = "qwen3-8b"
+class = "tolerance"
+vars = { base_yaml = "examples/sft/qwen3/qwen3-lora-bf16.yaml", steps = "50" }
+b = { env = { SUROGATE_FORK_LMHEAD_COMPACT = "graph_safe" }, set = { lmhead_drop_ignored_rows = "true" } }
+b_expect = ['CUDA graphs stay on', '\[fork lmhead\] SUROGATE_FORK_LMHEAD_COMPACT=graph_safe: capture with \d+ of \d+ LM-head rows']
+b_reject = ['disabling CUDA graphs \(n_valid varies']
+compare = { kind = "series", series = ["loss"], rtol = 5e-3 }
+primary = "step_ms"
+reads = ["step_ms", "tok_s", "peak_mib"]
+expect = [{ metric = "step_ms", verdict = "better" }]
+refute = [{ metric = "step_ms", verdict = "worse" }]
+pass = "loss 曲线在 5e-3 相对误差内；graph 保持打开；步时间短于默认（估计 1.6–3.3%，取决于最大的 micro-step 有多少有效行，见启动日志的 capture 一行，未测量）；显存峰值至多多出栈余量一行（the stack keeps N MiB more）给出的数；重新捕获时没有栈不足的错误。"
+refute_text = "比默认慢：看 capture 一行的行数是否接近 B·T（数据里的提示行太少，或某个 micro-step 几乎全是有效行），或者重捕获太频繁（每行一次 capture/recapture 日志）。"
+reads_text = "启动日志的 capture/recapture 行（行数、最大有效数）、recapture 的次数，以及 T109-eager 的步时间：人工。"
+priority = 3
+est_s = 900
+
+[[experiment]]
+id = "T109-eager-06b"
+topic = "T109"
+title = "对照：上游的行压缩（graph 关闭、每步读回 n_valid），Qwen3-0.6B LoRA"
+source = "fork/docs/performance.md#sft-的-lm-头行压缩保留-cuda-grapht109"
+mode = "record"
+workload = "sft"
+model = "qwen3-0_6b"
+class = "tolerance"
+vars = { base_yaml = "examples/sft/qwen3/qwen3-lora-bf16.yaml", steps = "50" }
+a = { set = { lmhead_drop_ignored_rows = "true" } }
+reads = ["step_ms", "tok_s", "peak_mib"]
+pass = "记录上游压缩（graph 关闭）的步时间，与 T109-06b-bf16 的 A（不压缩、graph 开）和 B 一起说明压缩省下的与关掉 graph 损失的各是多少。"
+reads_text = "三者的步时间：人工。"
+priority = 4
+est_s = 700
+
+[[experiment]]
+id = "ALL-lora-bf16-06b"
+topic = "ALL"
+title = "bf16 LoRA：全部逐位相同的开关一起（Qwen3-0.6B）"
+source = "fork/docs/card.md#快速路径全部开关一起打开"
+workload = "sft"
+model = "qwen3-0_6b"
+class = "identical"
+profiles = ["train-lora-bf16"]
+vars = { base_yaml = "examples/sft/qwen3/qwen3-lora-bf16.yaml", steps = "30" }
+primary = "step_ms"
+reads = ["step_ms", "tok_s", "peak_mib"]
+expect = [{ metric = "step_ms", verdict = "better" }]
+refute = [{ metric = "step_ms", verdict = "worse" }]
+pass = "30 步 loss 与梯度范数逐位相同；步时间在噪声之外短于默认（估计：T31 的回放少一个 GEMM、T107 forward_grad 去掉反向的 LM 头 GEMM，都未测量）；显存峰值多出 T107 的 8 MiB。"
+excluded = [
+    "T107 的默认部分（reuse）与 T108：默认已开启，A 侧也有；profile 里的 T108=1 只是写明",
+    "T34、T35（FP8 冻结权重）：只作用于 fp8-hybrid，在 ALL-lora-fp8-8b 一行",
+    "T36、T37（QLoRA）：只作用于 QLoRA 的存储格式",
+    "T93（recompute: auto，容差类）与 T109（行压缩保留 graph，容差类）：不是逐位相同",
+    "T13–T15、T39、T92：只作用于 cpu_training，在 ALL-cpu-8b 一行",
+    "T20、T30：只作用于 MoE",
+    "T2（LoRA 融合输入梯度）：一次合并的 GEMM 改变 dX 的求和顺序，不是逐位相同",
+    "T50、T70、T71：结果不同类",
+]
+priority = 9
+est_s = 450
