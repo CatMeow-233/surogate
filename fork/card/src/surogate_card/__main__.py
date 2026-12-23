@@ -2,7 +2,7 @@
 
     fork/dev card run    [--out DIR] [--ids ID,...|--max-priority N] [--budget 8h] [--inputs FILE] [--gpu N] [--repeats N]
                          [--dry-run [--fake-profile FILE]] [--retry-failed] [--keep-env] [--tool NAME=CMD]
-    fork/dev card run --quick [--budget 5h] ...               the all-on rows (ALL-*): every switch of a workload
+    fork/dev card run --quick [--budget 9h] ...               the all-on rows (ALL-*): every switch of a workload
                                                               together against the default, then a bisection
                                                               of the rows that fail or are not better
     fork/dev card run --quick --profile timeline|metrics ...  plus one nsys run per side of each row (idle time,

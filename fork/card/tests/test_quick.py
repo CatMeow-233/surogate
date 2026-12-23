@@ -167,17 +167,106 @@ def named_topics(texts: list[str]) -> set[str]:
     return out
 
 
+def excluded_heads(texts: list[str]) -> set[str]:
+    """The ledger ids each excluded line is about: the ids before the line's first '：' outside parentheses. An id
+    that a line only mentions in its reason ('…，所以它在 profile 里') does not count as left out."""
+    heads = []
+    for text in texts:
+        depth = 0
+        for i, ch in enumerate(text):
+            if ch in "（(":
+                depth += 1
+            elif ch in "）)":
+                depth -= 1
+            elif ch == "：" and depth == 0:
+                heads.append(text[:i])
+                break
+        else:
+            heads.append(text)
+    return named_topics(heads)
+
+
+def test_excluded_heads_ignore_ids_named_only_in_a_reason():
+    lines = ["T58、T62：只作用于 GGUF（T89 不看权重格式，所以它在 profile 里）", "T13–T15（cpu）：只作用于 cpu_training"]
+    assert excluded_heads(lines) == {"T58", "T62", "T13", "T14", "T15"}
+    assert "T89" in named_topics(lines)
+
+
 def test_the_lora_row_names_every_opt_in_lora_switch():
-    """Every default-off ledger switch about LoRA is either in the LoRA row or in its excluded list, with a reason."""
+    """Every default-off ledger switch about LoRA, and every topic with its own catalog entry on the row's config,
+    is either in the LoRA row or heads a line of its excluded list, with a reason."""
     cat = C.load(CARD / "experiments.toml")
     row = next(e for e in cat.experiments if e.id == "ALL-lora-fp8-8b")
     on = {v.topic for v in row.profile_vars}
-    left = named_topics(row.excluded)
+    left = excluded_heads(row.excluded)
     topics = tomllib.loads((ROOT / "fork/patches/ledger.toml").read_text())["topic"]
     lora = [t["id"] for t in topics if "lora" in t["title"].lower() and "default off" in t.get("switch", "")]
     assert "T2" in lora and "T36" in lora
-    missing = [t for t in lora if t not in on and t not in left]
+    yaml = row.raw["vars"]["base_yaml"]
+    own = {e.topic for e in cat.experiments if not e.all_on and e.raw.get("vars", {}).get("base_yaml") == yaml}
+    own = sorted(t for t in own if re.fullmatch(r"T\d+", t))
+    assert {"T110", "T113", "T114"} <= set(own)
+    missing = [t for t in [*lora, *own] if t not in on and t not in left]
     assert not missing, f"ALL-lora-fp8-8b neither turns on nor excludes {missing}"
+
+
+
+# The ledger's serving switches: the variable prefixes of the serve topics.
+SERVE_SWITCH = re.compile(r"SUROGATE_(?:FORK_)?SERVE_|SUROGATE_FORK_GGML_|SUROGATE_NVFP4_GENERIC")
+
+
+def test_the_serve_rows_name_every_serve_switch():
+    """Every serving row of the quick path turns each ledger serving switch on (through its profile) or names it in
+    its excluded list, so the row and its list read together are the whole set of serving switches."""
+    cat = C.load(CARD / "experiments.toml")
+    topics = tomllib.loads((ROOT / "fork/patches/ledger.toml").read_text())["topic"]
+    serve = [t["id"] for t in topics if SERVE_SWITCH.search(t.get("switch", ""))]
+    assert {"T58", "T89", "T96", "T124", "T127", "T129"} <= set(serve)
+    rows = [e for e in cat.experiments if e.all_on and e.mode != "manual" and e.workload.startswith("serve")]
+    assert len(rows) >= 5
+    for e in rows:
+        on = {v.topic for v in e.profile_vars}
+        left = excluded_heads(e.excluded)
+        missing = [t for t in serve if t not in on and t not in left]
+        assert not missing, f"{e.id} neither turns on nor excludes {missing}"
+
+
+def quick_table() -> list[dict]:
+    """The rows of the quick-path table in fork/docs/card.md: id, profile, topics named before the profile, hours."""
+    text = (ROOT / "fork/docs/card.md").read_text(encoding="utf-8")
+    section = text.split("## 快速路径：全部开关一起打开", 1)[1].split("\n## ", 1)[0]
+    out, last = [], None
+    for ln in section.splitlines():
+        m = re.match(r"^\| `(ALL-[^`]+)` \|.*\| (.*) \| ([\d.]+) h \|$", ln)
+        if not m:
+            continue
+        cell = m.group(2)
+        if cell == "同上":
+            row = dict(last, id=m.group(1), hours=m.group(3))
+        else:
+            prof = re.search(r"（`([a-z0-9-]+)`", cell)
+            assert prof, ln
+            row = {"id": m.group(1), "profile": prof.group(1), "topics": named_topics([cell[: prof.start()]])}
+            row["hours"] = m.group(3)
+        out.append(row)
+        last = row
+    return out
+
+
+def test_the_card_page_table_matches_the_catalog(tmp_path, capsys):
+    """fork/docs/card.md lists every measured ALL row in run (priority) order, with the topics its profile turns
+    on and the hours `card list --quick` prints for it."""
+    cat = C.load(CARD / "experiments.toml")
+    measured = sorted((e for e in cat.experiments if e.all_on and e.mode != "manual"), key=lambda e: e.priority)
+    table = quick_table()
+    assert [r["id"] for r in table] == [e.id for e in measured], "the card.md table: rows or their order"
+    for r, e in zip(table, measured):
+        assert [r["profile"]] == e.raw["profiles"], e.id
+        assert r["topics"] == {v.topic for v in e.profile_vars}, f"{e.id}: card.md names {sorted(r['topics'])}"
+    assert cli.main(["--root", str(ROOT), "list", "--quick", "--dry-run", "--out", str(tmp_path), "--gpu", ""]) == 0
+    hours = {ln.split()[0]: ln.split()[4] for ln in capsys.readouterr().out.splitlines() if ln.startswith("ALL-")}
+    for r in table:
+        assert r["hours"] == hours[r["id"]], f"{r['id']}: card.md {r['hours']} h, card list {hours[r['id']]} h"
 
 
 def test_profile_and_catalog_errors(tmp_path):

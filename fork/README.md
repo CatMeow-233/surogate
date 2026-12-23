@@ -17,7 +17,7 @@
 | 从检出目录运行实验训练器 | `fork/dev exp-train <配置>` |
 | 发布实验版本 | 按 [发布实验版本](docs/build-and-release.md#发布实验版本) 的清单操作 |
 | 发布原生 wheel（RTX 50 系列） | 在 GitHub 上手动运行：Actions → Native Wheel Release → Run workflow，选 `main` 并勾选 `publish`；推送不会发布。见 [发布原生版本](docs/build-and-release.md#发布原生版本) |
-| 在 RTX 5090 上先看全部开关一起的总效果（约 3.9 小时的估计，不通过的行自动二分） | `fork/dev card run --quick`，见 [docs/card.md 的快速路径](docs/card.md#快速路径全部开关一起打开) |
+| 在 RTX 5090 上先看全部开关一起的总效果（约 8.5 小时的估计，不含二分；不通过的行自动二分） | `fork/dev card run --quick`，见 [docs/card.md 的快速路径](docs/card.md#快速路径全部开关一起打开) |
 | 在 RTX 5090 上跑全部卡上检查，得到结果页面与 `best.env` | `fork/dev card run`，见 [docs/card.md](docs/card.md) |
 | 同步上游（每周一次） | `fork/dev sync --dry-run` 查看报告，`fork/dev sync` 合并并开 PR，见 [docs/sync.md](docs/sync.md) |
 

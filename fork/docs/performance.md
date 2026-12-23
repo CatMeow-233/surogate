@@ -1653,6 +1653,7 @@ python3 -I fork/native/bench/ggml-columns/occupancy_model.py --gguf <file.gguf> 
 - T62（`SUROGATE_FORK_GGML_FUSED_PROJECTIONS=1`）：一列的融合网格也用多行 block（32 个 warp）。T62 原来的单行混合格式网格（例如 Q4_K + Q6_K 80 个寄存器，24 个 warp）在多行下是 32 个 warp。
 - T63（`SUROGATE_FORK_GGML_NORM_Q8=1`）：平面从哪来不影响 T82，两者独立。
 - 三个开关的任何组合都逐位相同（每个都逐位相同，作用于不同的 launch 或同一 launch 的不同方面）。
+- T89（`SUROGATE_FORK_SERVE_DECODE_PDL=1`）：多行 block 的 kernel（单独的 GEMV 和 T62 网格里的 `dense_decode_ranges_rows_kernel`）没有依赖形式，T82 接手的单列调用（MTP 草稿头的轮、一个 token 的解码）用普通启动，T89 在这些 launch 上不起作用；norm、量化与 SwiGLU 的 twin 照常。输出逐位相同。`serve-gguf.env` 同时打开 T82 与 T89，所以在卡上二分时“T89 不更快”可能只是这些单列 launch 被 T82 接走了：分开看 T89 时把 T82 关掉。
 
 ### RTX 5090 上的测量
 
@@ -2198,6 +2199,7 @@ B=8 的网格在这四种几何上从 2K 起就超过一个 wave，都走原来�
 - e4m3 KV（`--kv-cache-dtype fp8`）：T95 起作用（同一张表）；T96 不起作用（e4m3 的 resident kernel 已经提前一个 tile）。int8 KV：两个都不起作用（它有自己的分区策略）。
 - QSA 稀疏选择：T95 起作用（2048 键以内的分区仍然装得下 512 个块的列表）；T96 不起作用。
 - Hopper：T95 不改变它（它一直用 fine 表；`long` 也不给它）；T96 的规则同样适用。
+- T89（`SUROGATE_FORK_SERVE_DECODE_PDL=1`）与 T129（`SUROGATE_SERVE_GQA_PROMPT_ORDER=lpt`）：作用于别的 kernel（解码宽度的 BF16 rmsnorm、prompt 注意力），与环互不影响，三个一起仍逐位相同。`fork/card/profiles/serve-bf16kv.env` 把三个一起打开，所以 `ALL-ring-06b` 的生成 tok/s 是 T96 与 T89 一起的效果（T129 只改 prefill，读 TTFT）；单看 T96 的端到端效果用 `T96-ring-06b`（同一负载与参数，只开 T96）；`T96-bench-*` 只计一个解码注意力 kernel 的时间，`T96-ctest` 只跑检查。
 
 ### 资源与本机编译
 
@@ -2231,7 +2233,7 @@ fork/dev card run --ids T95-ctest,T96-ctest,T95-bench-d512-h16-kv2-1,T96-bench-d
 
 - 证实 T95：第 0 步通过；d512-h16-kv2 B=1 32K 至少快 20%（估计 187 → 79 µs），2K 不变；Gemma 4 12B 32K 的 tok/s 至少 1.2 倍（路线图的标准），显存峰值的增加不超过上面的表。
 - 否定 T95：32K 不快（每 tile 时间或在途字节的估计错了）；或 B=8 慢了 7% 以上，这时只在一个用户的长上下文服务中打开。
-- 证实 T96：0 步通过、ALL-ring-06b 的 greedy 逐字相同，d256-h16-kv2 B=1 2K–8K 变快。否定：任何比较不同（缺陷，停用并报告），或变慢（每 SM 少一个 CTA 的代价更大）。
+- 证实 T96：0 步通过、ALL-ring-06b 与 T96-ring-06b 的 greedy 逐字相同，d256-h16-kv2 B=1 2K–8K 变快（端到端的份额读 T96-ring-06b 的生成 tok/s）。否定：任何比较不同（缺陷，停用并报告），或变慢（每 SM 少一个 CTA 的代价更大）。
 
 ## 训练 NVFP4 GEMM 的按形状 stream-K（ledger T97）
 
@@ -3223,7 +3225,7 @@ CTA/SM：本分支 sm_120a 构建（`-Xptxas -warn-spills`，`cuobjdump --dump-r
 
 结果：映射是 grid 到自身的双射，CTA 只依赖自己的（tile，头，切片），所以输出逐位相同；只改变启动顺序。默认关闭的原因是启动顺序也会改变 L2 的局部性，速度没有量过。
 
-与已有开关的组合：T16（fork 注册的 GQA 形状）与 e4m3 的 Q·Kᵀ、P·V（上游的 `SUROGATE_SERVE_PROMPT_ATTENTION_FP8_*`）走同一个稠密 kernel，映射对它们一样适用；QSA 的选择（包括 gather 路线）不受开关影响；滑动窗口的层 tile 长度相同，顺序没有影响。
+与已有开关的组合：T16（fork 注册的 GQA 形状）与 e4m3 的 Q·Kᵀ、P·V（上游的 `SUROGATE_SERVE_PROMPT_ATTENTION_FP8_*`）走同一个稠密 kernel，映射对它们一样适用；QSA 的选择（包括 gather 路线）不受开关影响；滑动窗口的层 tile 长度相同，顺序没有影响。`fork/card/profiles/` 的 `serve-gguf.env`、`serve-nvfp4.env` 与 `serve-bf16kv.env` 都打开它；打开它的快速路径行里，只有 `ALL-ring-06b`（`--kv-cache-dtype bf16`、4K prompt）走 BF16 缓存的 prompt kernel（其余是 e4m3），那一行看 TTFT（主指标是生成 tok/s，不受它影响）。
 
 内存：没有变化。
 
