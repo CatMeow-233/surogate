@@ -27,6 +27,8 @@
 #include "serve/core/unified_memory.h"
 #include "surogate_fork/fp8_frozen_weights.h"  // fork ledger T35
 
+#include "surogate_fork/frozen_base_storage.h"  // fork ledger T113
+
 namespace dsl {
 namespace {
 
@@ -149,6 +151,10 @@ void GraphExecutor::for_each_fp8_cacheable_weight(bool backward,
             continue;
         }
         if (!mWeights.has(weight_name)) {
+            continue;
+        }
+        // fork T113/T114: a released weight has the images it needs, or none on purpose (lean W^T)
+        if (surogate_fork::frozen_base::released(mWeights, weight_name)) {
             continue;
         }
         fn(weight_name, mWeights.get(weight_name));

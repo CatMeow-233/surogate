@@ -32,6 +32,8 @@
 #include "runtime/lora/lora_slice_dispatch.h"
 #include "surogate_fork/fp8_frozen_weights.h"  // fork ledger T34-T37
 
+#include "surogate_fork/frozen_base_storage.h"  // fork ledger T113, T114
+
 namespace dsl {
 
 namespace {
@@ -465,6 +467,11 @@ void CompiledExecutor::dispatch_matmul(const CompiledOp& op, const modules::Forw
                     ctx.weight = &resolve_weight();
                 }
 
+                // fork T113: a released frozen weight must be served by its image
+                surogate_fork::frozen_base::require_forward_served(mWeights,
+                                                                   weight_name,
+                                                                   ctx,
+                                                                   mRecipe->is_nvfp4_cutlass());
                 used_recipe = true;
                 mRecipe->forward_matmul(ctx);
                 if (fork_temps.owns(ctx.cached_weight)) ctx.cached_weight = nullptr;  // fork T34/T37: not a cache
@@ -473,6 +480,7 @@ void CompiledExecutor::dispatch_matmul(const CompiledOp& op, const modules::Forw
         }
 
         if (!used_recipe) {
+            surogate_fork::frozen_base::require_bf16(mWeights, weight_name, "the BF16 matmul");  // fork T113
             Tensor& b = resolve_weight();
             if (b.DType == ETensorDType::FP4_E2M1) {
                 // A streamed NVFP4 blob reached the plain BF16 GEMM: the recipe declined
@@ -796,6 +804,7 @@ void CompiledExecutor::dispatch_matmul_backward(const CompiledOp& op, const modu
                 convert_dtype(result.get<float>(), source.get<nv_bfloat16>(), source.nelem(), mRunState.MainStream);
             return result;
         };
+        surogate_fork::frozen_base::require_bf16(mWeights, weight_name, "the FP32 matmul backward");  // fork T113
         Tensor af = flatten_bt(as_float(a), mB, mT), bf = as_float(b);
         Tensor df = flatten_bt(d_out, mB, mT);
         auto compute = [&](Tensor* target,
@@ -888,7 +897,9 @@ void CompiledExecutor::dispatch_matmul_backward(const CompiledOp& op, const modu
                 ctx.cached_weight = &it->second.weight;
             }
         }
-        if (ctx.allow_fp8 && !ctx.cached_weight && mFP8Cache && surogate_fork::fp8_frozen::switches().tiers) {
+        if (ctx.allow_fp8 && !ctx.cached_weight && mFP8Cache &&
+            (surogate_fork::fp8_frozen::switches().tiers ||
+             surogate_fork::frozen_base::lean_dgrad_reads_forward_image(mWeights, weight_name))) {  // fork T114
             // fork T35: the forward (N, K) image, which the recipe transposes per call; not for a square weight,
             // whose (N, K) image the recipe would read as W^T (surogate_fork/fp8_frozen_policy.h)
             auto it = mFP8Cache->find(weight_name);
@@ -940,11 +951,14 @@ void CompiledExecutor::dispatch_matmul_backward(const CompiledOp& op, const modu
         used_fp8 = ctx.allow_fp8;
         has_dout_quant = (ctx.dout_quant && ctx.dout_quant->Data);
 
+        // fork T113: a released frozen weight must be served by its image
+        surogate_fork::frozen_base::require_dgrad_served(mWeights, weight_name, ctx, mRecipe->is_nvfp4_cutlass());
         used_recipe = true;
         mRecipe->backward_matmul(ctx);
     }
 
     if (!used_recipe) {
+        surogate_fork::frozen_base::require_bf16(mWeights, weight_name, "the BF16 matmul backward");  // fork T113
         Tensor d_out_mat = d_out;
         Tensor a_mat = a;
         auto maybe_flatten_bt = [&](Tensor& t) {

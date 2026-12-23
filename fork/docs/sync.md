@@ -548,6 +548,13 @@ git log --oneline HEAD..MERGE_HEAD -- <文件>                # 上游改了什�
 - 解决：以上游为准，再把各处放回。上游新增 GRPO 指标时，两边的槽号都要排开：fork 的槽总是最后一个，`GRPO_METRIC_COUNT` 与三个分配一起改；`test_grpo_mismatch.py` 读全部五个文件，任何一处没跟上就失败。
 - 测试：`fork/patches/tests/grpo/test_grpo_mismatch.py`（不需要 GPU）；`integration-tests "[grpo][dloss]"`（需要 GPU）。
 
+### T113、T114 常驻的量化冻结 base（`SUROGATE_FORK_FROZEN_BASE_STORAGE`，默认 `bf16`）
+
+- 文件：`csrc/src/runtime/executor/graph_executor.cpp`（include；`compile_graphs` 中 `rebindable_persistent_bytes` 之后一行把 `base_persistent_bytes` 置 0，参数的 `rebind_to_persistent_arena` 前加条件；`compile_graphs` 中 `dsl::release_phase_arenas(mPhaseArenas)` 之前调用 `fork_frozen_base_convert_at_compile`；`execute_forward` 中 `in_capture` 之后调用 `fork_frozen_base_convert`，权重在第一次编译之后才导入时由它转换）；`graph_executor.h`（两个成员函数的声明与 `mForkFrozenBaseDone`，在 `mForkFp8CachePlan` 之后）；`csrc/src/runtime/dsl/dsl_param_store.h`（`mark_contents_valid` 之后的 `contents_valid()` 读取器）；`graph_executor_weight_cache.cpp`（include；`for_each_fp8_cacheable_weight` 在 `fn(...)` 之前跳过已释放的权重）；`csrc/src/runtime/ops/matmul.cpp`（include；`forward_matmul` 与 `backward_matmul` 调用之前各一个 `require_*_served`，两个不走 recipe 的分支与 FP32 router 反向各一个 `require_bf16`，T35 前向图像查找的条件加上 `lean_dgrad_reads_forward_image`，T114）；`csrc/src/runtime/dsl/dsl_model_weights.cpp`（include；`init_weights` 与 `import_weights` 开头的 `before_fill`，`export_weights` 写入循环中的 `Reloader`，`shared_base_weights` 的 `refuse_shared_base`）；`fp8_hybrid_recipe.cpp`（T36 守卫的报错文字）。
+- 反向回放：还没有做；照“测量依据”的方法补上，记进 T113 的 `conflict_history`。
+- 解决：以上游为准，再把各处放回；第一次编译时的转换必须在两张图编译之后、激活 arena 分配之前（否则第一步同时持有 BF16 base 与 arena，峰值的说法不成立），第一次前向的那一处必须在 `execute_forward` 的任何 priming 与捕获之前。`frozen_base_policy.h` 的 `served()` 复述了 `FP8HybridRecipe` 与 `NVFP4Recipe` 的进入条件与图像用法，`ineligible_reason` 依赖“参数只经过 store 解析、`mTensors` 每遍清空、allocator 的 `free` 清空 `Data`”：这些由 `test_frozen_base_storage.py` pin 住，上游改了其中任何一处时测试失败，按新的代码修改策略头文件。上游新增读权重字节的地方（新的 op、新的 GEMM 回退、新的 priming 路径）时，在那里加 `require_bf16` 或跳过已释放的权重，并补进 performance.md 的读取者表。上游自己做了释放冻结 base 时，比较两种做法，再决定是否删去 T113、T114。
+- 测试：`fork/patches/tests/native/test_frozen_base_storage.py`（`fork/dev test patches`，不需要 GPU）。
+
 ### 移动过的上游笔记与删除的文件
 
 - 上游修改已移动的笔记：没有冲突，修改合入 `docs/upstream-notes/` 中的文件。

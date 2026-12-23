@@ -510,6 +510,12 @@ private:
     bool mWeightCachesPrimed = false;  // True after first eager FP8/FP4 cache priming
     std::optional<bool> mFp8WeightCacheDecision;  // Memoized fp8_weight_cache_enabled()
     std::shared_ptr<surogate_fork::fp8_frozen::CachePlan> mForkFp8CachePlan;  // fork T35: the tiered Auto cache
+    // fork T113/T114: at the first compile (before the arenas), or at the first forward when the weights were
+    // loaded later, build the images of the frozen base and free its BF16 copy
+    // (SUROGATE_FORK_FROZEN_BASE_STORAGE; fork/native/src/frozen_base_storage.cpp)
+    void fork_frozen_base_convert_at_compile();
+    void fork_frozen_base_convert(bool in_capture);
+    bool mForkFrozenBaseDone = false;
 
     // Pre-computed layer boundaries for predictable prefetch
     struct LayerBoundary {

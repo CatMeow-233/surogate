@@ -129,6 +129,10 @@ public:
     /// Parameter contents were written: from now on a rebind must copy them (the weight
     /// manager's too, when it holds the parameters).
     void mark_contents_valid();
+    // fork T113: whether the frozen-base conversion can read the weights
+    bool contents_valid() const {
+        return mContentsValid;
+    }
 
     void iterate_tensors(const std::function<void(std::string, const TensorShard&)>& callback) override;
 

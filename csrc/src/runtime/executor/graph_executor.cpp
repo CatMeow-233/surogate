@@ -20,6 +20,8 @@
 #include "runtime/executor/graph_executor_utils.h"
 #include "surogate_fork/doc_mask_staging.h"  // fork T17, T18
 
+#include "surogate_fork/frozen_base_storage.h"  // fork T113
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -1339,6 +1341,7 @@ void GraphExecutor::compile_graphs(long B, long T) {
         // DslRunState and survives arena release. We do NOT unbind (that
         // would need the original TensorAllocator-backed buffer, which was
         // freed after the adopt — see below).
+        fork_frozen_base_convert_at_compile();  // fork T113/T114: the arenas below then take the freed BF16 base
         dsl::release_phase_arenas(mPhaseArenas);
         if (mCompiledForward && mCompiledBackward) {
             {
@@ -1406,6 +1409,8 @@ void GraphExecutor::compile_graphs(long B, long T) {
                 std::size_t extras_slab_offset = 0;
                 if (mPhaseArenas.persistent_bytes > 0) {
                     base_persistent_bytes = mWeights.rebindable_persistent_bytes(*mCompiledForward);
+                    // fork T113: the parameters keep their own allocations, so the BF16 base can be freed
+                    if (surogate_fork::frozen_base::params_stay_out_of_arena()) base_persistent_bytes = 0;
                     std::size_t persistent_cursor = base_persistent_bytes;
                     if (mWeightManager) {
                         persistent_cursor = align_up_bytes(persistent_cursor, 256);
@@ -1502,7 +1507,8 @@ void GraphExecutor::compile_graphs(long B, long T) {
                 // Rebind each slab into its reserved region of the
                 // Persistent arena. Each call is a no-op when its owner
                 // is absent or has nothing device-resident to rebind.
-                mWeights.rebind_to_persistent_arena(*mCompiledForward, mPhaseArenas, mRunState.MainStream);
+                if (!surogate_fork::frozen_base::params_stay_out_of_arena())  // fork T113: not moved (see above)
+                    mWeights.rebind_to_persistent_arena(*mCompiledForward, mPhaseArenas, mRunState.MainStream);
                 if (mWeightManager && wm_slab_bytes > 0 && mPhaseArenas.persistent_ptr != nullptr) {
                     std::byte* wm_base = mPhaseArenas.persistent_ptr + wm_slab_offset;
                     mWeightManager->rebind_to_persistent_arena(wm_base, wm_slab_bytes, mRunState.MainStream);
@@ -1670,6 +1676,7 @@ void GraphExecutor::execute_forward(long B,
     cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
     const bool in_capture = (cudaStreamIsCapturing(rs.MainStream, &capture_status) == cudaSuccess &&
                              capture_status != cudaStreamCaptureStatusNone);
+    fork_frozen_base_convert(in_capture);  // fork T113/T114: if the first compile could not, before any priming
     // Some ops are capture-unsafe due to JIT kernels and/or per-step host-side
     // bookkeeping (MoE/EP routing metadata). Route through split mode so these
     // ops run eagerly while other segments can still use CUDA graphs.

@@ -24,6 +24,7 @@
 #include "runtime/lora/lora_model_utils.h"
 #include "runtime/qlora/adapter_merger.h"
 #include "runtime/qlora/generic_qlora_provider.h"
+#include "surogate_fork/frozen_base_storage.h"  // fork ledger T113
 #include "utilities/utils.h"
 #include "utilities/safetensors.h"
 #include "utilities/dtype.h"
@@ -47,6 +48,7 @@ void DslModel::set_rng_state(const std::vector<std::byte>& state) {
 }
 
 void DslModel::init_weights(NCCLCommunicator& comm) {
+    if (mParams) surogate_fork::frozen_base::before_fill(*mParams, nullptr, false, mAdapterPath);  // fork T113
     if (mParams) mParams->mark_contents_valid();
     reset_decode_state();
     if (!mParams) {
@@ -135,6 +137,7 @@ void DslModel::init_weights(NCCLCommunicator& comm) {
 }
 
 void DslModel::import_weights(const std::string& file_name, bool allow_cast, NCCLCommunicator& comm) {
+    if (mParams) surogate_fork::frozen_base::before_fill(*mParams, &file_name, allow_cast, mAdapterPath);  // fork T113
     if (mParams) mParams->mark_contents_valid();
     reset_decode_state();
     if (!mParams) {
@@ -581,6 +584,7 @@ void DslModel::export_weights(const std::string& file_name, NCCLCommunicator& co
     writer.prepare_metadata(&comm);
 
     cudaStream_t stream = mRunState ? mRunState->MainStream : cudaStreamDefault;
+    surogate_fork::frozen_base::Reloader fork_reload;  // fork T113: released BF16 weights are read back from the file
     for (const auto& name : names) {
         Tensor full;
         if (is_gathered(name)) {
@@ -594,6 +598,8 @@ void DslModel::export_weights(const std::string& file_name, NCCLCommunicator& co
             CUDA_CHECK(cudaMemcpyAsync(full.Data, source.Data, source.bytes(), cudaMemcpyDefault, stream));
             CUDA_CHECK(cudaStreamSynchronize(stream));
         }
+        if (!full.Data)
+            full = fork_reload.reload_if_released(*mParams, name, mHfMapping, *mConfig, *mAllocator, stream);
         // Gate-first fused experts go back to the checkpoint's order (see import_weights), on a
         // copy: the live weights keep the runtime's.
         if (int map_layer = -1; const MappingSpec* spec = internal::find_mapping_spec(mapping, name, map_layer)) {
@@ -672,6 +678,7 @@ std::vector<std::pair<std::string, Tensor>> DslModel::shared_base_weights() {
     if (!lora_enabled() || qlora_enabled() || mNumShards != 1 || !mParams || mWeightManager) {
         throw std::runtime_error("shared base weights require single-GPU resident BF16 LoRA");
     }
+    surogate_fork::frozen_base::refuse_shared_base();  // fork T113
     std::vector<std::pair<std::string, Tensor>> result;
     for (const auto& name : mParams->param_names()) {
         Tensor& tensor = mParams->get(name);

@@ -173,10 +173,12 @@ void FP8HybridRecipe::forward_matmul(modules::MatmulContext& ctx) const {
     // Helper: BF16 fallback matmul (used when FP8 is rejected by cuBLASLt)
     auto bf16_fallback = [&]() {
         if (!ctx.weight->Data) {
-            // fork ledger T36/T37: the caller supplied an FP8 image and did not dequantize the QLoRA weight.
+            // fork ledger T36/T37: the caller supplied an FP8 image and did not dequantize the QLoRA weight;
+            // T113: or the frozen weight's BF16 copy was released.
             throw std::runtime_error("FP8HybridRecipe::forward_matmul: the FP8 GEMM failed and the BF16 weight was "
                                      "not resolved; unset SUROGATE_FORK_QLORA_RESOLVE_SKIP and "
-                                     "SUROGATE_FORK_QLORA_DIRECT_FP8 to keep the BF16 fallback");
+                                     "SUROGATE_FORK_QLORA_DIRECT_FP8, and set SUROGATE_FORK_FROZEN_BASE_STORAGE=bf16, "
+                                     "to keep the BF16 fallback");
         }
         matmul(*ctx.out,
                *ctx.weight,
