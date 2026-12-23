@@ -604,7 +604,8 @@ ARITHMETIC = ("FFMA", "FMUL", "FADD", "MUFU", "FMNMX", "FSETP", "FSEL", "FCHK", 
 def _compile(nvcc: Path, source: Path, out: Path, *extra: str, archs=("120a",)) -> None:
     gencode = [f"-gencode=arch=compute_{a},code=sm_{a}" for a in archs]
     build = subprocess.run(
-        [str(nvcc), "-std=c++20", "-O3", "-DNDEBUG", "--expt-relaxed-constexpr", "-lineinfo", *gencode,
+        # the flags of sinfer_ops: no --expt-relaxed-constexpr there, so a host-only constexpr call must fail here
+        [str(nvcc), "-std=c++20", "-O3", "-DNDEBUG", "-lineinfo", *gencode,
          "-I", str(SERVE), "-I", str(FORK_INCLUDE), *extra, str(source), "-o", str(out)],
         capture_output=True, text=True, timeout=900)
     assert build.returncode == 0, build.stderr[-4000:]

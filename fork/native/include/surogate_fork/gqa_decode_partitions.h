@@ -47,6 +47,12 @@
 #include <stdexcept>
 #include <string>
 
+#if defined(__CUDACC__)
+#define SUROGATE_FORK_GQA_PARTITIONS_HD __host__ __device__
+#else
+#define SUROGATE_FORK_GQA_PARTITIONS_HD
+#endif
+
 namespace surogate_fork::gqa_decode_partitions {
 
 inline constexpr const char* kFineSwitch = "SUROGATE_SERVE_GQA_FINE_PARTITIONS";
@@ -138,7 +144,8 @@ inline constexpr int kRingMaxColumns = 2;
 /// ring_slot(kb): tile 0 before the loop, tile kb + 1 at the top of iteration kb, which then scores
 /// tile kb from ring_slot(kb). Tile kb + 1 so fills the slot tile kb - 1 was read from, released by
 /// the barrier that ends iteration kb - 1, never the slot iteration kb reads.
-[[nodiscard]] constexpr int ring_slot(int kb) noexcept { return kb & 1; }
+/// The kernel calls it, and sinfer_ops compiles without --expt-relaxed-constexpr, hence the macro.
+[[nodiscard]] SUROGATE_FORK_GQA_PARTITIONS_HD constexpr int ring_slot(int kb) noexcept { return kb & 1; }
 
 /// The cp.async groups iteration `kb` of `key_blocks` may leave in flight when it waits for tile
 /// kb: one (tile kb + 1's, issued just before the wait) when there is a next tile, none on the

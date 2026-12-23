@@ -402,7 +402,8 @@ FLOAT_OPS = ("FFMA", "FMUL", "FADD", "MUFU", "FMNMX", "F2I", "FRND", "IDP", "HAD
 
 def _sass(nvcc: Path, source: Path, out: Path) -> dict[str, list[str]]:
     build = subprocess.run(
-        [str(nvcc), "-std=c++20", "-O3", "-DNDEBUG", "--expt-relaxed-constexpr", "-gencode",
+        # the flags of sinfer_ops: no --expt-relaxed-constexpr there, so a host-only constexpr call must fail here
+        [str(nvcc), "-std=c++20", "-O3", "-DNDEBUG", "-gencode",
          "arch=compute_120a,code=sm_120a", "-I", str(SERVE), "-I", str(FORK_INCLUDE), "-c", str(source), "-o", str(out)],
         capture_output=True, text=True, timeout=600,
     )
