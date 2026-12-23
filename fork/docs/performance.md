@@ -2372,7 +2372,7 @@ python3 -I fork/tools/nvfp4_sm120_table.py from-bench <运行目录>/stdout.txt 
 2. 每个候选用 T93 的一次性探测训练器测量：这次运行的选项加上候选的切分，`init_weights`，固定的伪随机 token（低于 1000 的 id），`SUROGATE_FORK_MICRO_BATCH_PROBE_STEPS`（默认 3，至少 2）个完整训练步；第一步（捕获、延迟分配）不计时，其余步里最快的一步是它的步时间，步后各卡最小的 `mem_free` 是它的显存数字。从 k=1（配置的切分）往上测，第一个留不下余量（`SUROGATE_FORK_MICRO_BATCH_MARGIN_MIB`，不设时用 T93 的 max(2 GiB, 卡的 6%)）或显存不足的候选之后不再测更大的。
 3. 留得下余量的候选中步时间最短的那个，比配置的切分快至少 `SUROGATE_FORK_MICRO_BATCH_MIN_GAIN`（默认 0.03）时采用，否则保留配置。最多测 `SUROGATE_FORK_MICRO_BATCH_MAX_PROBES`（默认 8）个。探测中的显存不足算作“放不下”；其他任何异常保留配置（T93 的 auto 也在等时，重算选 true，与 T93 失败时相同）。
 4. 同时开着 `recompute: auto`（T93）时一起决定：每个切分都测重算开，T93 的 `blockers()` 不拦时再测重算关（只测到重算开时放得下的最大 k），按步时间比较，因为小 micro-batch 不重算可能比大 micro-batch 重算更快。T93 的规划于是不再探测，另打印一行 `[recompute: auto] recompute=…: decided with SUROGATE_FORK_MICRO_BATCH=auto …`。这时重算的选择按时间、而不是 T93 单独时的“放得下就关”，两者可能不同。
-5. 不探测、保留配置：GA 为 1、dispatch-PP、蒸馏、`train_vision`、`sequence_chunks` > 1、`long_context`，以及 MoE，除非配置里写了 `router_aux_loss_coef: 0` 并明确写出 `router_z_loss_coef`（见“数值”）；会让某个评估文件一个块都没有的 k 也不测（见下）。
+5. 不探测、保留配置：GA 为 1、dispatch-PP、蒸馏、`train_vision`、`sequence_chunks` > 1、`long_context`，以及 MoE，除非配置里写了 `router_aux_loss_coef: 0` 并明确写出 `router_z_loss_coef`（见“数值”），`cpu_training` 加 `SUROGATE_FORK_CPU_GRAD_RESIDENT`（非 0；T121 会占去探测要量的空闲显存）；会让某个评估文件一个块都没有的 k 也不测（见下）。
 6. 决定打印为 `[micro-batch] probe …` 各行（切分、ms/step、最小空闲）和一行 `[micro-batch] B=…/GA=… (configured B=…/GA=…): …`。
 7. 再试一次：`surogate sft` 遇到显存不足时（`sft.py` 的 `train_with_oom_recovery`）把同一个 config 的 B 减半、GA 加倍，再建一个新的 wrapper。规划过的运行里这两个数是规划写进去的。`SurogateTrainerWrapper.__init__` 的第一条语句 `prepare_attempt` 在建加载器之前把规划写过的值全部放回（采用了更大切分时连切分一起回到配置的 B/GA；还有两个分块数、路由系数、`recompute` 与 T93 的 `auto` 标志），之后这次运行不再规划：第一次重试跑配置的切分，再往后是上游对它的减半。日志里 `sft.py` 先打印它按规划值算出的新 B/GA，接着一行 `[micro-batch] another attempt with the same config (B=…/GA=… asked): back to the configured B=…/GA=…`。规划的运行成功结束时，`sft.py` 的 “Training completed with adjusted batch size” 一行写的是配置值到规划值（例如 2 → 8），那就是这次运行实际用的切分。
 8. 代价：每个候选一次训练器构建（权重随机初始化，不导入）加上探测步，决定行写出总耗时。`cpu_training` 的 8B 全参每次构建还要分配与释放主机上的 master 与优化器状态，每个探测步含 CPU 的优化器步；按路线图的步时间（GPU 约 6 s、CPU 步 2.6–4.3 s）估计每个候选约 1 分钟，三个候选约 3 分钟（估计，未测量），`T100-cpu-8b` 的 `wall_s` 记录它。
@@ -2608,7 +2608,7 @@ R26 的设想：rollout 期间训练器不需要它的激活、重计算、工�
 - T34、T35：被释放的权重的图像已在，两者在这些权重上不做事；T35 的计划只给保留 BF16 的权重排图像。结果仍逐位相同。T114 用 T35 的前向图像查找，不需要设 T35。
 - T36、T37：只作用于 QLoRA，T113 拒绝 QLoRA，组合不存在。
 - T93（`recompute: auto`）：探测训练器也会转换（它的权重来自 `init_weights`，不导出）。fp8-hybrid 的 LoRA 在 `fp8_weight_cache: auto` 时 T93 不探测；T113 下图像不再取决于空闲显存，设 `fp8_weight_cache: on` 就能探测。
-- T100（自动最大 micro-batch，正在另一个工作树里做）：释放发生在第一次编译、arena 分配之前；在那之前（训练器构造后、第一次编译前）读到的空闲显存还没有算上释放的部分，估计时要加上 `frozen_base_policy.h` 按形状算出的释放量（`image_bytes` 与 `bf16_bytes`），或按第一步之后的空闲显存决定。
+- T100（自动最大 micro-batch）：释放发生在第一次编译、arena 分配之前；在那之前（训练器构造后、第一次编译前）读到的空闲显存还没有算上释放的部分，估计时要加上 `frozen_base_policy.h` 按形状算出的释放量（`image_bytes` 与 `bf16_bytes`），或按第一步之后的空闲显存决定。
 - T94 与 GRPO 的共享 base：T113 拒绝。T20 与 `SUROGATE_DSL_GRAPH_SKIP_WARMUP`：转换在第一次编译时，不在捕获里；只有权重在编译之后才导入、转换退到被捕获的第一次前向时才拒绝。
 - 多卡 DDP：每张卡各自转换。`cpu_training` 与 offload：有 weight manager，拒绝（那里已有 `stream_fp8`/`stream_fp4` 与 `SUROGATE_RESIDENT_LAYERS`）。
 
@@ -2797,7 +2797,7 @@ graph：槽里是不是当前前向的字节只是主机上的标记，捕获的
 - T115 与 T116：T116 同样缩小 T115 的主 kernel 网格；两者独立。T115 与 T117：一个在反向，一个在回放的前向，独立。
 - T115 与 MoE rollout parity：parity 下 LSE 是 [B,H,T]，`flash_attention.cpp` 对所有名字以 `flash_varlen` 开头的后端（包括 `flash_varlen_intgrid`）在反向前重排成 [H,B·T]；第一版只对 `flash_varlen` 重排，parity 下 T115 读错布局的 LSE。
 - T115 与 `SUROGATE_FLASH_ATTN_VARLEN_BWD_NONDETERMINISTIC=1`：后者优先（后端只接确定性的调用），得到上游的原子路径。T115 与 `SUROGATE_FLASH_ATTN_DQ_SPLITS`：后者只作用于 split 路径。
-- T115 与栈规划（T93 的探测、并行构建的 T100）：`flash_attention_backward_stack_bound` 只在 split 路径为 1 个 split 时多算行比例与 K/V 最大值；更多 split 时 T115 用的少于 split 路径。
+- T115 与栈规划（T93、T100 的探测）：`flash_attention_backward_stack_bound` 只在 split 路径为 1 个 split 时多算行比例与 K/V 最大值；更多 split 时 T115 用的少于 split 路径。
 - T116 与 T17、T18：它们的切片与路由不变，T116 只改启动参数。
 - T117 与 T93：auto 选 false 时没有回放，T117 不起作用；选 true 时 T117 至多加上 recompute false 本来就会保存的 att/lse。T117 与 T31：T31 从不跳过注意力 op，打开 T117 时这个 op 只做复制；T31 在 fp8-hybrid 下本来就不起作用。T117 与 T30：无关（MoE 保存）。T117 与 T100（并行构建的自动最大 micro-batch）：T100 先按空闲显存定 batch 时，T117 的余量检查可能只保留部分层，日志会写出来。
 - T102（并行构建的打包行 varlen 线性注意力）：作用于另一类 op，与三者无关。
@@ -2864,9 +2864,9 @@ fork/dev test patches -k "flash_intgrid or docmask_row_bound or keep_attention"
 
 - T34、T35（冻结权重的 FP8 操作数）、T36、T37（QLoRA 直接转 E4M3）：它们给出的仍是 E4M3 张量加标量 scale，经同一个分派函数进入矩阵乘，T110 照样接手；两者结果类别不变（T110 自身是容差类）。
 - T4、T31、T93：与矩阵乘的后端无关，可以同时打开。CUDA graph：两个 kernel 都可捕获。`SUROGATE_DISABLE_MATMUL_AUTOTUNE`：只影响仍走 cuBLASLt 的调用。
-- 正在别处做的 T97（NVFP4 Stream-K）、T98（sm_120 tile 表）：是 NVFP4 的 kernel，与这里不重叠；T110 的 tile 是模板参数，以后可以接进一个 tile 表。
+- T97（NVFP4 Stream-K）、T98（sm_120 tile 表）：是 NVFP4 的 kernel，与这里不重叠；T110 的 tile 是模板参数，以后可以接进一个 tile 表。
 - T112 与 T26（拒绝可训练的专家）、T30（回放不复制 MoE 中间张量）、T19（路由统计）互不影响；T25 的 GPT-OSS 预量化专家权重不是 BF16，走不到配方分支，T112 不起作用；fp8-hybrid 配方下专家原来也是 BF16，打开 T112 后专家前向与稠密层一样是 FP8。
-- 顺带发现（未改代码）：`csrc/src/runtime/training/model.cpp` 在 compute capability 12.x 上总是分配 128 MiB 的 `cutlass_ws`（`CutlassWorkspace`），仓库里没有任何代码读它；上游已有的 `SUROGATE_CUTLASS_WS_MB=1` 能把它降到 1 MiB，省 127 MiB。没有放进快速 profile：并行开发的包（例如 T97 的 Stream-K）可能会开始用这块 workspace。
+- 顺带发现（未改代码）：`csrc/src/runtime/training/model.cpp` 在 compute capability 12.x 上总是分配 128 MiB 的 `cutlass_ws`（`CutlassWorkspace`），仓库里没有任何代码读它；上游已有的 `SUROGATE_CUTLASS_WS_MB=1` 能把它降到 1 MiB，省 127 MiB。没有放进快速 profile。
 
 ### 没有做
 
@@ -2941,11 +2941,11 @@ worker 线程由 rank 线程创建（继承它的 CPU 掩码），OpenMP 并行�
 - T14：未选中的层照旧走主机加法；`SUROGATE_FORK_GRAD_D2H_STREAM=1` 时 T121 的拷贝与加法、T123 的主机函数都在 grad store 自己的 stream 上，否则在 `side_stream` 上（与权重预取同一条）。T122 的 worker 与 T14 的主机函数在同一个 serial group 中，并行区从不同时运行。
 - T15、T38、T39：T122 的任务调用的就是这些开关选中的循环（T15 的向量化、T38 的 8-bit 编码），T123 调用的就是 T39 作用的求和；结果的类别不变（T38 仍是结果不同类，与它自己关闭时比较）。
 - T10、T21、T92：tied head 的 master 只有一个任务，读 lm_head 时等的就是 embedding 的那个；T21 的保存与恢复先等待；T92 的跳过路径不读 master，不等待，第一次转换前等待。
-- 多卡、ZeRO 与 CUDA graph：三者都不起作用（`cpu_training` 的配置本来就关闭 graph；T122 在捕获中的 stream 上不启动）。正在同时构建的 T93、T100 的探测训练器各有自己的优化器与流水线，析构时等完。
+- 多卡、ZeRO 与 CUDA graph：三者都不起作用（`cpu_training` 的配置本来就关闭 graph；T122 在捕获中的 stream 上不启动）。T93、T100 的探测训练器各有自己的优化器与流水线，析构时等完。
 - T121 的显存：`auto` 在第一个 GA>1 的优化器步的 micro-step 1 读一次 `cudaMemGetInfo`，取到只剩 `SUROGATE_FORK_CPU_GRAD_RESIDENT_MARGIN_MIB`（默认 2048）为止，直到 grad store 析构才释放。之后才分配显存的东西只剩这个余量：另一种形状的评估、晚分配的 arena 与缓存、同一张卡上的其他进程。要给它们留地方时调大余量，或写层数 `<N>` 让占用有上限。
 - T93（`recompute: auto`）：探测训练器跑的是本次运行的 GA，T121 打开时它自己的 grad store 会在探测的第一个 GA>1 步占去空闲显存，探测量到的就只是 T121 的余量，所以 `cpu_training` 加 `SUROGATE_FORK_CPU_GRAD_RESIDENT`（非 0）时 auto 不探测、直接选 true（`surogate/_fork/recompute_auto.py` 的 `blockers`，`test_cpu_training_with_resident_gradients_is_not_probed`）。C8 的配置开着 `offload_saved_tensors` 与 `offload_residual`，本来就不探测。
 - T94（按空闲显存定 rollout lane）：组合不会出现，原生 co-located GRPO 拒绝 `cpu_training`（`surogate/grpo/native_colocate.py` 的 `validate_configs`）。
-- T100（自动最大 micro-batch，正在同时构建）：同 T93，它的探测若带着 T121 跑，量到的也是 T121 的余量；T100 应像 T93 一样在 `cpu_training` 加 T121 时不探测，或先探测再让 T121 规划（T121 在真正运行的第一个 GA>1 步才规划，晚于探测）。这里没有改 T100 的代码。
+- T100（自动最大 micro-batch）：同 T93，它的探测若带着 T121 跑，量到的也是 T121 的余量，所以 `cpu_training` 加 `SUROGATE_FORK_CPU_GRAD_RESIDENT`（非 0）时它不探测，保持配置里的划分（`surogate/_fork/micro_batch_auto.py` 的 `blockers`，`test_cpu_training_with_resident_gradients_keeps_the_split`）。
 
 ### 一步的离散事件模型（估计，不是测量）
 

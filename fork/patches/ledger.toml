@@ -157,7 +157,7 @@ switch = "always on"
 # edit to the moved lines conflicts with this hunk; port it into the fork function.
 files = ["csrc/src/runtime/ops/moe_grouped_gemm.cpp"]
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # compiles src/moe_weight_grad.cpp into surogate-common (shared with T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102, T107, T109, T113)
+    "fork/native/cmake/fork_native.cmake",   # compiles src/moe_weight_grad.cpp into surogate-common (shared with T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102, T107, T109, T110, T112, T113, T115, T117, T121–T123, T127–T129)
     "fork/native/include/surogate_fork/moe_weight_grad.h",
     "fork/native/include/surogate_fork/moe_weight_grad_policy.h",
     "fork/native/src/moe_weight_grad.cpp",
@@ -384,9 +384,9 @@ files = [
     "surogate/grpo/trainer.py",        # GRPO: the same call (the file is shared with T6–T8, T104, T118, T120)
 ]
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # attaches the C++ test to dsl-run-state-tests (shared with T3, T5, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102, T107, T109, T113)
+    "fork/native/cmake/fork_native.cmake",   # attaches the C++ test to dsl-run-state-tests (shared with T3, T5, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102, T107, T109, T110, T112, T113, T115, T117, T121–T123, T127–T129)
     "fork/native/tests/test-fork-tied-lm-head.cpp",
-    "fork/native/src/cpu_adamw_checkpoint.cpp",   # build_layout: the CPU step's tied dedupe since T21 (shared with T21, T38)
+    "fork/native/src/cpu_adamw_checkpoint.cpp",   # build_layout: the CPU step's tied dedupe since T21 (shared with T21, T38, T122)
     "fork/patches/tests/native/test_tied_lm_head.py",
     "surogate/_fork/dispatch_pp_tied_head.py",
     "fork/patches/tests/native/test_dispatch_pp_tied_head.py",
@@ -551,7 +551,7 @@ files = [
 ]
 fork_files = [
     "fork/native/cmake/cpu_step_kernels.cmake",   # shared with T15, T38
-    "fork/native/cmake/fork_native.cmake",   # adds cpu_step_kernels.cpp to surogate-common (shared with T3, T5, T10, T15–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102, T107, T109, T113)
+    "fork/native/cmake/fork_native.cmake",   # adds cpu_step_kernels.cpp to surogate-common (shared with T3, T5, T10, T15–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102, T107, T109, T110, T112, T113, T115, T117, T121–T123, T127–T129)
     "fork/native/include/surogate_fork/cpu_step_kernels.h",   # shared with T15
     "fork/native/src/cpu_step_kernels.cpp",   # shared with T15
     "fork/native/include/surogate_fork/omp_team.h",   # serial groups (shared with T5, T39)
@@ -604,7 +604,7 @@ switch = "SUROGATE_FORK_CPU_ADAMW_SIMD=1 (default off, read once per process; re
 files = ["csrc/src/runtime/optimizers/cpu_adamw.cpp"]
 fork_files = [
     "fork/native/cmake/cpu_step_kernels.cmake",   # shared with T14, T38
-    "fork/native/cmake/fork_native.cmake",   # compiles cpu_step_kernels.cpp into surogate-common (shared with T3, T5, T10, T14, T16, T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102, T107, T109, T113)
+    "fork/native/cmake/fork_native.cmake",   # compiles cpu_step_kernels.cpp into surogate-common (shared with T3, T5, T10, T14, T16, T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102, T107, T109, T110, T112, T113, T115, T117, T121–T123, T127–T129)
     "fork/native/include/surogate_fork/cpu_step_kernels.h",   # shared with T14
     "fork/native/src/cpu_step_kernels.cpp",   # shared with T14
     "fork/native/openmp-contract/CMakeLists.txt",   # builds cpu-step-contract, its references at -O3 (shared with T5, T13, T14, T38)
@@ -668,7 +668,7 @@ files = [
     "csrc/src/testing/serve/ops/test_gqa_attention.cpp",
 ]
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # _surogate_fork_attach_serve (shared with T3, T5, T10, T14, T15, T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102, T107, T109, T113)
+    "fork/native/cmake/fork_native.cmake",   # _surogate_fork_attach_serve (shared with T3, T5, T10, T14, T15, T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102, T107, T109, T110, T112, T113, T115, T117, T121–T123, T127–T129)
     "fork/native/include/surogate_fork/gqa_fork_shapes.h",
     "fork/native/serve/gqa_attention_decode_gqa128_32q8.cu",
     "fork/native/serve/gqa_attention_decode_gqa128_40q8.cu",
@@ -712,7 +712,7 @@ files = [
 ]
 fork_files = [
     "fork/native/include/surogate_fork/doc_mask_staging.h",       # shared with T18
-    "fork/native/cmake/fork_native.cmake",   # fork include root for _surogate and dsl-run-state-tests, attaches the C++ test (shared with T3, T5, T10, T14–T16, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102, T107, T109, T113)
+    "fork/native/cmake/fork_native.cmake",   # fork include root for _surogate and dsl-run-state-tests, attaches the C++ test (shared with T3, T5, T10, T14–T16, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102, T107, T109, T110, T112, T113, T115, T117, T121–T123, T127–T129)
     "fork/native/tests/test-fork-doc-mask-staging.cpp",
     "fork/patches/tests/native/test_doc_mask_staging.py",         # shared with T18
 ]
@@ -790,7 +790,7 @@ files = [
 ]
 fork_files = [
     "fork/native/include/surogate_fork/full_step_warmup.h",
-    "fork/native/cmake/fork_native.cmake",   # _surogate_fork_attach_binding: fork include root for _surogate (shared with T3, T5, T10, T14–T17, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102, T107, T109, T113)
+    "fork/native/cmake/fork_native.cmake",   # _surogate_fork_attach_binding: fork include root for _surogate (shared with T3, T5, T10, T14–T17, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102, T107, T109, T110, T112, T113, T115, T117, T121–T123, T127–T129)
     "fork/patches/tests/native/test_full_step_warmup.py",
 ]
 tests = ["fork/patches/tests/native/test_full_step_warmup.py"]
@@ -834,12 +834,12 @@ switch = "always on (defect fix): checkpoints hold the moments and a resume read
 # writer; the sources compile for sm_120a; the GPU behaviour is unverified (5090 check in the errata: resume from a
 # copy of an uninterrupted max_steps: 30 run's step-10 checkpoint, with a zero-moment resume as positive control).
 files = [
-    "csrc/src/runtime/optimizers/adamw_8bit_optimizer.cpp",   # shared with T10, T38, T70
+    "csrc/src/runtime/optimizers/adamw_8bit_optimizer.cpp",   # shared with T10, T38, T70, T122, T123
     "csrc/src/runtime/training/checkpoint.cpp",
     "csrc/src/utilities/safetensors.cpp",
 ]
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # compiles src/cpu_adamw_checkpoint.cpp into surogate-common (shared with T3, T5, T10, T14–T17, T20, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102, T107, T109, T113)
+    "fork/native/cmake/fork_native.cmake",   # compiles src/cpu_adamw_checkpoint.cpp into surogate-common (shared with T3, T5, T10, T14–T17, T20, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102, T107, T109, T110, T112, T113, T115, T117, T121–T123, T127–T129)
     "fork/native/include/surogate_fork/cpu_adamw_checkpoint.h",
     "fork/native/include/surogate_fork/pageable_host.h",
     "fork/native/src/cpu_adamw_checkpoint.cpp",
@@ -1003,7 +1003,7 @@ files = [
     "csrc/src/recipes/nvfp4/kernels/quant_nvfp4_cutlass.cu",   # graphs: the standard SR kernels take the generation
 ]
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # compiles src/nvfp4_4o6.cu, attaches the GPU test (shared with T3, T5, T10, T14–T17, T20, T21, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102, T107, T109, T113)
+    "fork/native/cmake/fork_native.cmake",   # compiles src/nvfp4_4o6.cu, attaches the GPU test (shared with T3, T5, T10, T14–T17, T20, T21, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102, T107, T109, T110, T112, T113, T115, T117, T121–T123, T127–T129)
     "fork/native/include/surogate_fork/nvfp4_4o6.h",
     "fork/native/include/surogate_fork/nvfp4_4o6_arith.h",
     "fork/native/include/surogate_fork/sr_graph_generation.cuh",
@@ -1422,7 +1422,7 @@ files = [
     "csrc/src/serve/ops/attn_input_proj/nvfp4/nvfp4_attn_input_plan.cpp",
 ]
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # _surogate_fork_attach_serve: the unit and the GPU test (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T58, T62, T63, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102, T107, T109, T113)
+    "fork/native/cmake/fork_native.cmake",   # _surogate_fork_attach_serve: the unit and the GPU test (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T58, T62, T63, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102, T107, T109, T110, T112, T113, T115, T117, T121–T123, T127–T129)
     "fork/native/include/surogate_fork/nvfp4_generic_gemv_fused.h",
     "fork/native/include/surogate_fork/nvfp4_generic_gemv_outputs.cuh",
     "fork/native/serve/nvfp4_generic_gemv_fused.cu",
@@ -1460,7 +1460,7 @@ switch = "SUROGATE_FORK_SERVE_SKIP_EMBED_PROJECTION=1 (default off: upstream's 1
 # fork/docs/performance.md.
 files = ["csrc/src/serve/targets/registry.cpp"]   # shared with T68
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # _surogate_fork_attach_serve: fork include directory on sinfer_engine (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T67, T68, T70, T71, T82, T86, T89, T95–T97, T102, T107, T109, T113)
+    "fork/native/cmake/fork_native.cmake",   # _surogate_fork_attach_serve: fork include directory on sinfer_engine (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T67, T68, T70, T71, T82, T86, T89, T95–T97, T102, T107, T109, T110, T112, T113, T115, T117, T121–T123, T127–T129)
     "fork/native/include/surogate_fork/serve_derived_projection.h",
     "fork/patches/tests/native/test_serve_derived_projection.py",
     "fork/patches/bench/serve_greedy_diff.py",   # greedy outputs with and without the switch (5090 check)
@@ -1587,7 +1587,7 @@ switch = "SUROGATE_FORK_GGML_FUSED_PROJECTIONS=1 (default off, read once per pro
 # launch counts are GPU-unverified; the 5090 measurement is in fork/docs/performance.md ("GGUF 解码的融合启动").
 files = ["csrc/src/serve/ops/linear/ggml/ggml_dispatch.cpp"]   # shared with T63
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # compiles serve/ggml/ggml_decode_fusion.cu into sinfer_ops, builds the GPU test (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T63, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102, T107, T109, T113)
+    "fork/native/cmake/fork_native.cmake",   # compiles serve/ggml/ggml_decode_fusion.cu into sinfer_ops, builds the GPU test (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T63, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102, T107, T109, T110, T112, T113, T115, T117, T121–T123, T127–T129)
     "fork/native/include/surogate_fork/ggml_decode_fusion.h",   # shared with T63
     "fork/native/include/surogate_fork/ggml_decode_ranges.h",   # admission, launch table, row selection (host-checked)
     "fork/native/serve/ggml/ggml_decode_fusion.cu",   # shared with T63, T82, T89
@@ -1643,7 +1643,7 @@ files = [
     "csrc/src/serve/family/impl/runtime/text_context_impl.h",
 ]
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # adds the fork include directory to sinfer_engine (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102, T107, T109, T113)
+    "fork/native/cmake/fork_native.cmake",   # adds the fork include directory to sinfer_engine (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102, T107, T109, T110, T112, T113, T115, T117, T121–T123, T127–T129)
     "fork/native/include/surogate_fork/ggml_decode_fusion.h",   # shared with T62
     "fork/native/include/surogate_fork/ggml_norm_q8.h",   # window, binding, kernel choice (host-checked)
     "fork/native/include/surogate_fork/ggml_q8_planes_arith.h",
@@ -1706,7 +1706,7 @@ fork_files = [
     "fork/native/serve/ggml_columns_kernels.cuh",
     "fork/native/serve/ggml_dense_columns.cu",
     "fork/native/serve/ggml_swiglu_columns.cu",
-    "fork/native/cmake/fork_native.cmake",   # sinfer_ops sources, three ctest entries, the bench target (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T62, T63, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102, T107, T109, T113)
+    "fork/native/cmake/fork_native.cmake",   # sinfer_ops sources, three ctest entries, the bench target (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T62, T63, T66–T68, T70, T71, T82, T86, T89, T95–T97, T102, T107, T109, T110, T112, T113, T115, T117, T121–T123, T127–T129)
     "fork/native/bench/ggml-columns/ggml_columns_bench.cu",
     "fork/native/bench/ggml-columns/run.sh",
     "fork/patches/tests/native/test_ggml_decode_columns.py",
@@ -1856,15 +1856,15 @@ fork_files = [
     "fork/native/cmake/cpu_step_kernels.cmake",   # compiles src/cpu_adamw8bit.cpp with the kernels' flags (shared with T14, T15)
     "fork/native/include/surogate_fork/cpu_adamw8bit.h",
     "fork/native/src/cpu_adamw8bit.cpp",
-    "fork/native/include/surogate_fork/cpu_adamw_checkpoint.h",   # format v2, Codec, step_8bit (shared with T21)
-    "fork/native/src/cpu_adamw_checkpoint.cpp",   # shared with T10, T21
+    "fork/native/include/surogate_fork/cpu_adamw_checkpoint.h",   # format v2, Codec, step_8bit (shared with T21, T122)
+    "fork/native/src/cpu_adamw_checkpoint.cpp",   # shared with T10, T21, T122
     "fork/native/openmp-contract/CMakeLists.txt",   # builds cpu-adamw8bit-contract (shared with T5, T13–T15)
     "fork/native/openmp-contract/cpu_adamw8bit_check.cpp",
     "fork/native/tests/host/cpu_adamw_checkpoint.cpp",   # the flash8_* checks (shared with T21)
     "fork/native/bench/cpu-optimizer/adam8bench.cpp",   # also measures T39
     "fork/native/bench/cpu-optimizer/adam8.sh",
     "fork/patches/tests/native/test_cpu_adamw8bit_device.py",
-    "fork/patches/tests/native/test_cpu_adamw_checkpoint.py",   # shared with T21
+    "fork/patches/tests/native/test_cpu_adamw_checkpoint.py",   # shared with T21, T122
 ]
 tests = [
     "fork/native/openmp-contract/cpu_adamw8bit_check.cpp",
@@ -1933,11 +1933,11 @@ switch = "SUROGATE_FORK_ADAMW8_SR_MASTER=1 (default off, read once per process; 
 # GPU-unverified; the card checks are fork/native/tests/test-fork-adamw8-sr.cu and fork/docs/performance.md.
 files = [
     "csrc/src/runtime/optimizers/flash_adamw_8bit.cu",       # kSrMaster instantiations, dispatch, fork launchers
-    "csrc/src/runtime/optimizers/adamw_8bit_optimizer.cpp",  # BF16 call site passes master_key (shared with T10, T21, T38)
+    "csrc/src/runtime/optimizers/adamw_8bit_optimizer.cpp",  # BF16 call site passes master_key (shared with T10, T21, T38, T122, T123)
     "surogate/core/config/sft_config.py",                    # start-up note
 ]
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # attaches the GPU test (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T71, T82, T86, T89, T95–T97, T102, T107, T109, T113)
+    "fork/native/cmake/fork_native.cmake",   # attaches the GPU test (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T71, T82, T86, T89, T95–T97, T102, T107, T109, T110, T112, T113, T115, T117, T121–T123, T127–T129)
     "fork/native/include/surogate_fork/adamw8_sr_master.h",
     "fork/native/include/surogate_fork/bf16_sr_store.cuh",
     "fork/native/tests/host/bf16_sr_store_check.cpp",
@@ -2037,7 +2037,7 @@ fork_files = [
     "fork/native/serve/ggml_dense_columns.cu",   # T58's hook hands one column to T82 (shared with T58)
     "fork/native/include/surogate_fork/ggml_decode_columns.h",   # the hook's comment (shared with T58)
     "fork/native/serve/ggml/ggml_decode_fusion.cu",   # T62's grid at one column (shared with T62, T63, T89)
-    "fork/native/cmake/fork_native.cmake",   # sinfer_ops source, seven ctest entries (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T86, T89, T95–T97, T102, T107, T109, T113)
+    "fork/native/cmake/fork_native.cmake",   # sinfer_ops source, seven ctest entries (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T86, T89, T95–T97, T102, T107, T109, T110, T112, T113, T115, T117, T121–T123, T127–T129)
     "fork/native/bench/ggml-columns/ggml_columns_bench.cu",   # rows variants and the other formats' shapes (shared with T58)
     "fork/native/bench/ggml-columns/run.sh",   # (shared with T58)
     "fork/native/bench/ggml-columns/occupancy_model.py",
@@ -2079,8 +2079,8 @@ switch = "SUROGATE_FORK_SERVE_LOOKUP_DRAFT=1 (default unset: the MTP head's draf
 # -0.1 to -0.5 % on plain continuation; all modelled, not measured. Compiled: the qwen3_5 variant TU (g++ 13 -O3)
 # and the llama, qwen3, qwen3_5_moe, gemma4_e, qwen4exp variant TUs (syntax), without a GPU.
 files = [
-    "csrc/src/serve/family/impl/runtime/program.h",        # shared with T43, T67
-    "csrc/src/serve/family/impl/runtime/program_impl.h",   # shared with T43, T67, T85
+    "csrc/src/serve/family/impl/runtime/program.h",        # shared with T43, T67, T124, T125
+    "csrc/src/serve/family/impl/runtime/program_impl.h",   # shared with T43, T67, T85, T124–T126
 ]
 fork_files = [
     "fork/native/include/surogate_fork/lookup_draft.h",
@@ -2206,7 +2206,7 @@ switch = "SUROGATE_FORK_SERVE_MTP_GRAPH_MIB=N (an integer in [1, 65536]; default
 # fork/docs/performance.md ("MTP 服务").
 files = [
     "csrc/src/serve/family/impl/runtime/layouts_impl.h",   # shared with T67, T68
-    "csrc/src/serve/family/impl/runtime/program_impl.h",   # shared with T43, T67, T78
+    "csrc/src/serve/family/impl/runtime/program_impl.h",   # shared with T43, T67, T78, T124–T126
     "csrc/src/serve/targets/registry.cpp",                 # shared with T66, T68
 ]
 fork_files = [
@@ -2248,7 +2248,7 @@ files = [
     "csrc/src/serve/runtime/engine/concurrent_executor.h",
 ]
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # include directory for sinfer_executor_failure_lock_test (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82, T89, T95–T97, T102, T107, T109, T113)
+    "fork/native/cmake/fork_native.cmake",   # include directory for sinfer_executor_failure_lock_test (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82, T89, T95–T97, T102, T107, T109, T110, T112, T113, T115, T117, T121–T123, T127–T129)
     "fork/native/include/surogate_fork/mtp_packed_prefill.h",
     "fork/patches/tests/native/test_mtp_packed_prefill.py",
     "fork/patches/bench/mtp_burst_ttft.py",   # burst TTFT and greedy capture for the 5090 check
@@ -2292,7 +2292,7 @@ files = [
     "csrc/src/serve/ops/linear/ggml/ggml_swiglu.cu",   # shared with T58, T63
 ]
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # adds decode_pdl.cu to sinfer_ops, the GPU test and the SASS ctest (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82, T86, T95–T97, T102, T107, T109, T113)
+    "fork/native/cmake/fork_native.cmake",   # adds decode_pdl.cu to sinfer_ops, the GPU test and the SASS ctest (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82, T86, T95–T97, T102, T107, T109, T110, T112, T113, T115, T117, T121–T123, T127–T129)
     "fork/native/include/surogate_fork/decode_pdl.h",
     "fork/native/include/surogate_fork/decode_pdl.cuh",
     "fork/native/include/surogate_fork/decode_pdl_policy.h",   # host-checked
@@ -2509,7 +2509,7 @@ switch = "SUROGATE_FORK_FP4_SCHED=dp|sk|auto|dp128 (default dp, also unset or an
 # outside the MMA loop. Speed and bits are GPU-unverified: fork/native/bench/fp4-streamk and the card entries.
 files = ["csrc/src/recipes/nvfp4/kernels/matmul_cutlass_fp4_sm120.cu"]
 fork_files = [
-    "fork/native/cmake/fork_native.cmake",   # surogate_fork_configure_common: the stream-K unit (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82, T86, T89, T95, T96, T102, T107, T109, T113)
+    "fork/native/cmake/fork_native.cmake",   # surogate_fork_configure_common: the stream-K unit (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T66–T68, T70, T71, T82, T86, T89, T95, T96, T102, T107, T109, T110, T112, T113, T115, T117, T121–T123, T127–T129)
     "fork/native/include/surogate_fork/nvfp4_fp4_sched.h",
     "fork/native/include/surogate_fork/nvfp4_sm120_streamk.h",
     "fork/native/include/surogate_fork/nvfp4_sm120_streamk_kernel.cuh",
@@ -2567,7 +2567,7 @@ conflict_history = []
 id = "T100"
 title = "native SFT: SUROGATE_FORK_MICRO_BATCH=auto measures larger micro-batches at the same B x GA and keeps the fastest that fits"
 commits = ["2e0424da"]
-switch = "SUROGATE_FORK_MICRO_BATCH=auto (default unset/off/0: upstream). Candidates (k*B, GA/k) for every k dividing GA, lmhead_chunks and attn_bwd_chunks above 1 times k; each built as a disposable trainer (T93's _probe_trainer: run options, init_weights) and run SUROGATE_FORK_MICRO_BATCH_PROBE_STEPS (default 3, min 2) train_step_graphed steps on fixed pseudo-random tokens, the first untimed; probed from k=1 upwards, stopping at the first that leaves less than SUROGATE_FORK_MICRO_BATCH_MARGIN_MIB (default T93's max(2 GiB, 6%)) free or runs out of memory; the fastest that keeps the margin wins if it is SUROGATE_FORK_MICRO_BATCH_MIN_GAIN (default 0.03) faster per step than the configured split, else the configured values stay; at most SUROGATE_FORK_MICRO_BATCH_MAX_PROBES (default 8) probes; any other probe exception keeps the configured values. With recompute: auto (T93) also on, every split is probed with recompute on and (unless T93's blockers apply) off, the decision is made by step time, and T93's planner is left nothing. Not probed (configured kept): GA 1, dispatch_pp, distillation, train_vision, sequence_chunks > 1, long_context, MoE unless router_aux_loss_coef is 0 and router_z_loss_coef is explicit (z is multiplied by k: a per-micro-step mean; the aux gradient of another split is another regularizer, 0.5-0.9 of its norm away in an fp64 model), and k that would leave an evaluation file without a loader chunk. The train DataLoader keeps the configured unit and a planned micro-batch reads its k chunks one at a time with the per-chunk epoch check (same rows, order, epoch ends and checkpoint loader state as configured; a resume may use another split); the eval loader is rebuilt with the planned unit; row packing gets a packer with the planned slots. Another attempt with the same config (sft.py train_with_oom_recovery halves B and doubles GA and builds a new wrapper) first restores every value the plan wrote, the configured split too when a larger one was taken, and the planner stays off for the rest of the run. Results differ (class different, hence off): the CE gradient is the same sum over the same tokens divided by the same token count, but summed in another order; LoRA dropout masks, FP8 delayed-scaling histories, the row-packing layout and periodic evaluation (up to k times the rows) change, and under NVFP4 with CUDA graphs the probes offset T24's SR counters even when the configured split is kept"
+switch = "SUROGATE_FORK_MICRO_BATCH=auto (default unset/off/0: upstream). Candidates (k*B, GA/k) for every k dividing GA, lmhead_chunks and attn_bwd_chunks above 1 times k; each built as a disposable trainer (T93's _probe_trainer: run options, init_weights) and run SUROGATE_FORK_MICRO_BATCH_PROBE_STEPS (default 3, min 2) train_step_graphed steps on fixed pseudo-random tokens, the first untimed; probed from k=1 upwards, stopping at the first that leaves less than SUROGATE_FORK_MICRO_BATCH_MARGIN_MIB (default T93's max(2 GiB, 6%)) free or runs out of memory; the fastest that keeps the margin wins if it is SUROGATE_FORK_MICRO_BATCH_MIN_GAIN (default 0.03) faster per step than the configured split, else the configured values stay; at most SUROGATE_FORK_MICRO_BATCH_MAX_PROBES (default 8) probes; any other probe exception keeps the configured values. With recompute: auto (T93) also on, every split is probed with recompute on and (unless T93's blockers apply) off, the decision is made by step time, and T93's planner is left nothing. Not probed (configured kept): GA 1, dispatch_pp, distillation, train_vision, sequence_chunks > 1, long_context, MoE unless router_aux_loss_coef is 0 and router_z_loss_coef is explicit (z is multiplied by k: a per-micro-step mean; the aux gradient of another split is another regularizer, 0.5-0.9 of its norm away in an fp64 model), cpu_training with SUROGATE_FORK_CPU_GRAD_RESIDENT not 0 (T121 takes the free memory the probes would measure), and k that would leave an evaluation file without a loader chunk. The train DataLoader keeps the configured unit and a planned micro-batch reads its k chunks one at a time with the per-chunk epoch check (same rows, order, epoch ends and checkpoint loader state as configured; a resume may use another split); the eval loader is rebuilt with the planned unit; row packing gets a packer with the planned slots. Another attempt with the same config (sft.py train_with_oom_recovery halves B and doubles GA and builds a new wrapper) first restores every value the plan wrote, the configured split too when a larger one was taken, and the planner stays off for the rest of the run. Results differ (class different, hence off): the CE gradient is the same sum over the same tokens divided by the same token count, but summed in another order; LoRA dropout masks, FP8 delayed-scaling histories, the row-packing layout and periodic evaluation (up to k times the rows) change, and under NVFP4 with CUDA graphs the probes offset T24's SR counters even when the configured split is kept"
 # train-native #2, generalised from cpu_training FFT to every native SFT run. trainer.py keeps four hunks: the
 # prepare_attempt(config, logger) call that opens SurogateTrainerWrapper.__init__ (before anything reads the config), the
 # plan_micro_batch(self, config, logger, eval_files) call before T93's plan_recompute (after the loaders, the row packer
@@ -3061,7 +3061,7 @@ conflict_history = [
 [[topic]]
 id = "T115"
 title = "deterministic FA2 varlen backward: order-free int32 dQ accumulation on the full grid (flash_varlen_intgrid)"
-commits = ["uncommitted"]
+commits = ["a8c915b6"]
 switch = "SUROGATE_FORK_FLASH_DQ_INTGRID=1|auto (default unset, read once per process): 1 = every deterministic flash-varlen backward runs the new backend, auto = only where the split path is scratch-bound (flash_varlen_max_dq_splits < 4: long rows); dQ results differ within tolerance from the split path (another summation, partials rounded to a per-row 2^-e grid; error bound in flash_intgrid_arith.h) and are the same bits across runs, packings, grids and SM counts; dK/dV are expected to equal the split path's bits (same code; not run on a GPU); SUROGATE_FLASH_ATTN_VARLEN_BWD_NONDETERMINISTIC=1 wins (the backend takes deterministic calls only); off by default until measured"
 # train-native #5, python-rl R24. Upstream's deterministic backward gives each of S splits a full fp32 dQ copy and
 # sums them in order; S = clamp(ceil(170 / (rows x Hq)), 1, min(4, 512 MiB / stride)) is 1 for long rows (32k tokens,
@@ -3111,7 +3111,7 @@ conflict_history = []
 [[topic]]
 id = "T116"
 title = "flash attention under cap-and-pad launched with max_seqlen = T (the row length) instead of B*T"
-commits = ["uncommitted"]
+commits = ["a8c915b6"]
 switch = "SUROGATE_FORK_DOCMASK_ROW_BOUND=0 restores upstream (default on, read once per process): bit-identical (every launched thread block does what it did; only blocks that found no rows are not launched), cannot cost speed or memory; a max_seqlen above T that is not the cap-and-pad placeholder B*T is passed through unchanged with one warning"
 # train-native #24, python-rl R32. Cap-and-pad (graph_executor.cpp set_doc_masking) captures the varlen kernels with
 # max_seqlen = total_q = B*T. Documents never cross a row (compute_doc_masking restarts at every row start; T17's
@@ -3132,7 +3132,7 @@ conflict_history = []
 [[topic]]
 id = "T117"
 title = "recompute replay: attention output and LSE kept from the forward above a row length"
-commits = ["uncommitted"]
+commits = ["a8c915b6"]
 switch = "SUROGATE_FORK_KEEP_ATTENTION=<min row length>|auto (= 8192; default unset = off, read once per process); SUROGATE_FORK_KEEP_ATTENTION_MARGIN_MIB (default max(2 GiB, 6% of the card)); bit-identical where the replay reproduces the forward's qkv (the recompute contract): the kept bytes are what the replay's attention forward would compute; costs Hq x Hs x 2 + Hq x 4 bytes per token and layer (Qwen3-0.6B 3.55 GiB at one 32k row, Qwen3-8B 9.14 GiB) and two device copies per layer and micro-step, so it stays off by default until measured"
 # train-native #26. att and lse are share_policy always_recompute, so with recompute on replay_layer_forward reruns
 # flash_attention before every layer's backward: at 32k tokens about 19% of a Qwen3-0.6B LoRA step's FLOPs (estimate,
@@ -3150,7 +3150,7 @@ switch = "SUROGATE_FORK_KEEP_ATTENTION=<min row length>|auto (= 8192; default un
 # forward declaration, the store member and two member declarations). GPU-unverified.
 files = [
     "csrc/src/runtime/attention/flash_attention.cpp",   # shared with T115, T116
-    "csrc/src/runtime/executor/compiled_ops.h",         # shared with T34
+    "csrc/src/runtime/executor/compiled_ops.h",         # shared with T34, T36, T37, T102
 ]
 fork_files = [
     "fork/native/cmake/fork_native.cmake",
@@ -3164,7 +3164,7 @@ conflict_history = []
 [[topic]]
 id = "T110"
 title = "per-tensor FP8 matmuls on the sm_120 block-scaled instruction with unit scales"
-commits = []
+commits = ["8f00c90f"]
 switch = "SUROGATE_FORK_FP8_GEMM=cublaslt|cutlass_bs (default cublaslt, also unset or empty: upstream's cuBLASLt path unchanged; any other value warns once and keeps cuBLASLt); read once per process; SUROGATE_FORK_FP8_GEMM_TRACE=1 prints each shape it ran and each fallback reason once; within tolerance of cuBLASLt (another tile shape and K order, the same per-tensor scale arithmetic), not bit-identical, hence off"
 # train-native #13. matmul(Tensor&, ..., bool accumulate) in kernels.cpp is where every FP8 x FP8 call of
 # fp8_hybrid_recipe.cpp lands (forward E4M3 x E4M3 -> BF16, input gradient and weight gradient E4M3 x E5M2 -> BF16,
@@ -3206,7 +3206,7 @@ conflict_history = []
 [[topic]]
 id = "T111"
 title = "FP8 matrix-rate probe: which instruction rate cuBLASLt reaches at the Qwen3 shapes, against the unit-scale CUTLASS kernel"
-commits = []
+commits = ["8f00c90f"]
 switch = "none: a stand-alone tool (fork/native/bench/fp8-rate/run.sh BUILD_DIR), changes no training run"
 # train-native #13/#14, zero-code experiment Z7. Measures from registers the rate of the plain FP8 instruction with f32
 # accumulation, the unit-scale block-scaled one, plain FP8 with f16 accumulation and BF16; times cuBLASLt with
@@ -3233,7 +3233,7 @@ conflict_history = []
 [[topic]]
 id = "T112"
 title = "frozen routed experts: forward on one unit-scale FP8 grouped GEMM"
-commits = []
+commits = ["8f00c90f"]
 switch = "SUROGATE_FORK_MOE_EXPERT_GEMM=bf16|fp8_bs (default bf16, also unset or empty: upstream's BF16 grouped GEMM; any other value warns once and keeps BF16); needs upstream's SUROGATE_FP8_MOE_WEIGHT_CACHE=1 and a SUROGATE_FP8_MOE_CACHE_BUDGET_MB that holds the expert images (default 1024); SUROGATE_FORK_MOE_EXPERT_GEMM_TRACE=1 prints what ran and why not; results differ from BF16 (E4M3 operands), hence off"
 # train-native #14. The gate_up/down forwards build a MoeMatmulContext without inp_quant, so every recipe runs the
 # BF16 grouped GEMM (FP8HybridRecipe::forward_moe_matmul's path 2 needs inp_quant; the BF16 and NVFP4 recipes have no
@@ -3272,7 +3272,7 @@ conflict_history = []
 [[topic]]
 id = "T121"
 title = "cpu_training: opt-in block gradients accumulated on the card, one copy to the host per optimizer step"
-commits = []
+commits = ["8d7463b4"]
 switch = "SUROGATE_FORK_CPU_GRAD_RESIDENT=auto | <N> (default unset or 0: upstream's streaming); auto takes every block layer whose BF16/FP32 gradients fit under cudaMemGetInfo free minus SUROGATE_FORK_CPU_GRAD_RESIDENT_MARGIN_MIB (default 2048), in layer order, chosen once at micro-step 1 of the first optimizer step with GA > 1 and used from the next step on; <N> caps it at N layers; one GPU only (num_shards 1), GA > 1 only (a step with one micro-step streams); any other value throws std::invalid_argument naming the variable; read once per process. Results are bit-identical for BF16 gradients (the device addition is upstream's host expression, checked over all 2^32 operand pairs); FP32 gradients equal except NaN payloads; costs device memory (Qwen3-8B 13.9 GB, Qwen3-4B 7.3 GB for all layers), so the default stays upstream's; auto keeps what it took until the grad store is destroyed, so later allocations (evaluation with other shapes, lazily sized arenas, other processes) get only the margin, and recompute: auto (T93) does not probe under cpu_training with this switch set (its probe would measure T121's margin; surogate/_fork/recompute_auto.py); native co-located GRPO (T94) refuses cpu_training; not in the quick profile train-cpu.env for that reason"
 # python-rl R16, train-native #22 prerequisite. Upstream keeps no device storage for block gradients under
 # cpu_training: every micro-step copies each layer's gradient D2H and, from micro-step 1 on, a host function adds the
@@ -3318,7 +3318,7 @@ conflict_history = []
 [[topic]]
 id = "T122"
 title = "cpu_training: opt-in CPU AdamW update pipelined tensor by tensor into the next forward, exact clipping kept"
-commits = []
+commits = ["8d7463b4"]
 switch = "SUROGATE_FORK_CPU_STEP_PIPELINE=1 (default unset or 0: upstream's serial step); one GPU (world size 1), not capturing; any other value throws std::invalid_argument naming the variable; read once per process. Results are bit-identical to the serial step (masters, moments of both codecs, norm, checkpoints), but off by default because the worker's DRAM traffic and OpenMP team now overlap the forward's gathers and launches, which can cost time; unmeasured"
 # python-rl R27, train-native #22. Exact clipping: the global norm, clip factor and grad_scale are computed on the rank
 # thread first, as upstream; nothing of the update can start before (every element reads grad_scale). Then
@@ -3370,7 +3370,7 @@ conflict_history = []
 [[topic]]
 id = "T123"
 title = "cpu_training: opt-in per-tensor gradient norms taken on the host during the last backward"
-commits = []
+commits = ["8d7463b4"]
 switch = "SUROGATE_FORK_CPU_NORM_IN_BACKWARD=1 (default unset or 0: upstream's norm pass after the backward); one GPU; any other value throws std::invalid_argument naming the variable; read once per process. The norm is bit-identical (the same per-tensor doubles added in upstream's order); off by default because the pass now runs on the grad store's copy stream during the last backward and can delay the next layer's gradient copy when host DRAM is saturated; unmeasured"
 # The only part of the CPU step that may start before the global norm is known is the norm's own per-tensor sums. At
 # the last micro-step DslGradStore enqueues NormPartials::run_layer as a host function after the layer's last host
@@ -3402,7 +3402,7 @@ conflict_history = []
 [[topic]]
 id = "T124"
 title = "serve: requests that share a prompt and arrive together prefill it once (in-flight shared-prefix hold)"
-commits = []
+commits = ["b4dd90e8"]
 switch = "SUROGATE_FORK_SERVE_PREFIX_HOLD=1 (default off: upstream's admission and capture planning); tuning, read only when on: SUROGATE_FORK_SERVE_PREFIX_HOLD_MIN_TOKENS (default 128, the shortest prefix a leader captures), SUROGATE_FORK_SERVE_PREFIX_HOLD_MS (default 5000, the longest a follower is held in total), SUROGATE_FORK_SERVE_PREFIX_HOLD_SCAN (default 64, the requests after the leader it looks at); SUROGATE_FORK_SERVE_SHARED_PREFIX_PAGE_FRACTION=f in (0, 1] (default unset: upstream's capacity/8 page budget, which applies with the hold off too); all read once per process; the hold needs upstream's shared-prefix cache (SUROGATE_SERVE_SHARED_PREFIX_SLOTS, default 4; a leader is refused once the slots are full of captures in flight and entries still reserved for their followers, so set it to the groups in flight; on a GDN hybrid each slot is a recurrent-state snapshot in one lazy allocation outside the memory plan) and prefix reuse on (--no-prefix-reuse and requests that opt out give no page hashes); inert under DFlash, --batch-invariant and on pipelined engines (no cache there); results differ within tolerance: a follower forks the leader's captured KV and recurrent state as any later request forks a shared prefix upstream, so its remaining prompt is cut into other chunks and greedy tokens can change at near-ties; admission order changes (a held follower is overtaken)"
 # Serve roadmap R12. Upstream plans a capture only for a prefix an earlier request's page hashes already carried and that is
 # at least 1024 tokens (plan_shared_prefix_capture), so when a GRPO group's G members are queued together the first plans
@@ -3460,7 +3460,7 @@ conflict_history = []
 [[topic]]
 id = "T125"
 title = "serve: staged prompts that end in the same round sample their first tokens in one head pass"
-commits = []
+commits = ["b4dd90e8"]
 switch = "SUROGATE_FORK_SERVE_BATCHED_FINISH=1 (default off: upstream, one zero-suffix step per prompt, each reading the whole LM head and synchronising once; read once per process); on, when two or more staged prompts at their end qualify (no draft head, no LoRA engine, not a pipeline stage, no readout, image, decision candidates, top or prompt logprobs, grammar or GPU prefix), their tail hiddens go through one head GEMM over n columns, one sampler launch with each lane's own config and one sampled_logprob, one copy back and one synchronisation; the rest keep the one-prompt step; results differ within tolerance: the n-column head can take another GEMM kernel than the one-column GEMV, so logits can differ in their last bits and tokens can change at near-ties (the sampler's key is the row's seed, position and purpose, not its index)"
 # Serve roadmap R23 phase 1. launch_mixed_round stages every prompt segment with `.finalize = false`, so each prompt that
 # finishes in a round waits for its own zero-suffix step (the eager finish, staged_prompt_at_end -> run_prefill_step).
@@ -3498,7 +3498,7 @@ conflict_history = []
 [[topic]]
 id = "T126"
 title = "serve: a static backlog rule for the prompt window of a mixed round"
-commits = []
+commits = ["b4dd90e8"]
 switch = "SUROGATE_FORK_SERVE_ROUND_BUDGET=backlog (default unset or fixed: upstream, every mixed round takes the whole --max-num-batched-tokens window); on, a round with decode rows takes the whole window while the staged prompts have at least SUROGATE_FORK_SERVE_ROUND_BUDGET_BACKLOG tokens left (default twice the window) and at most SUROGATE_FORK_SERVE_ROUND_BUDGET_BASE otherwise (default half the window); zero-lane rounds, --batch-invariant and pipeline stages keep the whole window; DFlash decode rounds (launch_dflash_round) are not touched; all read once per process; meant with a larger --max-num-batched-tokens than the one it replaces (memory is planned for the configured window); results differ within tolerance: prompts are cut into other chunks, as for any change of --max-num-batched-tokens"
 # Serve roadmap R11 (static rule; the adaptive controllers it cites lost or were simulated). One hook in program_impl.h's
 # launch_mixed_round: the staged prompts' remaining tokens are summed after the lanes are validated and
@@ -3521,7 +3521,7 @@ conflict_history = []
 [[topic]]
 id = "T127"
 title = "serve: bounded top-128 sampling with a certificate for the wide rows, the full sort kept for the rest"
-commits = []
+commits = ["a62ffbc6"]
 switch = "SUROGATE_SERVE_SAMPLER_BOUNDED=1 (default off, read once per process): rows with top_k in (20, 128], or with at most 128 tokens past the min_p floor, or with a nucleus (top_p < 1, top_k unset or not below the count) certified to end inside the first 128 sorted entries, are drawn by upstream's own sampling_sorted (T42's sampling_sorted_fp32 with SUROGATE_SERVE_SAMPLER_FP32=1) on those 128 entries and leave the sort; every other wide row takes the sort as before; tokens and token_counts bit-identical to the sort's route (same support, same Gumbel draw); off until the owner has measured it, because its five extra launches (four before the sort, the commit after sampling_wide_kernel) cost time in rounds without wide rows"
 # Roadmap serve R17. sample_batch_launch (ops/launcher/sampling.cu) sends every filtered-wide row (temperature > 0 and
 # top_k > 20, or top_k unset with top_p < 1: Gemma's top_k 64 / top_p 0.95, Llama's top_p 0.9) through
@@ -3570,7 +3570,7 @@ conflict_history = []
 [[topic]]
 id = "T128"
 title = "serve: the untruncated full-vocabulary draw split over several CTAs a row"
-commits = []
+commits = ["a62ffbc6"]
 switch = "SUROGATE_SERVE_SAMPLER_SPLIT_ROW=1 (default off, read once per process): untruncated rows (temperature > 0, top_k unset, top_p >= 1; GRPO rollouts) are drawn by split_row_max_kernel and split_row_draw_kernel, 2048 to 16384 tokens a unit on a resident grid, instead of one CTA of 256 threads a row; upstream's per-token expressions and tie order, so tokens and token_counts bit-identical; off until the owner has measured it, because its two launches cost one wave each in rounds without untruncated rows"
 # Roadmap serve R22, phase 1 without the fused log-sum-exp. sampling_full_vocab_kernel (ops/kernel/sampling.cuh)
 # draws an untruncated row by Gumbel-max over the vocabulary with one CTA a row: 594 iterations of about a hundred
@@ -3606,7 +3606,7 @@ conflict_history = []
 [[topic]]
 id = "T129"
 title = "serve: the causal prompt attention tiles started longest first"
-commits = []
+commits = ["a62ffbc6"]
 switch = "SUROGATE_SERVE_GQA_PROMPT_ORDER=lpt (default unset or asc: upstream's order, read once per process): gqa_attention_prefill_bf16_kernel (BF16 and e4m3 caches, dense, not QSA) reads its (query tile, head) from the same grid in longest-first order, heads of a tile next to each other; a bijection of the grid and each CTA computes only from its tile, so outputs are bit-identical; off until the owner has measured it, because the start order can also change cache locality"
 # Roadmap serve R21. The kernel took q_block = blockIdx.x and q_head = blockIdx.y; CTAs start x fastest, so each
 # head's tiles start shortest first and the longest tiles of the last head start last. With the switch, tile_of()

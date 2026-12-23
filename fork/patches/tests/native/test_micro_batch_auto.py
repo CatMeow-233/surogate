@@ -316,6 +316,17 @@ def test_the_switch_off_and_the_blockers_build_nothing(monkeypatch):
     assert mba.plan_micro_batch(wrapper(), cfg, Log(), surogate=fake, env={}) is None and fake.built == []
 
 
+def test_cpu_training_with_resident_gradients_keeps_the_split(monkeypatch):
+    # T121 sizes its accumulators from the free memory at the first GA > 1 step, the probes' included.
+    table = {(b, True): (1.0 / b, 20 * GIB) for b in (2, 4, 8, 16)}
+    for value in ("auto", "4"):
+        decision, fake, *_ = plan(config(cpu_training=True), table, monkeypatch, SUROGATE_FORK_CPU_GRAD_RESIDENT=value)
+        assert decision.candidate.k == 1 and "SUROGATE_FORK_CPU_GRAD_RESIDENT" in decision.reason and fake.built == []
+    for value, cpu in (("0", True), ("auto", False)):
+        decision, fake, *_ = plan(config(cpu_training=cpu), table, monkeypatch, SUROGATE_FORK_CPU_GRAD_RESIDENT=value)
+        assert decision.candidate.k > 1 and fake.built
+
+
 @pytest.mark.parametrize("override, text", [
     (dict(gradient_accumulation_steps=1), "nothing to trade"),
     (dict(parallelism="dispatch_pp"), "dispatch_pp"),

@@ -28,8 +28,9 @@ T100, the planner (opt-in: ``SUROGATE_FORK_MICRO_BATCH=auto``; unset, empty, ``0
    (default 8) bounds the probes. An out-of-memory error in a probe means "does not fit"; any other exception keeps
    the configured values (and recompute true when T93's auto was pending, as T93 does on a failure).
 5. Settings it does not cover keep the configured values without probing: accumulation 1, dispatch-PP,
-   distillation, vision training, ``sequence_chunks`` > 1, ``long_context``, and MoE models unless the config sets
-   ``router_aux_loss_coef: 0`` and an explicit ``router_z_loss_coef`` (see "Results").
+   distillation, vision training, ``sequence_chunks`` > 1, ``long_context``, MoE models unless the config sets
+   ``router_aux_loss_coef: 0`` and an explicit ``router_z_loss_coef`` (see "Results"), and ``cpu_training`` with
+   ``SUROGATE_FORK_CPU_GRAD_RESIDENT`` (T121 takes the free memory the probes would measure).
 6. A retry: ``surogate sft`` recovers from an out-of-memory error by halving B, doubling GA and building a new
    trainer from the same config object (``train_with_oom_recovery``). ``prepare_attempt``, the first statement of
    ``SurogateTrainerWrapper.__init__``, puts back every value the plan wrote (the split when a larger one was taken,
@@ -133,8 +134,9 @@ def scaled_chunks(chunks: int, k: int) -> int:
     return chunks * k if chunks > 1 else 1
 
 
-def blockers(config) -> list[str]:
+def blockers(config, env: dict | None = None) -> list[str]:
     """Settings under which the planner keeps the configured split without probing."""
+    env = os.environ if env is None else env
     reasons = []
     if int(config.gradient_accumulation_steps or 1) <= 1:
         reasons.append("gradient_accumulation_steps is 1 (nothing to trade)")
@@ -156,6 +158,12 @@ def blockers(config) -> list[str]:
         elif z is None:
             reasons.append("MoE with router_z_loss_coef left to the model's default (set it, 0 for none, so the "
                            "planner can keep its weight per step)")
+    # Fork ledger T121: its device accumulators take the free memory down to their own margin at the first step with
+    # GA > 1, the probes' included, so the free figure of every probe would be that margin (T93 stops the same way).
+    resident = env.get("SUROGATE_FORK_CPU_GRAD_RESIDENT", "").strip()
+    if getattr(config, "cpu_training", False) and resident not in ("", "0"):
+        reasons.append("cpu_training with SUROGATE_FORK_CPU_GRAD_RESIDENT (T121 sizes its device accumulators from "
+                       "the free memory the probes would measure)")
     return reasons
 
 
@@ -470,7 +478,7 @@ def plan_micro_batch(wrapper, config, logger, eval_files=None, surogate=None, en
     joint = bool(getattr(config, "fork_recompute_auto", False))
     configured = Candidate(1, int(config.per_device_train_batch_size), int(config.gradient_accumulation_steps),
                            True if joint else bool(config.recompute))
-    reasons = blockers(config)
+    reasons = blockers(config, env)
     if reasons:
         logger.info(f"{PREFIX} keeps B={configured.batch}/GA={configured.accum}: not probed: {', '.join(reasons)}")
         return Decision(configured, configured, "not probed: " + ", ".join(reasons))
