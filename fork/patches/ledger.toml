@@ -2581,7 +2581,7 @@ conflict_history = []
 [[topic]]
 id = "T99"
 title = "serve tests: test_dflash_admission compiles with CUDA toolkits that overload cudaMemcpyAsync"
-commits = []
+commits = ["74bd7b5b"]
 switch = "always on, a test source only: no product code changes"
 # cuda_runtime.h of CUDA 13.5 adds a C++ template cudaMemcpyAsync(dst, src, size, attributes, stream) beside the C
 # function, so decltype(&cudaMemcpyAsync) in the test's interposer no longer names one function and the file does not
