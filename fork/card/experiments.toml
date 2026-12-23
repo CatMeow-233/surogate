@@ -5081,3 +5081,221 @@ refute_text = "吞吐下降，或延迟不比固定 4096 低：窗口不是这�
 reads_text = "TPOT 按 (latency_p50 - TTFT p50) / (输出 token 数 - 1) 估计，两侧都写进结果；与 T126-sweep-4096 的 A 侧（固定 2048）比较 TTFT。"
 priority = 4
 est_s = 420
+
+# -- serve：采样与 prompt kernel（T127、T128、T129） ------------------------------------------------
+[tool.sampled_diff]
+candidates = [[".venv/bin/python", "-I", "fork/patches/bench/serve_sampled_diff.py"], ["python3", "-I", "fork/patches/bench/serve_sampled_diff.py"]]
+[input.gemma3-12b]
+kind = "artifact"
+desc = "Gemma 3 12B 的 .sinfer 或目录（T127：Gemma 的默认采样 top_k 64、top_p 0.95）"
+local = true
+
+# 带 seed 的随机采样：速度用 serve_sampling_http.py，输出用 serve_sampled_diff.py 逐请求比较（文本与 logprob）。
+[workload.serve-sampled]
+kind = "serve"
+domain = "serve"
+desc = "surogate serve + serve_sampling_http.py（温度、top_p、top_k 由 vars 给出）+ serve_sampled_diff.py"
+server = ["{tool.surogate}", "serve", "{model}", "--host", "127.0.0.1", "--port", "{port}", "--served-model-name", "bench", "--no-prefix-reuse", "--max-num-seqs", "{lanes}", "--max-model-len", "{max_len}", "{args}"]
+ready = "http://127.0.0.1:{port}/health"
+client = [["{tool.sampling_client}", "--url", "http://127.0.0.1:{port}", "--model", "bench", "--label", "{label}", "--concurrency", "{users}", "--temperature", "{temperature}", "--top-p", "{top_p}", "--top-k", "{top_k}", "--max-tokens", "{max_tokens}", "--warmup", "{warmup_s}", "--seconds", "{window_s}"]]
+capture = [["{tool.sampled_diff}", "run", "--url", "http://127.0.0.1:{port}", "--model", "bench", "--out", "{work}/sampled.jsonl", "--concurrency", "{diff_conc}"]]
+compare = { kind = "command", cmd = ["{tool.sampled_diff}", "diff", "{a}/sampled.jsonl", "{b}/sampled.jsonl"] }
+# diff_conc = 1：没有 --batch-invariant 时批的组成会改变 logit 的低位，一次一个请求才让两侧的批组成相同（serve_sampled_diff.py 的说明）。
+vars = { lanes = "32", max_len = "4096", users = "8", temperature = "1.0", top_p = "0.95", top_k = "64", max_tokens = "256", warmup_s = "10", window_s = "60", diff_conc = "1" }
+warmup_runs = 0
+est_s = 600
+[workload.serve-sampled.metrics]
+output_tok_s = { reader = "json", source = "client", key = "output_tok_s", better = "higher", kind = "speed", unit = "tok/s", label = "输出 tok/s（窗口内）" }
+tpot_p50_ms = { reader = "json", source = "client", key = "tpot_p50_ms", better = "lower", kind = "speed", unit = "ms", label = "TPOT p50" }
+tpot_p99_ms = { reader = "json", source = "client", key = "tpot_p99_ms", better = "lower", kind = "speed", unit = "ms", label = "TPOT p99" }
+requests_failed = { reader = "json", source = "client", key = "requests_failed", better = "lower", kind = "quality", label = "失败的请求数", min_noise = 0.0 }
+peak_mib = { reader = "gpu", field = "peak_mib", better = "lower", kind = "memory", unit = "MiB", label = "显存峰值", min_noise = 0.003 }
+sm_mhz = { reader = "gpu", field = "sm_mhz_median", better = "none", kind = "info", unit = "MHz", label = "SM 时钟中位数" }
+
+# T129 的 kernel 时间：prompt 的 append 入口，几何与缓存长度由 vars 给出。
+[workload.attention-prompt-bench]
+kind = "command"
+domain = "serve"
+desc = "sinfer_causal_softmax_attention_bench --entry append（prompt kernel，T129）"
+cmd = ["{tool.attention_bench}", "--entry", "append", "--geometry", "{geometry}", "--kv-dtype", "{kv_dtype}", "--tokens", "{tokens}", "--batch", "1", "--context", "{context}", "--execution", "graph", "--cache", "cold", "--csv-out", "{work}/attention.csv"]
+compare = false
+vars = { geometry = "d128-h32-kv8", kv_dtype = "bf16", tokens = "2048,8192", context = "0,2048" }
+warmup_runs = 1
+est_s = 180
+[workload.attention-prompt-bench.metrics]
+wall_s = { reader = "run", field = "wall_s", better = "none", kind = "info", unit = "s", label = "墙钟（kernel 时间见 attention.csv）" }
+
+[[experiment]]
+id = "T127-{m}-u{u}"
+topic = "T127"
+title = "有界 top-128 与证书：宽采样行（Gemma 与 Llama 的默认）的解码吞吐，输出逐位相同"
+source = "fork/docs/performance.md#宽采样行的有界-top-128-与证书ledger-t127"
+workload = "serve-sampled"
+model = "{m}"
+class = "identical"
+matrix = { m = ["gemma3-12b", "llama3-8b-fp8"], u = [1, 8, 32] }
+id_format = "T127-{m}-u{u}"
+vars = { users = "{u}" }
+checks = [{ name = "ctest-t127", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_sampler_bounded(_fp32|_on)?_test$", "--output-on-failure"], expect = 'OK T127/T128 cases', reject = 'No tests were found|\*\*\*Skipped|The following tests did not run' }]
+b = { env = { SUROGATE_SERVE_SAMPLER_BOUNDED = "1" } }
+primary = "output_tok_s"
+reads = ["output_tok_s", "tpot_p50_ms", "tpot_p99_ms", "requests_failed", "peak_mib"]
+expect = [{ metric = "output_tok_s", verdict = "better" }]
+refute = [{ metric = "output_tok_s", verdict = "worse" }, { metric = "requests_failed", verdict = "worse" }]
+pass = "三个 ctest 条目通过，serve_sampled_diff 的文本与 logprob 逐请求相同；Gemma 12B 在 32 用户时 tok/s 至少 1.1 倍（路线图估计 +10–15%，Gemma 的 top_k 64 全部走前缀路线）。Llama 的模型是 top_p 0.9（vars 的 top_p 在这里取默认 0.95、top_k 64；Llama 的默认见 T127-llama-nucleus）。"
+refute_text = "tok/s 不高于开关 0：排序不是这个负载的瓶颈，开关保持关闭。"
+reads_text = "ctest 输出中“the bounded route served N of 256 wide draws”（被接受的比例）：人工。"
+priority = 3
+est_s = 600
+
+[[experiment]]
+id = "T127-llama-nucleus-u{u}"
+topic = "T127"
+title = "有界 top-128 与证书：Llama 的默认（top_p 0.9、top_k 不设）走 nucleus 证书"
+source = "fork/docs/performance.md#宽采样行的有界-top-128-与证书ledger-t127"
+workload = "serve-sampled"
+model = "llama3-8b-fp8"
+class = "identical"
+matrix = { u = [8, 32] }
+id_format = "T127-llama-nucleus-u{u}"
+vars = { users = "{u}", temperature = "0.6", top_p = "0.9", top_k = "0" }
+b = { env = { SUROGATE_SERVE_SAMPLER_BOUNDED = "1" } }
+primary = "output_tok_s"
+reads = ["output_tok_s", "tpot_p50_ms", "requests_failed"]
+expect = [{ metric = "output_tok_s", verdict = "better" }]
+refute = [{ metric = "output_tok_s", verdict = "worse" }]
+pass = "输出逐请求相同；tok/s 高于开关 0。nucleus 超过 128 个 token 的行回到排序，这一行的收益取决于真实分布有多少行被证书接受（估计排序在 Llama 32 用户时每轮 0.15–0.3 ms，L2 内）。"
+refute_text = "tok/s 不高于开关 0：被接受的行太少，或排序已在 L2 内足够快。"
+priority = 4
+est_s = 600
+
+[[experiment]]
+id = "T127-t42"
+topic = "T127"
+title = "有界 top-128 与 T42 一起：对照组是只开 T42，输出逐位相同"
+source = "fork/docs/performance.md#宽采样行的有界-top-128-与证书ledger-t127"
+workload = "serve-sampled"
+model = "llama3-8b-fp8"
+class = "identical"
+vars = { users = "8", temperature = "0.6", top_p = "0.9", top_k = "0" }
+a = { env = { SUROGATE_SERVE_SAMPLER_FP32 = "1" } }
+b = { env = { SUROGATE_SERVE_SAMPLER_FP32 = "1", SUROGATE_SERVE_SAMPLER_BOUNDED = "1" } }
+primary = "output_tok_s"
+reads = ["output_tok_s", "tpot_p50_ms", "requests_failed"]
+expect = [{ metric = "output_tok_s", verdict = "better" }]
+refute = [{ metric = "output_tok_s", verdict = "worse" }]
+pass = "两侧都开 T42：输出逐请求相同（证书与抽取跟随 T42 的路线）；tok/s 不低于只开 T42。"
+refute_text = "输出不同：T127 在 T42 路线上的余量或抽取有缺陷。"
+priority = 4
+est_s = 600
+
+[[experiment]]
+id = "T127-cost"
+topic = "T127"
+title = "有界 top-128 的代价：没有宽行的轮（贪心），五个额外的启动"
+source = "fork/docs/performance.md#宽采样行的有界-top-128-与证书ledger-t127"
+workload = "serve-board"
+model = "q8b-bf16"
+class = "identical"
+vars = { users = "32", lanes = "32" }
+b = { env = { SUROGATE_SERVE_SAMPLER_BOUNDED = "1" } }
+primary = "decode_tok_s"
+reads = ["decode_tok_s", "ttft_p50_ms", "latency_p50_ms", "peak_mib"]
+expect = [{ metric = "decode_tok_s", verdict = "undecided", min_ratio = 0.0 }]
+refute = [{ metric = "decode_tok_s", verdict = "worse" }]
+pass = "贪心输出逐字相同；生成 tok/s 与开关 0 相差在噪声内（估计每轮多约 10 µs，Qwen3-8B 32 用户一轮数毫秒）。"
+refute_text = "变慢超出噪声：额外启动的代价要写进结论，开关只给有宽行的负载。"
+priority = 5
+est_s = 420
+
+[[experiment]]
+id = "T127-nsys"
+topic = "T127"
+title = "有界 top-128：nsys 下排序加归并与 bounded_* kernel 的每轮时间"
+source = "fork/docs/performance.md#宽采样行的有界-top-128-与证书ledger-t127"
+mode = "manual"
+manual_reason = "需要在 nsys profile 下运行服务（performance.md T127 的命令），Gemma 默认对 top_k 20、B = 1/8/32，读 cuda_gpu_kern_sum 中 sampling_sort_tiles_kernel、sampling_merge_keys_kernel、sampling_wide_kernel 与 bounded_* 的时间；本命令不挂 profiler。"
+
+[[experiment]]
+id = "T128-{m}-u{u}"
+topic = "T128"
+title = "不截断采样行拆到多个 CTA：GRPO 的采样参数（T 1、top_k -1、top_p 1），输出逐位相同"
+source = "fork/docs/performance.md#不截断采样行拆到多个-ctaledger-t128"
+workload = "serve-sampled"
+model = "{m}"
+class = "identical"
+matrix = { m = ["q35-08b-q4km", "q8b-bf16"], u = [8, 64, 128] }
+id_format = "T128-{m}-u{u}"
+vars = { users = "{u}", lanes = "128", temperature = "1.0", top_p = "1.0", top_k = "-1" }
+checks = [{ name = "ctest-t128", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_sampler_bounded(_fp32|_on)?_test$", "--output-on-failure"], expect = 'OK T127/T128 cases', reject = 'No tests were found|\*\*\*Skipped|The following tests did not run' }]
+b = { env = { SUROGATE_SERVE_SAMPLER_SPLIT_ROW = "1" } }
+primary = "output_tok_s"
+reads = ["output_tok_s", "tpot_p50_ms", "tpot_p99_ms", "requests_failed", "peak_mib"]
+expect = [{ metric = "output_tok_s", verdict = "better" }]
+refute = [{ metric = "output_tok_s", verdict = "worse" }, { metric = "requests_failed", verdict = "worse" }]
+pass = "ctest 通过，serve_sampled_diff 逐请求相同（含不截断、min_p 与 logprobs 的变体）；tok/s 高于开关 0。估计每轮省 20–140 µs，小模型与少用户时比例最大（路线图：GRPO rollout +2–3%，短上下文 +4–10%）。"
+refute_text = "tok/s 不高于开关 0：一行一个 CTA 不是这个负载的瓶颈。"
+priority = 3
+est_s = 600
+
+[[experiment]]
+id = "T128-cost"
+topic = "T128"
+title = "拆分采样的代价：没有不截断行的轮（贪心），两个额外的 wave"
+source = "fork/docs/performance.md#不截断采样行拆到多个-ctaledger-t128"
+workload = "serve-board"
+model = "q8b-bf16"
+class = "identical"
+vars = { users = "32", lanes = "32" }
+b = { env = { SUROGATE_SERVE_SAMPLER_SPLIT_ROW = "1" } }
+primary = "decode_tok_s"
+reads = ["decode_tok_s", "ttft_p50_ms", "latency_p50_ms"]
+expect = [{ metric = "decode_tok_s", verdict = "undecided", min_ratio = 0.0 }]
+refute = [{ metric = "decode_tok_s", verdict = "worse" }]
+pass = "贪心输出逐字相同；生成 tok/s 与开关 0 相差在噪声内。"
+refute_text = "变慢超出噪声：两个空 wave 的代价要写进结论。"
+priority = 5
+est_s = 420
+
+[[experiment]]
+id = "T129-bench-{g}"
+topic = "T129"
+title = "prompt 注意力的 tile 从最长的开始：kernel 时间（2,048 与 8,192 个新 token，无缓存与缓存 2,048）"
+source = "fork/docs/performance.md#prompt-注意力的-tile-从最长的开始ledger-t129"
+workload = "attention-prompt-bench"
+class = "identical"
+matrix = { g = ["d128-h32-kv8", "d256-h16-kv2"] }
+id_format = "T129-bench-{g}"
+needs = ["csrc/build-serve/serve_bench/sinfer_causal_softmax_attention_bench"]
+vars = { geometry = "{g}" }
+checks = [{ name = "ctest-t129", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_gqa_attention(_prompt_lpt)?_test$", "--output-on-failure"], reject = 'No tests were found|\*\*\*Skipped|The following tests did not run' }]
+b = { env = { SUROGATE_SERVE_GQA_PROMPT_ORDER = "lpt" } }
+compare = false
+primary = "wall_s"
+reads = ["wall_s"]
+pass = "两个 ctest 条目通过；两侧 attention.csv 中无缓存、2,048 个新 token 的 kernel 时间 lpt 至少快 5%（路线图的成功标准；尾部模型估计的上限是 0.69 倍），缓存 2,048 的续写块不变慢。"
+refute_text = "无缓存时快不到 2%，或续写块变慢超出噪声：开关保持关闭。"
+reads_text = "attention.csv 的逐形状时间：人工比较两侧。"
+priority = 3
+est_s = 180
+
+[[experiment]]
+id = "T129-ttft-{m}"
+topic = "T129"
+title = "prompt 注意力的 tile 从最长的开始：2,048 个 token 的 prompt 的 TTFT，贪心输出逐字相同"
+source = "fork/docs/performance.md#prompt-注意力的-tile-从最长的开始ledger-t129"
+workload = "serve-board"
+model = "{m}"
+class = "identical"
+matrix = { m = ["q8b-bf16", "q35-08b-q4km"] }
+id_format = "T129-ttft-{m}"
+vars = { users = "1", lanes = "8", prompt = "2048", output = "16" }
+b = { env = { SUROGATE_SERVE_GQA_PROMPT_ORDER = "lpt" } }
+primary = "ttft_p50_ms"
+reads = ["ttft_p50_ms", "ttft_p99_ms", "decode_tok_s"]
+expect = [{ metric = "ttft_p50_ms", verdict = "better" }]
+refute = [{ metric = "ttft_p50_ms", verdict = "worse" }]
+pass = "贪心输出逐字相同；TTFT p50 低于开关 0（估计 prefill −0–5%）。"
+refute_text = "TTFT 不变或变差：尾部不是 prefill 的瓶颈，开关保持关闭。"
+priority = 4
+est_s = 420

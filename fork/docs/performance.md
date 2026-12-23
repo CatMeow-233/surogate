@@ -40,6 +40,9 @@
 | [失配度量](#失配度量ledger-t120) | T120 |
 | [cpu_training 的 CPU 步与下一步重叠（T121–T123）](#cpu_training-的-cpu-步与下一步重叠t121t123) | T121、T122、T123 |
 | [服务调度：成组 prompt 只 prefill 一次、批量收尾、按积压决定轮次窗口](#服务调度成组-prompt-只-prefill-一次批量收尾按积压决定轮次窗口ledger-t124t126) | T124、T125、T126 |
+| [宽采样行的有界 top-128 与证书](#宽采样行的有界-top-128-与证书ledger-t127) | T127 |
+| [不截断采样行拆到多个 CTA](#不截断采样行拆到多个-ctaledger-t128) | T128 |
+| [prompt 注意力的 tile 从最长的开始](#prompt-注意力的-tile-从最长的开始ledger-t129) | T129 |
 
 尚未实现的改进项、要先在 5090 上跑的零代码实验和研究中发现的缺陷见[性能路线图](perf-roadmap/README.md)（2026 年 10 月无 GPU 的效率研究，按收益排序，标出各项在本分支的状态）。
 
@@ -3058,3 +3061,193 @@ T38 的 8-bit 状态（10.25 B/参数）时：8B GA=4 基线 8.61 s，T121+T122+
 1. T124：`serve-groups` 负载（`fork/patches/bench/serve_group_prefill.py`，每波 32 组 × 8 个、约 1000 token 的 prompt、256 token 输出、温度 1，两侧都设 `SUROGATE_SERVE_SHARED_PREFIX_TRACE=1`；Qwen3-8B W8 两侧 64 个槽，Qwen3.5 W8 两侧 32 个槽，因为每个槽是一份循环状态快照）。先看 `storage_failed`：大于 0 时槽的状态存储没有分配成，整场没有缓存，这次运行无效。证实：B 侧 `prefill_tokens_total` 的增量不到 A 侧的 30%（模拟 16%），`prefix_cache_hit_tokens_total{tier="shared_prefix"}` 与截取次数大于 0，一波用时在噪声之外变短。证伪：prefill token 不减（看 `prefix-hold:` 一行是否写 `not planned`），或一波更慢。`T124-stagger-q8b-w8` 让一组的成员每隔 20 ms 发出一个：证实是 prefill token 不到 A 侧的 35% 并且有 `(late)` 的 `capture planned`；只在准入时决定 leader 时模拟是 64%。输出比较：温度改为 0 再跑一次，`serve_group_prefill.py diff` 比较两侧的 `groups.jsonl`，个别不同是容差，大量不同按缺陷处理。`T124-p300`（约 300 token）检查上游 1024 token 下限之下的情形。还要记下 `kv_preemptions_total` 与显存峰值。
 2. T125：`serve-burst-plain`（没有草稿头的引擎上 32 个约 200 token 的 prompt 同时到达，`SUROGATE_SERVE_ROUND_TIMING=1`），Qwen3-8B W8 与 Qwen3.5 小模型 NVFP4。证实：`round-timing` 一行的 `finish ms/count`（开关打开时 count 是结束的 prompt 数）的比值下降，burst 的最大 TTFT 变短；`T125-steady`（32 用户 × 256/32 的闭环）TTFT p50 下降且生成 tok/s 不降超过 2%。证伪：收尾不变快或 TTFT 变长。
 3. T126：先 `T126-sweep-{3072,4096}`（固定窗口 2048 对 3072/4096，32 用户 × 2048/16），检查 TTFT ≈ L − 15 τ，TTFT、TPOT（(latency − TTFT)/15）与吞吐一起记；再 `T126-32x2048` 与 `T126-100x512`（4096 的窗口，固定对 backlog BASE 2048）：前者两侧应接近（积压一直在阈值之上），后者 B 的请求延迟应低于固定 4096、TTFT 不高于固定 2048。
+
+## 宽采样行的有界 top-128 与证书（ledger T127）
+
+ledger T127，开关 `SUROGATE_SERVE_SAMPLER_BOUNDED=1`，默认关闭（每个进程读一次）。路线图 serve R17。
+
+### 依据与核查
+
+`sample_batch_launch`（`csrc/src/serve/ops/launcher/sampling.cu`）把每个“过滤的宽行”（温度 > 0，且 `top_k` > 20，或 `top_k` 不设而 `top_p` < 1：Gemma 3/4 的默认 `top_k` 64、`top_p` 0.95，Llama 3.x 的默认 `top_p` 0.9）交给 `sampling_sort_launch`：整行以 64 位（值，id）键做 1024 个键的 tile 排序，再做 log2(V / 1024) 次整行归并（Gemma 262,144 个 token 时 8 次，Qwen 151,936 与 Llama 128,256 时 7 次），最后 `sampling_wide_kernel` 只读排好的前缀中 support 那一段。按当前代码核实：路线图 R17 的证据成立，`kSamplerFastCandidates` 仍是 20（`ops/common/sampling_workspace.h`），宽行没有别的路线。
+
+估计（不是测量）：Gemma、B = 32 时一份键是 262,144 × 32 × 8 B = 67 MB，排序的两份共 134 MB，大于 96 MB 的 L2；每次归并读写各一份，8 次约 1.07 GB，按 1.5 TB/s 约 0.7 ms，加上 tile 排序（路线图估计 0.1–0.2 ms），一轮约 0.8–1.0 ms。Gemma 12B 一轮解码读一遍权重：NVFP4 约 6.5 GB 时约 4–5 ms，BF16 约 24 GB 时约 13 ms，所以排序约占一轮的 6–20%。Qwen3 的默认 `top_k` 20 走有界候选路线，不受影响。
+
+### 做法
+
+开关打开时，排序之前多四个 kernel（`fork/native/include/surogate_fork/sampler_bounded.cuh`），之后多一个；每一个无论这一轮的行要什么都会启动，捕获的 graph 节点不变：
+
+1. `bounded_maxima_kernel`：常驻网格（上游的 `sampling_for_each_unit`，只接纳宽行的单元）遍历（行，2048 个 token 的 tile）单元，求每 256 个 token 一组的最大键（一个 warp，每个 lane 8 个 token）。键与排序 tile 的表达式相同：`isfinite(x) ? sampling_sort_key(x, v) : 0`，`x` 是 `sampling_adjusted_logit`（logit_bias、语法掩码、三种惩罚都在其中）。
+2. `bounded_threshold_kernel`：每行一个 CTA，把组最大值排序，取行最大值 M 和阈值 L = 第 128 大的组最大值（有限 token 的组不足 128 个时 L = 0，即所有有限 token 都留下）。128 个不同的 token 不小于 L，所以整行最大的 128 个键都不小于 L。同时求上游 `min_p` 下限 `maximum + temperature × logf(min_p)` 的两种舍入（融合与不融合）。
+3. `bounded_collect_kernel`：同样的单元，把键不小于 L 的 token 追加到这一行的幸存者表（最多留 2048 个，计数照常增加，溢出看得出）；每个 tile 还数出不低于下限的有限 token、落在两种舍入之间的 token，并对不是幸存者的 token 用 T42 的 `mass_term` 求 FP32 尾部质量。
+4. `bounded_finish_kernel`：每行一个 CTA，把幸存者排序；前 128 个正是整行排序的前 128 项（有限 token 之后补 0，与排序相同）。然后选路线（`sampler_bounded.h` 的 `route_of`）：
+   - 前缀：`top_k` 在 (0, 128] 内，或不低于下限的 token 不超过 128 个：support 落在前 128 项内，直接在这 128 项上以 domain 128 调用上游的 `sampling_sorted`（开 T42 时调用 `sampling_sorted_fp32`）。它只读 support 以内的项，与上游读的是同样的项，所以按构造逐位相同。
+   - nucleus：`top_p` < 1 且超过 128 个 token（`top_k` 不设，或不小于这个数）：用 128 个头部项（按参照路线的写法计算：FP64 路线是 `exp((double(x) - M) / T)`，T42 路线是 `mass_term`）的 block 前缀和 c(i) 与总质量 t = 头部 + 尾部找边界 b，只在带余量时接受（证书，见下）；然后以 `top_k = b`、`top_p = 1` 在 128 项上调用同一个函数，即在同样的 b 个 token 上做同一次 Gumbel-max。
+   - 其余（`top_k` > 128 而没有 nucleus，或 `top_k` 小于这个数；幸存者超过 2048；两种下限舍入对某个 token 的判断不同；目标落在余量内）走排序。
+   被接受的行在排序和 `sampling_wide_kernel` 读的那份 config 里温度写成 0（于是 `sampling_filtered_wide` 为假，两者都跳过它），其余行原样复制。
+5. `bounded_commit_kernel`：在 `sampling_wide_kernel` 之后写出被接受的行的 token 并给它的 `token_counts` 加 1，位置与那个 kernel 相同，所以后面的 kernel 读到的计数与上游相同。
+
+证书：上游的边界是第一个累积质量达到 `top_p × total` 的下标，C 与 total 按上游自己的顺序求和（每段 support / 256 项、double 扫描、串行或 block 重扫）。这里的 c(i) 与 t 是同样的头部项按另一个顺序求和再加尾部：|C(i) − c(i)| ≤ e_c = 1e-9 t（相同项的重新结合；FP64 至多 2nu·t ≈ 2.3e-10 t，T42 再加上它的 float 补偿求和，小于 1e-11 t）；|total − t| ≤ e_t = e_c +（FP64 路线时）6.06e-7 × 尾部（FP32 尾部相对于 FP64 项的界，T42 的 `kTotalRelBound` 加 1%）。当 c(b − 1) + e_c < top_p (t − e_t)(1 − 2^-50) 且 c(b) − e_c ≥ top_p (t + e_t)(1 + 2^-50) 时接受 b：这时上游在 b 之前的每个前缀都低于它的目标、b 处的达到目标，它的段拥有者、重扫和 support 都是 b。只有当精确的累积质量与目标之差在约 2 (e_c + top_p e_t) 以内时才拒绝，这样的行走排序，所以无论哪种情况 token 都与现在相同。
+
+结果：被接受的行与排序路线是同一个 support 上的同一次抽取，token 与 `token_counts` 逐位相同；没被接受的行就是排序路线。以 `SUROGATE_SERVE_SAMPLER_FP32=1` 运行时参照是 T42 的路线，抽取用 T42 的函数，同样逐位相同。默认关闭的原因不是数值：五个额外的启动（排序之前四个，宽 kernel 之后的提交一个）在没有宽行的轮里也要各花一个 wave（估计每轮 10 µs 左右），速度没有在卡上量过。
+
+### 与已有开关的组合
+
+- T42：头部项、抽取函数和余量都跟随它（见上），两个开关一起打开时与只开 T42 逐位相同。
+- T43（语法掩码）、logit_bias、惩罚：都经过 `sampling_adjusted_logit`，与排序相同。掩掉大部分词表的行：有限组不足 128 个时 L = 0，幸存者就是允许的 token，不超过 2048 个时由有界路线服务。
+- T67（采样表列池）：`token_counts` 是每行自己的列；提交的位置与 `sampling_wide_kernel` 相同。
+- T78（查找草稿）、MTP 与 DFlash 的验证列：走 `speculative_round.cu`，T127 不改它们，那里的宽列照旧排序。
+- T128：两者处理的行不相交（宽行与不截断行），工作区相邻。
+- logprobs（`sampled_logprob`、`score_logprobs`）读同样的 token，结果相同。
+
+### 内存的四个方面
+
+- 分配：工作区多一段（只在开关打开时，由 `sampling_workspace_exact_bytes` 计入）：每列 64 B 的行状态、组最大值 8 × ceil(V/2048) × 8 B、幸存者 2048 × 8 B、每 tile 16 B、一份 config；Gemma 262,144 个 token、128 列约 4.7 MB。没有运行时分配。
+- 存活时间：一次 `sample()` 调用。
+- 峰值：普通采样器 +约 5 MB（Gemma 262,144 个 token、128 列 3.4 MB）。另外，推测验证的接受工作区（`speculative_accept_greedy_drafts_workspace_capacity_bytes`）按每个 batch 行一份 `sampling_workspace_capacity_bytes(V, d + 1, d + 1)` 预留，这个数里也含 fork 的区域，而推测验证不走有界路线，这些字节预留了却从不使用：248,320 个 token、3 个草稿（4 列）时每个 batch 行 105,472 B（T128 再加 6,400 B），64 行约 7.2 MB（两个开关都打开，按 `layout()` 算，未在卡上看）。开关关闭时为 0。路线图说的“释放 311–537 MB 的排序工作区”没有做：没被接受的行仍要整行排序，而捕获的 graph 不能按这一轮有几行没被接受来改变排序的大小（排序工作区是 2 × V × 列数 × 8 B，Gemma 128 列 537 MB）。要省下它，排序 kernel 需要按槽位重映射行，并处理超过槽位数的轮，没有做。
+- 吞吐：见下文的卡上测量。
+
+### 本机检查
+
+2026-12-23，4 vCPU 虚拟机（与其他会话共用），无 GPU，GCC 13.3、nvcc 13.5。
+
+- `fork/patches/tests/native/test_sampler_bounded.py` 编译并运行 `fork/native/tests/host/sampler_bounded_device_check.cpp`：头文件里的设备函数（`maxima_unit`、`threshold_row`、`collect_unit`、`finish_row`）原样在 256 个主机线程上运行（`fork/native/tests/host/sampler_block_probe.h`：`__syncthreads` 是 `std::barrier`，warp 原语换成共享状态上的等价实现），参照是上游自己的路线：每个 token 的键按排序 tile 的写法，整行排序，再在整行上调用上游的 `sampling_sorted`（或 T42 的 `sampling_sorted_fp32`，从源码中截取）。被接受的行必须与参照的 token 和 support 都相同；设备 `exp2f` 按每次调用 +2 ulp 建模（FP32 尾部与 FP64 项之差最大的情形）。行：262,144、151,936、128,256 个 token，以及支持范围的两端 32,768 与 524,288；高斯（σ 1、2、4）、Zipf、尖峰、聚集、恰好 128 个组各有一个大 token（阈值没有余地）、大量并列、非有限值、语法掩码、logit_bias 加三种惩罚、全平坦（幸存者溢出）；Gemma 与 Llama 的默认、`min_p`、`top_k` 21/64/128/200/300/1000；还有把 `top_p` 取为某个累积台阶附近的 81 个相邻 float 值的对抗情形；以及两种必须留在排序上的构造行：`top_k` 在 (128, 计数) 之间且 `top_p` < 1（100 个 5.0、28 个 4.5、72 个 0.0、其余 −5.0，`top_k` 200、`top_p` 0.9：上游的 support 是 110，按所有 token 的总和算会得到 120），以及一个 token（经 `logit_bias`）恰好落在 min_p 下限两种舍入中较低的那个上（主机上上游的下限是不收缩的那种舍入，上游的 support 为 129，按较高的舍入数只有 128）。去掉 `top_k` 低于计数的回退、去掉下限舍入不一致的回退、或从较低的舍入开始计数，这三个变体都会让检查失败（`test_sampler_bounded.py` 的 MUTANTS）。结果（2026-12-23，完整模式，`DONE 11/11`）：前缀路线在 FP64 与 T42 两种参照下各 1188 次抽取，全部被接受、token 与 support 全部相同；nucleus 路线各 1584 次，被接受 672 与 660 次（合成分布大多很平，nucleus 超过 128 个 token 的行回到排序），被接受的全部相同；应走排序的行各 144 次（含构造行 6 次，都没被接受），被接受的 12 次都是语法掩码行（允许的 token 不超过 128 个，前缀路线）；对抗情形各 648 次，被接受 615 与 641 次，全部相同；支持范围两端的 12 次中 6 次被接受、全部相同。被接受的比例是合成分布上的，不代表真实对话流量。
+- 同一测试的变异：阈值取第 126 大的组最大值、前缀路线放宽到 `top_k` ≤ 256、去掉余量、丢掉 128 名以后的幸存者的尾部，每一个都必须让检查失败（都被检出：分别由“幸存者包含前 128”、“`top_k` 200/300 应走排序”、对抗情形的 support 不同、nucleus 行的 support 不同检出）。
+- pin：启动点的顺序（prepare、排序、宽 kernel、commit），开关名与只认 `1`，上游 `sampling_sorted`、`sampling_filtered_wide`、`sampling_sort_tiles_kernel`、`sampling_wide_kernel`、`sampling_wide` 的摘要（282f9901）。
+- 用真实编译参数为 sm_120a 编译 `ops/launcher/sampling.cu`（`-Xptxas -warn-spills`）：`cuobjdump --dump-resource-usage` 读到 maxima 48、threshold 24（共享内存 17 KB）、collect 48、finish 48 与 43（共享内存 42 KB）、commit 12 个寄存器，全部没有溢出、没有局部内存（LOCAL 0）；maxima 与 collect 有 96 B 的栈帧（STACK:96，是 96 B 的 `SamplingConfig` 副本的大小），上游的 `sampling_full_vocab_kernel` 与 `sampling_wide_kernel` 也是 STACK:96，threshold、finish 与 commit 为 0。finish 第一版把 128 个头部项和整个 `SamplingConfig` 放在寄存器里（255 个寄存器、64 B 溢出），改成共享内存中的 block 前缀和与原地读取 config 之后没有了。`fork/native/tests/test-fork-sampler-bounded.cu`（卡上的测试，见下）编译通过，没有链接、没有运行。
+
+### RTX 5090 上的测量
+
+```bash
+make serve-test-build
+# 正确性：上游路线（开关不设）、T42 路线与两个开关都打开（经过启动点的 hook）三种情况，
+# 262,144 与 151,936 个 token、32 列、8 次调用，token 与 token_counts 必须逐位相同；
+# 输出里有“the bounded route served N of 256 wide draws”。
+cd csrc/build-serve && ctest -R '^sinfer_sampler_bounded(_fp32|_on)?_test$' --output-on-failure && cd -
+
+# 端到端输出：同一服务、同一请求集（带 seed 的随机采样），开关 0/1 各一次，diff 必须为 0。
+SUROGATE_SERVE_SAMPLER_BOUNDED=<0|1> surogate serve <Gemma 3 12B 或 Llama-3-8B> --served-model-name bench \
+  --no-prefix-reuse --max-num-seqs 32
+python3 -I fork/patches/bench/serve_sampled_diff.py run --url http://127.0.0.1:8080 --model bench --out <0|1>.jsonl
+python3 -I fork/patches/bench/serve_sampled_diff.py diff 0.jsonl 1.jsonl
+
+# kernel 时间：nsys，Gemma 默认（--top-k 64 --top-p 0.95）与 top_k 20 对照，B = 1、8、32。
+SUROGATE_SERVE_SAMPLER_BOUNDED=<0|1> nsys profile -o t127_<0|1> surogate serve <模型> ... &
+python fork/patches/bench/serve_sampling_http.py --url http://127.0.0.1:8080 --model bench \
+  --concurrency <1|8|32> --temperature 1.0 --top-p 0.95 --top-k 64 --max-tokens 256 --seconds 60
+nsys stats --report cuda_gpu_kern_sum t127_<0|1>.nsys-rep   # sampling_sort_tiles/merge_keys/wide 与 bounded_* 的总时间
+```
+
+读什么，什么算确认、什么算否定：
+
+- 正确性：三个 ctest 条目通过，`serve_sampled_diff.py diff` 为 0。任何一处不同都否定逐位相同，开关不能用。`run` 默认一次只发一个请求（`--concurrency 1`）：没有 `--batch-invariant` 时同一轮里有哪些请求会改变 logit 的低位，而并发时的批组成取决于 HTTP 时序和两侧各自的速度，所以并发下的 logprob 差异不能归给开关。一次一个请求让两侧的批组成相同，这时的任何差异都是开关造成的；同一次调用里被接住的行与留在排序上的行并存的情况由 ctest 检查，不由这个工具检查。
+- 速度：B = 32、Gemma 默认时排序加归并加宽 kernel 每轮的时间（开关 0）与 `bounded_*` 加排序（此时多为空的 wave）的时间（开关 1）；路线图的成功标准是采样每轮 ≤ 60 µs、tok/s ≥ 1.1 倍（估计）。被接受的比例看 ctest 的输出，真实对话流量上的比例是记录项（目标 ≥ 95%）。tok/s 不高于开关 0 时，这条路线在这个负载上没有价值，保持关闭。
+- 代价：Qwen3 默认（`top_k` 20）或贪心请求上，开关 1 的 tok/s 与开关 0 相比的变化就是五个额外启动的代价；超出噪声的变慢要写进结果。
+
+## 不截断采样行拆到多个 CTA（ledger T128）
+
+ledger T128，开关 `SUROGATE_SERVE_SAMPLER_SPLIT_ROW=1`，默认关闭（每个进程读一次）。路线图 serve R22 的第一阶段，不含融合的 log-sum-exp。
+
+### 依据与核查
+
+`sampling_full_vocab_kernel`（`ops/kernel/sampling.cuh`）对每个不截断的行（温度 > 0、`top_k` 不设、`top_p` ≥ 1；GRPO rollout 就是这样采样的）在整个词表上做 Gumbel-max，每行一个 256 线程的 CTA：151,936 个 token 时每个线程 594 次迭代，每次一个 2 字节的加载和约一百条指令（两轮 splitmix64、`log1pf`、`__logf`）；有 `min_p` 时先多一整遍求最大值。按当前代码核实成立。
+
+估计（不是测量）：一行在一个 SM 上 8 个 warp × 594 次 × 约 110 条 = 52 万条 warp 指令，每周期最多 4 条时至少 13 万周期，约 55 µs（2.4 GHz），延迟藏不住时路线图估计 70–150 µs；B 行就是 B 个这样的 CTA，B ≤ 170 时整轮的时间就是一行的时间。拆开之后工作量不变，按整卡的发射率：B = 128 时 128 × 151,936 × 110 / 32 = 6,700 万条 warp 指令，170 个 SM 每周期 4 条约 41 µs（满发射，实际估计 50–60 µs）；B = 64 约 25–30 µs；B ≤ 16 在 10 µs 以内。所以每轮省下的估计是：B = 128 时 20–90 µs，B = 64 时 45–120 µs，B ≤ 16 时 60–140 µs；Qwen3-0.6B 的 GRPO rollout 一轮约 1–3 ms（估计），约 1–5%。
+
+### 做法
+
+`sample_batch_launch` 中原来启动 `sampling_full_vocab_kernel` 的地方先调用 `surogate_fork::split_row::launch()`；开关关闭时它返回 false，上游的启动照旧执行。打开时启动两个常驻网格的 kernel（`fork/native/include/surogate_fork/sampler_split_row.cuh`），总是两个都启动：
+
+- `split_row_max_kernel`：只接纳有 `min_p` 的行，每个（行，块）单元求 `adjusted × (1 / T)` 的块最大值（`fmaxf`，与顺序无关，只有最大值为零时的符号可能不同，而下限 `maximum + __logf(min_p)` 看不出它）。它的第一个 CTA 把每行的计数器清零，和上游 `sampling_partial_topk_kernel` 清 `group_done` 一样。
+- `split_row_draw_kernel`：所有不截断的行；每个单元从块最大值求出下限，用上游的循环体（`draw_token`：乘 `inv_temp`、下限判断、按 token id 取 Gumbel、`sampling_better`）走完自己的块（对齐时 16 字节加载），把块内的胜者写成 `sampling_sort_key(z, v)`（与 `sampling_better` 的顺序相同），这一行最后完成的单元取最大键，写出 token 和 `token_counts`，和上游的 0 号线程一样。
+
+块大小：[2048, 16384] 中最大的 2 的幂，使单元数不少于常驻 CTA 数的两倍（只取决于形状与设备，捕获的 graph 不变；只改变怎么分工，不改变 token）。
+
+结果：token 与 `token_counts` 逐位相同。这还依赖 nvcc 对两个 kernel 的逐 token 表达式做同样的收缩：sm_120a 的 SASS 中两者都把缩放写成 FMUL、Gumbel 的加法融合成 FFMA(lg2, −ln2, x)（fork 有 9 处：8 个向量化的展开加 1 个标量循环）、下限写成 FFMA(lg2(min_p), ln2, max)、频率惩罚融合成 FFMA(−fp, cnt, x)，指令形态一致。这一比较是手工做的一次，没有主机测试重复它；换了工具链之后由卡上的 ctest `sinfer_sampler_bounded_test`（开关不设，直接调用拆分路线并与上游 kernel 逐位比较 token 与 `token_counts`）发现收缩方式的变化。默认关闭的原因是速度没有量过，而且没有不截断行的轮里两个启动各花一个 wave。
+
+### 与已有开关的组合
+
+T127 处理宽行，T128 处理不截断行，互不相交；T42 只改宽行和投机验证，与 T128 无关；logit_bias、语法掩码、惩罚经过同一个 `sampling_adjusted_logit`；`sampled_logprob` 与 `score_logprobs` 读同样的 token。
+
+### 内存的四个方面
+
+分配：工作区多 行数 × ceil(V / 2048) × 12 B 加每行 4 B（开关打开时；151,936 个 token、128 列约 0.9 MB）；存活时间一次调用；峰值约 +1 MB；推测验证的接受工作区也按每个 batch 行多预留一份（248,320 个 token、4 列 6,400 B，64 行约 0.4 MB，从不使用，见 T127 的内存一段）；吞吐见下。
+
+### 本机检查
+
+- `fork/patches/tests/native/test_sampler_split_row.py` 编译并运行 `fork/native/tests/host/sampler_split_row_device_check.cpp`：头文件里的 `max_unit` 与 `draw_unit` 在 256 个主机线程上按打乱的单元顺序运行，参照是从源码截取的上游 `sampling_full_vocab_kernel` 本身（`__shared__` 数组成为函数内的 static，256 个线程共享它们，和一个 CTA 的线程共享共享内存一样）。结果（2026-12-23，完整模式，`DONE 4/4`）：4,096、128,256、262,144 个 token（物理行宽多 5 个填充），高斯、并列、全平坦、非有限值、全 −inf、语法掩码、logit_bias 加惩罚七种行，五种配置（温度 0.5–1.4、`min_p` 0、0.05、0.3、1，`top_k` 0 与 −1），每种两个 seed，块大小 2048、4096、16384，向量路径开与关，共 1260 次抽取：token 与 `token_counts` 全部与上游 kernel 相同；块数规则对 4,096 到 2^21 个 token、1 到 128 行都落在布局之内。 三个变异（最后的归约漏掉第一块、下限只用第一块的最大值、向量路径每次少读一个 token）都必须让它失败。
+- pin：逐 token 的表达式与上游循环体的文本一致，上游 kernel 的摘要（282f9901），启动点在上游启动之前。
+- sm_120a 编译：`split_row_draw_kernel` 64 个寄存器、`split_row_max_kernel` 40 个，没有溢出、LOCAL 0，栈帧 96 B（STACK:96，与上游的 `sampling_full_vocab_kernel` 相同）；上游的 `sampling_full_vocab_kernel` 36 个寄存器。
+
+### RTX 5090 上的测量
+
+```bash
+make serve-test-build
+cd csrc/build-serve && ctest -R '^sinfer_sampler_bounded(_fp32|_on)?_test$' --output-on-failure && cd -   # 与 T127 同一个测试
+
+# 端到端输出与 T127 相同的做法：serve_sampled_diff.py 的请求集里有不截断（带与不带 min_p、带 logprobs）的变体。
+SUROGATE_SERVE_SAMPLER_SPLIT_ROW=<0|1> surogate serve <Qwen3-0.6B 或 1.7B> --served-model-name bench --no-prefix-reuse --max-num-seqs 128
+python3 -I fork/patches/bench/serve_sampled_diff.py run --url http://127.0.0.1:8080 --model bench --out <0|1>.jsonl
+
+# 速度：GRPO 的采样参数（T 1、top_k -1、top_p 1），B = 64 与 128，nsys 的每轮采样 kernel 时间与 tok/s。
+python fork/patches/bench/serve_sampling_http.py --url http://127.0.0.1:8080 --model bench \
+  --concurrency <64|128> --temperature 1.0 --top-p 1.0 --top-k -1 --max-tokens 256 --seconds 60
+```
+
+确认：ctest 与 diff 都为 0 差异；B = 64 时 `split_row_*` 两个 kernel 每轮的时间之和明显低于 `sampling_full_vocab_kernel`（估计见上），tok/s 高于开关 0。否定：tok/s 不高于开关 0，或贪心与 `top_k` 20 的负载上变慢超出噪声。
+
+## prompt 注意力的 tile 从最长的开始（ledger T129）
+
+ledger T129，开关 `SUROGATE_SERVE_GQA_PROMPT_ORDER=lpt`，默认不设（`asc`，上游的顺序；每个进程读一次）。路线图 serve R21。
+
+### 依据与核查
+
+`gqa_attention_prefill_bf16_kernel`（`ops/kernel/gqa_attention_prefill_bf16.cuh`，BF16 与 e4m3 缓存的 prompt kernel）每个 CTA 算一个（64 行的 query tile，query 头，输出列切片），grid 是 (ceil(tokens / 64), q_heads, out_split)，tile 取 `blockIdx.x`、头取 `blockIdx.y`。GPU 按线性块号、x 最快的顺序启动 CTA，所以每个头的 tile 都从最短的开始，最后启动的是最后一个头的最长的 tile：因果掩码下 tile q 读 base + 64 (q + 1) 个键，从位置 0 开始的 prompt 把最贵的工作留在最后一个 wave。核实成立。
+
+CTA/SM：本分支 sm_120a 构建（`-Xptxas -warn-spills`，`cuobjdump --dump-resource-usage`）中 128 宽头、BF16 缓存、不带掩码元数据的稠密 kernel 是 191 个寄存器（改动之后 189），按 4 个 warp 一个 CTA，寄存器只容得下 2 个 CTA/SM（共享内存 32 KB 能容 3 个；3 个需要不超过 168 个寄存器）；256 宽头 240–251 个寄存器，共享内存 64 KB，1 个 CTA/SM。路线图的“170–172 个寄存器”来自 clang 的 PTX，与 nvcc 的结果不同。
+
+尾部模型（`fork/native/bench/prompt-tile-order/simulate.py`，估计，不是测量）：一个 CTA 的时间取 2 + 键块数，按启动顺序放进 170 × CTA/SM 个槽中最早空出的一个：
+
+| 情形 | CTA 数 | 上游顺序 | 最长优先 | 比值 |
+|---|---|---|---|---|
+| Qwen3-0.6B（16 头，d128，2 CTA/SM），2,048 个新 token、无缓存 | 512 | 96 | 66 | 0.69 |
+| 同上，8,192 个新 token | 2048 | 952 | 792 | 0.83 |
+| 同上，2,048 个新 token、缓存 2,048 | 512 | 228 | 178 | 0.78 |
+| Qwen3-8B（32 头，d128），2,048 个新 token | 1024 | 148 | 114 | 0.77 |
+| 512 个新 token（只有一个 wave） | 128 | 18 | 18 | 1.00 |
+
+模型不计同一 SM 上两个 CTA 之间的带宽与 tensor 吞吐的分享（只剩一个 CTA 时它不会快一倍），所以真实收益会小于这里的比值；FA4 论文 2603.05451 §3.3 在 H200 上量到 4–14%。prompt 注意力约占 2K prompt prefill 的四分之一（Qwen3-0.6B，按 FLOP 估计），所以 prefill 的估计收益是 0–5%。
+
+### 做法
+
+开关为 `lpt` 时，`surogate_fork::prompt_order::tile_of()`（`fork/native/include/surogate_fork/prompt_tile_order.h`）把每个 z 平面内的线性块号 i = x + y × gridDim.x 映射为头 i % gridDim.y、tile gridDim.x − 1 − i / gridDim.y：所有头的最长 tile 先启动，短的填尾部，同一个 tile 的各个头相邻（一个 KV 组的 query 头差不多同时读同样的键）。改动：kernel 最后加一个参数 `int tile_order = 0` 和两行取下标；三个 bf16 kernel 的启动点传 `tile_order()`。只对稠密实例生效：QSA 的实例（`Sparse`，长上下文的选择块）保持上游的顺序（见下文的编译检查）。int8 缓存的 prompt kernel、通用 CUDA-core kernel、解码 kernel 与 Hopper 的 FA3 路线不变。
+
+结果：映射是 grid 到自身的双射，CTA 只依赖自己的（tile，头，切片），所以输出逐位相同；只改变启动顺序。默认关闭的原因是启动顺序也会改变 L2 的局部性，速度没有量过。
+
+与已有开关的组合：T16（fork 注册的 GQA 形状）与 e4m3 的 Q·Kᵀ、P·V（上游的 `SUROGATE_SERVE_PROMPT_ATTENTION_FP8_*`）走同一个稠密 kernel，映射对它们一样适用；QSA 的选择（包括 gather 路线）不受开关影响；滑动窗口的层 tile 长度相同，顺序没有影响。
+
+内存：没有变化。
+
+### 本机检查
+
+- `fork/patches/tests/native/test_prompt_tile_order.py`：用主机编译器编译头文件，检查 gridDim.x ≤ 70、gridDim.y ≤ 40 的每个 grid 上映射是双射、按启动顺序 tile 号不增、同一 tile 的头相邻、未知取值退回上游顺序，以及开关只认 `lpt`；kernel 中除了这两行不再读 `blockIdx.x`/`blockIdx.y`；三个 bf16 启动点传了顺序、int8 的没有；尾部模型对每种情形都不偏向上游顺序。另一项检查目录 `fork/card/experiments.toml` 中 T129 的 bench 几何、以及本节命令里出现的几何，都是 `causal_softmax_attention_bench.cu` 的 `--geometry` 解析器接受的值（其他值会让 bench 以退出码 2 结束）。
+- sm_120a 编译 `ops/launcher/gqa_attention_prefill.cu`（`-Xptxas -warn-spills`，改动前后各一次，每次 12–14 分钟），`cuobjdump --dump-resource-usage` 比较 801 个 `gqa_attention_prefill_bf16_kernel` 实例：
+  - QSA 的 507 个（`Sparse` = true）：映射只对稠密 kernel 生效（`tile_of(Sparse ? 0 : tile_order, ...)`），寄存器全部与改动之前相同，ptxas 的溢出报告（119 条，都是改动之前就有的）逐条相同。第一版对所有实例生效时，QSA 的 256/512 宽实例多出 25 条溢出、103 条溢出变大，所以改成只对稠密 kernel 生效。
+  - 稠密的 294 个：寄存器变化 −10 到 +12，没有一个有溢出（之前之后都没有）；按寄存器算的 CTA/SM 只有 64 宽头的两个实例变了（130 → 128，3 → 4 个）。+12 的是 256 宽头的 e4m3 Q·Kᵀ 加 P·V 实例（239 → 251，`__launch_bounds__(128, 2)` 的上限 255 以内，仍是 2 个 CTA/SM）。
+
+### RTX 5090 上的测量
+
+```bash
+make serve-test-build
+# 上游的注意力用例（prompt、缓存的 prompt、打包 prompt、query batch 不变性）在开关下再跑一次。
+# 这些用例按容差与参考实现比较（test_gqa_attention.cpp），不检查逐位相同；逐位相同靠映射是双射（主机测试）加贪心输出逐字相同。
+cd csrc/build-serve && ctest -R '^sinfer_gqa_attention(_prompt_lpt)?_test$' --output-on-failure && cd -
+# kernel 时间：同一构建只换开关；bench 只认它注册的几何（没有 d128 的 16 个 query 头、8 个 KV 头）。
+for g in d128-h32-kv8 d256-h16-kv2; do for o in asc lpt; do
+  SUROGATE_SERVE_GQA_PROMPT_ORDER=$o csrc/build-serve/serve_bench/sinfer_causal_softmax_attention_bench \
+    --entry append --geometry $g --kv-dtype bf16 --tokens 2048,8192 --batch 1 --context 0,2048 \
+    --execution graph --cache cold --csv-out prompt_${g}_$o.csv
+done; done
+# 端到端：贪心输出逐字相同（serve_greedy_diff.py），2K prompt 的 TTFT。
+```
+
+确认：ctest 通过；d128-h32-kv8 与 d256-h16-kv2（尾部模型都估计为 0.77 倍）在 2,048 个新 token、无缓存时 kernel 时间至少快 5%（路线图的成功标准），缓存 2,048 的续写块不变慢；贪心输出逐字相同。否定：无缓存时快不到 2%，或续写块变慢超出噪声。

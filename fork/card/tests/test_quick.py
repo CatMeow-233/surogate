@@ -343,10 +343,11 @@ def test_a_pair_that_fails_only_together_is_found_and_left_out(tmp_path, partner
     assert b["dropped"] == [partner]
     final = b["final"]
     assert final["state"] == "done" and final["correct"]["gate"] and final["metric"] is not None
-    assert len(final["vars"]) == 5 and partner not in final["vars"]
+    rest = len(P.parse(PROFILES / "serve-gguf.env")) - 1  # the row's switches but the dropped partner
+    assert len(final["vars"]) == rest and partner not in final["vars"]
     page = (out / "index.html").read_text(encoding="utf-8")
     text = re.sub(r"<[^>]+>", "", page.split('id="bisect"', 1)[1])
-    assert "这一对开关有相互作用" in text and "去掉之后其余 5 个开关：正确性通过" in text
+    assert "这一对开关有相互作用" in text and f"去掉之后其余 {rest} 个开关：正确性通过" in text
     assert "要逐个对照单项条目" not in page
 
 
@@ -359,7 +360,8 @@ def test_a_row_whose_default_fails_says_so(tmp_path):
     page = (out / "index.html").read_text(encoding="utf-8")
     text = re.sub(r"<[^>]+>", " ", page)
     assert "正确性未通过" not in text
-    assert re.search(rf"{GGUF_ROW}\s+6 个开关 · 默认设置失败", text)  # the row's own block
+    switches = len(P.parse(PROFILES / "serve-gguf.env"))
+    assert re.search(rf"{GGUF_ROW}\s+{switches} 个开关 · 默认设置失败", text)  # the row's own block
     assert "默认设置自己失败" in re.sub(r"<[^>]+>", "", re.search(r"<h1>(.*?)</h1>", page, re.S).group(1))
     assert any(n["reason"].startswith("默认设置失败") for n in res["not_measured"])
 

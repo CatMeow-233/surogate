@@ -26,6 +26,7 @@
 
 #include "ops/kernel/gqa_attention_prefill_common.cuh"
 #include "ops/kernel/gqa_attention_kv_quant.cuh"
+#include "surogate_fork/prompt_tile_order.h" // ledger T129
 
 // ldmatrix .m16n16 .trans .b8, which the e4m3 P V product reads V's codes with, is an sm_12x
 // family instruction (120a, 121a and the family targets); the launcher gates the path on the
@@ -327,7 +328,8 @@ __launch_bounds__(kGqaPrefillThreads, QkFp8 ? 2 : 1) __global__
                                            Metadata metadata,
                                            const std::int32_t* __restrict__ positions, float scale,
                                            __nv_bfloat16* __restrict__ out, std::int32_t width,
-                                           GqaBlockMask block_mask = GqaBlockMask{}) {
+                                           GqaBlockMask block_mask = GqaBlockMask{},
+                                           int tile_order = 0 /* ledger T129 */) {
     constexpr int D             = Geometry::HeadDim;
     constexpr int Br            = kGqaPrefillBr;      // 64 query rows
     constexpr int Bc            = kGqaPrefillBcFor<Geometry::HeadDim>;      // 64 key cols
@@ -403,8 +405,10 @@ __launch_bounds__(kGqaPrefillThreads, QkFp8 ? 2 : 1) __global__
         v_raw = k_raw + 2 * Bc * D;
     }
 
-    const int q_block = static_cast<int>(blockIdx.x);
-    const int q_head  = static_cast<int>(blockIdx.y);
+    // ledger T129: SUROGATE_SERVE_GQA_PROMPT_ORDER=lpt starts the longest dense tiles first.
+    const auto fork_tile = surogate_fork::prompt_order::tile_of(Sparse ? 0 : tile_order, blockIdx.x, blockIdx.y, gridDim.x, gridDim.y);
+    const int q_block = fork_tile.q_block;
+    const int q_head  = fork_tile.q_head;
     const int d_out0  = static_cast<int>(blockIdx.z) * DOut;
     const int tid     = static_cast<int>(threadIdx.x);
     const int warp    = tid >> 5;

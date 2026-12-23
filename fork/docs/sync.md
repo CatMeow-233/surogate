@@ -637,6 +637,27 @@ git log --oneline HEAD..MERGE_HEAD -- <文件>                # 上游改了什�
 - 解决：以上游为准，再把这两处放回，第一处在逐个检查 prefill lane 之后；上游改了 `graph_cap` 的式子时把 `graph_chunk_cap` 跟着改（`test_round_budget.py` 检查它与上游的式子在固定窗口下相同）。上游自己有了轮次预算策略（例如 `RoundBudgetPolicy`）时比较两种做法，再决定是否删去 T126。
 - 测试：`fork/patches/tests/native/test_round_budget.py`。
 
+### T127 宽采样行的有界 top-128 与证书（`SUROGATE_SERVE_SAMPLER_BOUNDED=1`，默认关闭）
+
+- 文件：`csrc/src/serve/ops/launcher/sampling.cu`（与 T42、T128 共用）：一行 include（`surogate_fork/sampler_bounded.cuh`）；`sampling_workspace_exact_bytes` 加上 `surogate_fork::bounded::workspace_bytes(...)`；`sample_batch_launch` 中排序之前的 `prepare(...)`（返回 `wide_configs`），排序与 `select(sampling_wide_kernel)` 改读 `wide_configs`，宽 kernel 之后的 `commit(...)`。原因与 5090 检查见 [performance.md](performance.md#宽采样行的有界-top-128-与证书ledger-t127)。
+- 反向回放：还没有做；照“测量依据”的方法补上，记进 T127 的 `conflict_history`。
+- 解决：以上游为准，再放回这几处；`prepare` 必须在 `sampling_sort_launch` 之前，`commit` 必须紧跟宽 kernel、在 `sampling_full_vocab_kernel`（或 T128 的启动）之前。路线复现的是上游 `sampling_sorted`、`sampling_filtered_wide`、`sampling_sort_tiles_kernel` 的键、`sampling_wide_kernel` 与 `sampling_wide` 的语义，`test_sampler_bounded.py` pin 住它们的摘要：上游改了其中之一（新的筛选、并列顺序、support 规则、`kSamplerFastCandidates`）时，比较 `git diff 282f9901 HEAD -- csrc/src/serve/ops/kernel/`，把改动带进 `sampler_bounded.h`（`route_of`、余量）与 `.cuh`（键、下限、抽取前的 config），重跑主机检查，再更新摘要。上游改了 `SamplingWorkspaceLayout` 的绑定方式或工作区大小的查询（`sampling_workspace_capacity_bytes`）时，确认 fork 的区域仍在上游布局之后、由同一个查询计入。上游自己做了有界的宽路线时，比较两者，再决定是否删去 T127。
+- 测试：`fork/patches/tests/native/test_sampler_bounded.py`（`fork/dev test patches`，不需要 GPU；设备代码检查沿用 T42 的截取，另截 `SamplePurpose`、`SampleKey`、`sample_key`）；GPU 上的 `ctest -R '^sinfer_sampler_bounded(_fp32|_on)?_test$'`。
+
+### T128 不截断采样行拆到多个 CTA（`SUROGATE_SERVE_SAMPLER_SPLIT_ROW=1`，默认关闭）
+
+- 文件：`csrc/src/serve/ops/launcher/sampling.cu`（与 T42、T127 共用）：一行 include（`surogate_fork/sampler_split_row.cuh`）；`sampling_workspace_exact_bytes` 加上 `surogate_fork::split_row::workspace_bytes(...)`；`sampling_full_vocab_kernel` 的启动包在 `if (!surogate_fork::split_row::launch(...)) { ... }` 里（工作区偏移在 T127 的区域之后）。原因与 5090 检查见 [performance.md](performance.md#不截断采样行拆到多个-ctaledger-t128)。
+- 反向回放：还没有做；照“测量依据”的方法补上，记进 T128 的 `conflict_history`。
+- 解决：以上游为准，再把 include、工作区一项与包住上游启动的 `if` 放回。`draw_token` 是上游 `sampling_full_vocab_kernel` 的循环体，`test_sampler_split_row.py` pin 住上游 kernel 的摘要和逐 token 的表达式：上游改了这个 kernel（新的下限、并列顺序、RNG 键或 `token_counts` 的处理）时，把改动带进 `draw_token`、`draw_unit` 与 `max_unit`，重跑主机检查，再更新摘要；在新的构建里比较两个 kernel 的逐 token SASS（缩放 FMUL、Gumbel 加法 FFMA(lg2, −ln2, x)、下限 FFMA）。上游自己把这一路线拆到多个 CTA 时，删去 T128。
+- 测试：`fork/patches/tests/native/test_sampler_split_row.py`（`fork/dev test patches`，不需要 GPU）；GPU 上的条目与 T127 相同。
+
+### T129 prompt 注意力的 tile 从最长的开始（`SUROGATE_SERVE_GQA_PROMPT_ORDER=lpt`，默认 `asc`）
+
+- 文件：`csrc/src/serve/ops/kernel/gqa_attention_prefill_bf16.cuh`：一行 include（`surogate_fork/prompt_tile_order.h`），kernel 最后的参数 `int tile_order = 0`，取 `q_block`、`q_head` 的两行改为经过 `tile_of()`；`csrc/src/serve/ops/launcher/gqa_attention_prefill.cu`：三个 bf16 kernel 的启动多传一个 `tile_order()`。原因与 5090 检查见 [performance.md](performance.md#prompt-注意力的-tile-从最长的开始ledger-t129)。
+- 反向回放：还没有做；照“测量依据”的方法补上，记进 T129 的 `conflict_history`。
+- 解决：以上游为准，再放回这几处。kernel 中除了那两行不得再读 `blockIdx.x`/`blockIdx.y`（`test_prompt_tile_order.py` 检查）：上游新增读它们的地方时，改成读 `q_block`/`q_head`；上游新增 bf16 kernel 的启动点时，也传 `tile_order()`；上游改变 grid 的维度含义（例如把头放到 x）时，相应修改 `tile_of()`。上游自己改了启动顺序时，删去 T129。
+- 测试：`fork/patches/tests/native/test_prompt_tile_order.py`（`fork/dev test patches`，不需要 GPU）；GPU 上的 `ctest -R '^sinfer_gqa_attention(_prompt_lpt)?_test$'`。
+
 ### 移动过的上游笔记与删除的文件
 
 - 上游修改已移动的笔记：没有冲突，修改合入 `docs/upstream-notes/` 中的文件。

@@ -8,6 +8,8 @@
 #include "ops/kernel/sampling.cuh"
 #include "core/device.h"
 #include "surogate_fork/sampler_fp32.cuh" // ledger T42
+#include "surogate_fork/sampler_bounded.cuh" // ledger T127
+#include "surogate_fork/sampler_split_row.cuh" // ledger T128
 
 namespace sinfer::ops::detail {
 
@@ -21,7 +23,9 @@ void sampling_update_greedy_targets_launch(const Tensor& logits, Tensor& targets
 }
 
 std::size_t sampling_workspace_exact_bytes(std::int32_t token_domain, std::int32_t columns) {
-    return make_sampling_workspace_layout(token_domain, columns).bytes;
+    return make_sampling_workspace_layout(token_domain, columns).bytes +
+           surogate_fork::bounded::workspace_bytes(token_domain, columns, sizeof(SamplingConfig)) + // ledger T127
+           surogate_fork::split_row::workspace_bytes(token_domain, columns); // ledger T128
 }
 
 void sample_batch_launch(const Tensor& logits, Tensor& out, std::int32_t token_domain,
@@ -32,22 +36,36 @@ void sample_batch_launch(const Tensor& logits, Tensor& out, std::int32_t token_d
     const auto* positions                = static_cast<const std::int32_t*>(logical_positions.data);
     const SamplingWorkspaceLayout layout = make_sampling_workspace_layout(token_domain, batch);
     const SamplingWorkspace scratch = layout.bind(workspace);
-    const auto* sorted = sampling_sort_launch(logits, token_domain, configs, nullptr, nullptr,
+    // ledger T127: rows the bounded top-128 route certifies leave the sort; wide_configs masks them.
+    const std::size_t bounded_offset = layout.bytes;
+    const SamplingConfig* wide_configs = surogate_fork::bounded::prepare(
+        static_cast<const __nv_bfloat16*>(logits.data), physical_rows, token_domain, configs, positions, purpose,
+        batch, workspace, bounded_offset, stream);
+    const auto* sorted = sampling_sort_launch(logits, token_domain, wide_configs, nullptr, nullptr,
         1, batch, scratch, static_cast<size_t>(token_domain) * sizeof(unsigned long long), stream);
     surogate_fork::sampler::select(sampling_wide_kernel)<<<batch, kSamplerBlock, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(logits.data), sorted, static_cast<int32_t*>(out.data), configs,
+        static_cast<const __nv_bfloat16*>(logits.data), sorted, static_cast<int32_t*>(out.data), wide_configs,
         positions, purpose, token_domain, physical_rows);
     CUDA_CHECK(cudaGetLastError());
+    surogate_fork::bounded::commit(static_cast<std::int32_t*>(out.data), token_domain, configs, batch, workspace,
+                                   bounded_offset, stream); // ledger T127
     // Rows that asked for no truncation are drawn from the whole vocabulary. Which
     // rows those are is a property of the device-resident configs, so the choice is
     // made per column inside the kernels rather than here: this launch handles the
     // untruncated columns and returns immediately for the rest, and the candidate
     // routes below do the reverse. Always launched, so a captured graph records the
     // same node set whatever a later round happens to ask for.
+    // ledger T128: SUROGATE_SERVE_SAMPLER_SPLIT_ROW=1 draws these rows over several CTAs a row instead.
+    if (!surogate_fork::split_row::launch(static_cast<const __nv_bfloat16*>(logits.data),
+            static_cast<std::int32_t*>(out.data), configs, positions, purpose, token_domain, physical_rows, batch,
+            workspace, bounded_offset + surogate_fork::bounded::workspace_bytes(token_domain, batch,
+                                                                                sizeof(SamplingConfig)),
+            stream)) {
     sampling_full_vocab_kernel<<<static_cast<unsigned int>(batch), kSamplerBlock, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(logits.data), static_cast<std::int32_t*>(out.data),
         configs, positions, purpose, token_domain, physical_rows);
     CUDA_CHECK(cudaGetLastError());
+    }
     if (!layout.multiblock) {
         sample_row_kernel<<<static_cast<unsigned int>(batch), kSamplerBlock, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(logits.data), static_cast<std::int32_t*>(out.data),

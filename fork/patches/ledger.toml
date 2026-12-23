@@ -664,7 +664,7 @@ switch = "SUROGATE_SERVE_GQA_FORK_SHAPES=1 (default off: 32q8/40q8 keep their pr
 files = [
     "csrc/src/serve/ops/kernel/gqa_attention_geometry.cuh",
     "csrc/src/serve/ops/wrapper/gqa_attention.cpp",
-    "csrc/src/serve/ops/launcher/gqa_attention_prefill.cu",
+    "csrc/src/serve/ops/launcher/gqa_attention_prefill.cu",   # shared with T129
     "csrc/src/testing/serve/ops/test_gqa_attention.cpp",
 ]
 fork_files = [
@@ -1751,7 +1751,7 @@ switch = "SUROGATE_SERVE_SAMPLER_FP32=1 (default off, read once per process): nu
 # tokens with the boundary past the first chunk of its segment, and the public sample() on a 151,936-token row. Observed, not changed: upstream's ops/test_sampling.cpp,
 # which holds the nucleus distribution contracts for sample_batch, is not registered in any CMake file.
 files = [
-    "csrc/src/serve/ops/launcher/sampling.cu",
+    "csrc/src/serve/ops/launcher/sampling.cu",   # shared with T127, T128
     "csrc/src/serve/ops/launcher/speculative_round.cu",
 ]
 fork_files = [
@@ -3516,4 +3516,118 @@ fork_files = [
     "fork/patches/tests/native/test_round_budget.py",
 ]
 tests = ["fork/patches/tests/native/test_round_budget.py"]
+conflict_history = []
+
+[[topic]]
+id = "T127"
+title = "serve: bounded top-128 sampling with a certificate for the wide rows, the full sort kept for the rest"
+commits = []
+switch = "SUROGATE_SERVE_SAMPLER_BOUNDED=1 (default off, read once per process): rows with top_k in (20, 128], or with at most 128 tokens past the min_p floor, or with a nucleus (top_p < 1, top_k unset or not below the count) certified to end inside the first 128 sorted entries, are drawn by upstream's own sampling_sorted (T42's sampling_sorted_fp32 with SUROGATE_SERVE_SAMPLER_FP32=1) on those 128 entries and leave the sort; every other wide row takes the sort as before; tokens and token_counts bit-identical to the sort's route (same support, same Gumbel draw); off until the owner has measured it, because its five extra launches (four before the sort, the commit after sampling_wide_kernel) cost time in rounds without wide rows"
+# Roadmap serve R17. sample_batch_launch (ops/launcher/sampling.cu) sends every filtered-wide row (temperature > 0 and
+# top_k > 20, or top_k unset with top_p < 1: Gemma's top_k 64 / top_p 0.95, Llama's top_p 0.9) through
+# sampling_sort_launch: 1024-key tile sorts, then log2(V / 1024) merge passes over the whole row (8 at Gemma's 262,144
+# tokens, 7 at Qwen's 151,936 and Llama's 128,256), then sampling_wide_kernel reads a prefix of at most the support.
+# The hook: prepare() before the sort returns the configs the sort and sampling_wide_kernel read; commit() after
+# sampling_wide_kernel writes the served rows' tokens and token_counts where that kernel would have; and
+# sampling_workspace_exact_bytes adds the fork's region (switch on only). surogate_fork/sampler_bounded.cuh:
+# bounded_maxima_kernel (resident grid over (row, 2048-token tile) units, sampling_for_each_unit: the maximum key of each
+# 256-token group), bounded_threshold_kernel (a CTA a row: sorts the group maxima; L = the 128th, so the 128 largest
+# keys are >= L; the two roundings of upstream's min_p floor), bounded_collect_kernel (survivors key >= L, at most 2048
+# kept; per tile the count at or above the floor, the count between the two floor roundings, and the FP32 mass of the
+# non-survivors), bounded_finish_kernel<T42> (a CTA a row: sorts the survivors, whose first 128 are the full sort's
+# first 128 entries; route_of() and the certificate; draws with sampling_sorted(_fp32) on the 128 entries, the
+# certified nucleus as top_k = b, top_p = 1; writes the config with temperature 0 for a served row, verbatim otherwise),
+# bounded_commit_kernel. The certificate (sampler_bounded.h): a block prefix scan c(i) of the 128 head terms, formed as
+# the reference route forms them (FP64 exp, or T42's mass_term), and t = head + tail; b is accepted when
+# c(b - 1) + e_c < top_p (t - e_t) and c(b) - e_c >= top_p (t + e_t), e_c = 1e-9 t (reassociation of identical terms),
+# e_t = e_c + 6.06e-7 tail on the FP64 route (T42's total bound for the FP32 tail). Fallbacks: survivors > 2048, top_k
+# > 128 without a nucleus or below the count, floor roundings that disagree on some token, a target within the margin.
+# Domains 32,768 .. 524,288 tokens; others keep the sort. Interactions: T42 (the draw and the head terms follow it);
+# T43 masks, logit_bias and penalties enter through sampling_adjusted_logit as in the sort; T67's pooled columns are per
+# row; T78 and MTP verify rounds use speculative_round.cu, which this does not change; logprobs read the same tokens.
+# Not done: freeing the sort workspace (fallback rows still need it; 2 x V x columns x 8 B, 537 MB at 262,144 x 128);
+# the speculative verify columns. Host check (fork/native/tests/host/sampler_bounded_device_check.cpp): the device
+# bodies on 256 host threads against upstream's sampling_sorted / T42's over the full sort, token and support, with the
+# device exp2f modelled +2 ulp; crafted rows for top_k in (128, count) with top_p < 1 and for a token at the lower
+# rounding of the min_p floor must stay on the sort; mutants of the threshold, the prefix route, the margin, the
+# survivor tail, the top_k-below-count fallback and the two floor guards fail it.
+# GPU test fork/native/tests/test-fork-sampler-bounded.cu (with T128). Compiled for sm_120a (nvcc 13.5): no spills,
+# LOCAL 0 (maxima and collect have upstream's 96 B stack frame, the SamplingConfig copy).
+files = ["csrc/src/serve/ops/launcher/sampling.cu"]   # shared with T42, T128
+fork_files = [
+    "fork/native/include/surogate_fork/sampler_bounded.h",
+    "fork/native/include/surogate_fork/sampler_bounded.cuh",
+    "fork/native/tests/host/sampler_block_probe.h",
+    "fork/native/tests/host/sampler_bounded_device_check.cpp",
+    "fork/native/tests/test-fork-sampler-bounded.cu",
+    "fork/native/cmake/fork_native.cmake",   # _surogate_fork_attach_serve: the GPU test and three ctest entries (shared with T128, T129 and the topics listed at T16)
+    "fork/patches/tests/native/test_sampler_bounded.py",
+    "fork/patches/bench/serve_sampled_diff.py",
+]
+tests = ["fork/patches/tests/native/test_sampler_bounded.py"]
+conflict_history = []
+
+[[topic]]
+id = "T128"
+title = "serve: the untruncated full-vocabulary draw split over several CTAs a row"
+commits = []
+switch = "SUROGATE_SERVE_SAMPLER_SPLIT_ROW=1 (default off, read once per process): untruncated rows (temperature > 0, top_k unset, top_p >= 1; GRPO rollouts) are drawn by split_row_max_kernel and split_row_draw_kernel, 2048 to 16384 tokens a unit on a resident grid, instead of one CTA of 256 threads a row; upstream's per-token expressions and tie order, so tokens and token_counts bit-identical; off until the owner has measured it, because its two launches cost one wave each in rounds without untruncated rows"
+# Roadmap serve R22, phase 1 without the fused log-sum-exp. sampling_full_vocab_kernel (ops/kernel/sampling.cuh)
+# draws an untruncated row by Gumbel-max over the vocabulary with one CTA a row: 594 iterations of about a hundred
+# instructions per thread at 151,936 tokens, and B CTAs on 170 SMs. The hook in sample_batch_launch: launch() in place
+# of that launch, returning false with the switch off (then upstream's launch runs, unchanged); the workspace gains
+# rows x chunks x 12 B plus a counter a row (switch on only). surogate_fork/sampler_split_row.cuh: the max pass only for
+# min_p rows (fmaxf, order-independent but for the sign of a zero maximum, which the floor maximum + __logf(min_p) does
+# not see); the draw takes the floor from the chunk maxima, runs draw_token (upstream's loop body) over its chunk with
+# 16-byte loads when aligned, keys the chunk winner as sampling_sort_key(z, v) (the order of sampling_better), and the
+# row's last unit (ticket) takes the maximum key and writes out and token_counts as upstream's thread 0 does. Chunk:
+# the largest power of two in [2048, 16384] giving at least twice the resident CTAs over the batch. Bit identity also
+# needs nvcc to contract the per-token expressions the same way in both kernels; the sm_120a SASS of both has the
+# scale as FMUL, the Gumbel add fused as FFMA(lg2, -ln2, x), the floor as FFMA(lg2(min_p), ln2, max)
+# (fork/docs/performance.md T128). Not done: the log-sum-exp for sampled_logprob (estimated at most 10-16 us a round,
+# under 1 % of a GRPO round, and it would change logprobs in the low bits), the group Gumbel draw, the route kernels.
+# Host check fork/native/tests/host/sampler_split_row_device_check.cpp: max_unit and draw_unit on 256 host threads,
+# units in a shuffled order, against upstream's sampling_full_vocab_kernel itself; mutants of the reduction, the floor
+# and the vector path fail it. Compiled for sm_120a: 64 registers, no spills.
+files = ["csrc/src/serve/ops/launcher/sampling.cu"]   # shared with T42, T127
+fork_files = [
+    "fork/native/include/surogate_fork/sampler_split_row.h",
+    "fork/native/include/surogate_fork/sampler_split_row.cuh",
+    "fork/native/tests/host/sampler_block_probe.h",
+    "fork/native/tests/host/sampler_split_row_device_check.cpp",
+    "fork/native/tests/test-fork-sampler-bounded.cu",
+    "fork/native/cmake/fork_native.cmake",   # the GPU test is T127's target (shared with T127, T129 and the topics listed at T16)
+    "fork/patches/tests/native/test_sampler_split_row.py",
+    "fork/patches/bench/serve_sampled_diff.py",
+]
+tests = ["fork/patches/tests/native/test_sampler_split_row.py"]
+conflict_history = []
+
+[[topic]]
+id = "T129"
+title = "serve: the causal prompt attention tiles started longest first"
+commits = []
+switch = "SUROGATE_SERVE_GQA_PROMPT_ORDER=lpt (default unset or asc: upstream's order, read once per process): gqa_attention_prefill_bf16_kernel (BF16 and e4m3 caches, dense, not QSA) reads its (query tile, head) from the same grid in longest-first order, heads of a tile next to each other; a bijection of the grid and each CTA computes only from its tile, so outputs are bit-identical; off until the owner has measured it, because the start order can also change cache locality"
+# Roadmap serve R21. The kernel took q_block = blockIdx.x and q_head = blockIdx.y; CTAs start x fastest, so each
+# head's tiles start shortest first and the longest tiles of the last head start last. With the switch, tile_of()
+# (surogate_fork/prompt_tile_order.h) maps the linear index i = x + y * gridDim.x of each z plane to head i % gridDim.y
+# and tile gridDim.x - 1 - i / gridDim.y. Hooks: the kernel's last parameter `int tile_order = 0` and its two index
+# lines (gqa_attention_prefill_bf16.cuh), the three bf16-kernel launches (gqa_attention_prefill.cu); the int8 prompt
+# kernel is untouched, and the QSA instantiations (Sparse) keep upstream's order (tile_of(Sparse ? 0 : tile_order)):
+# with the map in them too, ptxas spilled more in 128 of their 256/512-wide variants. sm_120a builds before and after
+# (801 instances): the 507 QSA instances keep their registers and spill reports exactly; the 294 dense ones move by
+# -10..+12 registers with no spill either side, 2 CTAs a SM at a 128-wide head (191 -> 189 registers). Tail model
+# (fork/native/bench/prompt-tile-order/simulate.py; an estimate): Qwen3-0.6B 2K cold prompt 96 -> 66 units at 2 CTAs a
+# SM. ctest sinfer_gqa_attention_prompt_lpt_test runs upstream's attention cases with the switch.
+files = [
+    "csrc/src/serve/ops/kernel/gqa_attention_prefill_bf16.cuh",
+    "csrc/src/serve/ops/launcher/gqa_attention_prefill.cu",   # shared with T16
+]
+fork_files = [
+    "fork/native/include/surogate_fork/prompt_tile_order.h",
+    "fork/native/bench/prompt-tile-order/simulate.py",
+    "fork/native/cmake/fork_native.cmake",   # ctest sinfer_gqa_attention_prompt_lpt_test (shared with T127, T128 and the topics listed at T16)
+    "fork/patches/tests/native/test_prompt_tile_order.py",
+]
+tests = ["fork/patches/tests/native/test_prompt_tile_order.py"]
 conflict_history = []

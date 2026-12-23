@@ -258,7 +258,8 @@ void gqa_attention_prompt_attention_launch_for(const Tensor& q, const Tensor& po
                 static_cast<const std::uint8_t*>(cache_k.data),
                 static_cast<const std::uint8_t*>(cache_v.data), metadata,
                 static_cast<const std::int32_t*>(positions.data), scale,
-                static_cast<__nv_bfloat16*>(out.data), tokens, selection);
+                static_cast<__nv_bfloat16*>(out.data), tokens, selection,
+                surogate_fork::prompt_order::tile_order()); // ledger T129
         };
         const bool gather = selection.tile_blocks != nullptr && selection.tile_counts != nullptr &&
                             selection.tile_rows == kGqaPrefillBr && selection.image_end == 0;
@@ -315,7 +316,8 @@ void gqa_attention_prompt_attention_launch_for(const Tensor& q, const Tensor& po
                     static_cast<const __nv_bfloat16*>(cache_k.data),
                     static_cast<const __nv_bfloat16*>(cache_v.data), metadata,
                     static_cast<const std::int32_t*>(positions.data), scale,
-                    static_cast<__nv_bfloat16*>(out.data), tokens, selection);
+                    static_cast<__nv_bfloat16*>(out.data), tokens, selection,
+                    surogate_fork::prompt_order::tile_order()); // ledger T129
         } else {
             gqa_attention_prefill_bf16_kernel<Geometry, Metadata>
                 <<<attention_grid, kGqaPrefillThreads, kSmemBytes, stream>>>(
@@ -323,7 +325,8 @@ void gqa_attention_prompt_attention_launch_for(const Tensor& q, const Tensor& po
                     static_cast<const __nv_bfloat16*>(cache_k.data),
                     static_cast<const __nv_bfloat16*>(cache_v.data), metadata,
                     static_cast<const std::int32_t*>(positions.data), scale,
-                    static_cast<__nv_bfloat16*>(out.data), tokens, selection);
+                    static_cast<__nv_bfloat16*>(out.data), tokens, selection,
+                    surogate_fork::prompt_order::tile_order()); // ledger T129
         }
     }
     CUDA_CHECK(cudaGetLastError());

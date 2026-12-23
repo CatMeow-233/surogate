@@ -217,6 +217,30 @@ function(_surogate_fork_attach_serve)
             SKIP_RETURN_CODE 77 TIMEOUT 300)
         set_tests_properties(sinfer_sampler_fp32_wide_test PROPERTIES ENVIRONMENT "SUROGATE_SERVE_SAMPLER_FP32=0")
         set_tests_properties(sinfer_sampler_fp32_wide_on_test PROPERTIES ENVIRONMENT "SUROGATE_SERVE_SAMPLER_FP32=1")
+        # T127, T128 (tests/test-fork-sampler-bounded.cu): the bounded top-128 route and the split-row draw against
+        # upstream's route on 262,144- and 151,936-token rows, bit for bit; switches unset, with T42 on, and with both
+        # switches on (through the launcher hooks). Same include directories, options and libraries as T42's.
+        add_executable(sinfer_sampler_bounded_test EXCLUDE_FROM_ALL
+            "${SUROGATE_FORK_NATIVE_DIR}/tests/test-fork-sampler-bounded.cu")
+        foreach(property INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS LINK_LIBRARIES)
+            get_target_property(value sinfer_speculative_round_test ${property})
+            if(value)
+                set_property(TARGET sinfer_sampler_bounded_test PROPERTY ${property} "${value}")
+            endif()
+        endforeach()
+        target_include_directories(sinfer_sampler_bounded_test PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/include")
+        set_target_properties(sinfer_sampler_bounded_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${test_dir}")
+        if(TARGET serve-tests)
+            add_dependencies(serve-tests sinfer_sampler_bounded_test)
+        endif()
+        add_test(NAME sinfer_sampler_bounded_test COMMAND sinfer_sampler_bounded_test)
+        add_test(NAME sinfer_sampler_bounded_fp32_test COMMAND sinfer_sampler_bounded_test)
+        add_test(NAME sinfer_sampler_bounded_on_test COMMAND sinfer_sampler_bounded_test)
+        set_tests_properties(sinfer_sampler_bounded_test sinfer_sampler_bounded_fp32_test
+            sinfer_sampler_bounded_on_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+        set_tests_properties(sinfer_sampler_bounded_fp32_test PROPERTIES ENVIRONMENT "SUROGATE_SERVE_SAMPLER_FP32=1")
+        set_tests_properties(sinfer_sampler_bounded_on_test PROPERTIES
+            ENVIRONMENT "SUROGATE_SERVE_SAMPLER_BOUNDED=1;SUROGATE_SERVE_SAMPLER_SPLIT_ROW=1")
     endif()
     # T16's GPU cases (serve tests only). Upstream's test_gqa_attention.cpp reads the fork header
     # (its registration contract exempts the KV pair the fork withholds with the switch off), so
@@ -250,6 +274,11 @@ function(_surogate_fork_attach_serve)
             ENVIRONMENT "SUROGATE_SERVE_GQA_FORK_SHAPES=0")
         set_tests_properties(sinfer_gqa_fork_shapes_on_test sinfer_gqa_attention_fork_shapes_on_test
             PROPERTIES ENVIRONMENT "SUROGATE_SERVE_GQA_FORK_SHAPES=1")
+        # T129: upstream's attention cases (prompt, cached and packed prompts, query-batch invariance) once more with
+        # the prompt kernel's tiles started longest first.
+        add_test(NAME sinfer_gqa_attention_prompt_lpt_test COMMAND sinfer_gqa_attention_test)
+        set_tests_properties(sinfer_gqa_attention_prompt_lpt_test PROPERTIES
+            SKIP_RETURN_CODE 77 ENVIRONMENT "SUROGATE_SERVE_GQA_PROMPT_ORDER=lpt")
     endif()
     # T95, T96 GPU cases (serve tests only): upstream's GQA tests (precision against a reference,
     # query and packed-prompt batch invariance, contexts past 256K) with the fine and long partition
