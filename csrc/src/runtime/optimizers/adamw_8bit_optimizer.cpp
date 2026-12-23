@@ -34,6 +34,8 @@
 #include "utilities/tensor_container.h"
 #include "surogate_fork/adamw8_sr_master.h"  // fork ledger T70
 #include "surogate_fork/cpu_adamw_checkpoint.h"  // fork ledger T21
+#include "surogate_fork/cpu_norm_partials.h"     // fork ledger T123
+#include "surogate_fork/cpu_step_slot.h"         // fork ledger T122
 
 namespace optimizers {
 
@@ -164,6 +166,8 @@ struct AdamW8BitOptimizer::Impl {
     CPUAdamWState cpu_state;
     // Its layout and checkpoint containers (fork ledger T21)
     surogate_fork::cpu_adamw_checkpoint::CpuAdamWCheckpoint cpu_checkpoint;
+    // The worker of the pipelined CPU step (fork ledger T122); declared after the state it writes, so it is joined first.
+    std::unique_ptr<surogate_fork::cpu_step_pipeline::UpdatePipeline> fork_pipeline;
 
     /// Lays out and allocates the CPU step's moments over the masters it updates (fork ledger T21; a tied
     /// lm_head's master is the embedding's, T10, and is stepped once). The first CPU step and a resume both start
@@ -707,7 +711,7 @@ void AdamW8BitOptimizer::prepare_for_graph(dsl::DslModel& model,
 }
 
 void AdamW8BitOptimizer::step_cpu_streaming(dsl::DslModel& model,
-                                            NCCLCommunicator& /*comm*/,
+                                            NCCLCommunicator& comm,
                                             float learning_rate,
                                             float beta_1,
                                             float beta_2,
@@ -725,7 +729,11 @@ void AdamW8BitOptimizer::step_cpu_streaming(dsl::DslModel& model,
     model.mGrads->wait_all_offloads(stream);
 
     // 3. Compute gradient norm on CPU from offloaded gradients.
-    double norm_sq = cpu_gradient_norm_squared(model.mGrads->get_cpu_grads_map(), model.mGrads->param_names());
+    // Fork ledger T123: the same sum, from the per-tensor sums the last backward took (surogate_fork/cpu_norm_partials.h).
+    const auto* fork_partials = model.mGrads->fork_norm_partials();
+    double norm_sq = fork_partials
+                         ? fork_partials->combine(model.mGrads->get_cpu_grads_map(), model.mGrads->param_names())
+                         : cpu_gradient_norm_squared(model.mGrads->get_cpu_grads_map(), model.mGrads->param_names());
     float raw_norm = static_cast<float>(std::sqrt(norm_sq));
 
     float token_scale = 1.0f;
@@ -760,6 +768,26 @@ void AdamW8BitOptimizer::step_cpu_streaming(dsl::DslModel& model,
     // has laid out and filled it already (fork ledger T21).
     auto& cpu_state = mImpl->cpu_state;
     mImpl->ensure_cpu_streaming_state(model);
+
+    // Fork ledger T122 (surogate_fork/cpu_step_pipeline.h): the loop's calls, prepared here, run on a worker thread
+    // while the next forward is enqueued; each read of a master waits for its own update.
+    if (surogate_fork::cpu_step_pipeline::enabled() && comm.world_size() == 1 && !stream_is_capturing(stream)) {
+        if (!mImpl->fork_pipeline) {
+            mImpl->fork_pipeline =
+                std::make_unique<surogate_fork::cpu_step_pipeline::UpdatePipeline>(model.mGrads.get());
+        }
+        surogate_fork::cpu_step_pipeline::start_step(
+            *mImpl->fork_pipeline,
+            mImpl->cpu_checkpoint,
+            cpu_state,
+            [&](const std::string& name) -> Tensor& { return model.mWeightManager->get_master(name); },
+            [&](const std::string& name) -> const Tensor& { return model.mGrads->get_cpu_grad(name); },
+            {learning_rate, beta_1, beta_2, t, epsilon, weight_decay, grad_scale});
+        model.mWeightManager->invalidate();
+        model.mWeightManager->sync_work_from_master(stream);
+        record_event_if_not_capturing(rs.OptimizerDone, stream);
+        return;
+    }
 
     // 5. Per-parameter CPU optimizer step
     for (const auto& slot : mImpl->cpu_checkpoint.slots()) {

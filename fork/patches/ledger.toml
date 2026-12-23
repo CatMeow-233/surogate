@@ -3268,3 +3268,133 @@ fork_files = [
 ]
 tests = ["fork/patches/tests/native/test_fp8_matrix_rate.py"]
 conflict_history = []
+
+[[topic]]
+id = "T121"
+title = "cpu_training: opt-in block gradients accumulated on the card, one copy to the host per optimizer step"
+commits = []
+switch = "SUROGATE_FORK_CPU_GRAD_RESIDENT=auto | <N> (default unset or 0: upstream's streaming); auto takes every block layer whose BF16/FP32 gradients fit under cudaMemGetInfo free minus SUROGATE_FORK_CPU_GRAD_RESIDENT_MARGIN_MIB (default 2048), in layer order, chosen once at micro-step 1 of the first optimizer step with GA > 1 and used from the next step on; <N> caps it at N layers; one GPU only (num_shards 1), GA > 1 only (a step with one micro-step streams); any other value throws std::invalid_argument naming the variable; read once per process. Results are bit-identical for BF16 gradients (the device addition is upstream's host expression, checked over all 2^32 operand pairs); FP32 gradients equal except NaN payloads; costs device memory (Qwen3-8B 13.9 GB, Qwen3-4B 7.3 GB for all layers), so the default stays upstream's; auto keeps what it took until the grad store is destroyed, so later allocations (evaluation with other shapes, lazily sized arenas, other processes) get only the margin, and recompute: auto (T93) does not probe under cpu_training with this switch set (its probe would measure T121's margin; surogate/_fork/recompute_auto.py); native co-located GRPO (T94) refuses cpu_training; not in the quick profile train-cpu.env for that reason"
+# python-rl R16, train-native #22 prerequisite. Upstream keeps no device storage for block gradients under
+# cpu_training: every micro-step copies each layer's gradient D2H and, from micro-step 1 on, a host function adds the
+# staged copy into the host gradient (2 B/param over PCIe per micro-step plus 6 B/param of host DRAM traffic after the
+# first; Qwen3-8B GA=4: 55.6 GB D2H and 125 GB of host additions a step, which share host DRAM with the weight gathers
+# and, under T122, with the CPU update). Resident layers: micro-step 0 copies the slot device to device into the
+# layer's accumulator and calls T13's before_copy for the host buffer the last copy covers; later micro-steps add the
+# slot into it (resident_grad_add, BF16 round to nearest even with NaN -> 0x7fff, __fadd_rn, no fast math in
+# surogate-common's CUDA flags); the last micro-step copies the accumulator to the host gradient; the slot's d2h_done
+# is recorded after the device work; wait_all_offloads flushes the accumulators when the step ended without its last
+# micro-step (as T92 does). Hooks: dsl_grad_store.h declares the fork_* members and the state, dsl_grad_store.cpp calls
+# fork_begin_step (micro-step 0), fork_plan_resident (micro-step 1), fork_offload_resident (offload_layer_grads after
+# the compute/reduce waits), fork_flush_resident (wait_all_offloads after the event waits, before the synchronize),
+# fork_init_streaming (end of allocate_streaming_buffers); the members are defined in
+# fork/native/src/cpu_grad_store_fork.cpp. Kernel (sm_120a, nvcc 13.5): 34 registers, no local memory, no calls,
+# 128-bit loads and stores, FADD without .FTZ. Every decision of the protocol (begin_step, should_plan, layer_entries,
+# offload_layer, flush) lives in cpu_grad_resident.h; the members only look tensors up and forward the requests to
+# CUDA (pinned), and the state is one StepState member (dsl_grad_store.h includes the header). CPU proof:
+# test_cpu_step_overlap.py (all operand pairs against upstream's cast and T14's loop; cpu_grad_resident_protocol_check.cpp
+# runs that shared protocol against a model of upstream's host path with the real T13 recorder, BF16 and FP32
+# tensors, early-ending and GA=1 steps, memset mode on and off, T13 zeroing no more, and is rebuilt against five planted
+# mutants of the header, each of which must fail). Device memory: auto takes what is free at that moment minus the
+# margin and keeps it until the grad store is destroyed; see the switch text for the combinations. GPU-unverified (fork/docs/performance.md "cpu_training 的 CPU 步与下一步重叠（T121–T123）").
+files = [
+    "csrc/src/runtime/dsl/dsl_grad_store.h",
+    "csrc/src/runtime/dsl/dsl_grad_store.cpp",
+]
+fork_files = [
+    "fork/native/include/surogate_fork/cpu_grad_resident.h",
+    "fork/native/src/cpu_grad_resident.cu",
+    "fork/native/src/cpu_grad_store_fork.cpp",
+    "fork/native/cmake/fork_native.cmake",
+    "fork/native/tests/host/cpu_step_overlap_check.cpp",
+    "fork/native/tests/host/cpu_grad_resident_protocol_check.cpp",
+    "fork/patches/tests/native/test_cpu_step_overlap.py",
+    "fork/native/bench/cpu-step-overlap/model.py",
+    "surogate/_fork/recompute_auto.py",
+    "fork/patches/tests/native/test_recompute_auto.py",
+]
+tests = ["fork/patches/tests/native/test_cpu_step_overlap.py", "fork/patches/tests/native/test_recompute_auto.py"]
+conflict_history = []
+
+[[topic]]
+id = "T122"
+title = "cpu_training: opt-in CPU AdamW update pipelined tensor by tensor into the next forward, exact clipping kept"
+commits = []
+switch = "SUROGATE_FORK_CPU_STEP_PIPELINE=1 (default unset or 0: upstream's serial step); one GPU (world size 1), not capturing; any other value throws std::invalid_argument naming the variable; read once per process. Results are bit-identical to the serial step (masters, moments of both codecs, norm, checkpoints), but off by default because the worker's DRAM traffic and OpenMP team now overlap the forward's gathers and launches, which can cost time; unmeasured"
+# python-rl R27, train-native #22. Exact clipping: the global norm, clip factor and grad_scale are computed on the rank
+# thread first, as upstream; nothing of the update can start before (every element reads grad_scale). Then
+# start_step (fork/native/src/cpu_step_slot.cpp) resolves every slot in slot order with upstream's calls (get_master,
+# get_cpu_grad, the size check, the kernel choice: prepare_fp32 = upstream's three FP32-moment branches, pinned;
+# CpuAdamWCheckpoint::prepare_8bit for T38, step_8bit is prepare_8bit()()); a throw while resolving runs the prepared
+# prefix on the rank thread and rethrows (upstream's state and error). Otherwise UpdatePipeline runs one job per master
+# on a worker thread started from the rank thread (inherits its affinity; OpenMP serial group of the grad store, as
+# T14's host functions; the rank thread joins that group from micro-step 0); a job a reader waits for runs next, else
+# embedding, blocks[0..], the rest (slots are in sorted name order). Readers: DslWeightManager calls wait_master before
+# each conversion in gather_block and gather_non_block (drain_all when capturing), in get_master, synchronize_master,
+# gather_full_master, sync_work_from_master and iterate_tensors, and in get when it hands out the master itself (the
+# Gemma4 PLI embedding under cpu_training has no work copy and is read by the embedding kernel from mapped host memory); T21's MomentContainer::iterate_tensors and
+# DslGradStore::start_micro_step(0) call drain_all. step_cpu_streaming then does invalidate, sync_work_from_master and
+# the OptimizerDone record and returns, as after upstream's loop. Lifetime: the Impl member fork_pipeline is declared
+# after cpu_state and cpu_checkpoint (joined first); DslModel destroys mOptimizer before mWeightManager and mGrads. An
+# exception on the rank thread leaves the worker running; later readers wait, so they see the completed update. An
+# exception inside a job (no throwing operation in the loops) stops the worker; it is rethrown once at the next wait or
+# drain, and then the updated set is not upstream's slot prefix. The rank thread blocks in gather_block(l+1), which
+# handle_layer_start calls before enqueuing compute(l): one layer of lag. Estimates (model.py, not measured): C8 (8B,
+# GA=4, 4k tokens) -1.9%, with T123 -2.5%, with T121+T123 -4.3%; GA=1 with 16k tokens -14% (8B and 4B); these leave out
+# the activation offload cpu-offload.yaml turns on (model.py --act-bytes: the residual alone gives -1.7%, -2.2%, -4.1%
+# and -12.8%). CPU proof:
+# test_cpu_step_overlap.py against a copy of upstream's loop (pinned statement by statement) for both codecs, BF16/FP32
+# masters, tied/untied heads, 1-4 threads, a reader checking each master right after its wait, a checkpoint read of the
+# moments, the three error cases and a busy destructor. GPU-unverified.
+files = [
+    "csrc/src/runtime/optimizers/adamw_8bit_optimizer.cpp",
+    "csrc/src/runtime/dsl/dsl_weight_manager.cpp",
+    "csrc/src/runtime/dsl/dsl_grad_store.cpp",
+]
+fork_files = [
+    "fork/native/include/surogate_fork/cpu_step_pipeline.h",
+    "fork/native/include/surogate_fork/cpu_step_slot.h",
+    "fork/native/src/cpu_step_pipeline.cpp",
+    "fork/native/src/cpu_step_slot.cpp",
+    "fork/native/include/surogate_fork/cpu_adamw_checkpoint.h",
+    "fork/native/src/cpu_adamw_checkpoint.cpp",
+    "fork/native/src/cpu_grad_store_fork.cpp",
+    "fork/native/cmake/fork_native.cmake",
+    "fork/native/tests/host/cpu_step_overlap_check.cpp",
+    "fork/patches/tests/native/test_cpu_step_overlap.py",
+    "fork/patches/tests/native/test_cpu_adamw_checkpoint.py",
+    "fork/native/bench/cpu-step-overlap/model.py",
+]
+tests = ["fork/patches/tests/native/test_cpu_step_overlap.py", "fork/patches/tests/native/test_cpu_adamw_checkpoint.py"]
+conflict_history = []
+
+[[topic]]
+id = "T123"
+title = "cpu_training: opt-in per-tensor gradient norms taken on the host during the last backward"
+commits = []
+switch = "SUROGATE_FORK_CPU_NORM_IN_BACKWARD=1 (default unset or 0: upstream's norm pass after the backward); one GPU; any other value throws std::invalid_argument naming the variable; read once per process. The norm is bit-identical (the same per-tensor doubles added in upstream's order); off by default because the pass now runs on the grad store's copy stream during the last backward and can delay the next layer's gradient copy when host DRAM is saturated; unmeasured"
+# The only part of the CPU step that may start before the global norm is known is the norm's own per-tensor sums. At
+# the last micro-step DslGradStore enqueues NormPartials::run_layer as a host function after the layer's last host
+# write on that stream (micro-step-0 D2H at GA=1, T14's addition, T121's accumulator copy) and records slot.accum_done
+# after it for wait_all_offloads. run_layer calls upstream's cpu_gradient_norm_squared with the one tensor (same code
+# and switches, T39 included), in the grad store's OpenMP serial group. step_cpu_streaming calls combine(), which
+# repeats upstream's visit (names in order, missing or null skipped, a seen pointer skipped) and uses a sum taken in
+# this step's generation, else computes it (non-block gradients, steps ending early). Hooks: the one-line ternary at
+# step 3 of step_cpu_streaming, fork_after_final_host_write in offload_layer_grads after upstream's push of
+# accum_done, the accessor fork_norm_partials() in dsl_grad_store.h. Estimate (model.py): hides 0.21 s of 8B's 0.25 s
+# norm pass, -0.7% at C8, -2.1% at GA=1. CPU proof: combine() against cpu_gradient_norm_squared bit for bit (tied and
+# untied, BF16/FP32, missing and null names, special values, 1-4 threads, stale partials of an earlier step).
+files = [
+    "csrc/src/runtime/optimizers/adamw_8bit_optimizer.cpp",
+    "csrc/src/runtime/dsl/dsl_grad_store.h",
+    "csrc/src/runtime/dsl/dsl_grad_store.cpp",
+]
+fork_files = [
+    "fork/native/include/surogate_fork/cpu_norm_partials.h",
+    "fork/native/src/cpu_norm_partials.cpp",
+    "fork/native/src/cpu_grad_store_fork.cpp",
+    "fork/native/cmake/fork_native.cmake",
+    "fork/native/tests/host/cpu_step_overlap_check.cpp",
+    "fork/patches/tests/native/test_cpu_step_overlap.py",
+]
+tests = ["fork/patches/tests/native/test_cpu_step_overlap.py"]
+conflict_history = []

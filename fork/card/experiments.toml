@@ -846,6 +846,7 @@ excluded = [
     "T93（recompute: auto，容差类）：开了 offload_saved_tensors 与 offload_residual 时 auto 不探测、直接选 true，与默认相同",
     "T100（SUROGATE_FORK_MICRO_BATCH=auto）：结果不同类（micro-batch 的切分改变求和顺序、dropout 与评估）；T101 只多一行日志，没有开关",
     "T50（评估打包）：packed 与默认相比是结果不同类（按 token 加权的 loss）",
+    "T121（块梯度在卡上累加）：结果逐位相同，但 auto 在第一个 GA>1 的步占去当时的空闲显存、只留 2 GiB 余量，直到进程结束，之后的评估与晚分配的缓冲只剩余量；估计在 65 GB/s 的主机 DRAM 上只快 0.3%。它有自己的 T121 行",
 ]
 priority = 5
 est_s = 600
@@ -4709,3 +4710,139 @@ refute_text = "步时间不变或更长，或 B 侧 OOM：看 T111-probe 的 moe
 reads_text = "日志中 [moe fp8] 的行（每个形状一次 fp8_bs ran，没有 BF16 kept）、nsys 里每层前向的 GemmGrouped 由 BF16 换成 FP8：人工。"
 priority = 4
 est_s = 1500
+
+# -- cpu_training：CPU 步与下一步重叠（T121–T123），C8 = cpu-offload.yaml 改为 Qwen3-8B --------------------------
+# 预期都出自 fork/native/bench/cpu-step-overlap/model.py 的估计（输入：GEMM 150 TF、PCIe 45 GB/s、主机 DRAM 65 GB/s），
+# 不是测量；主机 DRAM 带宽与 PCIe 带宽量出来之后用 --dram/--pcie 重跑模型，再与这里的结果对照。
+
+[[experiment]]
+id = "T121"
+topic = "T121"
+title = "cpu_training：块梯度在卡上累加，每个优化器步只拷一次到主机"
+source = "fork/docs/performance.md#cpu_training-的-cpu-步与下一步重叠t121t123"
+workload = "sft"
+model = "qwen3-8b"
+class = "identical"
+vars = { base_yaml = "examples/training/cpu-offload.yaml", steps = "20" }
+b = { env = { SUROGATE_FORK_CPU_GRAD_RESIDENT = "auto" } }
+b_expect = ['\[surogate fork T121\] resident block gradients: [1-9]\d* of']
+primary = "step_ms"
+reads = ["step_ms", "tok_s", "peak_mib"]
+expect = [{ metric = "step_ms", verdict = "better" }]
+refute = [{ metric = "step_ms", verdict = "worse" }]
+pass = "loss 与梯度范数逐位相同（第 1 步照上游流式，第 2 步起累加）；第 6 步起步时间更短。估计：主机 DRAM 65 GB/s 时只快 0.3%（主机加法本来藏在反向下），50 GB/s 时快 5.7%，40 GB/s 时快 12%。显存峰值变大是预期的（8B 全部 36 层 13.9 GB）。"
+refute_text = "步时间更长，或 T121 一行写出 0 层（显存不够，余量 SUROGATE_FORK_CPU_GRAD_RESIDENT_MARGIN_MIB 可调小）；逐位不同则否定 T121。"
+reads_text = "T121 一行的层数与 MiB；nsys 中 micro-step 1–3 的块梯度 D2H 应消失、只剩最后一个 micro-step 的拷贝：人工。主机 DRAM 带宽（Intel PCM 或 AMD uProf）记在“机器”一节。"
+priority = 3
+est_s = 900
+
+[[experiment]]
+id = "T122"
+topic = "T122"
+title = "cpu_training：CPU AdamW 按张量流水进下一步的前向（精确裁剪不变）"
+source = "fork/docs/performance.md#cpu_training-的-cpu-步与下一步重叠t121t123"
+workload = "sft"
+model = "qwen3-8b"
+class = "identical"
+vars = { base_yaml = "examples/training/cpu-offload.yaml", steps = "20" }
+b = { env = { SUROGATE_FORK_CPU_STEP_PIPELINE = "1" } }
+b_expect = ['\[surogate fork T122\] CPU AdamW update pipelined']
+primary = "step_ms"
+reads = ["step_ms", "tok_s", "peak_mib"]
+expect = [{ metric = "step_ms", verdict = "better" }]
+refute = [{ metric = "step_ms", verdict = "worse" }]
+pass = "loss 与梯度范数逐位相同；步时间更短。估计：C8（GA=4、每个 micro-step 4096 token）只快 1.9%，因为只有下一步第一个 micro-step 的前向（约 0.4 s）能盖住约 2.8 s 的更新；GA=1 的 T122-ga1 一行才是主要收益。"
+refute_text = "步时间更长：更新与前向的权重 H2D 争主机 DRAM，或 worker 的 OpenMP team 与 rank 线程争 CPU；看 top -H 与 nsys 的 CPU 采样。逐位不同则否定 T122。"
+reads_text = "nsys：最后一个反向 kernel 到下一步第一个前向 kernel 的空隙应从约 3 s 降到约 0.7 s，前向中各层之间出现等待：人工。"
+priority = 3
+est_s = 900
+
+[[experiment]]
+id = "T122-ga1"
+topic = "T122"
+title = "cpu_training：CPU AdamW 流水进下一步前向，GA=1、每个 micro-step 16384 token（Qwen3-8B）"
+source = "fork/docs/performance.md#cpu_training-的-cpu-步与下一步重叠t121t123"
+workload = "sft"
+model = "qwen3-8b"
+class = "identical"
+vars = { base_yaml = "examples/training/cpu-offload.yaml", steps = "20" }
+set = { per_device_train_batch_size = "8", gradient_accumulation_steps = "1" }
+b = { env = { SUROGATE_FORK_CPU_STEP_PIPELINE = "1", SUROGATE_FORK_CPU_NORM_IN_BACKWARD = "1" } }
+b_expect = ['\[surogate fork T122\] CPU AdamW update pipelined', '\[surogate fork T123\] block gradient norms']
+primary = "step_ms"
+reads = ["step_ms", "tok_s", "peak_mib"]
+expect = [{ metric = "step_ms", min_ratio = 1.05 }]
+refute = [{ metric = "step_ms", verdict = "worse" }]
+pass = "loss 与梯度范数逐位相同；步时间短约 16%（估计 9.89 → 8.34 s，FP32 矩）。A 侧放不下（OOM）时把 per_device_train_batch_size 降到 4 再测，记下实际的 token 数。"
+refute_text = "快不到 5%：前向比估计短，或更新受 H2D 的 DRAM 争用拖慢；用实测的主机 DRAM 与 PCIe 带宽重跑 model.py 对照。"
+priority = 3
+est_s = 900
+
+[[experiment]]
+id = "T123"
+topic = "T123"
+title = "cpu_training：各张量的梯度范数在最后一个反向中求"
+source = "fork/docs/performance.md#cpu_training-的-cpu-步与下一步重叠t121t123"
+workload = "sft"
+model = "qwen3-8b"
+class = "identical"
+vars = { base_yaml = "examples/training/cpu-offload.yaml", steps = "20" }
+b = { env = { SUROGATE_FORK_CPU_NORM_IN_BACKWARD = "1" } }
+b_expect = ['\[surogate fork T123\] block gradient norms']
+primary = "step_ms"
+reads = ["step_ms", "tok_s", "peak_mib"]
+expect = [{ metric = "step_ms", verdict = "better" }]
+refute = [{ metric = "step_ms", verdict = "worse" }]
+pass = "梯度范数与 loss 逐位相同；步时间至多短 8B 范数一遍的时间（16.4 GB / 主机 DRAM 带宽，约 0.25 s；估计 C8 快 0.7%）。在噪声内不变不算失败。"
+refute_text = "步时间更长：最后一个反向的拷贝 stream 被范数的主机函数拖住（主机 DRAM 已满）。"
+priority = 4
+est_s = 900
+
+[[experiment]]
+id = "T121-T123"
+topic = "T122"
+title = "cpu_training：T121、T122、T123 一起（Qwen3-8B 与 Qwen3-4B，C8 的设置）"
+source = "fork/docs/performance.md#cpu_training-的-cpu-步与下一步重叠t121t123"
+workload = "sft"
+class = "identical"
+matrix = { m = ["qwen3-8b", "qwen3-4b"] }
+id_format = "T121-T123-{m}"
+model = "{m}"
+vars = { base_yaml = "examples/training/cpu-offload.yaml", steps = "20" }
+b = { env = { SUROGATE_FORK_CPU_GRAD_RESIDENT = "auto", SUROGATE_FORK_CPU_STEP_PIPELINE = "1", SUROGATE_FORK_CPU_NORM_IN_BACKWARD = "1" } }
+b_expect = ['\[surogate fork T122\] CPU AdamW update pipelined']
+primary = "step_ms"
+reads = ["step_ms", "tok_s", "peak_mib"]
+expect = [{ metric = "step_ms", verdict = "better" }]
+refute = [{ metric = "step_ms", verdict = "worse" }]
+pass = "逐位相同；估计 8B 快 4.3%、4B 快 4.2%（主机 DRAM 65 GB/s；50 GB/s 时 9.1% 与 8.1%）。再加 SUROGATE_FORK_CPU_ADAMW_8BIT=1（结果不同类，单独记）时估计 8B 快 5.0%。"
+refute_text = "比单独的 T121、T122 都慢：三者在主机 DRAM 上互相争用，按各自的行找出是哪一个。"
+combines = "T121"
+priority = 3
+est_s = 1800
+
+[input.gemma4-e2b]
+kind = "model"
+desc = "Gemma 4 E2B（Hub，有逐层输入的 PLI embedding；需要接受 Gemma 的许可）"
+hub = "google/gemma-4-E2B-it"
+
+[[experiment]]
+id = "T122-gemma4-pli"
+topic = "T122"
+title = "cpu_training：流水的 CPU 更新与没有 work 副本的 master（Gemma4 的 PLI embedding）"
+source = "fork/docs/performance.md#cpu_training-的-cpu-步与下一步重叠t121t123"
+workload = "sft"
+model = "gemma4-e2b"
+class = "identical"
+vars = { base_yaml = "examples/training/cpu-offload.yaml", steps = "6" }
+b = { env = { SUROGATE_FORK_CPU_STEP_PIPELINE = "1" } }
+b_expect = ['\[surogate fork T122\] CPU AdamW update pipelined']
+primary = "step_ms"
+reads = ["step_ms", "tok_s", "peak_mib"]
+expect = [{ metric = "step_ms", verdict = "better" }]
+refute = [{ metric = "step_ms", verdict = "worse" }]
+pass = "第 2 步起每步 loss 与梯度范数逐位相同，重复一次也相同：PLI embedding 的 master 由 embedding kernel 直接读（没有 work 副本），DslWeightManager::get 交出它之前等它的更新。步时间是次要的。"
+refute_text = "任何一步的 loss 或梯度范数与 A 不同，或两次 B 互不相同：有读者没有等更新，否定 T122。"
+reads_text = "第 2–6 步的 loss 与梯度范数逐位比较：自动（identical 类）。"
+priority = 3
+est_s = 600

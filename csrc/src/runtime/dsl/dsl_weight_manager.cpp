@@ -29,6 +29,7 @@
 #include "utilities/tensor.h"
 #include "utilities/utils.h"
 #include "surogate_fork/nonblock_reuse.h"
+#include "surogate_fork/cpu_step_pipeline.h"  // fork ledger T122
 
 #include <cuda_runtime.h>
 
@@ -726,10 +727,12 @@ Tensor& DslWeightManager::get(const std::string& name) {
         throw std::runtime_error("DslWeightManager: missing parameter " + name);
     }
     // Return work tensor if available, otherwise master
-    if (it->second.work.Data) {
+    if (it->second.work.Data && it->second.work.Data != it->second.master.Data) {
         return it->second.work;
     }
-    return it->second.master;
+    // Fork ledger T122: a kernel reads this master itself (cpu_training's PLI embedding, an aliased work copy).
+    surogate_fork::cpu_step_pipeline::wait_master(it->second.master.Data);
+    return it->second.work.Data ? it->second.work : it->second.master;
 }
 
 const Tensor& DslWeightManager::get(const std::string& name) const {
@@ -737,10 +740,11 @@ const Tensor& DslWeightManager::get(const std::string& name) const {
     if (it == mWeights.end()) {
         throw std::runtime_error("DslWeightManager: missing parameter " + name);
     }
-    if (it->second.work.Data) {
+    if (it->second.work.Data && it->second.work.Data != it->second.master.Data) {
         return it->second.work;
     }
-    return it->second.master;
+    surogate_fork::cpu_step_pipeline::wait_master(it->second.master.Data);  // fork ledger T122, as above
+    return it->second.work.Data ? it->second.work : it->second.master;
 }
 
 bool DslWeightManager::has(const std::string& name) const {
@@ -770,6 +774,7 @@ Tensor& DslWeightManager::get_master(const std::string& name) {
         throw std::runtime_error("DslWeightManager: missing parameter " + name);
     }
     if (mForkStaging) mForkStaging->forget_master(it->second.master.Data);  // the caller may write it (fork ledger T92)
+    surogate_fork::cpu_step_pipeline::wait_master(it->second.master.Data);  // its CPU update first (fork ledger T122)
     return it->second.master;
 }
 
@@ -779,6 +784,7 @@ void DslWeightManager::synchronize_master(const std::string& name, cudaStream_t 
 
     auto& entry = it->second;
     if (mForkStaging) mForkStaging->forget_master(entry.master.Data);  // fork ledger T92
+    surogate_fork::cpu_step_pipeline::wait_master(entry.master.Data);  // fork ledger T122
     if (entry.work.Data && entry.work.Data != entry.master.Data) {
         // Copy work back to master (for offloaded weights after optimizer update)
         if (entry.master.DType == entry.work.DType) {
@@ -816,6 +822,7 @@ void DslWeightManager::sync_work_from_master(cudaStream_t stream) {
             (kv.first == mEmbeddingName || kv.first == mLmHeadName || kv.first == mFinalNormName)) {
             continue;  // Shared/special non-block weights are gathered on demand in cpu_training.
         }
+        surogate_fork::cpu_step_pipeline::wait_master(entry.master.Data);  // fork ledger T122
         try {
             convert_to_work(entry.master, entry.work, stream);
         } catch (const std::exception& e) {
@@ -870,6 +877,7 @@ Tensor DslWeightManager::gather_full_master(const std::string& name, NCCLCommuni
     if (!entry.master_sharded || entry.global_shape.empty() || mConfig.num_shards <= 1) {
         throw std::logic_error("DslWeightManager::gather_full_master: " + name + " is not sharded");
     }
+    surogate_fork::cpu_step_pipeline::wait_master(entry.master.Data);  // fork ledger T122
     // A master in a storage format (FP8 with its scale, the NVFP4 stream blob) is not the weight
     // an export writes; only plain floating-point masters are exported gathered.
     const ETensorDType dtype = entry.master.DType;
@@ -967,6 +975,7 @@ void DslWeightManager::gather_block(int layer_idx, NCCLCommunicator& comm, cudaS
         }
 
         Tensor& work = buf_it->second;
+        surogate_fork::cpu_step_pipeline::wait_master(entry.master.Data);  // its CPU update first (fork ledger T122)
 
         if (entry.master_sharded) {
             // Sharded: copy/convert local shard into staging buffer, then all-gather into full work tensor.
@@ -1134,6 +1143,9 @@ void DslWeightManager::gather_non_block(WeightGatherStatus& status,
     if (!capturing && (!mConfig.cpu_training || mConfig.resident_nonblock) && status.version == mVersion) {
         return;
     }
+    // Fork ledger T122: its CPU update first; a captured conversion reads the master again at every replay.
+    capturing ? surogate_fork::cpu_step_pipeline::drain_all()
+              : surogate_fork::cpu_step_pipeline::wait_master(entry->master.Data);
     if (!capturing) {
         CUDA_CHECK(cudaStreamWaitEvent(stream, status.done_event, 0));
     }
@@ -1254,6 +1266,7 @@ void DslWeightManager::iterate_tensors(const std::function<void(std::string, con
         auto it = mWeights.find(name);
         if (it == mWeights.end()) continue;
         if (it->second.tied_alias) continue;  // the embedding's master, saved once under its name
+        surogate_fork::cpu_step_pipeline::wait_master(it->second.master.Data);  // fork ledger T122
         if (it->second.master_sharded && !it->second.global_shape.empty()) {
             callback(name,
                      TensorShard(it->second.master, mConfig.shard_idx, mConfig.num_shards, it->second.global_shape));

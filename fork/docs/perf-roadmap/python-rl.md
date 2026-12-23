@@ -35,6 +35,8 @@
 | R13 | implemented, opt-in: `SUROGATE_FORK_MOE_ROLLOUT_POLICY=r3_corrected` (needs `routing_replay: true`; GLM refused); the routing rows of restored prefixes are carried over and a coverage gate stops a run with unrouted positions; not measured on a GPU | uncommitted | T118 | [performance.md](../performance.md#moe-的-r3_corrected-路由回放ledger-t118) |
 | R17 | implemented, opt-in: `SUROGATE_FORK_COLOCATE_KV_DTYPE` (`infer` passes `infer.kv_cache_dtype`; `fp8` = e4m3), priced by T94; the mismatch is logged per step (T120); not measured on a GPU | uncommitted | T119, T120 | [performance.md](../performance.md#sharedserver-的-kv-精度ledger-t119) |
 | R26 | not implemented: about 1.9-3.2 GiB at 8B and 2k tokens by the code (below the roadmap's 28-42k tokens), and the remap is not safe in the current code (one allocator for weights and run state, init-once run-state buffers, a stack that moves, a server whose KV capacity is fixed at construction); a record row measures the real figure | none | none | [performance.md](../performance.md#rollout-期间释放训练器-arenapython-rl-r26没有实现) |
+| R16 | implemented, opt-in: `SUROGATE_FORK_CPU_GRAD_RESIDENT=auto` keeps the block gradients of the layers that fit on the card and copies them to the host once per step; accumulated in BF16 with the host loop's rounding, so bit-identical to the host path (not FP32 as the item proposed, which would change the bits); the GPU norm was not built (T123 takes the host norm during the backward instead) | none yet | T121 | [performance.md](../performance.md#cpu_training-的-cpu-步与下一步重叠t121t123) |
+| R27 | implemented without speculation: exact clipping kept, the update pipelined into the next forward (`SUROGATE_FORK_CPU_STEP_PIPELINE=1`), the norm's per-tensor sums taken during the last backward (`SUROGATE_FORK_CPU_NORM_IN_BACKWARD=1`); speculation and stale clip not built (see the item) | none yet | T122, T123 | [performance.md](../performance.md#cpu_training-的-cpu-步与下一步重叠t121t123) |
 
 **Scope.** This report covers four subsystems:
 - grpo-loop: colocated GRPO, i.e. orchestrator, packer, rollout servers and trainer.
@@ -445,6 +447,7 @@ Ordering notes:
 - **Success.** Bitwise equality across M for all dtypes; training-phase GEMM time -40%; `mismatch_kl` 0.
 
 ### R16. GPU-resident gradients for cpu_training (follow-up to R2)
+- **Status: implemented (T121), opt-in, bit-identical for BF16 gradients; GPU-unmeasured.** The device accumulates each micro-step's slot into a BF16 buffer with the host loop's expression (round to nearest even from an FP32 sum), not in the GEMM epilogue in FP32, so the result is the host path's bit for bit. Layers are chosen once by free memory after a full step (`auto`) and the rest keep streaming. The model (`fork/native/bench/cpu-step-overlap/model.py`) finds the host additions already hidden under the backward at 65 GB/s host DRAM (−0.3% at 8B) and the gain growing as DRAM is slower (−5.7% at 50 GB/s, −12% at 40 GB/s): the 5090 host's DRAM bandwidth decides it.
 - **Evidence.**
   - The cpu_training constructor deliberately skips block gradients on the GPU (`dsl_grad_store.cpp:785-787`).
   - The micro-step-0 direct-D2H branch can be reused.
@@ -577,6 +580,7 @@ Ordering notes:
 - **Success.** +12 or more lanes at 2k context; rollout -20%; remap ≤ 0.3 s per switch.
 
 ### R27. Overlapped layer-wise CPU update with speculation (cpu_training)
+- **Status: implemented without speculation (T122, T123), opt-in, bit-identical; GPU-unmeasured.** Re-checked: the update cannot overlap the last backward without speculation (every element reads the clip factor), and speculation with rollback needs the old master and moments of every speculated layer (10 B/param, 82 GB for all of 8B) or a second pass, while the SFT clip-trigger rate is unmeasured (train-native Z11); the stale clip changes the result. What is built: the update runs on a worker while the next forward is enqueued (each master read waits for its own update) and the norm's per-tensor sums are taken during the last backward. Model estimate: −2.5% at W-8B-FFT-cpu as defined (GA=4, 4k tokens), −15.7% at GA=1 with 16k tokens.
 - **Evidence.**
   - A layer's master is not read again until the next forward gather, so updating it in place after its last backward is safe.
   - Horizontal GA=4 can hide only 0.25-0.4 of the update.

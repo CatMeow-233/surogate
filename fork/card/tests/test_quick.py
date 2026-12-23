@@ -238,7 +238,8 @@ def test_quick_runs_the_rows_then_bisects_the_ones_that_fail(quick_run):
     cpu = bis["ALL-cpu-8b"]
     assert cpu["kind"] == "correctness" and cpu["state"] == "done"
     assert cpu["culprits"] == ["SUROGATE_FORK_HOST_GRAD_ACCUM"] and cpu["culprit_topics"] == ["T14"]
-    assert cpu["final"]["correct"]["gate"] and len(cpu["final"]["vars"]) == 3
+    # every switch of the cpu_training profile but the culprit
+    assert cpu["final"]["correct"]["gate"] and len(cpu["final"]["vars"]) == len(P.parse(PROFILES / "train-cpu.env")) - 1
     state = json.loads((out / "state.json").read_text(encoding="utf-8"))["steps"]
     assert not any(k.startswith(("noise:", "warm:")) for k in state), "a quick session has no A/A and no warm-up"
     sides = [k.split(":")[3] for k in state if k.startswith("speed:ALL-kv-q8b-w8:")]

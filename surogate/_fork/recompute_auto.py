@@ -29,7 +29,9 @@ holds, so the choice is left to the user. ``recompute: auto`` makes it from a me
    the first step, from the free memory then (``fp8_weight_caches_fit``: copies + max(2 GiB, 10% of the card)), so
    recompute=false can switch off a cache that recompute=true would keep, and the probe's free figure cannot tell
    whether that is a gain. Setting ``fp8_weight_cache`` to ``on`` or ``off`` (or SUROGATE_ENABLE_FP8_WEIGHT_CACHE)
-   makes the cache the same in both and lets ``auto`` probe.
+   makes the cache the same in both and lets ``auto`` probe. Likewise ``cpu_training`` with
+   ``SUROGATE_FORK_CPU_GRAD_RESIDENT`` set (ledger T121): its accumulators take the free memory down to their own
+   margin at the probe's first step with GA > 1, so the probe would measure that margin.
 
 The decision is printed (``[recompute: auto] ...``) with the numbers it used. ``true`` and ``false`` are untouched:
 ``plan_recompute`` returns at once unless the config said ``auto``.
@@ -118,6 +120,12 @@ def blockers(config, env: dict | None = None) -> list[str]:
             env.get("SUROGATE_ENABLE_FP8_WEIGHT_CACHE") is None):
         reasons.append("fp8_hybrid LoRA with fp8_weight_cache: auto (recompute=false could switch the FP8 weight "
                        "cache off; set fp8_weight_cache to on or off to probe)")
+    # Fork ledger T121: its device accumulators take the free memory but SUROGATE_FORK_CPU_GRAD_RESIDENT_MARGIN_MIB at
+    # the first step with GA > 1, the probe's included, so the probe would measure T121's margin, not recompute=false.
+    resident = env.get("SUROGATE_FORK_CPU_GRAD_RESIDENT", "").strip()
+    if getattr(config, "cpu_training", False) and resident not in ("", "0"):
+        reasons.append("cpu_training with SUROGATE_FORK_CPU_GRAD_RESIDENT (T121 sizes its device accumulators from "
+                       "the free memory the probe would measure)")
     return reasons
 
 

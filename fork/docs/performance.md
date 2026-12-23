@@ -38,6 +38,7 @@
 | [MoE 的 r3_corrected 路由回放](#moe-的-r3_corrected-路由回放ledger-t118) | T118 |
 | [SharedServer 的 KV 精度](#sharedserver-的-kv-精度ledger-t119) | T119 |
 | [失配度量](#失配度量ledger-t120) | T120 |
+| [cpu_training 的 CPU 步与下一步重叠（T121–T123）](#cpu_training-的-cpu-步与下一步重叠t121t123) | T121、T122、T123 |
 
 尚未实现的改进项、要先在 5090 上跑的零代码实验和研究中发现的缺陷见[性能路线图](perf-roadmap/README.md)（2026 年 10 月无 GPU 的效率研究，按收益排序，标出各项在本分支的状态）。
 
@@ -2877,3 +2878,104 @@ fork/dev test patches -k "flash_intgrid or docmask_row_bound or keep_attention"
    - `moe … fp8_bs_speedup_cold`：T112 的分组 kernel 对上游 BF16 分组 GEMM 的倍数，只算 GEMM（路线图的目标：16k 行时至少 2.5 倍）。`fp8_bs_op_speedup_cold` 是 T112 实际替换的整个 op，含每次调用的激活量化（每个 MoE 层两次，重计算回放再两次）。估计（未测量）：W-A gate_up 16k 行的 BF16 GEMM 是 2×16384×1536×2048 = 1.03e11 FLOP，按约 110 TFLOP/s（路线图 #14 量到 8k 行 77–84、约 35k 行 141–153，16k 取中间）约 0.94 ms；量化读 64 MiB（abs_max）再读 64 MiB、写 32 MiB，约 160 MiB，按 1.79 TB/s 约 0.09 ms；GEMM 本身 2.5 倍（0.375 ms）时整个 op 约 0.94 / (0.375 + 0.09) ≈ 2.0 倍。所以第 3 步看 `fp8_bs_op_speedup_cold`；低于 1.3 倍时第 3 步大概率看不出。`routing=empty4` 的行检查零行的组（oracle 与逐位比较同样要通过）。
 2. T110（`T110-8b-lora`）：Qwen3-8B 的 `qwen3-lora-fp8.yaml`，50 步，A 不设开关，B 设 `SUROGATE_FORK_FP8_GEMM=cutlass_bs` 与 `SUROGATE_FORK_FP8_GEMM_TRACE=1`。B 的日志要有 `[fp8 gemm] cutlass_bs ran`，不应有 `the kernel declined` 或 `no sm_120a/sm_120f image`（后者说明构建没有 sm_120a 或 sm_120f 目标）。loss 曲线在 1e-2 的相对容差内（估计的界）。步时间中位数更短才算证实；估计见上（普通形式时约 −18%，cuBLASLt 已在 700 时约 −6%）。峰值显存应不变。
 3. T112（`T112-moe`）：LFM2-8B-A1B 的 `lfm25-lora-bf16.yaml`，B=2、GA=4，50 步；B 设 `SUROGATE_FORK_MOE_EXPERT_GEMM=fp8_bs`、`SUROGATE_FP8_MOE_WEIGHT_CACHE=1`、`SUROGATE_FP8_MOE_CACHE_BUDGET_MB=12288`、`SUROGATE_FORK_MOE_EXPERT_GEMM_TRACE=1`。日志要有 `[moe fp8] fp8_bs ran`，不应有 `BF16 kept`；峰值显存多出约 8 GB 的图像（放不下也是结果）；步时间更短才算证实（路线图估计约 −60 ms/micro-batch，未测量）；loss 只记录（结果不同类）。再用 `lfm25-lora-fp8.yaml` 跑同一对，看 fp8-hybrid 下的同一效果。
+
+## cpu_training 的 CPU 步与下一步重叠（T121–T123）
+
+路线图 python-rl R16、R27 与 train-native #22。全参 `cpu_training` 的一步在卡上做完全部 micro-step 的前向与反向之后，rank 线程在主机上先对全部主机梯度求范数，再对每个 master 调用一次 CPU AdamW，然后 binding 才返回、下一步的前向才开始（`AdamW8BitOptimizer::step_cpu_streaming`）。这段时间卡什么也不做。Qwen3-8B（8.19B 个参数，BF16 master，FP32 矩）每步的主机 DRAM 流量：范数 2 B/参数（16.4 GB），AdamW 22 B/参数（180 GB）；按 60–70 GB/s 是 2.6–3 s，按 50 GB/s 约 4 s。GA>1 时反向本身还给主机 DRAM 加上每个 micro-step 的块梯度 D2H（2 B/参数）和 micro-step 1 起的主机加法（6 B/参数）：8B、GA=4 时每步 55.6 GB D2H、125 GB 加法，与权重的 H2D 共用同一个主机 DRAM。
+
+三个开关都默认关闭，结果都与关闭时逐位相同（见下文“数值”），各在每个进程中第一次用到时读一次环境变量；三者都只在一张卡上起作用（`world_size` 1，没有 ZeRO 分片）：
+
+| 开关 | ledger | 作用 | 默认关闭的原因 |
+|---|---|---|---|
+| `SUROGATE_FORK_CPU_GRAD_RESIDENT=auto` 或 `<N>` | T121 | 选中的层的块梯度在卡上累加，每个优化器步只在最后一个 micro-step 拷一次到主机 | 占显存（8B 全部 36 层 13.9 GB，4B 7.3 GB） |
+| `SUROGATE_FORK_CPU_STEP_PIPELINE=1` | T122 | CPU AdamW 在一个 worker 线程上按张量运行，rank 线程同时排下一步的前向；每次读 master 只等它自己的更新 | 更新的 DRAM 流量与 OpenMP team 会与前向的权重 gather 和 kernel 排队重叠，可能更慢；没有测量 |
+| `SUROGATE_FORK_CPU_NORM_IN_BACKWARD=1` | T123 | 每个块梯度张量的平方和在最后一个反向中、它的主机梯度定下来之后就求，优化器步只把各张量的和加起来 | 这遍读取挪进了最后一个反向的拷贝 stream，主机 DRAM 已满时可能拖住下一层的梯度拷贝；没有测量 |
+
+其他值抛出 `std::invalid_argument` 并写出变量名。`SUROGATE_FORK_CPU_GRAD_RESIDENT_MARGIN_MIB`（默认 2048）是 T121 留给卡的余量。
+
+### 范数知道之前能开始什么
+
+精确裁剪要求每个元素的更新读 `grad_scale = token_scale × clip_scale`，`clip_scale = min(1, grad_clip / (范数 × token_scale))`，所以在全局范数知道之前，更新本身的任何一部分都不能开始而不改变结果。能提前的只有范数自己的组成部分：`cpu_gradient_norm_squared` 对每个张量按 T5 的固定块顺序求一个 double，再按名字顺序把张量的和加起来，各张量的和互不依赖，一个张量的主机梯度在最后一个 micro-step 写完之后就能求（T123）。之后更新必须等范数，但更新之间互不依赖，下一步的前向只需要它正在读的那个 master 已经更新（T122）。
+
+没有做的两种：先按不裁剪推测更新、裁剪时回滚（2509.21271 的做法），在 `clip_scale = 1` 的步上逐位相同，但回滚需要被推测的层的旧 master 与矩（BF16 master、FP32 矩每参数 10 字节，8B 全部推测要多 82 GB 主机内存，或者每层读写各一遍、比更新本身还多的流量），而 SFT 的裁剪触发率没有量过（train-native Z11）；用上一步的裁剪系数（stale clip）改变结果，不满足精确裁剪。
+
+### T121：块梯度在卡上累加
+
+上游 `cpu_training` 不给块梯度分配设备存储（`DslGradStore` 构造函数）；每层的梯度写进两个轮换的设备槽之一（`accumulate = false`），每个 micro-step 都 D2H，micro-step 1 起由主机函数加进主机梯度（`accumulate_staged_layer`，T14 是同一表达式的向量化）。
+
+开关打开后，`fork_plan_resident` 在第一个 GA>1 的优化器步的 micro-step 1 开始时选层（这时一次完整的前向与反向已经分配了运行中会惰性分配的 arena 与缓存，`cudaMemGetInfo` 看得到）：按层号顺序，只要这一层的 BF16/FP32 梯度装得进“空闲减余量”且没超过 N 层就选它，第一层装不下就停；为每个选中的梯度在卡上分配一份累加缓冲，打印一行 `[surogate fork T121] resident block gradients: k of L layers, … MiB`。选层的那一步照上游流式，下一步起累加。对一个选中的层，`offload_layer_grads` 在上游 D2H 所用的同一条 stream 上、在同样的 `compute_done`（多卡时 `reduce_done`）等待之后：
+
+- micro-step 0：设备到设备拷贝 槽 → 累加缓冲，并调用 T13 的 `before_copy()` 记下最后一次拷贝会整块覆盖主机缓冲，`zero_rest()` 不会 memset 它；
+- 之后的 micro-step：`resident_grad_add` 把槽加进累加缓冲；
+- 最后一个 micro-step：加完后把累加缓冲 D2H 到主机梯度；
+- 槽的 `d2h_done` 记在设备上的读取之后，槽读完才复用；一步没有走到最后一个 micro-step 就进入优化器时，`wait_all_offloads` 在等待之后、同步之前把所有累加缓冲拷到主机（与 T92 的非块补拷相同）。
+- 只有一个 micro-step 的步照上游流式（没有可累加的）。
+
+字节数（8B、GA=4，主机检查中的算术）：D2H 55.6 → 13.9 GB，主机加法 125 → 0 GB，卡上多 152.8 GB 的读写（按 1.6 TB/s 约 96 ms，放在拷贝 stream 上，与反向的计算重叠）。kernel（sm_120a，nvcc 13.5）：每线程 8 个 BF16、128 位读写，34 个寄存器，没有局部内存与调用，SASS 中的 `FADD` 不带 `.FTZ`。
+
+### T122：CPU 更新流水进下一步的前向
+
+`step_cpu_streaming` 照上游求范数、裁剪系数与 `grad_scale`，再调用 `fork/native/src/cpu_step_slot.cpp` 的 `start_step`：按槽的顺序、用上游循环的调用（`get_master`、`get_cpu_grad`、大小检查、按 dtype 与编码选 kernel：FP32 矩时 `prepare_fp32` 是上游的三个分支，测试逐句 pin；T38 的 8-bit 状态时 `CpuAdamWCheckpoint::prepare_8bit`，`step_8bit` 就是 `prepare_8bit()()`）准备好每个槽的调用。准备第 k 个槽时抛出的错误（大小不符、不支持的 dtype）先在 rank 线程上运行准备好的前 k 个槽再抛出，状态与异常都与上游的循环相同（上游更新前 k 个后在第 k 个抛出）。否则每个 master 成为 `UpdatePipeline` 的一个任务，`step_cpu_streaming` 照上游做 `invalidate()`、`sync_work_from_master()`、记录 `OptimizerDone` 后返回。
+
+worker 线程由 rank 线程创建（继承它的 CPU 掩码），OpenMP 并行区加入 grad store 的 serial group（与 T14 的主机函数相同；T122 或 T123 打开时 rank 线程从 micro-step 0 起也加入），三者的并行区从不同时运行。worker 一次运行一个任务：有读者在等的任务先运行，否则按下一步前向的顺序（embedding、`blocks[0]`、`blocks[1]`、…，其余最后；槽本身是 `DslParamStore` 的名字排序，`blocks[0]`、`blocks[10]`、…）。读者：`DslWeightManager` 在 `gather_block` 与 `gather_non_block` 的每次转换之前（捕获中的 stream 改为等全部）、在 `get_master`、`synchronize_master`、`gather_full_master`、`sync_work_from_master` 与 `iterate_tensors`（checkpoint 的保存与加载、导出）中先调用 `wait_master`，`get` 交出 master 本身时（cpu_training 下 Gemma4 的 PLI embedding 没有 work 副本，embedding kernel 直接读映射的 pinned master，也从不 gather）同样先等；T21 的矩容器 `MomentContainer::iterate_tensors` 与 `DslGradStore::start_micro_step(0)`（下一步第一次写主机梯度之前）调用 `drain_all`。`handle_layer_start(l)` 在排队第 l 层的计算之前先调用预取的 `gather_block(l+1)`，所以 rank 线程在第 l+1 层的更新上阻塞时，第 l 层的计算也还没排队：滞后一层（模型中计入了）。
+
+生命周期与异常：`Impl` 的成员 `fork_pipeline` 声明在 `cpu_state` 与 `cpu_checkpoint` 之后，先析构（析构时等任务做完）；`DslModel` 先析构 `mOptimizer`，再析构 `mWeightManager` 与 `mGrads`。rank 线程上的异常（下一步前向中的 OOM、KeyboardInterrupt）不影响 worker，之后任何读状态的地方都先等待，看到的是完整的更新，与串行步之后相同。任务内部的异常（AdamW 循环里没有会抛出的操作，能抛出的检查都在准备阶段）会让 worker 停下，在下一次等待或 drain 时抛出一次；这时已更新的槽不是上游的槽前缀，这是唯一与串行不同的情形。
+
+### T123：最后一个反向中求各张量的范数
+
+最后一个 micro-step 中，grad store 在一层的主机梯度最后一次写入之后（GA=1 时 micro-step 0 的 D2H，否则 T14 的主机加法，T121 的层是累加缓冲的 D2H），在同一条 stream 上排一个主机函数 `NormPartials::run_layer`，之后记录 `wait_all_offloads` 等待的 `accum_done`。主机函数对每个张量调用上游的 `cpu_gradient_norm_squared`（只给它这一个张量，返回 0.0 + 该张量的和 = 该和），所以由同一段编译后的代码、同样的开关（T39）求和。`step_cpu_streaming` 改为调用 `combine()`：按上游的方式访问名字（顺序相同，缺失或空的跳过，见过的指针跳过），这一步（`begin_step()` 的代）求过的张量取存下的和，其余（非块梯度、提前结束的步、失败的主机函数）当场调用上游函数。打开时打印一行 `[surogate fork T123] block gradient norms taken during the last backward`。
+
+### 数值
+
+- T121：BF16 梯度逐位相同。上游第 k 个 micro-step 之后的主机梯度是 h_k = bf16(float(h_{k−1}) + float(s_k))，h_0 = s_0；卡上是 acc_k = bf16_add(acc_{k−1}, s_k)，acc_0 = s_0；`bf16_add` 是主机函数的表达式（单精度加法就近舍入，设备上用编译器不收缩的 `__fadd_rn`；`surogate-common` 的 CUDA 选项没有 `--use_fast_math`，次正规数保留，主机上没有 FTZ/DAZ 时也一样；就近舍入到偶数，NaN 一律 0x7fff），主机检查在全部 2^32 个操作数对上与上游的转换和 T14 的循环逐位比较，并比较主机梯度：`cpu_grad_resident_protocol_check.cpp` 运行 grad store 实际调用的协议函数（`cpu_grad_resident.h` 中的 `begin_step`、`should_plan`、`layer_entries`、`offload_layer`、`flush`；grad store 的成员只查张量并把请求转给 CUDA，源码 pin 检查），对照上游主机路径的模型（真实的 T13 记录器，BF16 与 FP32 张量，memset 模式开与关，提前结束与 GA=1 的步），并对头文件的五个植入变异各编译运行一次，每个都必须失败。FP32 梯度除 NaN 的 payload 外相同（设备返回规范 NaN，x86 传播操作数的 payload），与 T14 对 FP32 的说明相同。
+- T122：masters、两种编码的矩、范数与 checkpoint 文件都与串行逐位相同：每个任务是一次上游 AdamW 调用，写自己的 master 与矩（T21 布局中互不重叠），读到 `drain_all` 之前没人写的梯度；循环中每个元素由一个线程按自己的输入计算，任务顺序与 team 大小都不改变任何一位（T5、T15、T38）。worker 的写入在 `wait_master` 返回之前完成（互斥锁的 release/acquire），读者的转换在返回之后才排队，它的 H2D 读到的是更新后的字节。主机检查对照上游循环的副本（Python 测试逐句 pin），覆盖两种编码、BF16 与 FP32 master、tied 与不 tied、1–4 个线程，一个读者在每次等待返回时立即比较字节，以及 checkpoint 读矩、三种异常与忙时析构。
+- T123：范数逐位相同（同样的 double 按同样的顺序相加）；对照上游函数检查 tied 与不 tied、BF16 与 FP32、缺失与空的名字、特殊值、1–4 个线程，以及上一步的旧和不被读到。
+
+### 与已有开关的组合
+
+- T13：T121 在 micro-step 0 为累加的层调用 `before_copy()`，`zero_rest()` 不清零它们（模型检查 T13 清零的字节不多于上游）；`SUROGATE_FORK_HOST_GRAD_MEMSET=1` 时照旧在步开始 memset，结果相同。
+- T14：未选中的层照旧走主机加法；`SUROGATE_FORK_GRAD_D2H_STREAM=1` 时 T121 的拷贝与加法、T123 的主机函数都在 grad store 自己的 stream 上，否则在 `side_stream` 上（与权重预取同一条）。T122 的 worker 与 T14 的主机函数在同一个 serial group 中，并行区从不同时运行。
+- T15、T38、T39：T122 的任务调用的就是这些开关选中的循环（T15 的向量化、T38 的 8-bit 编码），T123 调用的就是 T39 作用的求和；结果的类别不变（T38 仍是结果不同类，与它自己关闭时比较）。
+- T10、T21、T92：tied head 的 master 只有一个任务，读 lm_head 时等的就是 embedding 的那个；T21 的保存与恢复先等待；T92 的跳过路径不读 master，不等待，第一次转换前等待。
+- 多卡、ZeRO 与 CUDA graph：三者都不起作用（`cpu_training` 的配置本来就关闭 graph；T122 在捕获中的 stream 上不启动）。正在同时构建的 T93、T100 的探测训练器各有自己的优化器与流水线，析构时等完。
+- T121 的显存：`auto` 在第一个 GA>1 的优化器步的 micro-step 1 读一次 `cudaMemGetInfo`，取到只剩 `SUROGATE_FORK_CPU_GRAD_RESIDENT_MARGIN_MIB`（默认 2048）为止，直到 grad store 析构才释放。之后才分配显存的东西只剩这个余量：另一种形状的评估、晚分配的 arena 与缓存、同一张卡上的其他进程。要给它们留地方时调大余量，或写层数 `<N>` 让占用有上限。
+- T93（`recompute: auto`）：探测训练器跑的是本次运行的 GA，T121 打开时它自己的 grad store 会在探测的第一个 GA>1 步占去空闲显存，探测量到的就只是 T121 的余量，所以 `cpu_training` 加 `SUROGATE_FORK_CPU_GRAD_RESIDENT`（非 0）时 auto 不探测、直接选 true（`surogate/_fork/recompute_auto.py` 的 `blockers`，`test_cpu_training_with_resident_gradients_is_not_probed`）。C8 的配置开着 `offload_saved_tensors` 与 `offload_residual`，本来就不探测。
+- T94（按空闲显存定 rollout lane）：组合不会出现，原生 co-located GRPO 拒绝 `cpu_training`（`surogate/grpo/native_colocate.py` 的 `validate_configs`）。
+- T100（自动最大 micro-batch，正在同时构建）：同 T93，它的探测若带着 T121 跑，量到的也是 T121 的余量；T100 应像 T93 一样在 `cpu_training` 加 T121 时不探测，或先探测再让 T121 规划（T121 在真正运行的第一个 GA>1 步才规划，晚于探测）。这里没有改 T100 的代码。
+
+### 一步的离散事件模型（估计，不是测量）
+
+`python3 fork/native/bench/cpu-step-overlap/model.py`（只用标准库，0.4 s）按代码路径搭出一步的任务图：MainStream、`side_stream` 的 H2D、grad store 的 D2H stream、rank 线程与 T122 的 worker 是按序执行的通道；主机 DRAM 与 PCIe 的两个方向是共享资源（按 max-min 公平分配，每个 CPU 循环以 DRAM 速率为上限，拷贝以 PCIe 速率为上限）；两个预取槽、两个梯度槽、反向复用前向留下的两层、T92 的非块拷贝、T122 的一层滞后都按代码计入。输入（全部是假设，打印在输出第一行）：GEMM 150 TF，PCIe 每个方向 45 GB/s，主机 DRAM 65 GB/s，卡上 1.6 TB/s；Qwen3 的形状来自 Hugging Face 的 config（4B tied，8B 不 tied）。“等待”是最后一个反向 kernel 到下一步第一个前向 kernel 的空隙，“卡空闲”是一步中卡上没有前向、反向与 head kernel 的时间。
+
+| 配置（FP32 矩） | 基线（T13–T15、T92 开） | T123 | T122 | T122+T123 | T121（全部层） | T121+T122+T123 |
+|---|---:|---:|---:|---:|---:|---:|
+| 8B，GA=4，每个 micro-step 4096 token | 10.09 s（等待 3.13 s） | −0.7% | −1.9%（等待 0.69 s） | −2.5% | −0.3% | −4.3%（等待 0.47 s） |
+| 4B，同上 | 5.23 s（等待 1.53 s） | −1.0% | −2.0% | −3.0% | −0.1% | −4.2% |
+| 8B，GA=1，每个 micro-step 16384 token | 9.89 s（等待 3.12 s） | −2.1% | −13.6% | −15.7% | — | — |
+| 4B，同上 | 5.22 s（等待 1.53 s） | −2.1% | −13.7% | −15.8% | — | — |
+
+T38 的 8-bit 状态（10.25 B/参数）时：8B GA=4 基线 8.61 s，T121+T122+T123 −5.0%。主机 DRAM 带宽的敏感性（8B，GA=4，基线 → 三者一起）：50 GB/s 时 11.63 → 10.58 s（−9.1%），40 GB/s 时 13.64 → 11.60 s（−15.0%，其中 T121 单独 −12.1%），80 GB/s 时 9.50 → 9.09 s（−4.4%）；PCIe 30 GB/s 与 45 GB/s 差别不大（`model.py --sweep`、`--dram 40`）。
+
+上表没有计入激活的卸载：卡上各行的基础配置 `examples/training/cpu-offload.yaml` 打开了 `offload_residual` 与 `offload_saved_tensors`，它们在前向中 D2H、在反向中 H2D，与 T122 重叠的那段前向共用 PCIe 与主机 DRAM。`model.py --act-bytes B` 把它加进来：每层每个 micro-step 前向之后 D2H B × token 字节（两个缓冲，第 l 层的前向等第 l−2 层的 D2H），反向之前提前一层 H2D 同样的字节。只算 residual 时 B = 2 × hidden（BF16；8B 是 8192，4B 是 5120）；`offload_saved_tensors` 在 recompute 下另外卸载多少，这里没有数过。8B、GA=4、FP32 矩：B = 8192 时 T122 −1.7%、T122+T123 −2.2%、三者一起 −4.1%（不计时 −1.9%、−2.5%、−4.3%）；B = 32768（residual 的 4 倍，假设）时分别是 −1.1%、−1.1%、−3.6%。GA=1、16384 token：B = 8192 时 T122 −12.8%、T122+T123 −15.0%（不计时 −13.6%、−15.7%）。这在一个方面仍偏乐观：上游在 MainStream 上恢复 saved tensors（`CompiledExecutor::handle_layer_start`），恢复还会与反向 kernel 串行，模型没有算这一点。
+
+哪一部分等待消失了：
+
+- 精确裁剪下，更新只能与下一步第一个 micro-step 的前向重叠（后面每个 micro-step 也要读更新后的权重）。8B 每层的更新约 4.25 GB、65 ms，每层前向（4096 token）约 10.5 ms：GA=4 时前向一共约 0.4 s，只盖住约 2.8 s 更新中的一小段，等待从 3.13 s 降到 0.69 s，但卡在前向中逐层等更新，一步只短 1.9%。GA=1、16384 token 时前向约 1.5 s，一步短 13.6%。所以 T122 的收益取决于“下一步第一个前向”的长度，不取决于 GA 的 token 总数。
+- T123 去掉的是块梯度那一遍范数（8B 13.9 GB、约 0.21 s）中没被反向盖住的部分；非块的 2.5 GB 仍在步末。
+- T121 在主机 DRAM 充足（65 GB/s）时几乎没有作用：8B 每层反向约 31.6 ms，GA>1 时每层 1.93 GB 的主机流量（H2D 0.39 + D2H 0.39 + 加法 1.16 GB）约 61 GB/s，刚好藏在反向下面；DRAM 越慢收益越大（50 GB/s 时 −5.7%，40 GB/s 时 −12.1%）。与 T122 一起时它还给更新腾出 DRAM，三者一起比 T122+T123 多 1.8 个百分点。
+- 模型没有计入：CPU 线程之间的争用（worker 的 team 与 rank 线程排 kernel、等待 GPU 时的自旋），PCIe 的实际带宽与 `asyncEngineCount`，L3 缓存，以及反向中 kernel 的实际速率。
+
+### 在 RTX 5090 上测量（未验证）
+
+配置 C8 与上文“cpu_training 主机端步”相同（`examples/training/cpu-offload.yaml` 改为 `model: Qwen/Qwen3-8B`、`max_steps: 20`），C4T 换成 `Qwen/Qwen3-4B`。目录表中的行是 `T121`、`T122`、`T122-ga1`、`T123`、`T121-T123-{qwen3-8b,qwen3-4b}`（`fork/card/experiments.toml`）。
+
+1. 先量机器：`nvbandwidth` 的主机–设备双向带宽与 `deviceQuery` 的 `asyncEngineCount`（train-native Z8），主机 DRAM 带宽（Intel PCM 或 AMD uProf）。用量到的数重跑 `model.py --dram <GB/s> --pcie <GB/s>`，把预期写进结果。
+2. 逐位：每个开关单独与三者一起，各跑 C8 20 步（基线先连跑两次确认可复现）；每步 loss 与梯度范数应逐位相同。再加 `save_steps: 10` 跑到第 10 步，用 `resume_from_checkpoint: true` 续跑到 20 步，第 11–20 步也应逐位相同；checkpoint 中权重与矩分片的 sha256 应与基线相同（T122 的保存在更新做完之后）。任何一位不同就否定对应的 topic，回退是不设开关。
+3. 时间：C8 与 C4T 每种设置 3 次，取第 6–20 步 `step_ms` 的中位数；`T122-ga1` 用 `per_device_train_batch_size: 8`、`gradient_accumulation_steps: 1`（放不下时降到 4，记下 token 数）。与模型的预期对照：GA=4 时 T122 应只快约 2%，GA=1 时约 14%；差得多时用 nsys（`-t cuda,osrt -s cpu`）看最后一个反向到下一个前向的空隙、前向中各层之间的等待，以及 worker 线程的 CPU 占用。
+4. 显存：T121 的一行写出的层数与 MiB；`log_gpu_util: 1` 的最小空闲应大于 0，20 步内不应 OOM。T122、T123 不分配显存，最小空闲应与基线相同。
+5. 线程：训练时 `top -H -p <pid>` 与 `grep -H Cpus_allowed_list /proc/<pid>/task/*/status`，worker 与它的 team 线程应在 rank 线程的掩码内；rank 线程排前向时 worker 的 team 是否与它争同一个 CPU（与 T14 第 2 项的检查相同），争的话记下，作为把 worker 的 team 减 1 的依据。
+6. 没有 work 副本的 master（T122）：有逐层输入的 Gemma4 模型（PLI embedding 在 `cpu_training` 下由 embedding kernel 直接读映射的 pinned master，`DslWeightManager::get` 交出它之前等更新），全参 `cpu_training`、GA=1 与 GA=4 各跑 5 步，开与不开 `SUROGATE_FORK_CPU_STEP_PIPELINE=1`，每步 loss 与梯度范数应逐位相同，两次重复也相同；有一位不同就否定 T122。
+
+### 复现（本机）
+
+`fork/dev test patches` 中的 `fork/patches/tests/native/test_cpu_step_overlap.py`（需要 T21 主机检查所需的 CUDA 头文件、libcudart 与 fmt/json 头文件，没有时跳过；不需要 GPU）。本机（4 vCPU KVM 虚拟机，与其他会话共用）上 37 项全部通过，主机程序约 15 s，其中 2^32 个操作数对的比较占大部分。四个改动的上游编译单元（`dsl_grad_store.cpp`、`dsl_weight_manager.cpp`、`adamw_8bit_optimizer.cpp`）与 fork 的 `cpu_grad_store_fork.cpp`、`cpu_step_pipeline.cpp`、`cpu_step_slot.cpp`、`cpu_norm_partials.cpp`、`cpu_adamw_checkpoint.cpp` 用 `surogate-common` 的编译命令（g++ 13，`-O3 -std=gnu++20 -fopenmp`）编译通过，`cpu_grad_resident.cu` 用 nvcc 13.5 按 sm_120a 编译并读过 SASS；没有链接整个训练库，GPU 上没有运行过。

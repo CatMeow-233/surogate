@@ -5,6 +5,7 @@
 // those moments (fork ledger T38); see the header.
 
 #include "surogate_fork/cpu_adamw_checkpoint.h"
+#include "surogate_fork/cpu_step_pipeline.h"
 
 #include <array>
 #include <cmath>
@@ -125,6 +126,8 @@ void MomentContainer::set_loading(bool loading) {
 }
 
 void MomentContainer::iterate_tensors(const std::function<void(std::string, const TensorShard&)>& callback) {
+    // T122: a pipelined CPU update may still be writing the moments; a save or a load waits for it.
+    cpu_step_pipeline::drain_all();
     if (mSlots == nullptr || (mData == nullptr && mCodes == nullptr)) return;
     if (!mLoading && !save_state_enabled()) return;
     callback(kFormatTensor,
@@ -226,6 +229,19 @@ void CpuAdamWCheckpoint::step_8bit(const Slot& slot,
                                    float eps,
                                    float weight_decay,
                                    float grad_scale) {
+    prepare_8bit(slot, master, grad, lr, beta1, beta2, step, eps, weight_decay, grad_scale)();
+}
+
+std::function<void()> CpuAdamWCheckpoint::prepare_8bit(const Slot& slot,
+                                                       const Tensor& master,
+                                                       const Tensor& grad,
+                                                       float lr,
+                                                       float beta1,
+                                                       float beta2,
+                                                       int step,
+                                                       float eps,
+                                                       float weight_decay,
+                                                       float grad_scale) {
     const Flash8State st = flash8_state(slot);
     // cpu_adamw.cpp's bias corrections, so that both codecs see the same scalars.
     const Flash8Step s{lr,
@@ -240,17 +256,26 @@ void CpuAdamWCheckpoint::step_8bit(const Slot& slot,
     if (static_cast<std::size_t>(master.nelem()) != n || static_cast<std::size_t>(grad.nelem()) != n) {
         throw std::logic_error("cpu_adamw_checkpoint::step_8bit: " + slot.name + " does not match its slot");
     }
+    // The checks above and the dtype choice below run when the call is prepared; the returned call only computes
+    // (fork ledger T122 runs it on a worker thread).
+    void* p = master.Data;
+    const void* g = grad.Data;
     if (master.DType == ETensorDType::FP32 && grad.DType == ETensorDType::FP32) {
-        flash8_step_f32(master.get<float>(), grad.get<float>(), st, n, s);
+        return [p, g, st, n, s] {
+            flash8_step_f32(static_cast<float*>(p), static_cast<const float*>(g), st, n, s);
+        };
     } else if (master.DType == ETensorDType::FP32 && grad.DType == ETensorDType::BF16) {
-        flash8_step_bf16_grad(master.get<float>(), grad.Data, st, n, s);
+        return [p, g, st, n, s] {
+            flash8_step_bf16_grad(static_cast<float*>(p), g, st, n, s);
+        };
     } else if (master.DType == ETensorDType::BF16 && grad.DType == ETensorDType::BF16) {
-        flash8_step_bf16_param(master.Data, grad.Data, st, n, s);
-    } else {
-        throw std::runtime_error("cpu_adamw_checkpoint::step_8bit: unsupported dtype combination for " + slot.name +
-                                 " (master=" + std::to_string(static_cast<int>(master.DType)) +
-                                 ", grad=" + std::to_string(static_cast<int>(grad.DType)) + ")");
+        return [p, g, st, n, s] {
+            flash8_step_bf16_param(p, g, st, n, s);
+        };
     }
+    throw std::runtime_error("cpu_adamw_checkpoint::step_8bit: unsupported dtype combination for " + slot.name +
+                             " (master=" + std::to_string(static_cast<int>(master.DType)) +
+                             ", grad=" + std::to_string(static_cast<int>(grad.DType)) + ")");
 }
 
 void CpuAdamWCheckpoint::begin_load() {

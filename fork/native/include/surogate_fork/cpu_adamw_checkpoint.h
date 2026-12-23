@@ -193,6 +193,18 @@ public:
                    float eps,
                    float weight_decay,
                    float grad_scale);
+    //! step_8bit() in two halves (fork ledger T122): the checks and the kernel choice now, throwing what step_8bit
+    //! throws; the returned call runs the loop and does not throw. step_8bit(...) is prepare_8bit(...)().
+    [[nodiscard]] std::function<void()> prepare_8bit(const Slot& slot,
+                                                     const Tensor& master,
+                                                     const Tensor& grad,
+                                                     float lr,
+                                                     float beta1,
+                                                     float beta2,
+                                                     int step,
+                                                     float eps,
+                                                     float weight_decay,
+                                                     float grad_scale);
     [[nodiscard]] const std::vector<Slot>& slots() const {
         return mSlots;
     }

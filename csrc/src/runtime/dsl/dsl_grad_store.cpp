@@ -29,6 +29,7 @@
 #include "surogate_fork/host_grad_overwrites.h"
 #include "surogate_fork/nonblock_reuse.h"
 #include "surogate_fork/omp_team.h"
+#include "surogate_fork/cpu_step_pipeline.h"  // fork ledger T122
 
 namespace dsl {
 
@@ -292,6 +293,8 @@ void DslGradStore::destroy_layer_events() noexcept {
 }
 
 void DslGradStore::start_micro_step(cudaStream_t stream, int micro_step, int total_steps) {
+    // Fork ledger T122: the pipelined CPU update of the last step reads the host gradients this micro-step overwrites.
+    if (mStreamGrads && micro_step == 0) surogate_fork::cpu_step_pipeline::drain_all();
     mMicroStep = micro_step;
     mIsLastMicroStep = (micro_step == total_steps - 1);
     mAccumulate = micro_step > 0;
@@ -302,6 +305,7 @@ void DslGradStore::start_micro_step(cudaStream_t stream, int micro_step, int tot
         // SUROGATE_FORK_HOST_GRAD_MEMSET=1, begin_step() memsets them all here instead, as upstream did.
         if (mStreamGrads) {
             mHostOverwrites->begin_step();
+            fork_begin_step(total_steps);  // fork ledgers T121, T123
             // Zero the norm accumulator
             if (mLayerNormAccum.Data) {
                 CUDA_CHECK(cudaMemsetAsync(mLayerNormAccum.Data, 0, sizeof(float), stream));
@@ -310,6 +314,7 @@ void DslGradStore::start_micro_step(cudaStream_t stream, int micro_step, int tot
     } else if (mStreamGrads) {
         // CPU gradients that micro-step 0 did not overwrite start this micro-step's additions from zero (T13).
         mHostOverwrites->zero_rest();
+        if (micro_step == 1) fork_plan_resident(total_steps);  // fork ledger T121: once
         // Zero only the norm accumulator (CPU grads keep accumulated values)
         if (mLayerNormAccum.Data) {
             CUDA_CHECK(cudaMemsetAsync(mLayerNormAccum.Data, 0, sizeof(float), stream));
@@ -893,6 +898,7 @@ void DslGradStore::allocate_streaming_buffers(const DslParamStore& params) {
 
     // 4. Allocate gradient norm accumulator (single float on GPU)
     mLayerNormAccum = mAllocator->allocate(ETensorDType::FP32, "grad_norm_accum", EAllocationType::ON_DEVICE, {1});
+    fork_init_streaming();  // fork ledgers T121, T123
 }
 
 void DslGradStore::create_streaming_events() {
@@ -1002,6 +1008,12 @@ void DslGradStore::offload_layer_grads(int layer_idx, cudaStream_t compute_strea
         // For now, norm will be computed on CPU after D2H in wait_all_offloads
     }
 
+    // Fork ledger T121: a resident layer accumulates on the card and reaches the host at the last micro-step.
+    if (fork_offload_resident(layer_idx, slot, copy_stream)) {
+        mActiveGradSlot = (mActiveGradSlot + 1) % kNumGradSlots;
+        return;
+    }
+
     // D2H copy
     if (mMicroStep == 0) {
         // First micro-step: D2H directly to CPU storage
@@ -1046,6 +1058,7 @@ void DslGradStore::offload_layer_grads(int layer_idx, cudaStream_t compute_strea
         CUDA_CHECK(cudaEventRecord(slot.accum_done, copy_stream));
         mPendingD2HEvents.push_back(slot.accum_done);
     }
+    fork_after_final_host_write(layer_idx, slot, copy_stream);  // fork ledger T123
 
     // Advance to next slot
     mActiveGradSlot = (mActiveGradSlot + 1) % kNumGradSlots;
@@ -1141,6 +1154,7 @@ void DslGradStore::wait_all_offloads(cudaStream_t stream) {
     for (auto ev : mPendingD2HEvents) {
         CUDA_CHECK(cudaStreamWaitEvent(stream, ev, 0));
     }
+    fork_flush_resident(stream);  // fork ledger T121: the step ended without its last micro-step
     // Synchronize to ensure all D2H is visible on CPU
     CUDA_CHECK(cudaStreamSynchronize(stream));
     mPendingD2HEvents.clear();

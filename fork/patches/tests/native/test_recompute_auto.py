@@ -198,6 +198,22 @@ def test_uncovered_settings_keep_true_without_probing(monkeypatch, override):
     assert fake.built == [] and cfg.runtime_config.recompute == "true"
 
 
+def test_cpu_training_with_resident_gradients_is_not_probed(monkeypatch):
+    # T121 sizes its accumulators from the free memory at the probe's first GA > 1 step: the probe would measure them.
+    for value in ("auto", "4"):
+        monkeypatch.setenv("SUROGATE_FORK_CPU_GRAD_RESIDENT", value)
+        cfg, fake = config(cpu_training=True), FakeSurogate([20 * GIB])
+        decision, _ = plan(cfg, fake, monkeypatch)
+        assert decision.recompute is True and "SUROGATE_FORK_CPU_GRAD_RESIDENT" in decision.reason and fake.built == []
+    for env, cpu in (("0", True), ("auto", False)):
+        monkeypatch.setenv("SUROGATE_FORK_CPU_GRAD_RESIDENT", env)
+        cfg, fake = config(cpu_training=cpu), FakeSurogate([20 * GIB])
+        assert plan(cfg, fake, monkeypatch)[0].recompute is False and len(fake.built) == 1
+    monkeypatch.delenv("SUROGATE_FORK_CPU_GRAD_RESIDENT")
+    cfg, fake = config(cpu_training=True), FakeSurogate([20 * GIB])
+    assert plan(cfg, fake, monkeypatch)[0].recompute is False and len(fake.built) == 1
+
+
 def test_fp8_hybrid_lora_with_auto_weight_cache_is_not_probed(monkeypatch):
     # The FP8 weight cache is decided at the first step from the free memory; recompute=false could lose it.
     monkeypatch.delenv("SUROGATE_ENABLE_FP8_WEIGHT_CACHE", raising=False)

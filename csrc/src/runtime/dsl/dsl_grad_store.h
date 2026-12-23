@@ -20,6 +20,7 @@
 
 #include "utilities/allocator.h"
 #include "utilities/tensor.h"
+#include "surogate_fork/cpu_grad_resident.h"  // fork ledger T121: StepState
 
 namespace dsl {
 
@@ -36,6 +37,9 @@ class NCCLCommunicator;
 namespace surogate_fork {
 class HostGradOverwrites;  // fork ledger T13 (fork/native/include/surogate_fork/host_grad_overwrites.h)
 }  // namespace surogate_fork
+namespace surogate_fork::cpu_norm_partials {
+class NormPartials;  // fork ledger T123 (fork/native/include/surogate_fork/cpu_norm_partials.h)
+}  // namespace surogate_fork::cpu_norm_partials
 
 namespace dsl {
 
@@ -169,6 +173,11 @@ public:
     /// Get the full CPU gradient map (for norm computation).
     const std::unordered_map<std::string, Tensor>& get_cpu_grads_map() const {
         return mCpuGrads;
+    }
+
+    /// fork ledger T123: the per-tensor norms the last backward took, or nullptr (switch off).
+    [[nodiscard]] const surogate_fork::cpu_norm_partials::NormPartials* fork_norm_partials() const {
+        return mForkNormPartials.get();
     }
 
     /// Layer gradient names (for rebinding in compiled executor).
@@ -338,6 +347,17 @@ private:
     cudaStream_t mForkD2HStream = nullptr;
 
     void allocate_streaming_buffers(const DslParamStore& params);
+    // fork ledgers T121 (surogate_fork/cpu_grad_resident.h) and T123 (surogate_fork/cpu_norm_partials.h); defined in
+    // fork/native/src/cpu_grad_store_fork.cpp.
+    void fork_init_streaming();
+    void fork_begin_step(int total_steps);
+    void fork_plan_resident(int total_steps);
+    bool fork_offload_resident(int layer_idx, GradBufferSlot& slot, cudaStream_t copy_stream);
+    void fork_after_final_host_write(int layer_idx, GradBufferSlot& slot, cudaStream_t copy_stream);
+    void fork_flush_resident(cudaStream_t stream);
+    std::vector<std::unordered_map<std::string, Tensor>> mForkResident;  ///< per layer: gradient name -> accumulator
+    surogate_fork::cpu_grad_resident::StepState mForkResidentState;      ///< planned, active, flush pending
+    std::shared_ptr<surogate_fork::cpu_norm_partials::NormPartials> mForkNormPartials;
     void create_streaming_events();
     void destroy_streaming_events() noexcept;
     bool is_block_grad(const std::string& name) const;

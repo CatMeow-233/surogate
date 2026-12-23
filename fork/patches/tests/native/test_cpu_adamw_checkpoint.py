@@ -77,6 +77,7 @@ PRODUCTION_SOURCES = [
     UTILITIES / "utils.cpp",
     FORK_SOURCE,
     FORK_NATIVE / "src/cpu_adamw8bit.cpp",  # T38: the 8-bit state the module lays out and steps
+    FORK_NATIVE / "src/cpu_step_pipeline.cpp",  # T122: the containers wait for a pipelined update (drain_all)
 ]
 
 

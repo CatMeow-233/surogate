@@ -41,6 +41,13 @@ function(surogate_fork_configure_common target)
     target_sources(${target} PRIVATE
         "${SUROGATE_FORK_NATIVE_DIR}/src/moe_fp8_bs_gemm.cu"
         "${SUROGATE_FORK_NATIVE_DIR}/src/moe_fp8_bs_dispatch.cpp")
+    # T121-T123: resident block gradients, the pipelined CPU update and the norms taken during the last backward
+    target_sources(${target} PRIVATE
+        "${SUROGATE_FORK_NATIVE_DIR}/src/cpu_grad_resident.cu"
+        "${SUROGATE_FORK_NATIVE_DIR}/src/cpu_grad_store_fork.cpp"
+        "${SUROGATE_FORK_NATIVE_DIR}/src/cpu_step_pipeline.cpp"
+        "${SUROGATE_FORK_NATIVE_DIR}/src/cpu_step_slot.cpp"
+        "${SUROGATE_FORK_NATIVE_DIR}/src/cpu_norm_partials.cpp")
     surogate_fork_add_cpu_step_kernels(${target})
     # T115: the integer-grid dQ backward of FA2 varlen (static library plus the backend source)
     surogate_fork_add_flash_intgrid(${target})

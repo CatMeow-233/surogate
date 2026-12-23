@@ -52,6 +52,7 @@
 | #9 | CPU 上的 SIMD 8-bit AdamW | F8 每步 −1.4–2.3 s，主机内存约 −49 GB | M | M | 已实现，默认关闭（T38，`SUROGATE_FORK_CPU_ADAMW_8BIT=1`）；它原本顺带修复的 C1 已由 T21 另行修复 |
 | #10 | QLoRA：缓存命中时跳过反量化、直接从存储格式转 FP8 | D8 QoFP8/QoNF4：有缓存 −23–28 ms（3%），无缓存 −75–80 ms（9–10%） | H | S | 跳过反量化与 FP8 per-block、NF4 直接转 E4M3 已实现，开关默认关闭（T36 `SUROGATE_FORK_QLORA_RESOLVE_SKIP=1`、T37 `SUROGATE_FORK_QLORA_DIRECT_FP8=1`），逐位相同，未测量；FP4 W^T 自动预填未做 |
 | #11 | 回放时只执行反向会读到的 op | D8 FLOPs −8.1%、D0.6 −5.2%，结果逐位相同 | H | S-M | 已实现，默认关闭（T31）；附带的 LN1 回放改动未做 |
+| #22 | 逐层流水的精确 CPU 更新 | F8 每步约 −1–2 s（GA=1） | M | L | 已实现，默认关闭（T121 卡上累加块梯度、T122 更新流水进下一步前向、T123 最后一个反向中求范数，都逐位相同）；离散事件模型估计 GA=1、16k token 时 −14–16%，C8 约 −4%；未测量 |
 
 ### serve
 
@@ -86,6 +87,8 @@
 | R9 | 实验训练器：Liger 融合 RMSNorm、RoPE、SwiGLU | W-EXP-LISA/LoRA 步 −8–15% | M | S | 以另一种方式实现，默认关闭：`fused_kernels`，`torch` 后端前向逐位相同、为反向保存的更少（只省显存），`liger` 后端调用 Liger 的 Triton 函数（只测了接线）；未在 GPU 上测 |
 | R10 | 实验训练器：关闭 PEFT 的输入 dtype 转换 | W-EXP-LoRA 每 microbatch 40–70 ms（−8–14%） | M | S | 已实现，默认关闭：`lora_input_cast: disabled`（要求 `lora_dropout: 0`），CPU 上 BF16 autocast 下逐位相同；未在 GPU 上测 |
 | R12 | 原生 SFT 的 eval 打包 | W-0.6B-SFT 默认 `eval_steps=100` 时墙钟 −8%，基准配置（`eval_steps` 25）约 −20% | H | S-M | 已实现，默认关闭：`SUROGATE_FORK_EVAL_PACKING=packed`（ledger T50），报告按 token 加权的 loss；未在 GPU 上测 |
+| R16 | `cpu_training`：块梯度留在卡上累加，每步一次 D2H | R2 之后再 −10–20%（原估计） | M | M | 已实现，默认关闭（T121，BF16 累加与主机逐位相同）；模型估计主机 DRAM 65 GB/s 时 −0.3%、50 GB/s 时 −5.7%；未测量 |
+| R27 | `cpu_training`：CPU 更新与下一步重叠（保持精确裁剪） | W-8B-FFT-cpu 步 −10–20%（原估计） | M | L | 已实现，默认关闭（T122、T123，不做推测，逐位相同）；模型估计 W-8B-FFT-cpu −2.5%、GA=1 加 16k token −15.7%；未测量 |
 
 各组之间有重叠：train-native C2 即 python-rl §0 #1；train-native #24 即 python-rl R32；train-native #2、#7、#9、#22 与 python-rl R2、R16、R19、R27 都针对 `cpu_training` 的主机端步；train-native #3 与 python-rl R13 是同一个方向；train-native #18 与 python-rl R21 都是 LM head 跳过被忽略的行；serve R8 与 python-rl R28 都是 GDN 的打包训练。
 

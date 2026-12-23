@@ -595,6 +595,27 @@ git log --oneline HEAD..MERGE_HEAD -- <文件>                # 上游改了什�
 - 解决：以上游为准，再把两处放回配方分支里、`attach_moe_fp8_cache` 之后。图像的填法照抄 `fp8_hybrid_recipe.cpp` 的 `ensure_moe_fp8_weight_cache`（pytest 对两边的调用做 pin）：上游改了那里的量化（例如按块 scale）时一起改。上游自己让 gate_up/down 设 `inp_quant`、走 FP8 分组路径，或给 BF16 配方加了专家的 FP8 前向时，比较两种做法，再决定是否删去 T112。上游改了 MoE FP8 缓存的结构（`MoEFP8WeightCacheEntry`、`moe_fp8_cache_entry_bytes`）时，`moe_fp8_image_bytes` 与主机检查一起改。
 - 测试：`fork/patches/tests/native/test_fp8_matrix_rate.py`。
 
+### T121 cpu_training 的块梯度在卡上累加（`SUROGATE_FORK_CPU_GRAD_RESIDENT=auto`，默认关闭）
+
+- 文件：`csrc/src/runtime/dsl/dsl_grad_store.h`（include `surogate_fork/cpu_grad_resident.h`，T123 的前置声明，`fork_*` 成员函数与状态 `mForkResident`、`mForkResidentState`）；`dsl_grad_store.cpp`（`start_micro_step` 中 `begin_step()` 之后的 `fork_begin_step` 与 `zero_rest()` 之后的 `fork_plan_resident`；`allocate_streaming_buffers` 末尾的 `fork_init_streaming`；`offload_layer_grads` 中拷贝 stream 等完 `compute_done`/`reduce_done` 之后、上游 D2H 之前的 `fork_offload_resident`；`wait_all_offloads` 中等待事件之后、同步之前的 `fork_flush_resident`）。成员函数定义在 `fork/native/src/cpu_grad_store_fork.cpp`。与 T13、T14、T92 共用这两个文件，hook 互不相邻。原因与 5090 检查见 [performance.md](performance.md#cpu_training-的-cpu-步与下一步重叠t121t123)。
+- 反向回放：还没有做；照“测量依据”的方法补上，记进 T121 的 `conflict_history`。
+- 解决：以上游为准，再把各处放回。前提由 `test_cpu_step_overlap.py` 的 pin 检查：块梯度每个 micro-step 写进两个轮换槽之一（`accumulate = false`）、micro-step 0 直接 D2H、之后由主机函数按 `bf16(float + float)` 相加；协议的每个判断都在 `cpu_grad_resident.h`（`begin_step`、`should_plan`、`layer_entries`、`offload_layer`、`flush`），`cpu_grad_store_fork.cpp` 的成员只查张量并把请求原样转给 CUDA（pin 检查）；`cpu_grad_resident_protocol_check.cpp` 运行的就是这些函数，并对头文件的五个植入变异各编译一次，每个都必须失败。上游改了主机加法的表达式（`accumulate_staged_layer`）时，`bf16_add` 跟着改，全部操作数对的检查会失败；上游自己给 `cpu_training` 的块梯度分配设备存储时，比较两种做法，再决定是否删去 T121。
+- 测试：`fork/patches/tests/native/test_cpu_step_overlap.py`（`fork/dev test patches`，不需要 GPU）。
+
+### T122 cpu_training 的 CPU 更新流水进下一步前向（`SUROGATE_FORK_CPU_STEP_PIPELINE=1`，默认关闭）
+
+- 文件：`csrc/src/runtime/optimizers/adamw_8bit_optimizer.cpp`（include；`Impl` 中声明在 `cpu_checkpoint` 之后的 `fork_pipeline`；`step_cpu_streaming` 的参数名 `comm`，以及 `// 5. Per-parameter CPU optimizer step` 之前的流水分支）；`dsl_weight_manager.cpp`（include；`get_master`、`synchronize_master`、`sync_work_from_master`、`gather_full_master`、`gather_block`、`gather_non_block`、`iterate_tensors` 中读写 master 之前的 `wait_master`；两个 `get` 交出 master 本身之前的 `wait_master`，上游的 `if (work.Data)` 改成 work 不是 master 的别名时才直接返回）；`dsl_grad_store.cpp`（include；`start_micro_step` 开头 micro-step 0 的 `drain_all`）。fork 的 `cpu_adamw_checkpoint.cpp` 的矩容器也先 `drain_all`。
+- 反向回放：还没有做；照“测量依据”的方法补上，记进 T122 的 `conflict_history`。
+- 解决：以上游为准，再把各处放回。`fork/native/tests/host/cpu_step_overlap_check.cpp` 的 `reference_step` 是上游每个槽的循环的副本，`test_the_reference_is_upstreams_per_slot_loop` 逐句比较；上游改了这个循环（新的 dtype 分支、新的编码、调用顺序）时测试失败：把改动同时搬进副本与 `cpu_step_slot.cpp` 的 `prepare_fp32`（或 T38 的 `prepare_8bit`）。上游新增读写 master 的路径（另一个 `convert_to_work`、新的 accessor）时 `test_every_master_access_of_the_weight_manager_waits` 的计数失败，在那里加 `wait_master`；`get` 的形状变了时 `test_get_waits_whenever_it_hands_out_the_master` 失败。上游自己把 CPU 更新与前向重叠时，比较两种做法，再决定是否删去 T122。
+- 测试：同上；`test_cpu_adamw_checkpoint.py` 也链接 `cpu_step_pipeline.cpp`。
+
+### T123 cpu_training 的梯度范数在最后一个反向中求（`SUROGATE_FORK_CPU_NORM_IN_BACKWARD=1`，默认关闭）
+
+- 文件：`adamw_8bit_optimizer.cpp`（include；`step_cpu_streaming` 第 3 步的三目表达式）；`dsl_grad_store.h`（`fork_norm_partials()` 与成员 `mForkNormPartials`）；`dsl_grad_store.cpp`（`offload_layer_grads` 中上游 `push_back(slot.accum_done)` 之后的 `fork_after_final_host_write`）。
+- 反向回放：还没有做；照“测量依据”的方法补上，记进 T123 的 `conflict_history`。
+- 解决：以上游为准，再把各处放回。`combine()` 重复上游 `cpu_gradient_norm_squared` 访问名字的方式（`test_the_norm_hook` pin 住其中三句）；上游改了范数（顺序、去重、跳过的条件、FP32/BF16 之外的 dtype）时，按新代码改 `combine()`，主机检查的逐位比较会失败。
+- 测试：同上。
+
 ### 移动过的上游笔记与删除的文件
 
 - 上游修改已移动的笔记：没有冲突，修改合入 `docs/upstream-notes/` 中的文件。
