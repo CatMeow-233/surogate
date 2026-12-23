@@ -33,6 +33,8 @@
 #include "runtime/executor/graph_executor_helpers.h"
 #include "runtime/executor/graph_executor_utils.h"
 #include "runtime/executor/op_registry.h"
+#include "surogate_fork/docmask_row_bound.h"  // fork T116
+#include "surogate_fork/flash_intgrid.h"  // fork T115
 #include "utilities/comm.h"
 #include "utilities/dtype.h"
 #include "utilities/stack.h"
@@ -482,7 +484,9 @@ void CompiledExecutor::dispatch_flash_attention(const CompiledOp& op) {
     params.cu_seqlens = mCuSeqlensGpu;
     params.cu_seqlens_cpu = mCuSeqlensCpu;
     params.num_docs = mNumDocs;
-    params.max_doc_seqlen = mMaxDocSeqlen;
+    // fork T116: cap-and-pad's B*T placeholder launched as the row length T (no document crosses a row).
+    params.max_doc_seqlen = surogate_fork::docmask_row_bound::launch_max_seqlen(
+        mCuSeqlensGpu != nullptr && !sequence_chunk_active(), mMaxDocSeqlen, static_cast<int>(mT), mTotalDocTokens);
     params.total_doc_tokens = mTotalDocTokens;
     params.stream = mRunState.MainStream;
     // cuDNN's wrapper fixes the softmax scale; the parity forward honors the
@@ -611,7 +615,7 @@ void CompiledExecutor::dispatch_flash_attention(const CompiledOp& op) {
     }
     if (mOptions.MoeRolloutParity)
         consistent_forward(false);
-    else
+    else if (!fork_keep_attention_restore(layer_idx, out, lse, sinks != nullptr))  // fork T117: replay copies the kept bytes
         backend.forward(params);
     if (should_dump_attention_layer(layer_idx)) {
         const char* dump_dir = std::getenv("SUROGATE_DEBUG_DUMP_DIR");
@@ -632,6 +636,7 @@ void CompiledExecutor::dispatch_flash_attention(const CompiledOp& op) {
                             mRunState,
                             mRunState.MainStream);
     }
+    fork_keep_attention_record(layer_idx, out, lse, sinks != nullptr);  // fork T117: no-op unless switched on
 
     store_tensor(op.outputs[0], out);
     store_tensor(op.outputs[1], lse);
@@ -690,7 +695,9 @@ void CompiledExecutor::dispatch_flash_attention_backward(const CompiledOp& op) {
     params.cu_seqlens = mCuSeqlensGpu;
     params.cu_seqlens_cpu = mCuSeqlensCpu;
     params.num_docs = mNumDocs;
-    params.max_doc_seqlen = mMaxDocSeqlen;
+    // fork T116: cap-and-pad's B*T placeholder launched as the row length T (no document crosses a row).
+    params.max_doc_seqlen = surogate_fork::docmask_row_bound::launch_max_seqlen(
+        mCuSeqlensGpu != nullptr && !sequence_chunk_active(), mMaxDocSeqlen, static_cast<int>(mT), mTotalDocTokens);
     params.total_doc_tokens = mTotalDocTokens;
     params.stream = mRunState.MainStream;
     // cuDNN's wrapper fixes the softmax scale; the parity forward honors the
@@ -775,7 +782,8 @@ void CompiledExecutor::dispatch_flash_attention_backward(const CompiledOp& op) {
         debug_dump_runtime_tensor(fmt::format("attn_live.layer{}.lse_bwd", layer_idx), lse, dump_dir);
         debug_dump_runtime_tensor(fmt::format("attn_live.layer{}.qkv_bwd", layer_idx), qkv, dump_dir);
     }
-    if (mOptions.MoeRolloutParity && std::string_view(backend.name()) == "flash_varlen" && mB > 1) {
+    // fork T115: flash_varlen_intgrid reads the varlen [H,B*T] LSE as well (prefix match).
+    if (mOptions.MoeRolloutParity && std::string_view(backend.name()).starts_with("flash_varlen") && mB > 1) {
         // The rollout kernels and sinks use [B,H,T]; Flash varlen consumes
         // [H,B*T], including when it synthesizes documents for a dense batch.
         auto packed_lse = mRunState.temp_alloc(ETensorDType::FP32, {Hq, mB * mT}, "rollout_lse_varlen");
@@ -998,6 +1006,11 @@ long flash_attention_backward_stack_bound(const CompiledOp& op, const BufferPlan
     const long dq_splits = flash_varlen_max_dq_splits(plan.B, plan.T, Hq, Hs);
     flash_varlen_bytes += align_stack_bytes(dq_splits * padded_total * Hq * Hs_rounded * FP32);  // dq_accum
     flash_varlen_bytes += align_stack_bytes(padded_total * Hq * FP32);               // dsoftmax
+    // fork T115: the integer-grid dQ backward (flash_varlen_intgrid) holds one accumulator plus row scales
+    // as large as dsoftmax and the K/V maxima; that exceeds the split path's bytes only at one split.
+    if (dq_splits == 1 && surogate_fork::flash_intgrid::mode() != surogate_fork::flash_intgrid::Mode::Off) {
+        flash_varlen_bytes += align_stack_bytes(padded_total * Hq * FP32) + align_stack_bytes(2 * Hkv * FP32);
+    }
     if (Hq != Hkv) {
         flash_varlen_bytes += align_stack_bytes(total_q * Hq * Hs * BF16);  // dk_expanded
         flash_varlen_bytes += align_stack_bytes(total_q * Hq * Hs * BF16);  // dv_expanded

@@ -555,6 +555,27 @@ git log --oneline HEAD..MERGE_HEAD -- <文件>                # 上游改了什�
 - 解决：以上游为准，再把各处放回；第一次编译时的转换必须在两张图编译之后、激活 arena 分配之前（否则第一步同时持有 BF16 base 与 arena，峰值的说法不成立），第一次前向的那一处必须在 `execute_forward` 的任何 priming 与捕获之前。`frozen_base_policy.h` 的 `served()` 复述了 `FP8HybridRecipe` 与 `NVFP4Recipe` 的进入条件与图像用法，`ineligible_reason` 依赖“参数只经过 store 解析、`mTensors` 每遍清空、allocator 的 `free` 清空 `Data`”：这些由 `test_frozen_base_storage.py` pin 住，上游改了其中任何一处时测试失败，按新的代码修改策略头文件。上游新增读权重字节的地方（新的 op、新的 GEMM 回退、新的 priming 路径）时，在那里加 `require_bf16` 或跳过已释放的权重，并补进 performance.md 的读取者表。上游自己做了释放冻结 base 时，比较两种做法，再决定是否删去 T113、T114。
 - 测试：`fork/patches/tests/native/test_frozen_base_storage.py`（`fork/dev test patches`，不需要 GPU）。
 
+### T115 确定性 FA2 varlen 反向的整数网格 dQ（`SUROGATE_FORK_FLASH_DQ_INTGRID=1|auto`，默认关闭）
+
+- 文件：`csrc/src/runtime/attention/flash_attention.cpp`，一个 include、`flash_attention_backward_stack_bound` 中 dsoftmax 那一行之后的一处，以及 `dispatch_flash_attention_backward` 中 MoE rollout parity 重排 LSE 的条件（后端名按前缀 `flash_varlen` 匹配，让 `flash_varlen_intgrid` 也拿到 [H,B·T] 的 LSE）（与 T116、T117 共用这个文件，互不相邻）。后端、kernel 与 configure 步骤都在 fork 目录：`fork/native/src/flash_intgrid/`、`fork/native/cmake/flash_intgrid.cmake`，说明见 [performance.md](performance.md#长行与打包行上的训练注意力ledger-t115t116t117)。
+- 反向回放：还没有做；照“测量依据”的方法补上，记进 T115 的 `conflict_history`。
+- 解决：以上游为准，再放回这两处。FlashAttention 的 tag（`csrc/CMakeLists.txt` 的 `FetchContent_Declare(flash_attn ...)`）变化时，configure 在锚点不是恰好一处时失败（`flash_intgrid.cmake`），按新的 `flash_bwd_kernel.h` 改锚点与替换的调用；`test_flash_intgrid.py` 用取回的源码检查锚点、FA2 的 kernel traits（`flash_bwd_launch_template.h` 中小共享内存的分支）与 `dot_do_o` 的 `Clear_dQaccum`，它们变了就同步 `flash_intgrid_bwd_hdim*.cu` 与 `flash_intgrid_tile_check.cpp` 的 traits；dQ 累加器的 tile 布局（MMA C 布局对原子复制布局）由 tile 检查用取回的源码核对，FA2 改了 `TiledMmadQ` 或 `GmemTiledCopydQaccumAtomicAdd` 时它会失败。上游改了 split 的规则（`attention_backend.h` 的 `flash_varlen_dq_splits`）、`AttentionParams` 或 `flash_varlen` 后端的条件时，按 pin 调整后端；上游自己做了确定性的满网格反向时，比较两种做法，再决定是否删去 T115。
+- 测试：`fork/patches/tests/native/test_flash_intgrid.py`（不需要 GPU）；GPU 上 `integration-tests "[flash-intgrid]"`。
+
+### T116 cap-and-pad 下 FlashAttention 的 max_seqlen 用行长（默认开启，`SUROGATE_FORK_DOCMASK_ROW_BOUND=0` 恢复上游）
+
+- 文件：`csrc/src/runtime/attention/flash_attention.cpp`，一个 include 与前向、反向分派中 `params.max_doc_seqlen = …` 两处。
+- 反向回放：还没有做；照“测量依据”的方法补上，记进 T116 的 `conflict_history`。
+- 解决：以上游为准，再放回两处。逐位相同依赖两个上游事实（`test_docmask_row_bound.py` pin 住）：pad 模式把 max_seqlen 与 total_q 都设为 B·T（`graph_executor.cpp` 的 `set_doc_masking`），文档在每行开头重新开始（`causal_lm_execution_profile.cpp` 的 `compute_doc_masking`）。上游让文档跨行、或改用别的占位值时，重新判断这个界；上游自己改为行长时删去 T116。
+- 测试：`fork/patches/tests/native/test_docmask_row_bound.py`（不需要 GPU）。
+
+### T117 回放保留注意力输出与 LSE（`SUROGATE_FORK_KEEP_ATTENTION=<最小行长>|auto`，默认关闭）
+
+- 文件：`csrc/src/runtime/attention/flash_attention.cpp`，`dispatch_flash_attention` 中两处（`backend.forward(params)` 之前的 `fork_keep_attention_restore` 条件与 `store_tensor` 之前的 `fork_keep_attention_record`）；`csrc/src/runtime/executor/compiled_ops.h`，一个前向声明、存储成员与两个成员声明（与 T34–T37 的成员相邻）。成员定义在 `fork/native/src/keep_attention_dispatch.cpp`。
+- 反向回放：还没有做；照“测量依据”的方法补上，记进 T117 的 `conflict_history`。
+- 解决：以上游为准，再放回这些位置；restore 只能替换非 parity 分支的 `backend.forward`，record 必须在 sinks 之后（sinks 层本来就不保留）。上游改了 `att`/`lse` 的共享策略（`surogate/dsl/modules/attention.py`，pin 住）、让回放跳过注意力 op、或让某个 producer 设置 `FP8Ready_Att` 时，重新判断逐位相同；上游自己保留注意力输出时删去 T117。
+- 测试：`fork/patches/tests/native/test_keep_attention.py`（不需要 GPU）。
+
 ### 移动过的上游笔记与删除的文件
 
 - 上游修改已移动的笔记：没有冲突，修改合入 `docs/upstream-notes/` 中的文件。

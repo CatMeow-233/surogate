@@ -3057,3 +3057,106 @@ tests = [
 conflict_history = [
     "2026-12-23 three-way merge rehearsal (as T107): py_train.cpp 1/1/0 with the hunks and 1/1/0 without (T17's include-line block); sft_config.py 0/0/0; fused_lm_head_loss.cpp see T107; repeated after the reset_plan and stack-margin hunks and the hook changes of T107: py_train.cpp 1/1/0 with and without, fused_lm_head_loss.cpp 2/0/0 against 0/0/0, unchanged",
 ]
+
+[[topic]]
+id = "T115"
+title = "deterministic FA2 varlen backward: order-free int32 dQ accumulation on the full grid (flash_varlen_intgrid)"
+commits = ["uncommitted"]
+switch = "SUROGATE_FORK_FLASH_DQ_INTGRID=1|auto (default unset, read once per process): 1 = every deterministic flash-varlen backward runs the new backend, auto = only where the split path is scratch-bound (flash_varlen_max_dq_splits < 4: long rows); dQ results differ within tolerance from the split path (another summation, partials rounded to a per-row 2^-e grid; error bound in flash_intgrid_arith.h) and are the same bits across runs, packings, grids and SM counts; dK/dV are expected to equal the split path's bits (same code; not run on a GPU); SUROGATE_FLASH_ATTN_VARLEN_BWD_NONDETERMINISTIC=1 wins (the backend takes deterministic calls only); off by default until measured"
+# train-native #5, python-rl R24. Upstream's deterministic backward gives each of S splits a full fp32 dQ copy and
+# sums them in order; S = clamp(ceil(170 / (rows x Hq)), 1, min(4, 512 MiB / stride)) is 1 for long rows (32k tokens,
+# 16 heads: stride 269 MB), so a packed 24k+8k row runs 1 x 2 x 16 = 32 thread blocks on 170 SMs (16 once the 8k
+# document is done). The fork backend (priority kFlashVarlen + 1, refused unless switched on) runs FA2's own
+# sequence-parallel kernel on its full grid, one block per 64-key block (12288 blocks for that row), from a copy of
+# FA2's flash_bwd_kernel.h that fork/native/cmake/flash_intgrid.cmake writes into the build tree with one change:
+# the dQ epilogue's fp32 atomicAdd loop calls fork_intgrid_red, which adds round_to_nearest(partial x 2^e_row) with
+# int32 atomics (associative: order-free), at FA2's own address, scaled by the value's MMA row: FA2's accumulator
+# holds each tile permuted (flash_intgrid_tile.h), and the conversion reads it back like FA2's convert_dQ; host-checked
+# with FA2's real traits (flash_intgrid_tile_check.cpp). e_row comes from ||dO_i||^2, max ||V_j||^2 and max |K_jd| of the document
+# (exponent fields only), so no add can overflow; NaN/Inf rows (dO, Q, LSE, K, V) convert to NaN. Kernels added: K/V
+# maxima, row scales, the int-to-bf16 conversion; dot_do_o (with its dQ-accumulator clear) and the GQA reduce are
+# upstream's. One int32 accumulator replaces S fp32 copies; the d_qkv zero fill is skipped in eager calls whose
+# documents cover all B*T rows (train-native #31, folded in here; a cap-and-pad capture may drop documents past its
+# cap). Head sizes whose accumulator row is narrower than the unit's tile (<= 32, 136..192) stay upstream. Kernels compiled for sm_120a with ptxas -v: no spills except
+# 4 bytes in one hdim-96 variant and 8-12 in three hdim-256 variants (see performance.md); GPU-unverified. Upstream
+# edits: flash_attention.cpp's stack bound adds the row scales and K/V maxima when the split path would have one split,
+# and the MoE-rollout-parity LSE repack matches every backend named flash_varlen* (two hunks, one include).
+files = ["csrc/src/runtime/attention/flash_attention.cpp"]   # shared with T116, T117
+fork_files = [
+    "fork/native/cmake/fork_native.cmake",
+    "fork/native/cmake/flash_intgrid.cmake",
+    "fork/native/include/surogate_fork/flash_intgrid.h",
+    "fork/native/include/surogate_fork/flash_intgrid_api.h",
+    "fork/native/include/surogate_fork/flash_intgrid_arith.h",
+    "fork/native/src/flash_intgrid/backend_flash_intgrid.cpp",
+    "fork/native/src/flash_intgrid/flash_intgrid_api.cu",
+    "fork/native/src/flash_intgrid/flash_intgrid_bwd.cuh",
+    "fork/native/src/flash_intgrid/flash_intgrid_bwd_hdim64_causal.cu",
+    "fork/native/src/flash_intgrid/flash_intgrid_bwd_hdim64_local.cu",
+    "fork/native/src/flash_intgrid/flash_intgrid_bwd_hdim96_causal.cu",
+    "fork/native/src/flash_intgrid/flash_intgrid_bwd_hdim96_local.cu",
+    "fork/native/src/flash_intgrid/flash_intgrid_bwd_hdim128_causal.cu",
+    "fork/native/src/flash_intgrid/flash_intgrid_bwd_hdim128_local.cu",
+    "fork/native/src/flash_intgrid/flash_intgrid_bwd_hdim256_causal.cu",
+    "fork/native/src/flash_intgrid/flash_intgrid_bwd_hdim256_local.cu",
+    "fork/native/src/flash_intgrid/flash_intgrid_tile.h",
+    "fork/native/tests/host/flash_intgrid_check.cpp",
+    "fork/native/tests/host/flash_intgrid_tile_check.cpp",
+    "fork/native/tests/test-fork-flash-intgrid.cu",
+    "fork/patches/tests/native/test_flash_intgrid.py",
+]
+tests = ["fork/patches/tests/native/test_flash_intgrid.py"]
+conflict_history = []
+
+[[topic]]
+id = "T116"
+title = "flash attention under cap-and-pad launched with max_seqlen = T (the row length) instead of B*T"
+commits = ["uncommitted"]
+switch = "SUROGATE_FORK_DOCMASK_ROW_BOUND=0 restores upstream (default on, read once per process): bit-identical (every launched thread block does what it did; only blocks that found no rows are not launched), cannot cost speed or memory; a max_seqlen above T that is not the cap-and-pad placeholder B*T is passed through unchanged with one warning"
+# train-native #24, python-rl R32. Cap-and-pad (graph_executor.cpp set_doc_masking) captures the varlen kernels with
+# max_seqlen = total_q = B*T. Documents never cross a row (compute_doc_masking restarts at every row start; T17's
+# per-row lists), so T bounds every document; FA2 sizes the forward, dot_do_o and convert_dQ grids as
+# ceil(max_seqlen / kBlockM) x cap x Hq and the atomic (and T115) grids over kBlockN, so (B-1)/B of those blocks
+# return at once. flash_attention.cpp's forward and backward dispatch pass max_doc_seqlen through
+# surogate_fork::docmask_row_bound::launch_max_seqlen (two hunks, one include; chunk mode excluded). Composes with
+# T17/T18 (their staging is unchanged) and T115 (its main grid shrinks the same way). GPU-unverified; 5090 check
+# in performance.md.
+files = ["csrc/src/runtime/attention/flash_attention.cpp"]   # shared with T115, T117
+fork_files = [
+    "fork/native/include/surogate_fork/docmask_row_bound.h",
+    "fork/patches/tests/native/test_docmask_row_bound.py",
+]
+tests = ["fork/patches/tests/native/test_docmask_row_bound.py"]
+conflict_history = []
+
+[[topic]]
+id = "T117"
+title = "recompute replay: attention output and LSE kept from the forward above a row length"
+commits = ["uncommitted"]
+switch = "SUROGATE_FORK_KEEP_ATTENTION=<min row length>|auto (= 8192; default unset = off, read once per process); SUROGATE_FORK_KEEP_ATTENTION_MARGIN_MIB (default max(2 GiB, 6% of the card)); bit-identical where the replay reproduces the forward's qkv (the recompute contract): the kept bytes are what the replay's attention forward would compute; costs Hq x Hs x 2 + Hq x 4 bytes per token and layer (Qwen3-0.6B 3.55 GiB at one 32k row, Qwen3-8B 9.14 GiB) and two device copies per layer and micro-step, so it stays off by default until measured"
+# train-native #26. att and lse are share_policy always_recompute, so with recompute on replay_layer_forward reruns
+# flash_attention before every layer's backward: at 32k tokens about 19% of a Qwen3-0.6B LoRA step's FLOPs (estimate,
+# test_keep_attention.py). With the switch, dispatch_flash_attention copies out/lse into a per-layer slot after the
+# training forward (ExecutionMode::Forward with saves on and, under LoRA, the LoRA state attached: a backward
+# follows; Eval, scoring and the DPO reference forward invalidate the slot) and, in the replay, copies them back
+# instead of calling the backend (fork/native/src/keep_attention_dispatch.cpp; bookkeeping in keep_attention.h).
+# Slots are cudaMalloc'd at the first eager forward while the margin stays free (a layer that does not fit is
+# recomputed), never freed while the executor lives. A layer whose record point a CUDA graph capture reached without
+# recording (no slot yet, or a forward no backward follows), or whose captured block would have to grow, is never
+# restored again: the graph's replays would leave the slot stale. Off for recompute: false (no replay), sequence chunks, decoding,
+# sinks (GPT-OSS rescales out/lse in place), MoE rollout parity. With T93 recompute: auto picking false the switch
+# is inert; picking true it adds at most what recompute off would hold for att/lse. T31 (replay DCE) never skips the
+# attention op, which then copies. Upstream edits: flash_attention.cpp (two calls), compiled_ops.h (a
+# forward declaration, the store member and two member declarations). GPU-unverified.
+files = [
+    "csrc/src/runtime/attention/flash_attention.cpp",   # shared with T115, T116
+    "csrc/src/runtime/executor/compiled_ops.h",         # shared with T34
+]
+fork_files = [
+    "fork/native/cmake/fork_native.cmake",
+    "fork/native/include/surogate_fork/keep_attention.h",
+    "fork/native/src/keep_attention_dispatch.cpp",
+    "fork/patches/tests/native/test_keep_attention.py",
+]
+tests = ["fork/patches/tests/native/test_keep_attention.py"]
+conflict_history = []

@@ -28,7 +28,10 @@
 | #8 | implemented behind switches, off by default: (A) cached amax + fused W^T image (`SUROGATE_FORK_FP8_FROZEN_AMAX=1`); (B) tiered Auto cache, dgrad of non-square weights from the forward image (`SUROGATE_FORK_FP8_CACHE_TIERS=1`); bit-identical images; not measured | uncommitted | T34, T35 | [performance.md](../performance.md#冻结权重的-fp8-操作数) |
 | #10 | resolve-skip and direct storage→E4M3 for FP8 per-block and BnB NF4 implemented behind switches, off by default (`SUROGATE_FORK_QLORA_RESOLVE_SKIP=1`, `SUROGATE_FORK_QLORA_DIRECT_FP8=1`); bit-identical, checked per weight on the card at first touch; the import-time amax is computed at first touch instead; FP4 W^T auto-priming not done; not measured | uncommitted | T36, T37 | [performance.md](../performance.md#冻结权重的-fp8-操作数) |
 | #9 | implemented, opt-in (`SUROGATE_FORK_CPU_ADAMW_8BIT=1`): flash_adamw_8bit's codec on the host, checkpoint format v2; host state measured −73% (2.125 vs 8 B/param); on the 4-vCPU VM the step is slower than T15 at one thread; in a noisy-quadratic toy the codec falls behind FP32 moments when curvatures inside a 32-element group span two decades and diverges at four | d22702f8 | T38 | [performance.md](../performance.md#cpu_training-的-8-bit-cpu-adamw-状态t38) |
-| #24 | open, now unblocked: C2's per-row synthesis has landed | none | none | |
+| #24 | implemented, on by default (bit-identical): under cap-and-pad the flash kernels are launched with max_seqlen = T; `SUROGATE_FORK_DOCMASK_ROW_BOUND=0` restores B·T; not measured | uncommitted | T116 | [performance.md](../performance.md#长行与打包行上的训练注意力ledger-t115t116t117) |
+| #5 | implemented, default off: `SUROGATE_FORK_FLASH_DQ_INTGRID=1\|auto`, backend `flash_varlen_intgrid` (FA2's full grid, order-free int32 dQ adds on a per-row 2^-e grid, overflow excluded by construction); dQ within tolerance of the split path, same bits across runs and packings; not measured | uncommitted | T115 | [performance.md](../performance.md#长行与打包行上的训练注意力ledger-t115t116t117) |
+| #26 | implemented, default off: `SUROGATE_FORK_KEEP_ATTENTION=<min T>\|auto` copies att/lse into per-layer slots in the forward and back in the replay; the offload variant is not done; not measured | uncommitted | T117 | [performance.md](../performance.md#长行与打包行上的训练注意力ledger-t115t116t117) |
+| #31 | partly: the d_qkv fill is skipped inside T115's backend only, in eager calls (captured calls keep it); the standalone fill skip (~0.6% at D0.6) and the vectorized reduces (~0.3%) are below 1% and not built | uncommitted | T115 | [performance.md](../performance.md#长行与打包行上的训练注意力ledger-t115t116t117) |
 | #16 | implemented, off by default: `SUROGATE_FORK_FROZEN_BASE_STORAGE=quantized_resident` (fp8-hybrid and CUTLASS nvfp4 LoRA) and `quantized_resident_lean` (fp8-hybrid, forward images only, W^T for square weights); bit-identical; the in-place stream blob is not built (a slab or a cudaMalloc cannot be freed in part); not measured | uncommitted | T113, T114 | [performance.md](../performance.md#常驻的量化冻结-baset113t114) |
 | #33 | the replay stats skip landed with C10's fix; the counting sort is open | 66647915 | T19 | |
 | #3 | implemented, opt-in: `SUROGATE_FORK_MOE_ROLLOUT_POLICY=r3_corrected`; prefix-restored sessions now report their prompt rows, and a coverage gate (`SUROGATE_FORK_R3_MAX_UNROUTED`, default 1%) stops a run with unrouted positions; the `np`-per-tile option for exact mode not done; not measured on a GPU | uncommitted | T118, T120 | [performance.md](../performance.md#moe-的-r3_corrected-路由回放ledger-t118) |
@@ -251,6 +254,7 @@ Other hardware facts:
 - **Success.** Peak −≥12 GB, bit-identical gradients, no step-time regression, and BT=4096 trainable for M10 if it OOMs today.
 
 ### 5. Long-document deterministic dQ
+- **Status: implemented (T115), default off.** `SUROGATE_FORK_FLASH_DQ_INTGRID=1|auto` selects the backend `flash_varlen_intgrid`; the per-row exponent comes from ||dO_i||, max ||V|| and max |K| of the document (not a per-head bound), and the backend is a patched copy of FA2's kernel written at configure time; GPU-unverified, see [performance.md](../performance.md#长行与打包行上的训练注意力ledger-t115t116t117).
 - **Evidence.**
   - attention_backend.h:57-77 sets splits = clamp(ceil(170/(B·Hq)), 1, min(4, 512 MiB / stride)).
   - At T=32k that is 1 split, so 16 CTAs (Hq=16) or 32 (Hq=32) on 170 SMs. In a 24k+8k row the attention backward runs 4.8-9.6x longer than with a full grid.
@@ -577,7 +581,8 @@ Other hardware facts:
 - **Success.** Head time −≥40%, loss delta within noise.
 
 ### 24. FA2 max_seqlen = T under capture
-- **Status: open.** C2's per-row synthesis landed in d3d36439 (T17), so the precondition below is met: a boundary-free step now stages `{0,T,…,B·T}`. The CPU replay test `fork/patches/tests/native/test_doc_mask_staging.py` already compares replayed micro-steps with eager under FA2 and mem_eff semantics, and is the place for the replay check this item needs.
+- **Status: implemented (T116), on by default** in the dispatch (flash_attention.cpp) instead of graph_executor.cpp/py_train.cpp; bit-identical, `SUROGATE_FORK_DOCMASK_ROW_BOUND=0` restores upstream; GPU-unverified, see [performance.md](../performance.md#长行与打包行上的训练注意力ledger-t115t116t117).
+- C2's per-row synthesis landed in d3d36439 (T17), so the precondition below is met: a boundary-free step now stages `{0,T,…,B·T}`. The CPU replay test `fork/patches/tests/native/test_doc_mask_staging.py` already compares replayed micro-steps with eager under FA2 and mem_eff semantics, and is the place for the replay check this item needs.
 - **Evidence.**
   - In pad mode, `effective_max_seqlen = B·T` and `num_docs` = capture cap (graph_executor.cpp:2382-2392).
   - The forward grid becomes ceil(B·T/128)·cap·Hq, mostly early-exit CTAs. `dq_accum` also pads 128·cap rows per split, and those are memset.
@@ -607,6 +612,7 @@ Other hardware facts:
 - **Success.** (a) step −≥3%; (b) −≥3% on Qwen3-1.7B NVFP4 FFT.
 
 ### 26. Keep attention output and LSE for long context
+- **Status: implemented (T117), default off** as copies around the attention op (no buffer-plan change): `SUROGATE_FORK_KEEP_ATTENTION=<min T>|auto`; not part of a RecomputePlan (#6 step 2 landed as T93's probe); offload not done; GPU-unverified, see [performance.md](../performance.md#长行与打包行上的训练注意力ledger-t115t116t117).
 - **Evidence.**
   - `att` and `lse` are `always_recompute`, so the replay reruns `flash_attention`.
   - At 8-32k on 0.6B the replay is ~20% of attention time, ~12-17% of the step.
@@ -679,6 +685,7 @@ Other hardware facts:
 - **Success.** −≥50% optimizer step at 0.6B (batching); −≥40% at 4B (Gram), with error no worse than BF16 PE.
 
 ### 31. GQA backward glue
+- **Status: partly (T115).** The d_qkv fill is skipped inside T115's backend in eager calls whose documents cover all rows (a cap-and-pad capture can drop documents past its cap, so captured calls keep the fill); in upstream's backend (~0.6% of a D0.6 step) and the vectorized reduces (~0.3%) it is below 1% and not built, see [performance.md](../performance.md#长行与打包行上的训练注意力ledger-t115t116t117).
 - **Evidence.** FA2 writes every dK/dV row when `cu_seqlens` covers all B·T rows, which `compute_doc_masking` always produces, so the `d_qkv` zero-fill (backend_flash_varlen.cpp:115-152) is redundant. `reduce_scatter_d{k,v}` runs one bf16 element per thread. The in-CTA GQA loop is deferred to #5, because under the split grid it makes long-document starvation G times worse.
 - **Boundary / switch.** Skip the fill unless EP is active or coverage is partial; vectorize the reduces (new topic).
 - **Measure.** Per-layer kernel list (nsys); ncu DRAM bytes; gradients bit-identical.

@@ -28,7 +28,8 @@
 | R9 | implemented differently, opt-in: `fused_kernels` with a `torch` backend (bitwise forward, less kept for backward; no RoPE) and a `liger` backend (Liger's Triton functions; only its wiring is tested) | none yet | none (fork-owned) | [training.md](../../experimental/docs/training.md#fused-rmsnorm-swiglu-and-rope) |
 | R10 | implemented, opt-in: `lora_input_cast: disabled` (needs `lora_dropout: 0`); bitwise equal on CPU under BF16 autocast | none yet | none (fork-owned) | [training.md](../../experimental/docs/training.md#lora-input-casting) |
 | R12 | implemented, opt-in: `SUROGATE_FORK_EVAL_PACKING=packed` (and `padded`, the token-weighted reference); its hazard, defect 0.2, is guarded by T18 | none yet | T50 | [performance.md](../performance.md#原生-sft-的打包评估ledger-t50) |
-| R32 | open, now unblocked: defect 0.1 is fixed | none | none | |
+| R32 | implemented as train-native #24, on by default (bit-identical): `SUROGATE_FORK_DOCMASK_ROW_BOUND=0` restores B·T; not measured | uncommitted | T116 | [performance.md](../performance.md#长行与打包行上的训练注意力ledger-t115t116t117) |
+| R24 | the A/B is a card entry (`R24-d06`); T115 (`SUROGATE_FORK_FLASH_DQ_INTGRID=1`) removes the S = 4 dq_accum copies deterministically; not measured | uncommitted | T115 | [performance.md](../performance.md#长行与打包行上的训练注意力ledger-t115t116t117) |
 | R6 second half | implemented, opt-in: `SUROGATE_FORK_GRPO_STOP_SURPLUS=1` (no new group once running groups cover the batch; inert with prefetch, token batching or the group filters); not measured on a GPU | not committed | T105 | [performance.md](../performance.md#co-located-grpo-阶段之间的空闲ledger-t104t105) |
 | R23 | implemented, opt-in: `SUROGATE_FORK_GRPO_HANDOFF=memory` (an environment switch, not `colocate_handoff`); the packer decodes the bytes rollouts.bin holds, written by a background thread; not measured on a GPU | not committed | T104 | [performance.md](../performance.md#co-located-grpo-阶段之间的空闲ledger-t104t105) |
 | R13 | implemented, opt-in: `SUROGATE_FORK_MOE_ROLLOUT_POLICY=r3_corrected` (needs `routing_replay: true`; GLM refused); the routing rows of restored prefixes are carried over and a coverage gate stops a run with unrouted positions; not measured on a GPU | uncommitted | T118 | [performance.md](../performance.md#moe-的-r3_corrected-路由回放ledger-t118) |
@@ -541,6 +542,7 @@ Ordering notes:
 - **Success.** Handoff latency ≤ 50 ms per step.
 
 ### R24. Nondeterministic varlen backward A/B (native SFT)
+- **Status:** the zero-code A/B is fork/card/experiments.toml `R24-d06`; T115 removes the S = 4 copies while staying deterministic (`T115-d06`), see [performance.md](../performance.md#长行与打包行上的训练注意力ledger-t115t116t117).
 - **Evidence.**
   - S = clamp(⌈170/(B·Hq)⌉, 1, 4) = 4 at 0.6B, B=2 (`attention_backend.h:56-81`).
   - Per layer-microstep, `dq_accum` plus memsets zero about 335 MB, and convert_dq reads 268 MB: ≈ 0.4 ms × 112 ≈ 40 ms per step. Cap padding is only about 50 MB of that.
@@ -630,7 +632,8 @@ Ordering notes:
 - **Success.** Rollout -3% at 8B, C=32.
 
 ### R32. Tighten the doc-mask bound to max_seqlen = T (after defect 0.1)
-- **Status: open, now unblocked.** Defect 0.1 is fixed in d3d36439 (T17); this is the same item as train-native #24.
+- **Status: implemented (T116), on by default** (`SUROGATE_FORK_DOCMASK_ROW_BOUND=0` restores upstream), see [performance.md](../performance.md#长行与打包行上的训练注意力ledger-t115t116t117).
+- Defect 0.1 is fixed in d3d36439 (T17); this is the same item as train-native #24.
 - **Evidence.**
   - Today `b = cap` and `max_seqlen = B*T` (`graph_executor.cpp:2383-2391`). `cu_seqlens` are per row, so documents are ≤ T.
   - `unpadded_lse=true`, so there is no `seqlen_q_rounded` stride hazard.

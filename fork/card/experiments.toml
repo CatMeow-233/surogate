@@ -4420,3 +4420,194 @@ excluded = [
 ]
 priority = 9
 est_s = 450
+
+# -- 长行与打包行上的训练注意力（T115、T116、T117；fork/docs/performance.md 的同名一节）--------------------------
+# 长文档的 SFT 配置由所有者准备：Qwen3-0.6B LoRA，sample_packing: true，sequence_len: 32768，每行装入长度在
+# 4k–32k token 之间的若干文档（所以行内有边界，走 FlashAttention varlen 而不是 cuDNN），recompute 保持默认。
+[input.longdoc-sft]
+kind = "config"
+desc = "长文档打包的 SFT 配置（Qwen3-0.6B LoRA，sequence_len 32768，行内有文档边界；见 performance.md 的 T115–T117 一节）"
+local = true
+
+# 所有者给出的完整 SFT 配置（不是仓库里的示例）：复制到运行目录，再改顶层键。
+[workload.sft-own]
+kind = "command"
+domain = "train"
+desc = "surogate sft，配置由所有者提供的 YAML 改出"
+cmd = ["{tool.surogate}", "sft", "{work}/config.yaml"]
+config = { from = "{cfg}", to = "config.yaml", set = { output_dir = "{work}/out", log_file = "{work}/train-log.json", max_steps = "{steps}", save_steps = "{save_steps}" } }
+vars = { cfg = "{input.longdoc-sft}", steps = "30", save_steps = "1000000" }
+compare = { kind = "series", series = ["loss", "norm"], rtol = 0.0, baseline_twice = true }
+warmup_runs = 0
+est_s = 1200
+[workload.sft-own.metrics]
+tok_s = { reader = "train_log", field = "tok_s", skip = 5, better = "higher", kind = "speed", unit = "tok/s", label = "训练吞吐（第 6 步起）" }
+step_ms = { reader = "train_log", field = "step_ms", skip = 5, better = "lower", kind = "speed", unit = "ms", label = "步时间中位数" }
+wall_s = { reader = "run", field = "wall_s", better = "lower", kind = "speed", unit = "s", label = "整个运行的墙钟" }
+peak_mib = { reader = "gpu", field = "peak_mib", better = "lower", kind = "memory", unit = "MiB", label = "显存峰值（nvidia-smi）", min_noise = 0.003 }
+kept_layers = { reader = "regex", source = "log", pattern = '\[fork T117\] keep attention: layer \d+ kept', agg = "count", better = "none", kind = "info", label = "T117 保留的层数（每次运行的第一次前向）" }
+[workload.sft-own.series]
+loss = { reader = "train_log", field = "loss" }
+norm = { reader = "train_log", field = "norm" }
+
+# T115 的微基准：integration-tests 的隐藏标签，一个进程内依次计时三条路径（同一输入），stdout 一行一种头数。
+[workload.flash-intgrid-bench]
+kind = "command"
+domain = "train"
+desc = "integration-tests '[.flash-intgrid-bench]'（cu_seqlens {0,24576,32768}，Hq 16 与 32）"
+cmd = ["{tool.integration_tests}", "[.flash-intgrid-bench]"]
+compare = false
+warmup_runs = 0
+est_s = 120
+[workload.flash-intgrid-bench.metrics]
+split16_ms = { reader = "regex", pattern = 'Hq=16 Hkv=8 Hs=128 splits=\d+: split ([\d.]+) ms', better = "lower", kind = "speed", unit = "ms", label = "Hq 16：分 split 的确定性路径（上游默认）" }
+atomic16_ms = { reader = "regex", pattern = 'Hq=16 Hkv=8 Hs=128 splits=\d+: split [\d.]+ ms, atomic ([\d.]+) ms', better = "lower", kind = "speed", unit = "ms", label = "Hq 16：fp32 原子路径（不确定）" }
+intgrid16_ms = { reader = "regex", pattern = 'Hq=16 Hkv=8 Hs=128 splits=\d+: .*?intgrid ([\d.]+) ms;', better = "lower", kind = "speed", unit = "ms", label = "Hq 16：整数网格（T115）" }
+split32_ms = { reader = "regex", pattern = 'Hq=32 Hkv=8 Hs=128 splits=\d+: split ([\d.]+) ms', better = "lower", kind = "speed", unit = "ms", label = "Hq 32：分 split 的确定性路径" }
+atomic32_ms = { reader = "regex", pattern = 'Hq=32 Hkv=8 Hs=128 splits=\d+: split [\d.]+ ms, atomic ([\d.]+) ms', better = "lower", kind = "speed", unit = "ms", label = "Hq 32：fp32 原子路径" }
+intgrid32_ms = { reader = "regex", pattern = 'Hq=32 Hkv=8 Hs=128 splits=\d+: .*?intgrid ([\d.]+) ms;', better = "lower", kind = "speed", unit = "ms", label = "Hq 32：整数网格" }
+stable = { reader = "regex", pattern = 'intgrid bits stable=1', agg = "count", better = "none", kind = "info", label = "两次整数网格逐位相同的行数（应为 2）" }
+
+[[experiment]]
+id = "T115-bench"
+topic = "T115"
+title = "整数网格 dQ：打包的 24k+8k 行上分 split、原子与整数网格三条路径的反向时间（Z5 的微基准）"
+source = "fork/docs/performance.md#长行与打包行上的训练注意力ledger-t115t116t117"
+mode = "record"
+workload = "flash-intgrid-bench"
+class = "tolerance"
+checks = [{ name = "integration-flash-intgrid", cmd = ["{tool.integration_tests}", "[flash-intgrid]"], reject = "No test cases matched" }]
+reads = ["split16_ms", "atomic16_ms", "intgrid16_ms", "split32_ms", "atomic32_ms", "intgrid32_ms", "stable"]
+pass = "'[flash-intgrid]' 通过（两次运行与打包前后逐位相同，dK/dV 与分 split 路径逐位相同，dQ 对 fp64 参考不比分 split 路径差）；stable = 2；Hq 16 时 split/intgrid ≥ 4.8、Hq 32 时 ≥ 2.6（路线图与本节的估计，未测量），intgrid 不比 atomic 慢 10% 以上。"
+refute_text = "intgrid 比 split 慢，或比 atomic 慢 10% 以上（整数 RED 或预处理 kernel 的代价比估计大）：不打开开关，记下 nsys 中五个 kernel 的时间。"
+reads_text = "ncu 的 flash_bwd_dq_dk_dv_loop_seqk_parallel_kernel（split、atomic）与 fork_intgrid_dq_dk_dv_kernel 的 gpu__time_duration、sm__cycles_active.avg：人工。"
+priority = 2
+est_s = 240
+
+[[experiment]]
+id = "T115-long-{m}"
+topic = "T115"
+title = "整数网格 dQ：长文档打包行的 SFT 步时间（Qwen3-0.6B LoRA，32k 行）"
+source = "fork/docs/performance.md#长行与打包行上的训练注意力ledger-t115t116t117"
+workload = "sft-own"
+class = "tolerance"
+matrix = { m = ["auto", "1"] }
+id_format = "T115-long-{m}"
+compare = { kind = "series", series = ["loss"], rtol = 1e-2 }
+b = { env = { SUROGATE_FORK_FLASH_DQ_INTGRID = "{m}" } }
+b_expect = ['\[fork T115\] flash_varlen_intgrid: integer-grid dQ backward']
+primary = "tok_s"
+reads = ["tok_s", "step_ms", "peak_mib"]
+expect = [{ metric = "tok_s", min_ratio = 1.3 }]
+refute = [{ metric = "tok_s", verdict = "worse" }]
+pass = "每步 loss 在 1% 内（dQ 换了求和方式，不要求逐位相同）；tok/s 至少快 30%（估计：注意力反向在 S = 1 时只用 16–32 个 SM，本节的算术；未测量）。auto 与 1 在 32k 行上选同一条路径，两行应一致。"
+refute_text = "tok/s 不变或变慢：先看 T115-bench 是否证实 kernel 本身更快，再看这份数据的行内文档长度（短文档时注意力只占小部分）。"
+reads_text = "同一设置跑两次（开关打开）的每步 loss 应逐位相同（开关的确定性）：人工比较两次的 train-log.json。"
+priority = 3
+est_s = 1500
+
+[[experiment]]
+id = "T115-d06"
+topic = "T115"
+title = "整数网格 dQ 在短文档打包上（D0.6：Qwen3-0.6B LoRA，2×2048，整步 CUDA graph）"
+source = "fork/docs/performance.md#长行与打包行上的训练注意力ledger-t115t116t117"
+workload = "sft"
+model = "qwen3-0_6b"
+class = "tolerance"
+vars = { base_yaml = "examples/sft/qwen3/qwen3-lora-bf16.yaml", steps = "50" }
+compare = { kind = "series", series = ["loss"], rtol = 1e-2 }
+b = { env = { SUROGATE_FORK_FLASH_DQ_INTGRID = "1" } }
+b_expect = ['\[fork T115\] flash_varlen_intgrid: integer-grid dQ backward']
+primary = "tok_s"
+reads = ["tok_s", "step_ms", "peak_mib"]
+expect = [{ metric = "tok_s", min_ratio = 1.015 }]
+refute = [{ metric = "tok_s", verdict = "worse" }]
+pass = "loss 在 1% 内；tok/s 至少快 1.5%（路线图 #5 的 2k 目标；去掉 4 份 dQ 副本的清零与转换读取，python-rl R24 估计约 −5% 步时间，扣去 cap-and-pad 下空的线程块；未测量）。"
+refute_text = "变慢：短文档时整数网格的空线程块（cap × T/64 × Hq）比省下的清零更贵；这个负载用 auto（不选它）。"
+priority = 3
+est_s = 400
+
+[[experiment]]
+id = "R24-d06"
+topic = "R24"
+title = "fp32 原子的 varlen 反向（上游已有的开关，不确定）对默认的分 split 路径（D0.6）"
+source = "fork/docs/perf-roadmap/python-rl.md#r24-nondeterministic-varlen-backward-ab-native-sft"
+workload = "sft"
+model = "qwen3-0_6b"
+class = "different"
+vars = { base_yaml = "examples/sft/qwen3/qwen3-lora-bf16.yaml", steps = "50" }
+compare = false
+b = { env = { SUROGATE_FLASH_ATTN_VARLEN_BWD_NONDETERMINISTIC = "1" } }
+primary = "tok_s"
+reads = ["tok_s", "step_ms", "peak_mib"]
+refute = [{ metric = "tok_s", verdict = "worse" }]
+pass = "记录：原子路径是 T115（确定性、同样的满网格）的速度上界参考；路线图估计约 −5% 步时间（R24，未测量）。结果不同类（每次运行的 dQ 位不同），不进入 best.env。"
+priority = 3
+est_s = 400
+
+[[experiment]]
+id = "T116-d06-b{bs}"
+topic = "T116"
+title = "cap-and-pad 下 FlashAttention 的 max_seqlen 用行长 T（默认开启）对上游的 B*T（Qwen3-0.6B LoRA 打包）"
+source = "fork/docs/performance.md#长行与打包行上的训练注意力ledger-t115t116t117"
+workload = "sft"
+model = "qwen3-0_6b"
+class = "identical"
+matrix = { bs = ["2", "8"] }
+id_format = "T116-d06-b{bs}"
+vars = { base_yaml = "examples/sft/qwen3/qwen3-lora-bf16.yaml", steps = "50" }
+set = { per_device_train_batch_size = "{bs}" }
+a = { env = { SUROGATE_FORK_DOCMASK_ROW_BOUND = "0" } }
+b_expect = ['\[fork T116\] cap-and-pad flash attention: max_seqlen \d+ \(B\*T\) launched as the row length 2048']
+primary = "tok_s"
+reads = ["tok_s", "step_ms", "peak_mib"]
+expect = [{ metric = "tok_s", min_ratio = 1.01 }]
+refute = [{ metric = "tok_s", verdict = "worse" }]
+pass = "loss 与梯度范数逐位相同；B = 2 时快至少 1%，B = 8 时至少 2%（路线图 #24 的目标；估计 1.5–4%，按空线程块每个 0.2–1 µs，未测量）。B 侧日志必须有 [fork T116] 一行（说明这次运行用了 cap-and-pad）。"
+refute_text = "没有 [fork T116] 一行：这次运行没有整步 graph 的文档打包，开关没有作用；变慢：不可能来自少启动的线程块，查别的差异。"
+reads_text = "ncu 的 flash_fwd_kernel、flash_bwd_dot_do_o_kernel、flash_bwd_convert_dq_kernel 的 launch__grid_size（应为 1/B）与时长：人工。"
+priority = 2
+est_s = 500
+
+[[experiment]]
+id = "T117-long"
+topic = "T117"
+title = "回放直接用前向保留的注意力输出与 LSE（Qwen3-0.6B LoRA，32k 长文档行）"
+source = "fork/docs/performance.md#长行与打包行上的训练注意力ledger-t115t116t117"
+workload = "sft-own"
+class = "identical"
+b = { env = { SUROGATE_FORK_KEEP_ATTENTION = "auto" } }
+b_expect = ['\[fork T117\] keep attention: layer \d+ kept']
+primary = "tok_s"
+reads = ["tok_s", "step_ms", "peak_mib", "kept_layers"]
+expect = [{ metric = "tok_s", min_ratio = 1.10 }]
+refute = [{ metric = "tok_s", verdict = "worse" }]
+pass = "loss 与梯度范数逐位相同；kept_layers = 层数（28）；tok/s 至少快 10%（路线图 #26 的目标；本节按 FLOP 的估计 32k 时 19%、8k 时 14%，未测量）；显存峰值多约 3.55 GiB（一行 32k，B = 1）。"
+refute_text = "loss 不逐位相同：回放没有重现前向的 qkv（记下配方），开关在这个配方上不是逐位相同类；有层没被保留（kept_layers 少于层数）：日志里 not kept 的一行写了余量，降低 SUROGATE_FORK_KEEP_ATTENTION_MARGIN_MIB 再测或接受部分保留；日志有 '[fork T117] keep attention: layer N ran inside a CUDA graph capture' 一行：注意力 op 被捕获进了整段前向 graph（第一次训练前向时还没有槽），T117 在这个运行里不起作用，结论无效而不是否定。"
+priority = 3
+est_s = 1500
+
+[[experiment]]
+id = "ALL-lora-long-0.6b"
+topic = "ALL"
+title = "长文档 LoRA：全部逐位相同的开关一起（Qwen3-0.6B，32k 行）"
+source = "fork/docs/card.md#快速路径全部开关一起打开"
+workload = "sft-own"
+class = "identical"
+profiles = ["train-lora-long"]
+primary = "step_ms"
+reads = ["step_ms", "tok_s", "peak_mib", "kept_layers"]
+expect = [{ metric = "step_ms", verdict = "better" }]
+refute = [{ metric = "step_ms", verdict = "worse" }]
+pass = "30 步 loss 与梯度范数逐位相同；步时间在噪声之外短于默认（T117 的估计：32k 行时 −19% FLOPs，未测量）。显存峰值多出保留的注意力输出是预期的。"
+excluded = [
+    "T115（整数网格 dQ）：容差类（dQ 换了求和方式），单独的条目是 T115-long-*",
+    "T116（max_seqlen 用行长）：默认开启，两侧都有",
+    "T31（回放跳过不读的 op）：bf16 LoRA 上是逐位相同类，但这一行只放长行专用的开关；它与 T117 的组合在 performance.md 的 T117 一节",
+    "T93（recompute: auto，容差类）：选 false 时没有回放，T117 不起作用",
+    "T30、T20：只作用于 MoE",
+    "T34–T37：只作用于 fp8-hybrid 的冻结权重",
+    "T13–T15、T39、T92：只作用于 cpu_training",
+]
+priority = 8
+est_s = 1500

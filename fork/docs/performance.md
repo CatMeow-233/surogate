@@ -2726,3 +2726,100 @@ accuracy 的 argmax 单独算在每个负载里都低于 1%（SFT 0.55% 是上�
 2. 正确性：loss 曲线在 5e-3 相对误差内；日志有 `CUDA graphs stay on`，没有 `disabling CUDA graphs (n_valid varies`；recapture 行的次数（只增不减，应只有几次）。
 3. 速度：对照默认（不压缩、graph 开）与 T109-eager-06b（上游压缩、graph 关）。三者一起说明压缩省下的和关掉 graph 损失的各是多少；比默认慢时看 capture 一行的 M 是否接近 B·T。
 4. GPU 测试：`csrc/build/integration-tests "[lmhead-passes]"`。
+
+## 长行与打包行上的训练注意力（ledger T115、T116、T117）
+
+路线图 train-native #5、#24、#26、#31 与 python-rl R24、R32。三个开关都只改 FlashAttention-2 varlen（`flash_varlen` 后端）与重计算回放中的注意力；没有一个在 GPU 上运行过，下面的数字除注明“本机”的以外都是按代码与字节、FLOP 的估计。
+
+| 开关 | 默认 | 类别 | 作用 |
+|---|---|---|---|
+| `SUROGATE_FORK_FLASH_DQ_INTGRID=1\|auto`（T115） | 关 | 容差（dQ 换了求和方式；对运行、打包、网格逐位不变） | 确定性反向在满网格上用整数原子累加 dQ |
+| `SUROGATE_FORK_DOCMASK_ROW_BOUND=0`（T116） | 开（`0` 恢复上游） | 逐位相同 | cap-and-pad 捕获时 max_seqlen 用行长 T 而不是 B·T |
+| `SUROGATE_FORK_KEEP_ATTENTION=<最小行长>\|auto`（T117，auto = 8192） | 关 | 逐位相同（在重计算的约定之内，见下） | 回放直接用前向保留的注意力输出与 LSE |
+
+### 整数网格 dQ（T115）
+
+上游的确定性反向（训练的默认）给 S 个 split 各一份完整的 fp32 dQ 副本，再按顺序相加；S = clamp(⌈170 / (行数 × Hq)⌉, 1, min(4, ⌊512 MiB / 一份副本⌋))（`attention_backend.h`），只取决于稠密几何，所以一个文档单独放与和别的文档打包得到相同的位。代价在长行上：一行 32768 token、Hq 16、Hs 128 时一份副本 (32768 + 128) × 16 × 128 × 4 B = 257 MiB，S = 1，网格是 S × 文档数 × Hq。路线图的 24k+8k 行因此只有 1 × 2 × 16 = 32 个线程块，8k 的文档做完以后只剩 16 个在 170 个 SM 上运行（Hq 32 时 32 个）；16k 的行 S = 3，48 个。
+
+`flash_varlen_intgrid` 后端（优先级比 `flash_varlen` 高 1；开关不设时 `supports()` 拒绝，注册表选的就是以前的后端）在 FA2 自己的满网格上运行它的序列并行 kernel：每 64 个 key 一个线程块，24k+8k 行是 384 × 2 × 16 = 12288 个（其中 (384 + 128) × 16 = 8192 个有 key）。kernel 来自 configure 时写进构建目录的 `flash_bwd_kernel.h` 副本（`fork/native/cmake/flash_intgrid.cmake`），唯一的改动是 dQ 收尾的 fp32 `atomicAdd` 循环改为调用 `fork_intgrid_red`：每个 key 块的 fp32 部分和 x 乘以本行的 2^e 后按就近舍入取整，用 int32 原子加。整数加法满足结合律，所以结果与加的顺序无关：每次运行、任何打包、任何网格大小和 SM 数都是同一组位。一次调用的五步（`fork/native/src/flash_intgrid/flash_intgrid_bwd.cuh`）：清零每个文档每个 K/V 头的最大值；`kv_bound` 求 max |K| 与 max ‖V‖²（无符号最大值作用于非负浮点数的位，与顺序无关）；`row_scale` 求每行每头的 ‖dO‖² 与 2^e，Q 或前向的 LSE 不是有限数时为 NaN；FA2 自己的 `dot_do_o`（带 `Clear_dQaccum`，正好清零主 kernel 要加的那些 tile，所以不再需要 dQ 累加器的 memset）；主 kernel；`convert` 把整数和乘 2^-e 与 softmax 缩放写成 bf16。dK/dV 的代码与 split 路径相同，GQA 的归约是上游的 `reduce_scatter_dkv`。
+
+FA2 的 dQ 累加器里一个 tile 是**打乱**存放的：收尾把线程片段的第 i 个元素 acc_dq(i)（MMA C 布局的坐标）加到 tdQgdQaccum(i)（8 × 32 线程、每线程一个值的原子复制布局的坐标），两者对几乎每个元素都不是同一个位置（hdim 128 的 8192 个元素里 8128 个），FA2 的 `convert_dQ` 按原子复制布局读、按 MMA 布局放回来还原。`fork/native/src/flash_intgrid/flash_intgrid_tile.h` 给出这两个坐标，kernel 与主机检查共用：收尾按值自己的 MMA 行取 2^e，地址仍是 FA2 的；`convert` 每个线程块用 kernel traits 的线程数，按原子复制布局读、按值的行缩放、经共享内存按行写出。**这个后端的第一版把累加器当作按行存放**：比例按地址行取，转换按行读，所以 dQ 的元素被放到别的行与列，比例也作用在别的行的部分和上（dO 为零的行 e = 126，收到别的行的部分和就饱和）；那一版的 dQ 是错的，在卡上 `[flash-intgrid]` 会失败。修正后由下面的 tile 检查用 FA2 真实的 kernel traits 逐元素核对。
+
+整块清零 `d_qkv` 只在不在捕获中的调用、而且文档覆盖全部 B·T 行时（稠密合成，或主机上的 cu_seqlens 从 0 到 B·T）才省掉：这时 Q、K、V 的每个元素都会被写到（路线图 #31 的前一半，只在这个后端里做）。捕获中照上游清零：cap-and-pad 的捕获里文档多于 cap 时，cap 之后的文档被丢掉而 total_doc_tokens 仍是 B·T（`graph_executor.cpp` 的 `set_doc_masking`，OverflowInCapture），而且那时主机上的 cu_seqlens 不是这个 micro-step 的切片。head dim 只接受 kernel 单元的 tile 宽度等于累加器行宽（`rounded_head_dim`）的：收尾不加谓词地写满 kBlockM × kHeadDim 的 tile，行宽更窄（Hs ≤ 32 是 32，136–192 是 192，FA2 自己用 hdim 32 或 192 的 kernel）就会写进下一个头的列，所以这些 head dim 交给上游。
+
+**界与溢出**（`fork/native/include/surogate_fork/flash_intgrid_arith.h` 写出推导）：设 a = ‖dO_i‖、b = 文档内 max ‖V_j‖、c = 文档内 max |K_jd|，一行所有部分和的绝对值之和不超过 (1 + 2^-8)·Σ_j P_ij(|dP_ij| + |D_i|)·c ≤ 2.04·abc（精确算术下最大是 abc：P 加权的平均绝对偏差）。界取 4abc，e 只由 a²、b²、c 的指数位按整数算出（主机与设备逐位一致，与舍入模式无关），使 2^e·4abc < 2^30，于是每次加的值不超过 2^30/1.96，C 个 key 块的和不超过 2^30/1.96 + C/2 < 2^31：按构造不会溢出。整数和与这些 fp32 部分和的精确和相差不超过 C/2 个网格步，即 C·abc·2^-26；C = 512（32k 个 key）时是 abc·2^-17，小于被替换的 fp32 原子和的最坏情况 (C − 1)·2^-24·Σ|x|。dO、K、V、Q 或 LSE 中有 NaN/Inf 的行、界超过 2^156 的行写 NaN（fp32 路径同样得到 NaN 或 Inf）。
+
+本机（`fork/patches/tests/native/test_flash_intgrid.py` 编译运行 `fork/native/tests/host/flash_intgrid_check.cpp`，按 FA2 的分解在 CPU 上模拟一个文档一个头的 dQ，4 个随机问题的全部行、一个 16384 token 文档的 4 行（C 到 256），加一个构造的最坏情况）：
+
+- 构造的最坏行（P 均匀、dP = ±ab、K 的符号与 dS 一致）用掉 2^30 的 0.094，达到 1.003·abc（推导允许 2.04，界取 4）；没有任何一次加超出 int32。
+- 整数和与部分和精确和之差最多是 C/2 个网格步（比值 1.000）；转换后的值（kernel 的公式 `convert_value`）与“精确部分和 × softmax 缩放”之差不超过 C/2 个网格步加它自己的 fp32 舍入（比值 1.000）。约束整数路径输出的是这一项：在转换前把整数和改动 ±64 个网格步，这项检查就失败（测试里有这个植入的错误）；只看对 fp64 的误差时改动 1024 步也看不出来。
+- 随机打乱加的顺序：整数和从不变化，fp32 和在约三分之一的打乱中变化（215680 个元素各打乱 3 次，共 647040 次中 217049 次）。
+- 网格是绝对的（步长约 abc·2^-26 量级），K 有离群值时 c 很大，行里小的元素就只占很少的网格步：bf16 的 dQ 与“精确部分和的 bf16”在 215680 个元素中 185774 个相同、13186 个差一个 ulp、16720 个差得更多（几乎都在 0.2% 的 K 元素放大 30 倍的两个问题里），按顺序的 fp32 和只有 1 个差得更多。
+- 对 fp64 参照（同样的 bf16 输入，没有任何舍入）：最差一行的 max|dQ − 参照| / abc，整数网格与按顺序的 fp32 和都是 2.34e-4；所有元素的平均 |dQ − 参照| 是 2.229e-7 对 2.224e-7（比值 1.0019）。误差由两者共有的部分（D_i 中 bf16 的 O、bf16 的 dS）决定，所以这项比较分辨不出网格的对错，只说明网格多出的误差远小于 FA2 自己的舍入。
+- tile 检查（`fork/native/tests/host/flash_intgrid_tile_check.cpp`，用取回的 FA2 与 CUTLASS 头文件在主机上实例化八个单元的 kernel traits）：对 block 里每个线程、片段里每个元素运行收尾（按值的 MMA 行缩放、加到 FA2 的地址，两个头中的第二个，最后一个 tile 不满）与转换，四种 head dim 的每个 dQ 元素都与逐元素的直接计算逐位相同，两种划分都恰好覆盖 tile 一次；第一版的映射在 hdim 64/96/128/256 上分别错 11178/11424、17564/17952、24011/24480、49625/50592 个元素，并有超出 int32 范围的加。
+
+**机器码**（本机，nvcc 13.5，`-gencode arch=compute_120a,code=sm_120a -O3`，`ptxas -v` 与 `cuobjdump -sass`，与 FA2 自己的同 traits kernel 对照编译；修正后的版本）：八个 head-dim 单元都编译通过。主 kernel 的 fp32 `REDG.E.ADD.F32.FTZ.RN.STRONG.GPU` 全部变成 int32 的 `REDG.E.ADD.STRONG.GPU`（hdim 128：32 条），没有调用。按 MMA 坐标取比例后一个线程只有 2 × MMA_M 个不同的行：片段不超过 32 个元素（hdim 64、96、128）时所有比例在第一次原子加之前读（原子加对编译器可能与比例别名，读在中间就每个元素重读一次），hdim 128 的主 kernel 是 46 条 `LDG`，FA2 的同 traits kernel 是 42 条；hdim 256 的 64 个元素在每次加之前读（提前读时 ptxas 溢出 36 字节）。寄存器 253–255 个（FA2 的同 traits kernel：hdim 128 为 254）。溢出：hdim 64、128 的各变体与 hdim 96 local 都是 0 字节；hdim 96 causal 一个变体 4 字节；hdim 256 causal 0 与 8 字节、local 8 与 12 字节；FA2 自己的 hdim 256 kernel 在同样的编译下溢出 32–52 字节（四个变体中三个）。转换 kernel：40–88 个寄存器、8–32 KB 共享内存、没有溢出。每个单元在这台 4 核、负载很高的机器上编译约 35–45 s。
+
+**估计（未测量）**：24k+8k 行（Qwen3-0.6B 的头，Hq 16、Hs 128）的注意力反向约 6.87e12 FLOP（前向 2·Hs·Hq·ΣL² = 2.75e12 的 2.5 倍）；24k 文档做的时候 split 路径只用 16 个 SM，满网格的上限是 170/16 = 10.6 倍（Hq 32：5.3 倍），路线图估计注意力反向快 4.8–9.6 倍（0.6B 一步约 12–14 s 变为 1.4–1.8 s）。新增的读：`kv_bound` 读 K、V 134 MB，`row_scale` 读 dO 与 Q 268 MB，共约 0.22 ms（1.79 TB/s）；省掉的写：dQ 累加器的 memset 269 MB 与 `d_qkv` 的清零 268 MB，约 0.3 ms。按 100–150 TFLOP/s 计，满网格的反向每层 46–69 ms，所以这些附加的 kernel 约占 0.3–0.5%。显存：累加器一份（S = 1 时与 split 路径相同，S = 4 时是它的四分之一），另加与 dsoftmax 一样大的行比例（32k 行 2.1 MB）。2k 的打包行（D0.6：2 × 2048、整步 graph、cap 32）上 split 路径每层每个 micro-step 清零 4 份副本共 268 MB、转换时再读 268 MB，整数网格只清零有 tile 的一份；扣掉预处理（约 50 MB 的读）和 cap-and-pad 下多出的空线程块（打开 T116 时主 kernel 是 32 × cap × Hq = 16384 个，split 路径 2048 个；按每个 0.2–1 µs 的 SM 槽位），估计每步省 19–24 ms；D0.6 是整步 graph，捕获中照旧清零 `d_qkv`（约 2.5 ms），所以是 16.5–21.5 ms，约 4–5%（python-rl R24 对原子路径的估计是约 −5%）。`auto` 只在 split 路径被 512 MiB 预算卡住时（`flash_varlen_max_dq_splits` < 4，长行）选它，所以 D0.6 上 `auto` 与默认相同，那里的收益要用 `1` 测。
+
+### cap-and-pad 下 max_seqlen 用行长（T116）
+
+整步 graph 捕获打包文档时（`graph_executor.cpp` 的 `set_doc_masking`，pad 模式）kernel 参数被固定为 num_docs = cap、max_seqlen = B·T（“一个跨越全部 token 的文档”）。文档不跨行（`compute_doc_masking` 在每行开头重新开始；T17 的每行列表），所以 T 界住每次重放的每个文档。FA2 按 max_seqlen 定网格：前向是 ⌈max_seqlen / 128⌉ × cap × Hq（hdim 128 在 sm_120 上是 128×64 的 tile），`dot_do_o` 与 `convert_dQ` 是 ⌈max_seqlen / 64⌉ × cap × Hq，原子路径与 T115 是 ⌈max_seqlen / kBlockN⌉ × cap × Hq；B·T 时其中 (B − 1)/B 的线程块找不到行就返回。`surogate_fork::docmask_row_bound::launch_max_seqlen` 在 `flash_attention.cpp` 的前向与反向分派中把这个占位值换成 T（只在 varlen、非 chunk 模式、值等于 B·T 时；高于 T 又不等于 B·T 的值原样传下去并警告一次）。每个启动的线程块做的事不变（偏移来自 cu_seqlens，seqlen_q 只界定网格和 split 路径的 key 块循环，多出的迭代本来就立即返回），所以结果逐位相同，也不会更慢或多占显存，因此默认开启。第一次生效时打印 `[fork T116] cap-and-pad flash attention: max_seqlen … (B*T) launched as the row length …`。
+
+估计：D0.6（B = 2、cap 32、Hq 16）每层每个 micro-step 少启动 2 × 8192（前向与回放的前向）+ 2 × 16384（`dot_do_o`、`convert_dQ`）= 49152 个线程块，每步 112 次；按每个空线程块 0.2–1 µs 的 SM 槽位和每个 SM 2（前向）到 8（其余）个常驻块，每步 1.6–8 ms，约 0.4–2%。B = 8、GA 1（cap 约 64）时每层少约 69 万个，估计 1.4–7%。路线图的估计是 B = 2 时 1.5–3%、B = 8 时 2–4%（`ncu` 的 grid 大小与时长会给出每个空块的真实代价）。
+
+### 回放保留注意力输出与 LSE（T117）
+
+`att` 与 `lse` 的共享策略是 `always_recompute`（`surogate/dsl/modules/attention.py`），所以重计算开启时 `replay_layer_forward` 在每层反向之前重跑 `flash_attention`。`SUROGATE_FORK_KEEP_ATTENTION` 设为最小行长（`auto` = 8192）时，行长 T 不小于它的训练前向（`ExecutionMode::Forward`、保存开着、配置了 LoRA 时 LoRA 运行状态接着，也就是后面跟着反向的前向）在注意力 op 之后把这一层的 `out` 与 `lse` 复制进这一层的槽，回放时注意力 op 把它们复制回自己的输出缓冲，不再调用后端（`fork/native/src/keep_attention_dispatch.cpp`，槽的记账在 `keep_attention.h`）；下游读的仍是它们一直读的缓冲。槽在第一次不在捕获中的训练前向时 `cudaMalloc`，前提是分配之后空闲显存仍不少于余量（`SUROGATE_FORK_KEEP_ATTENTION_MARGIN_MIB`，默认 max(2 GiB, 卡的 6%)，T93 的规则）；放不下的层照旧重算（日志写 `not kept`，之后不再尝试）；执行器存在期间槽不释放（捕获的 graph 可能引用它），几何变大时另分配一块。Eval 前向和后面不跟反向的前向（评分与 prefill 关掉了保存；`compute_ref_logprobs` 为 DPO 参考前向卸下 LoRA 状态）使这一层的记录失效，不复制。
+
+graph：槽里是不是当前前向的字节只是主机上的标记，捕获的 graph 重放时不运行主机代码。捕获的前向只有在捕获时槽已经存在才会在每次重放里记录，捕获的恢复读的是捕获时的那块显存。所以捕获走到一层的记录点却没有记录（还没有槽、余量拒绝过、或是不跟反向的前向）时，这一层在这次运行里不再保留（`Book` 的 poisoned，日志打印一次）；被捕获用过的块需要变大时同样处理，块不搬家。没有被这样标记的层，每次训练前向（即时运行的记录、重放的捕获记录）都写恢复要读的那块；被标记的层仍写放得下的块，所以标记之前捕获的恢复也读到最新的前向。实际效果：注意力 op 即时运行时（不用执行器 graph，或文档遮罩下的 split-attention 模式）T117 起作用；第一次训练前向就是整段前向捕获时还没有槽，所有层都被标记，T117 不起作用。第一版没有这条规则：前向 graph 在没有槽时捕获、之后即时的前向记录、再重放前向 graph（不记录）并捕获反向 graph 时，反向 graph 会一直恢复旧的字节，梯度是错的。不起作用的情况：`recompute: false`（没有回放）、sequence chunk、decode、带 sinks 的层（GPT-OSS 的 sinks 在 kernel 之后原地改 out/lse）、MoE rollout parity。
+
+位：回放的注意力前向用回放出的 qkv 重算 out/lse，重计算的约定是回放的 qkv 与前向的相同，前向 kernel 是确定的，所以保留的字节就是回放会算出的字节。回放的 qkv 与前向不逐位相同的配方上，反向读到的是前向真正用过的注意力输出，而不是重算的那个（这时结果不同，卡上的条目会看出来）。FP8/FP4 配方：没有任何 producer 设置 `FP8Ready_Att`，o_proj 自己量化它的输入，读的就是复制回来的字节。
+
+显存（每 token 每层 Hq·Hs·2 + Hq·4 字节，B = 1 的一行）与按 FLOP 的估计（LoRA，冻结底座：线性层前向、回放、dgrad 共 3 × 2N，注意力前向、回放、反向（2.5 倍）共 4.5 倍前向；`test_keep_attention.py` 打印；假设两类 kernel 的效率相同，未测量）：
+
+| 模型 | T | 每 token 每层 | 一行的显存 | 回放的注意力占步 FLOPs |
+|---|---|---|---|---|
+| Qwen3-0.6B（28 层，Hq 16） | 8192 | 4160 B | 0.89 GiB | 13.7% |
+| Qwen3-0.6B | 32768 | 4160 B | 3.55 GiB | 19.2% |
+| Qwen3-8B（36 层，Hq 32） | 8192 | 8320 B | 2.29 GiB | 4.6% |
+| Qwen3-8B | 32768 | 8320 B | 9.14 GiB | 11.3% |
+
+路线图的估计是 0.6B 在 8–32k 时步时间 −12–17%。代价还有每层每个 micro-step 两次设备内复制（32k 的 0.6B 每次 136 MB，读写约 0.15 ms，对比约 23 ms 的注意力前向）。槽是在第一次前向时按当时的空闲显存分配的，反向的峰值在那之后才出现，所以余量要留够；默认关闭直到所有者量过。
+
+### 与已有开关的组合
+
+- T115 与 T116：T116 同样缩小 T115 的主 kernel 网格；两者独立。T115 与 T117：一个在反向，一个在回放的前向，独立。
+- T115 与 MoE rollout parity：parity 下 LSE 是 [B,H,T]，`flash_attention.cpp` 对所有名字以 `flash_varlen` 开头的后端（包括 `flash_varlen_intgrid`）在反向前重排成 [H,B·T]；第一版只对 `flash_varlen` 重排，parity 下 T115 读错布局的 LSE。
+- T115 与 `SUROGATE_FLASH_ATTN_VARLEN_BWD_NONDETERMINISTIC=1`：后者优先（后端只接确定性的调用），得到上游的原子路径。T115 与 `SUROGATE_FLASH_ATTN_DQ_SPLITS`：后者只作用于 split 路径。
+- T115 与栈规划（T93 的探测、并行构建的 T100）：`flash_attention_backward_stack_bound` 只在 split 路径为 1 个 split 时多算行比例与 K/V 最大值；更多 split 时 T115 用的少于 split 路径。
+- T116 与 T17、T18：它们的切片与路由不变，T116 只改启动参数。
+- T117 与 T93：auto 选 false 时没有回放，T117 不起作用；选 true 时 T117 至多加上 recompute false 本来就会保存的 att/lse。T117 与 T31：T31 从不跳过注意力 op，打开 T117 时这个 op 只做复制；T31 在 fp8-hybrid 下本来就不起作用。T117 与 T30：无关（MoE 保存）。T117 与 T100（并行构建的自动最大 micro-batch）：T100 先按空闲显存定 batch 时，T117 的余量检查可能只保留部分层，日志会写出来。
+- T102（并行构建的打包行 varlen 线性注意力）：作用于另一类 op，与三者无关。
+
+### 没有做的
+
+- 路线图 #31 的另外两部分：在上游的 `flash_varlen` 后端里也跳过 `d_qkv` 清零，D0.6 每层每个 micro-step 写 33.5 MB（约 22 µs），每步 112 次约 2.5 ms，约 0.6%；把 `reduce_scatter_d{k,v}` 改为向量化，每层约 50 MB 的读写，按能省一半的带宽估计每步约 1.3 ms（0.3%）。两项都低于 1%，只在 T115 的后端里顺带做了清零的那一项。
+- 提高 512 MiB 的 split 预算（让长行有 4 个 split）是不写 kernel 的替代：32k 行要多 0.75 GiB 的副本，网格仍只有 64–128 个线程块；没有做，T115 的满网格只要一份副本。
+- T117 的 offload 变体（路线图的 `offload`）没有做。
+
+### 本机检查
+
+```bash
+fork/dev test patches -k "flash_intgrid or docmask_row_bound or keep_attention"
+```
+
+- `test_flash_intgrid.py`：上面的主机检查与植入 ±64 网格步的变体（必须失败）；tile 检查（需要取回的 FA2 与 CUTLASS 源码和 CUDA 头文件：`CUDA_HOME` 或 `nvcc` 所在的工具链，没有就跳过）；head dim 的范围；计划头文件（哪些几何 `auto` 会选、scratch 字节、24k+8k 行的启动数）；在取回的 FA2 源码（`FORK_FC_DEPS` 或 `csrc/build*/_deps`）上用 `cmake -P` 运行 configure 的补丁：恰好一处锚点、副本只在那里与 FA2 不同、重复运行不改文件，没有锚点时失败；后端的注册与条件、五步的顺序、栈界与 CMake 接线的固定。
+- `test_docmask_row_bound.py`：在按 T17 的扫描器生成、按 cap 补齐的 400 个随机打包上，B·T 与 T 下有工作的线程块集合相同（前向、`dot_do_o`、`convert_dQ` 的 tile，原子与 T115 的 key 块，split 路径的 key 块循环），启动的块少 B 倍；两处分派的固定。
+- `test_keep_attention.py`：开关、余量、路由表；槽的记账（前向记录、回放恢复、Eval 失效、捕获中没有槽时不记录并标记这一层、余量拒绝后不再尝试、几何变大另分配并保留旧块、被捕获用过的块不搬家、被标记的层仍记录但不再恢复，以及上面那个前向 graph / 即时前向 / 反向 graph 的顺序）；哪些前向算训练前向的固定；上表的显存与估计。
+
+`flash_attention.cpp`、`backend_flash_intgrid.cpp`、`keep_attention_dispatch.cpp` 用 surogate-common 的包含路径编译通过（`-fsyntax-only`）；八个 kernel 单元、`flash_intgrid_api.cu` 与 GPU 测试 `fork/native/tests/test-fork-flash-intgrid.cu` 用 nvcc 为 sm_120a 编译通过。都没有链接成扩展，也没有在 GPU 上运行过。
+
+### 在 RTX 5090 上测量
+
+先 `fork/dev build train`（`surogate-common` 多了静态库 `surogate_fork_flash_intgrid`），再 `fork/dev test native`。
+
+1. 正确性与 kernel 速度（T115）：`csrc/build/integration-tests "[flash-intgrid]"` 应通过：两次运行与打包前后的 dQKV 逐位相同，dK/dV 与 split 路径逐位相同（按代码预期，未在卡上运行过），dQ 对 fp64 参照的误差不大于 split 路径的 1.25 倍加 1e-3·max|dQ|。然后 `csrc/build/integration-tests "[.flash-intgrid-bench]"` 打印 Hq 16 与 32 两行 `[fork T115 bench] … split … ms, atomic … ms, intgrid … ms; split/intgrid …x, atomic/intgrid …x; intgrid bits stable=1`。证实：Hq 16 时 split/intgrid ≥ 4.8、Hq 32 时 ≥ 2.6（估计的下端），intgrid 不比 atomic 慢 10% 以上；否定：intgrid 比 split 慢。`ncu --kernel-name regex:"dq_dk_dv" --metrics gpu__time_duration,sm__cycles_active.avg` 对三条路径各一次。
+2. 端到端（T115、T117）：所有者准备 `longdoc-sft`（Qwen3-0.6B LoRA，`sample_packing: true`、`sequence_len: 32768`，每行装入 4k–32k token 的若干文档，所以有行内边界；`recompute` 默认）。`fork/dev card run --ids T115-long-auto,T115-long-1,T117-long --inputs card-inputs.toml`：T115 每步 loss 在 1% 内、tok/s 至少快 30% 才算证实；T117 loss 与梯度范数逐位相同、`kept_layers` 等于 28、tok/s 至少快 10%、显存峰值多约 3.55 GiB。T117 的 loss 不逐位相同就否定它在这个配方上的“逐位相同”。
+3. 短文档（T115、T116、R24）：`fork/dev card run --ids T116-d06-b2,T116-d06-b8,T115-d06,R24-d06`。T116：loss 与梯度范数逐位相同（A 侧是 `SUROGATE_FORK_DOCMASK_ROW_BOUND=0`），B 侧日志有 `[fork T116]` 一行，B = 2 快至少 1%、B = 8 至少 2%；没有那一行说明这次没有走 cap-and-pad，结论无效。T115-d06：loss 在 1% 内，快至少 1.5%；变慢就说明空线程块比省下的清零贵，这个负载用 `auto`。R24-d06 是上游原子路径的参考（结果不同类）。
+4. 全部逐位相同的开关一起：`fork/dev card run --quick --ids ALL-lora-long-0.6b --inputs card-inputs.toml`（profile `fork/card/profiles/train-lora-long.env`）。

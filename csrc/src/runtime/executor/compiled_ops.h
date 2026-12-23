@@ -77,6 +77,9 @@ namespace surogate_fork::gdn_varlen {  // fork ledger T102 (fork/native/include/
 struct Geometry;
 class Kernels;
 }  // namespace surogate_fork::gdn_varlen
+namespace surogate_fork::keep_attention {  // fork ledger T117 (fork/native/include/surogate_fork/keep_attention.h)
+class Store;
+}  // namespace surogate_fork::keep_attention
 
 namespace dsl {
 
@@ -957,6 +960,10 @@ private:
     bool fork_gdn_varlen_backward(const Tensor& d_out, bool extra_state, const Tensor& qk, void* q, void* k,
                                   const Tensor& v, const Tensor& g, const Tensor& beta, void* dq, void* dk,
                                   const Tensor& dv, const Tensor& dg, const Tensor& db, float scale);
+    // fork ledger T117: attention output and LSE kept for the replay (fork/native/src/keep_attention_dispatch.cpp)
+    std::shared_ptr<surogate_fork::keep_attention::Store> mForkKeepAttention;
+    bool fork_keep_attention_restore(int layer_idx, Tensor& out, Tensor& lse, bool has_sinks);
+    void fork_keep_attention_record(int layer_idx, const Tensor& out, const Tensor& lse, bool has_sinks);
     std::unordered_map<std::string, MoEFP8WeightCacheEntry>* mMoEFP8Cache = nullptr;
     std::size_t mMoEFP8CacheBytes = 0;
     std::optional<std::size_t> mMoEFP8CacheBudgetBytes;
