@@ -3969,3 +3969,105 @@ source = "fork/docs/card.md#卡用得多满"
 mode = "manual"
 manual_reason = "这是命令本身的一个选项，不是负载的开关，A/B 两侧在同一个会话里总是同一种采样，所以只能手动比两个会话：在卡上依次运行 fork/dev card run --quick --inputs card-inputs.toml --ids ALL-gguf-27b-mtp1,ALL-lora-fp8-8b --counters base --out build/card/quick-counters-base 与同样的命令加 --counters full --out build/card/quick-counters-full（各自重复次数用默认值），比较两边 A 侧的 decode_tok_s（ALL-gguf-27b-mtp1）与 step_ms（ALL-lora-fp8-8b）的中位数。证实（扩展采样没有可见的代价，默认 full 成立）：两个指标的差都在 A 侧自己的重复噪声之内（页面上的噪声带）。否定：full 一侧超出噪声地更慢；那时把 fork/card/src/surogate_card/execute.py 的 Context.counters 默认改成 base，CARD-util 与需要计数器的会话再显式加 --counters full。估计（不是测量）：原来已经每 0.5 s 一次查询，多出的是每次查询多 12 个字段与每秒一次的 dmon，都在主机的一个 CPU 核上，不在卡上。"
 priority = 9
+
+# 原生 co-located GRPO 的路由回放、FP8 KV 与失配度量（T118、T119、T120） ------------------------------------
+# grpo 负载加上学习步时间、失配度量与 lane 数；输入是 grpo 负载的同一组配置。
+[input.grpo-moe-orch-r3]
+kind = "config"
+desc = "W-MoE-GRPO 的 orch.yaml，另设 routing_replay: true（T118 的两侧都用它，A 是上游的 parity 加回放）"
+local = true
+
+[workload.grpo-mismatch]
+kind = "command"
+domain = "train"
+desc = "surogate grpo-colocate，读周期、学习步时间与 [grpo mismatch] 一行"
+cmd = ["{tool.surogate}", "grpo-colocate", "--train", "{train_cfg}", "--infer", "{infer_cfg}", "--orch", "{orch_cfg}", "{args}"]
+vars = { train_cfg = "{input.grpo-8b-train}", infer_cfg = "{input.grpo-8b-infer}", orch_cfg = "{input.grpo-8b-orch}" }
+compare = false
+warmup_runs = 0
+est_s = 2400
+[workload.grpo-mismatch.metrics]
+cycle_s = { reader = "regex", source = "log", pattern = 'step=\d+ cycle=([\d.]+)s', agg = "median", skip = 2, better = "lower", kind = "speed", unit = "s", label = "周期中位数（第 3 步起）" }
+pack_s = { reader = "regex", source = "log", pattern = 'step=\d+ cycle=[\d.]+s publish=[\d.]+s pack=([\d.]+)s', agg = "median", skip = 2, better = "lower", kind = "speed", unit = "s", label = "pack（等 rollout）中位数" }
+learner_s = { reader = "regex", source = "log", pattern = 'step=\d+ loss=\S+ grad_norm=.*? time=([\d.]+)s', agg = "median", skip = 2, better = "lower", kind = "speed", unit = "s", label = "学习步（前向、反向与更新）中位数" }
+mismatch_kl = { reader = "regex", source = "log", pattern = '\[grpo mismatch\] step=\d+ mismatch_kl=([\d.eE+-]+)', agg = "median", skip = 2, better = "lower", kind = "quality", unit = "", label = "mismatch_kl（k3）中位数" }
+ratio_gt2 = { reader = "regex", source = "log", pattern = '\[grpo mismatch\] step=\d+ \S+ ratio_gt2=([\d.]+)', agg = "median", skip = 2, better = "lower", kind = "quality", unit = "", label = "重要性比 > 2 的 token 比例中位数" }
+r3_unrouted = { reader = "regex", source = "log", pattern = 'r3_unrouted=(\d+)/(\d+)', agg = "ratio_of_sums", better = "lower", kind = "quality", unit = "", label = "没有记录路由的可回放位置比例" }
+lanes = { reader = "regex", source = "log", pattern = '\[colocate concurrency\] \S+ path, (\d+) lanes', agg = "last", better = "higher", kind = "capacity", unit = "lane", label = "rollout lane 数（T94 auto）", min_noise = 0.0 }
+wall_s = { reader = "run", field = "wall_s", better = "lower", kind = "speed", unit = "s", label = "墙钟" }
+peak_mib = { reader = "gpu", field = "peak_mib", better = "lower", kind = "memory", unit = "MiB", label = "显存峰值", min_noise = 0.003 }
+
+[[experiment]]
+id = "T118-moe"
+topic = "T118"
+title = "MoE co-located GRPO：回放路由加重要性修正（r3_corrected）对逐位 parity（exact）"
+source = "fork/docs/performance.md#moe-的-r3_corrected-路由回放ledger-t118"
+workload = "grpo-mismatch"
+class = "different"
+vars = { train_cfg = "{input.grpo-moe-train}", infer_cfg = "{input.grpo-moe-infer}", orch_cfg = "{input.grpo-moe-orch-r3}" }
+b = { env = { SUROGATE_FORK_MOE_ROLLOUT_POLICY = "r3_corrected" } }
+b_expect = ['\[moe rollout policy\] r3_corrected', '\[grpo mismatch\] .*policy=r3_corrected']
+b_reject = ['no recorded routing', 'ran without replay', 'out-of-range expert id', 'not supported for']
+primary = "learner_s"
+reads = ["learner_s", "cycle_s", "pack_s", "mismatch_kl", "ratio_gt2", "r3_unrouted", "peak_mib"]
+expect = [{ metric = "learner_s", max_ratio = 0.667 }, { metric = "mismatch_kl", b_max = 0.0013 }]
+refute = [{ metric = "learner_s", verdict = "worse" }]
+pass = "学习步至少快 1.5 倍（路线图的估计，未测量），mismatch_kl 不超过稠密模型水平（约 6.4e-4）的 2 倍，r3_unrouted 为 0 或接近 0；rollout（pack）也可能变快（解码离开 parity kernel，未估计）。"
+refute_text = "学习步没有变快：用 nsys 看 page_attention、merge_pages 与 glm_matmul* 是否真的消失；mismatch_kl 超过 1.3e-3 或奖励在 300 步内塌掉：记为负结果，保持 exact。"
+reads_text = "300 步的奖励曲线与 mismatch_kl、ratio_gt2 的走势（两侧的 metrics.jsonl 中 train/mismatch_kl、train/ratio_gt2）：人工；nsys 一步中 page_attention+merge_pages、glm_matmul*、grouped GEMM 与 flash_fwd 的时间：人工。"
+priority = 3
+est_s = 7200
+
+[[experiment]]
+id = "T119-{w}"
+topic = "T119"
+title = "co-located SharedServer 的 e4m3 KV：lane 数、rollout 时间与失配（两侧都用 T94 auto）"
+source = "fork/docs/performance.md#sharedserver-的-kv-精度ledger-t119"
+workload = "grpo-mismatch"
+class = "different"
+matrix = { w = ["8b", "06b"] }
+id_format = "T119-{w}"
+vars = { train_cfg = "{input.grpo-{w}-train}", infer_cfg = "{input.grpo-{w}-infer}", orch_cfg = "{input.grpo-{w}-orch}" }
+a = { env = { SUROGATE_FORK_COLOCATE_CONCURRENCY = "auto" } }
+b = { env = { SUROGATE_FORK_COLOCATE_CONCURRENCY = "auto", SUROGATE_FORK_COLOCATE_KV_DTYPE = "fp8" } }
+b_expect = ['\[colocate kv dtype\] SharedServer KV cache dtype fp8_e4m3', 'kv=fp8_e4m3']
+primary = "pack_s"
+reads = ["pack_s", "cycle_s", "lanes", "mismatch_kl", "ratio_gt2", "learner_s", "peak_mib"]
+expect = [{ metric = "lanes", min_ratio = 1.6 }, { metric = "pack_s", max_ratio = 0.85 }]
+refute = [{ metric = "pack_s", verdict = "worse" }]
+pass = "8B 上 lane 数至少 1.6 倍（按代码算 1.85 倍：图预留与 logits 不随 KV 精度减半），rollout 至少快 15%（路线图的估计）；mismatch_kl 与 ratio_gt2 的增量记下来。lane 数受 orch.batch_size 限制时（0.6B 常见）没有容量收益，只看失配。"
+refute_text = "rollout 没有变快（每个 lane 的解码变慢 2–5% 可能抵消多出来的 lane）或 mismatch_kl 明显升高：保持 BF16。"
+reads_text = "服务启动日志的 KV capacity 一行（两侧的 KV 字节）、50 步的奖励曲线：人工。"
+priority = 4
+est_s = 3600
+
+[[experiment]]
+id = "T120-dloss"
+topic = "T120"
+title = "原生 GRPO 指标多一个重要性比 > 2 的比例：dloss kernel 对 fp64 参考（结果不变）"
+source = "fork/docs/performance.md#失配度量ledger-t120"
+mode = "record"
+workload = "checks-only"
+class = "identical"
+checks = [{ name = "integration-grpo-dloss", cmd = ["{tool.integration_tests}", "[grpo][dloss]"], reject = 'No test cases matched|skipped' }]
+reads = ["wall_s"]
+pass = "integration-tests '[grpo][dloss]' 的两个用例通过（逐 token 的梯度种子与全部 12 个指标都与 fp64 参考一致，分块与不分块相同）。"
+refute_text = "用例失败：看是哪一个指标；梯度种子不同说明改动碰到了 dloss，应撤回。"
+reads_text = "任一 co-located 运行的日志里每步一行 [grpo mismatch]：人工。"
+priority = 3
+est_s = 120
+
+[[experiment]]
+id = "R26-arenas"
+topic = "R26"
+title = "训练器在 rollout 期间占着的显存（8B，recompute 开）：决定 R26 值不值得做"
+source = "fork/docs/performance.md#rollout-期间释放训练器-arenapython-rl-r26没有实现"
+mode = "record"
+workload = "grpo-mismatch"
+class = "identical"
+a = { env = { SUROGATE_FORK_COLOCATE_CONCURRENCY = "auto", SUROGATE_DEBUG_LAYOUT = "1" } }
+reads = ["lanes", "peak_mib", "pack_s", "cycle_s"]
+pass = "按代码估计，rollout 期间可以释放的训练器缓冲在 2048 token、B=1 时约 1.9–3.2 GiB（residual 0.58、logits 0.07、栈 1.0–2.0、阶段 arena 0.2–0.5），也就是 BF16 KV 约 13.8k–23.3k token、6–10 个 2k lane（每个 314 MiB，含 24 MiB 的图预算）；与 T119 的 e4m3 KV 比较（同样的空闲显存下约 1.85 倍的 lane，不需要重新映射）。"
+reads_text = "stderr 中 [arena] allocated 一段（各 arena 的 MiB）、训练配置设 debug_memory_breakdown: true 时的分配表（dsl_stack、res_ffn_*、output 的字节），以及 [colocate concurrency] 一行的空闲：人工。"
+priority = 6
+est_s = 1200

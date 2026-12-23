@@ -35,7 +35,8 @@ enum {
     kSampleCount = 8,
     kKeepTokens = 9,
     kTotalTokens = 10,
-    kMetricCount = 11,
+    kRatioGt2 = 11,  // fork ledger T120
+    kMetricCount = 12,
 };
 
 struct GrpoCfg {
@@ -96,7 +97,7 @@ void reference_grpo(const Fixture& fx, const GrpoCfg& cfg, std::vector<float>& d
     std::vector<double> out(kMetricCount, 0.0);
     for (std::size_t s = 0; s < fx.starts.size(); ++s) {
         double policy = 0, mismatch = 0, masked_mismatch = 0, unmasked_mismatch = 0;
-        double masked = 0, masked_low = 0, masked_high = 0, keep = 0, total = 0;
+        double masked = 0, masked_low = 0, masked_high = 0, keep = 0, total = 0, ratio_gt2 = 0;
         for (int t = fx.starts[s] + 1; t < fx.ends[s]; ++t) {
             if (fx.loss_mask[t] == 0) {
                 continue;
@@ -124,6 +125,7 @@ void reference_grpo(const Fixture& fx, const GrpoCfg& cfg, std::vector<float>& d
             mismatch += mismatch_kl;
             masked_low += low ? 1 : 0;
             masked_high += high ? 1 : 0;
+            ratio_gt2 += ratio > 2.0 ? 1 : 0;
             total += 1;
             dloss[t - 1] = static_cast<float>(seed / cfg.loss_scale);
         }
@@ -140,6 +142,7 @@ void reference_grpo(const Fixture& fx, const GrpoCfg& cfg, std::vector<float>& d
         out[kSampleCount] += 1;
         out[kKeepTokens] += keep;
         out[kTotalTokens] += total;
+        out[kRatioGt2] += ratio_gt2 / total;
     }
     metrics.assign(out.begin(), out.end());
 }
@@ -235,7 +238,7 @@ void require_close(const std::vector<float>& actual, const std::vector<float>& e
     }
 }
 
-void check_fixture(const Fixture& fx, int window) {
+void check_fixture(const Fixture& fx, int window, bool ratio_above_two = false) {
     const GrpoCfg cfg;
     std::vector<float> ref_dloss, ref_metrics;
     reference_grpo(fx, cfg, ref_dloss, ref_metrics);
@@ -243,6 +246,9 @@ void check_fixture(const Fixture& fx, int window) {
     REQUIRE(ref_metrics[kKeepTokens] > 0.0f);
     REQUIRE(ref_metrics[kIsMaskedLow] > 0.0f);
     REQUIRE(ref_metrics[kIsMaskedHigh] > 0.0f);
+    if (ratio_above_two) {
+        REQUIRE(ref_metrics[kRatioGt2] > 0.0f);  // the ratio > 2 count (T120) sees a token
+    }
 
     std::vector<float> full_dloss, full_metrics, chunked_dloss, chunked_metrics;
     run_kernel(fx, cfg, static_cast<int>(fx.losses.size()), full_dloss, full_metrics);
@@ -274,5 +280,5 @@ TEST_CASE("native GRPO metrics do not depend on the chunk windows: packed sample
     // Sample 0 spans four windows with an all-prompt first one, sample 1 starts mid-window
     // and crosses two boundaries, sample 2 sits inside one window, sample 3 has no loss token.
     const Fixture fx = make_fixture({27, 15, 3, 3}, {10, 2, 1, 3});
-    check_fixture(fx, 8);
+    check_fixture(fx, 8, /*ratio_above_two=*/true);
 }

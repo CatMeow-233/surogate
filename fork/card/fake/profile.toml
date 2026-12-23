@@ -247,3 +247,20 @@ message = "[grpo handoff] SUROGATE_FORK_GRPO_HANDOFF=memory: policy versions and
 match = { SUROGATE_FORK_GRPO_STOP_SURPLUS = "1" }
 scale = { cycle_s = 0.93, pack_s = 0.9 }
 message = "[grpo stop surplus] SUROGATE_FORK_GRPO_STOP_SURPLUS=1: no new rollout group once running groups cover the batch"
+
+# T118, T119 (synthetic): the lines their b_expect rules look for.
+[[effect]]
+match = { SUROGATE_FORK_MOE_ROLLOUT_POLICY = "r3_corrected" }
+message = "[moe rollout policy] r3_corrected: moe_rollout_parity off, rollout routing replayed in every training forward"
+
+[[effect]]
+match = { SUROGATE_FORK_MOE_ROLLOUT_POLICY = "r3_corrected" }
+message = "[grpo mismatch] step=3 mismatch_kl=0.0007 ratio_gt2=0.000800 masked=0.004000 r3_unrouted=0/40960 policy=r3_corrected kv=trainer-pages"
+
+[[effect]]
+match = { SUROGATE_FORK_COLOCATE_KV_DTYPE = "fp8" }
+message = "[colocate kv dtype] SharedServer KV cache dtype fp8_e4m3"
+
+[[effect]]
+match = { SUROGATE_FORK_COLOCATE_KV_DTYPE = "fp8" }
+message = "[grpo mismatch] step=3 mismatch_kl=0.0009 ratio_gt2=0.001100 masked=0.005000 r3_unrouted=- policy=exact kv=fp8_e4m3"

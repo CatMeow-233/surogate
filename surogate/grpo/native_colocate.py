@@ -205,7 +205,10 @@ def grpo_native_colocate(train_config, infer_config, orch_config):
     config = json.loads((Path(train_config.model_dir) / "config.json").read_text())
     text_config = config.get("text_config", config)
     if text_config.get("num_experts", text_config.get("num_local_experts", text_config.get("n_routed_experts", 0))):
-        train_config.runtime_config.moe_rollout_parity = True
+        # Fork ledger T118: SUROGATE_FORK_MOE_ROLLOUT_POLICY=r3_corrected replays the routing instead (default exact).
+        from surogate._fork.moe_rollout_policy import parity_for
+
+        train_config.runtime_config.moe_rollout_parity = parity_for(config, orch_config, logger)
     if config.get("model_type") == "glm5_next" or text_config.get("model_type") in ("glm5_next", "glm5_next_text"):
         train_config.runtime_config.glm_rollout_parity = True
         logger.info("GLM policy scoring uses recurrent FLA KDA and fixed-reduction GEMMs.")
@@ -215,6 +218,10 @@ def grpo_native_colocate(train_config, infer_config, orch_config):
         if eos is not None:
             settings["eos_token_id"] = eos
     execution = shared_execution(config, train_config.lora_target_modules, getattr(train_config, "tokenizer", None))
+    # Fork ledger T119: SUROGATE_FORK_COLOCATE_KV_DTYPE passes a KV dtype to the SharedServer (default: none).
+    from surogate._fork.colocate_kv_dtype import apply_kv_dtype
+
+    apply_kv_dtype(settings, infer_config, execution, logger)
     with tempfile.TemporaryDirectory(prefix="surogate-shared-grpo-") as temporary:
         artifact = Path(temporary) / "model.sinfer"
         bindings = write_shared_artifact(train_config.model_dir, artifact) if execution == "serve" else None
@@ -225,6 +232,11 @@ def grpo_native_colocate(train_config, infer_config, orch_config):
 
             resize_concurrency(trainer.trainer, config, settings, infer_config, orch_config, fork_explicit_seqs, logger,
                                execution=execution, train_config=train_config)
+            # Fork ledger T118, T120: the routing coverage gate and the per-step mismatch line.
+            from surogate._fork import grpo_mismatch, moe_rollout_policy
+
+            moe_rollout_policy.install(trainer, config, logger)
+            grpo_mismatch.install(trainer, settings, execution, logger, moe_rollout_policy.policy())
             if execution == "serve":
                 from surogate import _surogate_serve
                 weights = borrow_weights(trainer.trainer, bindings)

@@ -35,6 +35,9 @@
 | [同样 B × GA 时更大的 micro-batch](#同样-b--ga-时更大的-micro-batchledger-t100t101) | T100、T101 |
 | [打包文档的 varlen 门控 delta rule](#打包文档的-varlen-门控-delta-ruleledger-t102-与-t103) | T102、T103 |
 | [co-located GRPO 阶段之间的空闲](#co-located-grpo-阶段之间的空闲ledger-t104t105) | T104、T105 |
+| [MoE 的 r3_corrected 路由回放](#moe-的-r3_corrected-路由回放ledger-t118) | T118 |
+| [SharedServer 的 KV 精度](#sharedserver-的-kv-精度ledger-t119) | T119 |
+| [失配度量](#失配度量ledger-t120) | T120 |
 
 尚未实现的改进项、要先在 5090 上跑的零代码实验和研究中发现的缺陷见[性能路线图](perf-roadmap/README.md)（2026 年 10 月无 GPU 的效率研究，按收益排序，标出各项在本分支的状态）。
 
@@ -2050,9 +2053,9 @@ nsys stats -r cuda_gpu_trace pdl_$p.nsys-rep > trace_$p.csv
 
 路线图 python-rl R6 的前一半。`grpo_native_colocate` 的 rollout lane 数是 `infer.max_num_seqs`，不设时为 `min(16, orch.batch_size)`，KV 容量为 `context × lane 数`，与构建训练器之后卡上还剩多少显存无关。路线图的分析估计是 0.6B 上从 16 个 lane 到 64 个，rollout 阶段从 11.5 s 降到 7.8 s，周期快 13–20%（解析估计，未测量）。
 
-`SUROGATE_FORK_COLOCATE_CONCURRENCY=auto`（运行开始时读取；不设或其他值保持上游）：在 `GRPOTrainer()` 之后、服务构建之前，`surogate/_fork/colocate_concurrency.py` 取训练器报告的最小 `mem_free`，按 `(空闲 − 预留 − FP8 权重缓存) // (context × 每 token KV 字节 + 8 × 词表 + 1 MiB + 图预留)` 算 lane 数（前 128 个 lane 才有图预留，见下），夹在 `[上游的 lane 数, min(orch.batch_size, orch.max_inflight_rollouts, SUROGATE_FORK_COLOCATE_MAX_SEQS)]` 之间（上限默认 256），KV 容量随之为 `context × lane 数`。每 token KV 字节为 2 × 层数 × KV 头数 × head dim × 2（BF16；co-located 服务不接收 `kv_cache_dtype`），只对每层都是 full 或 sliding attention 的配置计算；线性注意力混合模型（Qwen3.5、Qwen3-Next）、MLA 和缺少这些键的配置保持上游的 lane 数。每个 lane 另计 8 × 词表 + 1 MiB（一行 FP32 logits 与概率加采样状态，是估计，不是从引擎读出的）。图预留（只在 `serve` 路径）：SharedServer 把普通 decode 图的预留与 KV 一起计入 `device_reservation_bytes`（`layouts_impl.h` 的 `build_sequence_candidate`）：每个 lane 12 MiB（`residual_policy.h` 的 `ordinary_graph_allowance_per_lane_bytes` 的默认值，Qwen3、Llama 等普通 KV 目标没有声明更大的），只算前 128 个 lane（`decode_batch_capacity`，`kMaximumBatchColumns`），又因为 SharedServer 总是打开 `enable_lora`、每个普通图族都再捕获一次 base 轮而乘 2：每个 lane 24 MiB，128 lane 共 3 GiB。早先的版本没有算它，审查按代码算出 context 1024 时它会占掉 4 GiB 预留中的 3 GiB（计算，未在卡上看到失败）。FP8 权重缓存：配方是 fp8-hybrid、用 LoRA、`fp8_weight_cache` 不是 `off`（或设了 `SUROGATE_ENABLE_FP8_WEIGHT_CACHE`）时，训练器在第一次前向（一个训练阶段里，服务正睡着、已经释放了 KV）按当时的空闲显存决定 FP8 权重缓存：Auto 放得下就整个建立，T35 的分层缓存把空闲显存填到上游的余量为止；两者最多都是每个冻结元素 2 字节（前向图像与 W^T 各 1 字节），而下一次唤醒必须重新映射 KV（`sleep.cu` 的 `map_region` 在显存不足时抛出）。所以 auto 先把 2 × 每层注意力与 MLP 投影的元素数留出来（Qwen3-4B 约 6.77 GiB）；MoE、MLA 或缺少键的配置算不出这个数，保持上游的 lane 数。更好的做法是在服务分配 KV 之前决定缓存，没有做。预留是 `SUROGATE_FORK_COLOCATE_RESERVE_MIB`，不设时为 max(4 GiB, 卡的 12%)：服务自己的工作区与启动时的 prefill 图，以及训练器第一次训练阶段才分配的内存（优化器状态、保存的张量），后者在服务拿走 KV 之后才出现；图预留与 FP8 缓存另算，不在其中。这同样是猜测。两条执行路径（`shared_execution` 的选择，在训练器构建之前定下，传给 hook）的 KV 放法不同：`serve`（原生 SharedServer，Qwen3/Qwen3.5 标准 LoRA 目标）自己按 `kv_capacity` 分配 KV，只受上面的界；`training`（常驻训练模型回答 rollout，其他模型都走这条）的 KV 在训练器的 decode 页池里，预算是 `infer.decode_cache_bytes`，为 0 时是当时空闲的四分之一（`MultiGPUPyTrainer::set_decode_cache_budget`），拿不到页的会话以 `DecodeCapacityError` 失败、丢掉这个 rollout，所以这条路径的 lane 数还不超过 `预算 // (context 向上取整到 128 行的页 × 每 token KV 字节)`，同样不低于上游的 lane 数。例：Qwen3-0.6B、context 2048、空闲 24 GiB（假设值）时 `serve` 得 81 个 lane（不算图预留时是 90），`training` 得 27 个（页池 6 GiB）；context 1024 时 `serve` 得 152 个（不算图预留时是 179）。显式的 `infer.max_num_seqs` 永远优先，auto 这时什么也不改并打印原因。决定打印为一行 `[colocate concurrency] <serve|training> path, N lanes, KV … tokens: …`。
+`SUROGATE_FORK_COLOCATE_CONCURRENCY=auto`（运行开始时读取；不设或其他值保持上游）：在 `GRPOTrainer()` 之后、服务构建之前，`surogate/_fork/colocate_concurrency.py` 取训练器报告的最小 `mem_free`，按 `(空闲 − 预留 − FP8 权重缓存) // (context × 每 token KV 字节 + 8 × 词表 + 1 MiB + 图预留)` 算 lane 数（前 128 个 lane 才有图预留，见下），夹在 `[上游的 lane 数, min(orch.batch_size, orch.max_inflight_rollouts, SUROGATE_FORK_COLOCATE_MAX_SEQS)]` 之间（上限默认 256），KV 容量随之为 `context × lane 数`。每 token KV 字节为 2 × 层数 × KV 头数 × head dim × 2（BF16；T119 给 SharedServer 传入 e4m3 时乘 1），只对每层都是 full 或 sliding attention 的配置计算；线性注意力混合模型（Qwen3.5、Qwen3-Next）、MLA 和缺少这些键的配置保持上游的 lane 数。每个 lane 另计 8 × 词表 + 1 MiB（一行 FP32 logits 与概率加采样状态，是估计，不是从引擎读出的）。图预留（只在 `serve` 路径）：SharedServer 把普通 decode 图的预留与 KV 一起计入 `device_reservation_bytes`（`layouts_impl.h` 的 `build_sequence_candidate`）：每个 lane 12 MiB（`residual_policy.h` 的 `ordinary_graph_allowance_per_lane_bytes` 的默认值，Qwen3、Llama 等普通 KV 目标没有声明更大的），只算前 128 个 lane（`decode_batch_capacity`，`kMaximumBatchColumns`），又因为 SharedServer 总是打开 `enable_lora`、每个普通图族都再捕获一次 base 轮而乘 2：每个 lane 24 MiB，128 lane 共 3 GiB。早先的版本没有算它，审查按代码算出 context 1024 时它会占掉 4 GiB 预留中的 3 GiB（计算，未在卡上看到失败）。FP8 权重缓存：配方是 fp8-hybrid、用 LoRA、`fp8_weight_cache` 不是 `off`（或设了 `SUROGATE_ENABLE_FP8_WEIGHT_CACHE`）时，训练器在第一次前向（一个训练阶段里，服务正睡着、已经释放了 KV）按当时的空闲显存决定 FP8 权重缓存：Auto 放得下就整个建立，T35 的分层缓存把空闲显存填到上游的余量为止；两者最多都是每个冻结元素 2 字节（前向图像与 W^T 各 1 字节），而下一次唤醒必须重新映射 KV（`sleep.cu` 的 `map_region` 在显存不足时抛出）。所以 auto 先把 2 × 每层注意力与 MLP 投影的元素数留出来（Qwen3-4B 约 6.77 GiB）；MoE、MLA 或缺少键的配置算不出这个数，保持上游的 lane 数。更好的做法是在服务分配 KV 之前决定缓存，没有做。预留是 `SUROGATE_FORK_COLOCATE_RESERVE_MIB`，不设时为 max(4 GiB, 卡的 12%)：服务自己的工作区与启动时的 prefill 图，以及训练器第一次训练阶段才分配的内存（优化器状态、保存的张量），后者在服务拿走 KV 之后才出现；图预留与 FP8 缓存另算，不在其中。这同样是猜测。两条执行路径（`shared_execution` 的选择，在训练器构建之前定下，传给 hook）的 KV 放法不同：`serve`（原生 SharedServer，Qwen3/Qwen3.5 标准 LoRA 目标）自己按 `kv_capacity` 分配 KV，只受上面的界；`training`（常驻训练模型回答 rollout，其他模型都走这条）的 KV 在训练器的 decode 页池里，预算是 `infer.decode_cache_bytes`，为 0 时是当时空闲的四分之一（`MultiGPUPyTrainer::set_decode_cache_budget`），拿不到页的会话以 `DecodeCapacityError` 失败、丢掉这个 rollout，所以这条路径的 lane 数还不超过 `预算 // (context 向上取整到 128 行的页 × 每 token KV 字节)`，同样不低于上游的 lane 数。例：Qwen3-0.6B、context 2048、空闲 24 GiB（假设值）时 `serve` 得 81 个 lane（不算图预留时是 90），`training` 得 27 个（页池 6 GiB）；context 1024 时 `serve` 得 152 个（不算图预留时是 179）。显式的 `infer.max_num_seqs` 永远优先，auto 这时什么也不改并打印原因。决定打印为一行 `[colocate concurrency] <serve|training> path, N lanes, KV … tokens: …`。
 
-数值：lane 数改变哪些 rollout 一起运行以及完成的顺序，采样的 token、奖励和训练 batch 都与 16 个 lane 的运行不同（不是逐位相同；采样分布相同），所以默认关闭。与 T29（睡眠前释放保留的 KV，默认开启）一起使用：保留的前缀 KV 随 lane 数增长，T29 让它不在睡眠时备份。没有做：R6 的后一半（批末停止多余的发放）和 FP8 KV（R17）。
+数值：lane 数改变哪些 rollout 一起运行以及完成的顺序，采样的 token、奖励和训练 batch 都与 16 个 lane 的运行不同（不是逐位相同；采样分布相同），所以默认关闭。与 T29（睡眠前释放保留的 KV，默认开启）一起使用：保留的前缀 KV 随 lane 数增长，T29 让它不在睡眠时备份。没有做：R6 的后一半（批末停止多余的发放）。FP8 KV（R17）见 [T119](#sharedserver-的-kv-精度ledger-t119)。
 
 在 RTX 5090 上测量（W-0.6B-GRPO：Qwen3-0.6B LoRA colocate，`max_tokens` 1536；`surogate grpo-colocate --train <train.yaml> --infer <infer.yaml> --orch <orch.yaml>`，每种设置 50 步）：
 
@@ -2456,3 +2459,75 @@ T101：`cpu_training`、GA > 1、规划没开时，第一个执行的训练步�
 3. 两个一起（`T104-T105-06b`）：周期的缩短应接近两者单独的和。
 4. `fork/dev card run --quick --profile timeline` 不包括 GRPO（没有 ALL-grpo 行）；要看阶段之间卡空着多久，对上面的条目手动跑一次 `nsys profile --trace=cuda --sample=none -o grpo <命令>`，或看结果页面“卡用得多满”一节里这些条目的 utilization.gpu。
 
+
+## MoE 的 r3_corrected 路由回放（ledger T118）
+
+路线图 train-native #3 与 python-rl R13。上游的 `grpo_native_colocate` 对每个 MoE 模型都设 `moe_rollout_parity`：常驻训练器的每一次非 decode 前向（打分、训练前向和它的重计算回放）走 CUDA core 的 `page_attention` + `merge_pages` 而不是 FlashAttention（`flash_attention.cpp` 的 `consistent_forward`），每个稠密与分组 GEMM 走固定归约的 Triton kernel（`ScopedGlmMatmul`），分组的 MoE LoRA 关闭（`moe_grouped_gemm_gate_up.cpp`、`_down.cpp` 中的 `mOptions.rollout_parity()`）；训练路径上 rollout 的解码也走这些 kernel。路线图估计 r3_corrected 的学习步至少快 1.5 倍（注意力约占 parity 步的 25–50%，GEMM 的代价未测量）；这是估计，不是测量。
+
+`SUROGATE_FORK_MOE_ROLLOUT_POLICY`（运行开始时读取）：
+
+- `exact`（默认，不设也是）：上游，照旧设 `moe_rollout_parity`。
+- `r3_corrected`：整个运行不设 parity。训练器在每一次训练前向里回放 rollout 时每个 token 选的专家（Rollout Routing Replay，要求 orch 配置 `routing_replay: true`，否则启动时报错），反向因此经过采样时用的那些专家；采样器与训练器之间剩下的算术差异由 GRPO 已有的重要性比修正（对 `inference_logprobs`，`loss.ratio_clip` 默认 e^2 截断，加 IPO 概率掩码）。GLM（`glm5_next`）被拒绝：它自己的 `glm_rollout_parity` 让固定归约的 GEMM 继续打开，关掉 MoE parity 只会丢掉逐位一致，却省不下多少。top-k 带修正偏置或按下标排序的模型（`UNREPLAYED_TYPES`：Laguna、LFM2-MoE、Nemotron-H、DeepSeek-V4、GPT-OSS，以及 HF 配置里 `topk_method: noaux_tc` 或 `use_expert_bias` 的模型）也被拒绝：`moe_topk.cpp` 只在没有修正偏置、取整与下标排序时回放，否则不计数地跳过，这些模型会在没有 parity 的情况下用训练器自己的路由训练，闸门也看不出来。
+
+在代码里核对过的前提，以及 T118 补上的部分：
+
+- 回放覆盖重计算：`moe_topk.cpp` 读 `routing_replay_rows` 时不看 `mInReplay`，所以重计算回放的前向用同一组行；没有 parity 时这一点也让前向与它的回放选同样的专家（T30 不保存会被回放重算的 MoE 中间张量，正依赖两者一致）。
+- 前缀缓存丢掉了 prompt 的行：训练路径的服务把一组 rollout 的公共 prompt 前缀缓存起来，后来的会话从 `restore_decode_prefix` 开始；路由日志存在 decode 状态里，而 `GlmDecodeState::fork` 不复制它，`record_routing_capture` 在恢复的长度处重新开始记录，于是除了第一个会话，其他会话的 prompt 行都是 -1（训练器在那里用自己的选择）。有 parity 时这无害（训练器的选择与采样器相同），没有 parity 时接近平局的选择可能翻转。`surogate/_fork/prefix_routing.py` 包装交给 `DecodeScheduler` 的训练器：缓存前缀时记下这个前缀的行（产生被缓存 KV 的正是这些专家，所以补上是精确的，不是近似），恢复的会话释放时把它们接在自己的行前面。`DecodeScheduler.invalidate_prefixes`（`SharedModelServer.begin_training` 在每个训练阶段前调用）丢掉所有前缀却不通知训练器，前缀编号又只增不减，所以 `begin_training` 随后调用 `prefix_routing.forget`，把包装里的行一起丢掉；否则每个阶段都会留下最多 `decode_prefix_entries` 个前缀的行（32 个前缀 × 2048 位置 × 48 个 MoE 层 × top-8 × 2 B = 48 MiB 一个阶段，300 步约 14 GiB 主机内存；计算）。只在 r3_corrected 下安装；内存为每个前缀位置每个记录层 top_k 个 int16，2048 位置 × 48 层 × 8 个专家为 1.5 MiB，最多为调度器当时持有的前缀数（`decode_prefix_entries`，默认 32）。
+- 覆盖闸门（`GRPOTrainer._r3_set_rows` 开头）：每个有 loss token 的打包样本中，从样本开头到最后一个 loss token（不含）的位置都会影响某个 loss token 的 logits；这些位置里没有记录路由的比例超过 `SUROGATE_FORK_R3_MAX_UNROUTED`（比例，默认 0.01）的 micro-batch 在前向之前停止运行，层数对不上、回放会被跳过的 micro-batch 算作全部没有路由。样本最后一个采样的 token 从不经过模型，也不在这些位置里。多轮样本中前面每一轮的最后一个采样 token 由那一轮的请求采出却没有运行（行为 -1），下一轮的 prefill 才运行它；上游的 `SampleRouting` 不让后面的请求填已生成的位置，所以它一直是 -1，却在后面的 loss token 之前，算作可回放、无路由（每轮平均不到约 100 个 token 时就超过 1%）。r3_corrected 下 `SampleRouting`（`surogate/grpo/routing_replay.py`）让后面请求的 prefill 行填这些仍为 -1 的已生成位置（`moe_rollout_policy.fills_generated`；那些专家产生了后面 token 的采样 logprob 看到的 KV），exact 下照上游。原生回放报告形状不符（那些前向没有回放）或专家编号越界的行（`train/r3_bad_rows`，那些行用训练器自己的选择；合法的载荷不会有）的一步结束后停止运行。计数记进 `train/r3_routable_tokens` 与 `train/r3_unrouted_tokens`，也在 T120 的 `[grpo mismatch]` 一行里。
+- 流式请求不返回路由（`SharedModelServer.generate` 只对非流式请求附上 `routed_experts`）：这样的运行会被闸门在第一步停下，而不是悄悄地不回放。
+
+数值：r3_corrected 让 rollout、打分和训练都换了 kernel，采样、logprob 与更新都与 exact 不同；这是训练质量类开关，默认关闭，不进入 `best.env`。与已有开关：T94 auto（训练路径的页池界照旧）、T11/T12（训练路径服务的主机开销）、T28（接纳）、T19/T30/T31（重计算回放）都与它独立；T120 的一行在两种策略下都打印。没有做：路线图给 exact 用户的另一个选项（decode.cu 中按查询 tile 决定 `np`，逐位相同），以及 TIS 之外的序列拒绝（VeXact）。
+
+在 RTX 5090 上测量（W-MoE-GRPO：约 10B 的 qwen3_moe LoRA colocate，16 题 × 8，`max_tokens` 1536；orch 配置加 `routing_replay: true`，两侧相同，A 就是上游的 parity 加回放）：
+
+1. 不设开关与 `SUROGATE_FORK_MOE_ROLLOUT_POLICY=r3_corrected` 各跑 300 步。B 的启动日志应有 `[moe rollout policy] r3_corrected` 一行，每个记录步有 `[grpo mismatch] … policy=r3_corrected`，`r3_unrouted=` 的分子应为 0（不为 0 时看是哪一步、哪种请求）。
+2. 速度：学习步（步日志的 `time=`，即 `train/duration_ms`）第 3 步起的中位数，B 应至少快 1.5 倍；周期与 pack（rollout）各记一次。nsys 一步：`page_attention` + `merge_pages`、`glm_matmul*`、分组 GEMM 与 `flash_fwd` 的时间，B 中前两项应消失。
+3. 显存：页分区的临时空间（每个 tile 约 136 MB，路线图）应消失，峰值不应更高。
+4. 质量：两侧 `train/mismatch_kl`（k3）、`train/ratio_gt2` 与奖励曲线。成功的判据（路线图）：mismatch_kl 不超过稠密水平（约 6.4e-4）的 2 倍，奖励相对 exact 不塌；否则记为负结果，保持 exact。目录表：`T118-moe`。
+
+## SharedServer 的 KV 精度（ledger T119）
+
+路线图 python-rl R17。`grpo_native_colocate` 构建原生 `SharedServer` 时不给 KV 精度，引擎的 `Auto` 生效：每层都是注意力的栈（Qwen3 稠密）为 BF16，GDN 层承担的栈（Qwen3.5）为 e4m3（`layouts_impl.h` 的 `resolve_kv_storage`）。`infer.kv_cache_dtype` 存在，但只有分卡 GRPO 的引擎读它（`grpo/inference/surogate_engine.py`），colocate 忽略。Qwen3-8B、2048 token 的上下文，一个 BF16 lane 的 KV 是 2 × 36 层 × 8 个 KV 头 × 128 × 2 B × 2048 = 288 MiB，e4m3 一半（e4m3 平面没有 scale，每个元素一个字节），所以同样的显存放得下更多 lane。
+
+`SUROGATE_FORK_COLOCATE_KV_DTYPE`（运行开始时读取）：不设时什么都不传（上游；`infer.kv_cache_dtype` 设了也照旧忽略，日志说明一次）；`infer` 传 `infer.kv_cache_dtype`（必须设了）；`auto`、`bf16`、`fp8`、`fp8_e4m3` 传这个值（`fp8` 与 `fp8_e4m3` 是同一种格式，与服务命令行相同）。`int8` 与 `fp8_e5m2` 被拒绝（引擎没有 e5m2 缓存，int8 是按 64 一组的格式，colocate 从没跑过）。只有 `serve` 执行路径有 SharedServer；`training` 路径（常驻训练器用自己的 BF16 decode 页回答 rollout）设了这个开关就在构建训练器之前报错。值写进 `settings['kv_cache_dtype']`，`binding/py_serve_shared.cpp` 把它映射到 `ServeOptions::kv_cache`，与 `--kv-cache-dtype` 进入的是同一个字段。T94 的 auto 按每个 K/V 元素 1 字节给 e4m3 的 lane 定价。
+
+估计（计算，不是测量）：Qwen3-8B、2048 token、T94 auto 在假设的 12 GiB 空闲与 4 GiB 预留下，一个 lane 是 288 MiB KV + 24 MiB 图预留 + 2.2 MiB logits = 314 MiB，e4m3 为 170 MiB，lane 数从 26 到 48（1.85 倍，图预留与 logits 不随 KV 精度减半；`test_colocate_kv_dtype.py` 用同样的数字）。每个 lane 的解码不会更快：服务日志记录 FP8 KV 在 H100 上解码慢 2–7%，别处慢 2–5%（5090 上没有测过）；收益只来自同时运行的 lane 更多，lane 数受 `orch.batch_size` 限制的运行（0.6B 常见）得不到它。
+
+数值：e4m3 把每个 K 与 V 舍入到 3 位尾数（每个元素约 2% 的噪声；引擎自己的检查在 Qwen3-0.6B 上测到困惑度 +1.5% 到 +2.6%，`api/types.h` 的 `KvCacheStorage::Auto`），采样的 token 与采样器的 logprob 都与 BF16 缓存不同，GRPO 的重要性比看得到它。训练质量类开关，默认关闭。Qwen3 稠密上的 `auto` 与 `bf16` 选的就是上游的 BF16（相同）；Qwen3.5 上 `auto` 就是上游的 e4m3，`bf16` 则是反方向的实验（更多显存，更少失配）。与已有开关：T94 auto 给它定价（不设 T94 时 lane 数不变，只省显存）；T29 睡眠前释放保留的 KV 不受影响；服务引擎的开关在 SharedServer 上与 `surogate serve` 一样起作用。LoRA 加 e4m3 KV 在 SharedServer 上没有在 5090 上跑过。
+
+在 RTX 5090 上测量（W-8B-GRPO 与 W-0.6B-GRPO，两侧都设 `SUROGATE_FORK_COLOCATE_CONCURRENCY=auto`，B 另设 `SUROGATE_FORK_COLOCATE_KV_DTYPE=fp8`，各 50 步）：
+
+1. B 的日志应有 `[colocate kv dtype] SharedServer KV cache dtype fp8_e4m3`，`[colocate concurrency]` 一行的每 lane 字节应约为 A 的一半加图预留，服务启动的 KV 一行应写 fp8-e4m3。
+2. 容量与速度：8B 的 lane 数应至少是 A 的 1.6 倍，pack（rollout）时间应至少短 15%（路线图的估计）；更短的周期才算收益。
+3. 失配：两侧 `[grpo mismatch]` 的 mismatch_kl 与 ratio_gt2，以及奖励曲线；B 的增量记下来。目录表：`T119-8b`、`T119-06b`。
+
+## 失配度量（ledger T120）
+
+T118 与 T119 都用“采样器与训练器之间差多少”来判断。上游的步日志以四位小数打印 `kl=`，稠密模型约 6.4e-4 的水平显示为 0.0006，翻一倍也几乎看不出来；原生指标里也没有路线图要的“重要性比 > 2 的 token 比例”。
+
+- 原生 dloss kernel（`fused_classifier.cu` 的 `grpo_custom_dloss_kernel`）在第 12 个指标槽 `GRPO_METRIC_RATIO_GT2` 中数出 r > 2 的 loss token，按样本求平均，与 `is_masked` 一样再在样本间平均；`get_grpo_native_metrics()` 返回 `ratio_gt2`。梯度种子与其他每个指标都不变。槽数写在五个原生文件里（kernel 的枚举、执行器的枚举、三个暂存分配、绑定的字典、CUDA 测试的镜像），任何一处没跟上都会越界写，`test_grpo_mismatch.py` 把它们都读一遍；`test-grpo-dloss.cu` 的 fp64 参考也数这个量（需要 GPU）。资源（nvcc 13.5，sm_120a）：这个 kernel 从 1298 条 SASS 指令变为 1378，寄存器 40 不变，没有 local memory，共享内存 12288 → 13312 B；同一文件的其他 40 个 kernel 指令完全相同。`grpo_sample_metrics` 每个样本槽多 4 字节（2048 token 时 8 KiB）。
+- `native_colocate` 在每次 co-located 运行（两个开关都关时也一样，A/B 的两侧都打印）给训练器装上 `[grpo mismatch] step=<n> mismatch_kl=<4 位有效数字> ratio_gt2=<比例> masked=<比例> r3_unrouted=<无路由>/<可回放> policy=<策略> kv=<rollout 的 KV 存储>` 一行，在记录步打印，`train/ratio_gt2` 进入 metrics 行。`kv=` 是传给 SharedServer 的精度，没有传时为 `engine-auto`（引擎的 Auto）或 `trainer-pages`（训练路径）。诊断路径（`turn_diagnostics`）在 Python 中算指标，没有这个计数，打印 `n/a`。
+
+数值：结果逐位相同（只多一个计数），总是打开；多一行日志。检查：目录表 `T120-dloss`（integration-tests `[grpo][dloss]`）。
+
+## rollout 期间释放训练器 arena（python-rl R26，没有实现）
+
+R26 的设想：rollout 期间训练器不需要它的激活、重计算、工作区与 logits 缓冲，把它们换成 VMM 映射，rollout 时解除映射，让 SharedServer 用这部分显存放更多 KV。按代码核对后没有实现，原因如下。
+
+在 recompute 开着（默认）时能还回来多少（Qwen3-8B LoRA、`sequence_len` 2048、B=1，按代码计算，不是测量）：
+
+| 缓冲 | 出处 | 大小 |
+|---|---|---|
+| 每层 residual 加 final residual | `residual_manager.h`，不 offload 时每层一个 B×T×C | 37 × 2048 × 4096 × 2 B = 592 MiB |
+| LM head 输出 | `dsl_run_state.cpp` 的 `output`，LoRA + recompute 自动 `lmhead_chunks` = 8 | 256 × 151936 × 2 B = 74 MiB |
+| DSL 栈 | `required_stack_bytes`：LoRA 的下限 512 MiB，`use_cuda_graphs`（默认开）时 1 GiB，启发式另加 512 MiB 图余量与 256 MiB 余量 | 约 1.0–2.0 GiB |
+| 阶段 arena 的 fwd/bwd 栈 | `allocate_phase_arenas`；recompute 下保存集为空 | 约 0.2–0.5 GiB（估计） |
+
+合计约 1.9–3.2 GiB，即 BF16 KV 约 13.8k–23.3k token、2k 上下文的 6–10 个 lane（每个 314 MiB）；路线图写的 +28–42k token 高于这个估计（它没有写序列长度；4096 token 时 residual 与栈大约翻倍）。可能过了 2 GB 的门槛，但重新映射在现在的代码里不安全：
+
+1. 一个分配器管所有东西：权重、LoRA、优化器状态与运行状态都来自模型的同一个 `TensorAllocator`（`dsl_model.cpp` 的 `mAllocator`），所以只能按张量逐个列出可以释放的。运行状态里有分配时只写一次的内容：RoPE 表 `freq_cis` 在分配时从主机拷入（`dsl_run_state.cpp` 的 `allocate_non_block_state`），激活梯度清零用的指针表 `dsl_act_grad_zero_ptrs` 只在数量变化时重写。列错一个，恢复映射后的新物理页就是错的 RoPE 或错的清零，结果是错误的梯度而不是崩溃，而这在没有显卡的地方查不出来。
+2. 地址会变：栈在运行中按高水位重新分配（`resize_stack_to` 先 `cudaFree` 再 `cudaMalloc`），阶段 arena 是普通的 `cudaMalloc`（`graph_compiler.cpp`）。VMM 版本要先按最大尺寸保留虚拟地址，涉及分配器、栈与阶段 arena 三处上游代码。
+3. 有跨阶段的内容：Persistent arena 放 LoRA/QLoRA 权重（`graph_compiler.h` 中 `PhaseArenas` 的说明），MoE-saved arena 跨步单调增长，都必须一直映射。
+4. 服务端也要改：SharedServer 的 KV 容量在构建时固定（`KvCapacityPolicy::explicit_capacity`），唤醒时映射整个 KV 区域，显存不足就抛出（T94 一节的 `sleep.cu` `map_region`）。要用训练器释放的显存，引擎必须在构建时接受高于当时空闲的容量，并在 rollout 中途映射失败时只拒绝新的会话——这是 `csrc/src/serve` 里的工作。
+
+同一个目标更便宜的路是 T119：8B、2k 上下文时 e4m3 KV 在同样的空闲显存下给出约 1.85 倍的 lane（上面的估计是 26 → 48），不需要重新映射，代价是失配（由 T120 度量）。先在卡上量出训练器在 rollout 期间实际占着多少：目录表 `R26-arenas`（`SUROGATE_DEBUG_LAYOUT=1` 打印各 arena 的 MiB，训练配置设 `debug_memory_breakdown: true` 打印按名字的分配，`[colocate concurrency]` 一行给出训练器之后的空闲）。可释放的部分在 8B 上明显超过 3 GiB、而 T119 的失配不可接受时，再按上面四点重新评估 R26。

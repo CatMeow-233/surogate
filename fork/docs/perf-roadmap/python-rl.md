@@ -31,6 +31,9 @@
 | R32 | open, now unblocked: defect 0.1 is fixed | none | none | |
 | R6 second half | implemented, opt-in: `SUROGATE_FORK_GRPO_STOP_SURPLUS=1` (no new group once running groups cover the batch; inert with prefetch, token batching or the group filters); not measured on a GPU | not committed | T105 | [performance.md](../performance.md#co-located-grpo-阶段之间的空闲ledger-t104t105) |
 | R23 | implemented, opt-in: `SUROGATE_FORK_GRPO_HANDOFF=memory` (an environment switch, not `colocate_handoff`); the packer decodes the bytes rollouts.bin holds, written by a background thread; not measured on a GPU | not committed | T104 | [performance.md](../performance.md#co-located-grpo-阶段之间的空闲ledger-t104t105) |
+| R13 | implemented, opt-in: `SUROGATE_FORK_MOE_ROLLOUT_POLICY=r3_corrected` (needs `routing_replay: true`; GLM refused); the routing rows of restored prefixes are carried over and a coverage gate stops a run with unrouted positions; not measured on a GPU | uncommitted | T118 | [performance.md](../performance.md#moe-的-r3_corrected-路由回放ledger-t118) |
+| R17 | implemented, opt-in: `SUROGATE_FORK_COLOCATE_KV_DTYPE` (`infer` passes `infer.kv_cache_dtype`; `fp8` = e4m3), priced by T94; the mismatch is logged per step (T120); not measured on a GPU | uncommitted | T119, T120 | [performance.md](../performance.md#sharedserver-的-kv-精度ledger-t119) |
+| R26 | not implemented: about 1.9-3.2 GiB at 8B and 2k tokens by the code (below the roadmap's 28-42k tokens), and the remap is not safe in the current code (one allocator for weights and run state, init-once run-state buffers, a stack that moves, a server whose KV capacity is fixed at construction); a record row measures the real figure | none | none | [performance.md](../performance.md#rollout-期间释放训练器-arenapython-rl-r26没有实现) |
 
 **Scope.** This report covers four subsystems:
 - grpo-loop: colocated GRPO, i.e. orchestrator, packer, rollout servers and trainer.
@@ -403,6 +406,7 @@ Ordering notes:
 - **Status: implemented, opt-in (T50).** `surogate/_fork/packed_eval.py`, one hook at the start of `run_evaluation`; switch `SUROGATE_FORK_EVAL_PACKING=off|padded|packed` (an environment variable rather than an `eval_packing` config key, so no upstream config file changes). `packed` packs all rows of the same `max_steps` loader batches with `RowPacker` and reports the token-weighted loss; `padded` reports the same statistic for the padded layout. The documents-per-micro-step cap is not asserted: T18 already runs an eager call over the cap with exact geometry. No `SkipIgnoredLMHeadRows` flag. Falls back to `padded` (with a warning) for more than one GPU, MRoPE, `doc_masking` off, an unverified token mixer, or rows not starting at position 0. CPU evidence: an FP64 one-forward oracle gives equal token-weighted losses (≤ 1e-6 relative) for `packed` and `padded` with fewer micro-steps, and an oracle without document boundaries breaks the equality.
 
 ### R13. R3 + importance-sampling arm instead of bitwise parity (MoE GRPO)
+- **Status: implemented as train-native #3 (ledger T118), opt-in: `SUROGATE_FORK_MOE_ROLLOUT_POLICY=r3_corrected` (an environment switch, not `grpo.moe_mismatch_policy`).** F(τ=2) is the native metric `ratio_gt2` (share of loss tokens with ratio > 2, T120), printed with `mismatch_kl` in a `[grpo mismatch]` line. Not measured on a GPU: [performance.md](../performance.md#moe-的-r3_corrected-路由回放ledger-t118).
 - **Evidence.**
   - The switch (`native_colocate.py:202-203`) is small. The training-path server already returns routed experts. `routing_replay`, ratio clip e^2, the IPO mask and CISPO already exist.
   - Turning parity off also moves rollout decode GEMMs and attention off the parity kernels, so rollout speed changes too (unmeasured).
@@ -453,6 +457,7 @@ Ordering notes:
 - **Success.** A further ≥ 10% step gain at 8B with ≥ 4k tokens per micro-step.
 
 ### R17. FP8 KV for the Qwen3-dense SharedServer
+- **Status: implemented (ledger T119), opt-in: `SUROGATE_FORK_COLOCATE_KV_DTYPE=infer|auto|bf16|fp8|fp8_e4m3` (an environment switch; `infer` passes the existing `infer.kv_cache_dtype`).** T94's auto lanes price e4m3 at one byte per element: 1.85x the lanes for Qwen3-8B at 2k (graphs and logits do not halve; computed). Not measured on a GPU: [performance.md](../performance.md#sharedserver-的-kv-精度ledger-t119).
 - **Evidence.**
   - `py_serve_shared.cpp` passes no KV dtype, so Auto applies.
   - Auto already gives e4m3 for Qwen3.5 GDN hybrids. Qwen3 dense stays BF16 on purpose: e4m3 costs +1.5-2.6% perplexity on 0.6B (`types.h:46-52`).
@@ -557,6 +562,7 @@ Ordering notes:
 - **Success.** Backward peak -1.5 GiB at p≈0.35; identical loss.
 
 ### R26. Release trainer arenas during rollouts (GRPO, 8B)
+- **Status: not implemented, by decision.** Re-checked in the code: the releasable run-state buffers at 8B, 2k tokens, B=1 with recompute are about 1.9-3.2 GiB (residuals 592 MiB, LM-head output 74 MiB at the auto `lmhead_chunks` 8, stack 1-2 GiB, phase-arena stacks 0.2-0.5 GiB), and remapping them is not safe as the code stands; the reasons, and T119 as the cheaper route to the same lanes, are in [performance.md](../performance.md#rollout-期间释放训练器-arenapython-rl-r26没有实现). The card row `R26-arenas` measures the real figure.
 - **Evidence.**
   - `GRPOTrainer` is built first and kept for the whole run.
   - Run-state arenas come from `TensorAllocator` with plain `cudaMalloc` (`allocator.cpp:79-80`), so they must move to VMM first.

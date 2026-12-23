@@ -64,6 +64,15 @@ public:
         options.kv_capacity = sinfer::KvCapacityPolicy::explicit_capacity(
             nb::cast<std::uint32_t>(settings["kv_capacity"]));
         options.use_cuda_graph = nb::cast<bool>(settings["use_cuda_graph"]);
+        // Fork ledger T119: an optional KV dtype (surogate/_fork/colocate_kv_dtype.py normalizes the name);
+        // absent keeps the engine's Auto.
+        if (settings.contains("kv_cache_dtype")) {
+            const auto name = nb::cast<std::string>(settings["kv_cache_dtype"]);
+            if (name == "auto") { options.kv_cache = sinfer::KvCacheStorage::Auto; }
+            else if (name == "bf16") { options.kv_cache = sinfer::KvCacheStorage::BFloat16; }
+            else if (name == "fp8_e4m3") { options.kv_cache = sinfer::KvCacheStorage::Fp8E4M3; }
+            else { throw std::invalid_argument("shared kv_cache_dtype must be auto, bf16 or fp8_e4m3, got " + name); }
+        }
         options.enable_sleep_mode = true;
         options.enable_lora = true;
         options.enable_auto_tool_choice = true;

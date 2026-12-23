@@ -55,7 +55,8 @@ enum GrpoMetricOffset {
     GRPO_METRIC_SAMPLE_COUNT = 8,
     GRPO_METRIC_KEEP_TOKENS = 9,
     GRPO_METRIC_TOTAL_TOKENS = 10,
-    GRPO_METRIC_COUNT = 11,
+    GRPO_METRIC_RATIO_GT2 = 11,  // fork ledger T120 (fused_classifier.cu)
+    GRPO_METRIC_COUNT = 12,
 };
 
 int acquire_grpo_host_staging_slot(modules::GrpoNativeScratch& scratch) {
@@ -1780,6 +1781,7 @@ GrpoNativeMetrics DslModel::consume_grpo_native_metrics() {
     metrics.teacher_kl = values[GRPO_METRIC_TEACHER_KL] / sample_count;
     metrics.keep_tokens = values[GRPO_METRIC_KEEP_TOKENS];
     metrics.total_tokens = values[GRPO_METRIC_TOTAL_TOKENS];
+    metrics.ratio_gt2 = values[GRPO_METRIC_RATIO_GT2] / sample_count;
     return metrics;
 }
 

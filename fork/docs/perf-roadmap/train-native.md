@@ -30,6 +30,7 @@
 | #9 | implemented, opt-in (`SUROGATE_FORK_CPU_ADAMW_8BIT=1`): flash_adamw_8bit's codec on the host, checkpoint format v2; host state measured −73% (2.125 vs 8 B/param); on the 4-vCPU VM the step is slower than T15 at one thread; in a noisy-quadratic toy the codec falls behind FP32 moments when curvatures inside a 32-element group span two decades and diverges at four | d22702f8 | T38 | [performance.md](../performance.md#cpu_training-的-8-bit-cpu-adamw-状态t38) |
 | #24 | open, now unblocked: C2's per-row synthesis has landed | none | none | |
 | #33 | the replay stats skip landed with C10's fix; the counting sort is open | 66647915 | T19 | |
+| #3 | implemented, opt-in: `SUROGATE_FORK_MOE_ROLLOUT_POLICY=r3_corrected`; prefix-restored sessions now report their prompt rows, and a coverage gate (`SUROGATE_FORK_R3_MAX_UNROUTED`, default 1%) stops a run with unrouted positions; the `np`-per-tile option for exact mode not done; not measured on a GPU | uncommitted | T118, T120 | [performance.md](../performance.md#moe-的-r3_corrected-路由回放ledger-t118) |
 
 Scope: the native training path on one RTX 5090 32 GB. It covers the executor and DSL, attention and long context, kernels and loss, MoE, LoRA/QLoRA, low-precision recipes, and optimizer/offload. Workloads are the ones the owner targets: dense 0.5-8B LoRA/QLoRA/FFT, ~10B-total MoE, and GRPO.
 
@@ -210,6 +211,7 @@ Other hardware facts:
 - **Success.** ≥1.6x throughput at equal tokens per step, no OOM.
 
 ### 3. MoE GRPO colocate: `r3_corrected` instead of bitwise rollout parity
+- **Status: implemented (ledger T118), opt-in: `SUROGATE_FORK_MOE_ROLLOUT_POLICY=exact|r3_corrected` (default `exact`).** The −1 rows of prefix-cache hits are now filled from the cached prefix's own rows (exact, `surogate/_fork/prefix_routing.py`); the fail-fast threshold and the mismatch measures (`mismatch_kl`, `ratio_gt2`, T120) are in. Not measured on a GPU: [performance.md](../performance.md#moe-的-r3_corrected-路由回放ledger-t118).
 - **Evidence.**
   - native_colocate.py:202-203 forces `moe_rollout_parity` for any `num_experts`.
   - Under parity, every non-decode forward goes through `consistent_forward(false)`: scoring, the training forward and its recompute replay. That is CUDA-core `page_attention`+`merge_pages`, about 20x slower than FA2 at 2k documents and 35x at 512.

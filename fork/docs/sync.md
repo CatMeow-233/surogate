@@ -527,6 +527,27 @@ git log --oneline HEAD..MERGE_HEAD -- <文件>                # 上游改了什�
 - 解决：以上游为准，再把三处放回；第三处必须在每次循环的 fill 之前。上游改了 batch 进度的计法（`get_batch_progress_increment`）、组的生命周期（`groups`、`scoring_tasks`、`drop_group`）或增加了新的整组过滤器时，在 `refusal()` 里补上，`test_stop_surplus.py` 会指出不对的地方。上游自己停止批末的多余发放时，删去 T105。
 - 测试：`fork/patches/tests/grpo/test_stop_surplus.py`（`fork/dev test patches`，不需要 GPU）。
 
+### T118 MoE co-located GRPO 的路由回放（`SUROGATE_FORK_MOE_ROLLOUT_POLICY=r3_corrected`，默认 `exact`）
+
+- 文件：`surogate/grpo/native_colocate.py` 两处（`moe_rollout_parity = parity_for(config, orch_config, logger)` 代替上游的 `= True`；T94 调用之后的 `moe_rollout_policy.install(...)`，与 T120 的 install 同一处），`surogate/grpo/trainer.py` 一处（`_r3_set_rows` 开头的覆盖闸门），`surogate/grpo/shared_model.py` 两处（`DecodeScheduler(wrap(trainer), ...)`；`begin_training` 中 `invalidate_prefixes()` 之后的 `forget(self.scheduler.trainer)`），`surogate/grpo/routing_replay.py` 两处（`SampleRouting.__init__` 的 `fill_generated` 与 `add_step` 中对它的使用，exact 下照上游的 `take`）。代码在 `surogate/_fork/moe_rollout_policy.py` 与 `surogate/_fork/prefix_routing.py`，原因与 5090 检查见 [performance.md](performance.md#moe-的-r3_corrected-路由回放ledger-t118)。
+- 反向回放：还没有做；照“测量依据”的方法补上，记进 T118 的 `conflict_history`。
+- 解决：以上游为准，再把各处放回；`parity_for` 必须在 `GRPOTrainer(` 之前（parity 在构建时编译进 JIT kernel）。前提由 pin 检查：前缀恢复的 decode 状态不带路由日志（`GlmDecodeState::fork`、`record_routing_capture` 的重新开始）、回放在重计算中也生效、`DecodeScheduler` 调用的五个训练器方法、`invalidate_prefixes` 不调用训练器（所以需要 `forget`）、`moe_topk.cpp` 只在没有修正偏置、取整与下标排序时回放（`UNREPLAYED_TYPES` 与 DSL 模型源码对照）。上游让 `invalidate_prefixes` 通知训练器、让 `SampleRouting` 自己填已生成的 -1 位置、或让带偏置的 top-k 也能回放时，删去对应的部分。上游让 fork 复制路由日志、改了 `decode_session_routing` 的含义、或自己做了回放加重要性修正的策略时，比较后决定是否删去 `prefix_routing.py` 或整个 T118。
+- 测试：`fork/patches/tests/grpo/test_moe_rollout_policy.py`（不需要 GPU）。
+
+### T119 co-located SharedServer 的 KV 精度（`SUROGATE_FORK_COLOCATE_KV_DTYPE`，默认不设）
+
+- 文件：`surogate/grpo/native_colocate.py` 一处（`shared_execution()` 之后、构建训练器之前的 `apply_kv_dtype(...)`），`csrc/src/binding/py_serve_shared.cpp` 一处（`use_cuda_graph` 之后把三个名字映射到 `KvCacheStorage`）；T94 的 `colocate_concurrency.py` 经 `kv_dtype_bytes` 读它。原因与 5090 检查见 [performance.md](performance.md#sharedserver-的-kv-精度ledger-t119)。
+- 反向回放：还没有做；照“测量依据”的方法补上，记进 T119 的 `conflict_history`。
+- 解决：以上游为准，再把两处放回。上游自己给 co-located 服务传入 `infer.kv_cache_dtype` 时，删去 T119（保留 T94 的定价，改为读上游的设置）；上游改了 `KvCacheStorage` 的成员或 `--kv-cache-dtype` 接受的名字时，`test_colocate_kv_dtype.py` 的 pin 会失败，按新代码改映射。
+- 测试：`fork/patches/tests/grpo/test_colocate_kv_dtype.py`（不需要 GPU）。
+
+### T120 原生 GRPO 的重要性比 > 2 比例与每步失配行（总是打开，结果不变）
+
+- 文件：`csrc/src/kernels/fused_classifier.cu`（枚举的第 12 个槽、计数、归约行与一次 `atomicAdd`）、`csrc/src/runtime/dsl/dsl_model_execution.cpp`（枚举与读出）、`dsl_model.h`（字段）、`dsl_run_state.cpp`（三个暂存分配 11 → 12）、`run_state_types.h`（注释）、`binding/py_train.cpp`（字典的一项）、`csrc/src/testing/kernels/test-grpo-dloss.cu`（镜像与 fp64 参考）、`surogate/grpo/trainer.py` 一处（`_log_step` 中 `# 6. Logging` 之前）与 `native_colocate.py` 的 install。代码在 `surogate/_fork/grpo_mismatch.py`，说明见 [performance.md](performance.md#失配度量ledger-t120)。
+- 反向回放：还没有做；照“测量依据”的方法补上，记进 T120 的 `conflict_history`。
+- 解决：以上游为准，再把各处放回。上游新增 GRPO 指标时，两边的槽号都要排开：fork 的槽总是最后一个，`GRPO_METRIC_COUNT` 与三个分配一起改；`test_grpo_mismatch.py` 读全部五个文件，任何一处没跟上就失败。
+- 测试：`fork/patches/tests/grpo/test_grpo_mismatch.py`（不需要 GPU）；`integration-tests "[grpo][dloss]"`（需要 GPU）。
+
 ### 移动过的上游笔记与删除的文件
 
 - 上游修改已移动的笔记：没有冲突，修改合入 `docs/upstream-notes/` 中的文件。

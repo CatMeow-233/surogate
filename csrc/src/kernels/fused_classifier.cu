@@ -1723,7 +1723,8 @@ enum GrpoMetricOffset {
     GRPO_METRIC_SAMPLE_COUNT = 8,
     GRPO_METRIC_KEEP_TOKENS = 9,
     GRPO_METRIC_TOTAL_TOKENS = 10,
-    GRPO_METRIC_COUNT = 11,
+    GRPO_METRIC_RATIO_GT2 = 11,  // fork ledger T120: share of loss tokens whose importance ratio exceeds 2
+    GRPO_METRIC_COUNT = 12,
 };
 
 __global__ void grpo_custom_dloss_kernel(float* custom_dloss,
@@ -1783,6 +1784,7 @@ __global__ void grpo_custom_dloss_kernel(float* custom_dloss,
     float total_count = 0.0f;
     float masked_count = 0.0f;
     float unmasked_count = 0.0f;
+    float ratio_gt2_sum = 0.0f;
 
     for (long out_idx = lo + static_cast<long>(threadIdx.x); out_idx < hi; out_idx += static_cast<long>(blockDim.x)) {
         const long local_idx = out_idx - window_start;  // chunk-local slot
@@ -1834,6 +1836,7 @@ __global__ void grpo_custom_dloss_kernel(float* custom_dloss,
         is_masked_sum += is_masked ? 1.0f : 0.0f;
         is_masked_low_sum += is_masked_low ? 1.0f : 0.0f;
         is_masked_high_sum += is_masked_high ? 1.0f : 0.0f;
+        ratio_gt2_sum += importance_ratio > 2.0f ? 1.0f : 0.0f;
         total_count += 1.0f;
         custom_dloss[local_idx] = dloss * inv_loss_scale;
     }
@@ -1849,6 +1852,7 @@ __global__ void grpo_custom_dloss_kernel(float* custom_dloss,
     reductions[GRPO_METRIC_SAMPLE_COUNT][threadIdx.x] = 0.0f;  // counted below, once per sample
     reductions[GRPO_METRIC_KEEP_TOKENS][threadIdx.x] = keep_count;
     reductions[GRPO_METRIC_TOTAL_TOKENS][threadIdx.x] = total_count;
+    reductions[GRPO_METRIC_RATIO_GT2][threadIdx.x] = ratio_gt2_sum;
     __syncthreads();
 
     for (int stride = static_cast<int>(blockDim.x) / 2; stride > 0; stride >>= 1) {
@@ -1894,6 +1898,7 @@ __global__ void grpo_custom_dloss_kernel(float* custom_dloss,
         atomicAdd(metrics + GRPO_METRIC_SAMPLE_COUNT, 1.0f);
         atomicAdd(metrics + GRPO_METRIC_KEEP_TOKENS, sample_sums[GRPO_METRIC_KEEP_TOKENS]);
         atomicAdd(metrics + GRPO_METRIC_TOTAL_TOKENS, sample_total);
+        atomicAdd(metrics + GRPO_METRIC_RATIO_GT2, sample_sums[GRPO_METRIC_RATIO_GT2] / sample_total);
     }
 }
 

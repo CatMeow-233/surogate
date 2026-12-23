@@ -79,6 +79,7 @@ struct GrpoNativeMetrics {
     float teacher_kl = 0.0f;
     float keep_tokens = 0.0f;
     float total_tokens = 0.0f;
+    float ratio_gt2 = 0.0f;  // fork ledger T120: per-sample mean share of loss tokens with ratio > 2
 };
 
 struct DpoNativeLossConfig {

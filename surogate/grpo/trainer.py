@@ -327,6 +327,10 @@ class GRPOTrainer:
                     "(single-turn env, or orchestrator predates the turn_ids plumbing)"
                 )
 
+        if getattr(self, "fork_mismatch", None) is not None:  # fork ledger T120: [grpo mismatch] line
+            self._r3_step_summary = self.fork_mismatch.log_step(self, step, step_metrics, self._r3_step_summary,
+                                                                config.logging_steps)
+
         # 6. Logging
         if step % config.logging_steps == 0:
             logger.info(
@@ -372,6 +376,8 @@ class GRPOTrainer:
 
     def _r3_set_rows(self, mb, seq_len: int, ngpu: int) -> None:
         """Hand this micro-batch's rollout routing to the native MoE top-k (or clear a previous one)."""
+        if getattr(self, "fork_r3_coverage", None) is not None:  # fork ledger T118: r3_corrected coverage gate
+            self.fork_r3_coverage.observe(self, mb)
         routed = mb.get("routed_experts")
         rows = None
         if routed is not None and self._r3_num_layers:

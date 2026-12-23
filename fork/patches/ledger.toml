@@ -2390,7 +2390,7 @@ switch = "SUROGATE_FORK_COLOCATE_CONCURRENCY=auto (default unset: upstream's inf
 # upstream's default, and resize_concurrency(..., execution=execution, train_config=train_config) right after
 # GRPOTrainer(), before either server reads `settings`; `execution` is shared_execution()'s choice, made before the
 # trainer is built, and train_config gives recipe, lora and fp8_weight_cache.
-# KV bytes per token = 2 x layers x KV heads x head dim x 2 (BF16; the co-located server gets no kv_cache_dtype).
+# KV bytes per token = 2 x layers x KV heads x head dim x 2 (BF16; T119 can pass e4m3, priced at x 1).
 # The reserve covers the server's workspaces and startup prefill graphs and what the trainer allocates lazily at its
 # first training phase; the per-lane graph allowance (layouts_impl.h build_sequence_candidate) and the FP8 weight cache
 # (graph_executor_weight_cache.cpp, decided at the first forward while the server sleeps, T35 tiers fill free memory)
@@ -2714,4 +2714,92 @@ fork_files = [
     "fork/patches/tests/grpo/test_stop_surplus.py",
 ]
 tests = ["fork/patches/tests/grpo/test_stop_surplus.py"]
+conflict_history = []
+
+[[topic]]
+id = "T118"
+title = "native co-located MoE GRPO: opt-in replayed routing with importance correction instead of bitwise rollout parity"
+commits = []
+switch = "SUROGATE_FORK_MOE_ROLLOUT_POLICY=r3_corrected (default exact, also when unset: upstream sets moe_rollout_parity for every MoE model); r3_corrected leaves moe_rollout_parity off for the run (rollout decode, scoring, training forward and recompute run the ordinary FlashAttention, cuBLAS and grouped-LoRA kernels), requires orch routing_replay: true and refuses GLM (glm_rollout_parity keeps the fixed-reduction GEMMs) and models whose top-k uses a correction bias or index sorting (laguna, lfm2_moe, nemotron_h, deepseek_v4, gpt_oss: moe_topk.cpp skips their replay without counting it); the trainer replays the rollout's experts in every training forward (existing R3 plumbing) and GRPO's importance ratio against inference_logprobs (ratio_clip, IPO mask) corrects the remaining arithmetic mismatch; the training-path DecodeScheduler gets a trainer wrapper that keeps each cached prefix's routing rows and prepends them to restored sessions (exact: those experts produced the cached KV) and drops them when begin_training invalidates the prefixes; SampleRouting lets a later request's prefill rows fill generated positions still at -1 (each earlier turn's final sampled token, which only the next turn runs); a coverage gate stops the run before a micro-batch's forward when more than SUROGATE_FORK_R3_MAX_UNROUTED (default 0.01) of its positions that reach a loss token have no recorded routing, and after a step whose native replay reported shape mismatches or out-of-range expert ids (r3_bad_rows); results differ from exact mode (other kernels, so other samples, logprobs and updates): a training-quality switch, off by default"
+# train-native #3, python-rl R13. native_colocate.py keeps one hunk for it: parity_for(config, orch_config, logger)
+# in place of `moe_rollout_parity = True`, and moe_rollout_policy.install(trainer, config, logger) next to T120's
+# install after the T94 call. trainer.py keeps one hunk at the top of _r3_set_rows (fork_r3_coverage.observe),
+# shared_model.py two (DecodeScheduler(wrap(trainer), ...) and forget(...) after invalidate_prefixes in
+# begin_training), routing_replay.py two (fill_generated in SampleRouting.__init__ and its use in add_step; exact
+# keeps upstream's take mask). Checked in the code: routing_replay_rows is read in
+# moe_topk.cpp without an mInReplay test, so the replay covers the recompute forward too; prefix-cache restores
+# lost the prompt rows (GlmDecodeState::fork does not copy the routing log, record_routing_capture restarts it at
+# the restored length), which parity made harmless and r3_corrected would not; a sample's last sampled token is
+# never run and is never routable (its logits predict nothing), but in a multi-turn sample each earlier turn's
+# final sampled token is routable and only the next turn's prefill runs it (hence fill_generated); moe_topk.cpp
+# applies the replay only without correction bias, rounding or sort_by_index. The learner step estimate (>= 1.5x, roadmap) is not measured.
+files = [
+    "surogate/grpo/native_colocate.py",
+    "surogate/grpo/trainer.py",
+    "surogate/grpo/shared_model.py",
+    "surogate/grpo/routing_replay.py",
+]
+fork_files = [
+    "surogate/_fork/moe_rollout_policy.py",
+    "surogate/_fork/prefix_routing.py",
+    "fork/patches/tests/grpo/test_moe_rollout_policy.py",
+]
+tests = ["fork/patches/tests/grpo/test_moe_rollout_policy.py"]
+conflict_history = []
+
+[[topic]]
+id = "T119"
+title = "native co-located GRPO: opt-in KV cache dtype for the SharedServer, priced by T94"
+commits = []
+switch = "SUROGATE_FORK_COLOCATE_KV_DTYPE (default unset: nothing is passed, the engine's Auto applies and infer.kv_cache_dtype stays ignored as upstream does); infer passes infer.kv_cache_dtype, auto|bf16|fp8|fp8_e4m3 pass that value (fp8 = fp8_e4m3); int8 and fp8_e5m2 are refused, and so is the training execution path (no SharedServer there); the binding maps settings['kv_cache_dtype'] to ServeOptions::kv_cache; T94's auto lanes price an e4m3 token at 1 byte per K/V element; fp8 results differ (K and V rounded to e4m3, so other samples and sampler logprobs): a training-quality switch, off by default; auto and bf16 on Qwen3 dense select upstream's BF16 storage (identical)"
+# python-rl R17. native_colocate.py keeps one hunk: apply_kv_dtype(settings, infer_config, execution, logger) right
+# after shared_execution(), before the trainer is built (a refused value fails before any allocation) and before
+# T94 prices the lanes. py_serve_shared.cpp keeps one hunk after use_cuda_graph: three names to KvCacheStorage.
+# colocate_concurrency.py (T94's fork file) reads the dtype through kv_dtype_bytes. Lane arithmetic, Qwen3-8B at
+# 2048 tokens: BF16 288 MiB of KV a lane, e4m3 144 MiB; with 24 MiB of graphs and 2.2 MiB of logits the lane costs
+# 314 or 170 MiB, 1.85x the lanes in the same memory (test_colocate_kv_dtype.py). Lessons from the serve log: FP8 KV
+# decoded 2-7% slower than BF16 on an H100 and -2 to -5% elsewhere; the gain is capacity, not speed per lane.
+files = [
+    "surogate/grpo/native_colocate.py",
+    "csrc/src/binding/py_serve_shared.cpp",
+]
+fork_files = [
+    "surogate/_fork/colocate_kv_dtype.py",
+    "surogate/_fork/colocate_concurrency.py",
+    "fork/patches/tests/grpo/test_colocate_kv_dtype.py",
+]
+tests = ["fork/patches/tests/grpo/test_colocate_kv_dtype.py"]
+conflict_history = []
+
+[[topic]]
+id = "T120"
+title = "native GRPO: share of tokens with importance ratio > 2 in the native metrics, and a per-step mismatch line in co-located runs"
+commits = []
+switch = "always on, results identical: the native dloss kernel counts loss tokens with ratio > 2 in a twelfth metric slot (GRPO_METRIC_RATIO_GT2; dloss and every other metric unchanged; 4 bytes more per packed sample slot of grpo_sample_metrics, 8 KiB at 2048 tokens), get_grpo_native_metrics returns ratio_gt2 and the metrics row gets train/ratio_gt2 in co-located runs; native_colocate installs a [grpo mismatch] log line (mismatch_kl to 4 significant digits, ratio_gt2, is_masked, T118's unrouted count, policy, KV storage) printed on logged steps of every co-located run so both sides of an A/B print it"
+# The measure the R13/R17/train-native #3 A/Bs read. fused_classifier.cu: enum slot, a per-thread count, its
+# reduction row and one atomicAdd of the per-sample mean; grpo_custom_dloss_kernel 1298 -> 1378 SASS instructions,
+# 40 registers before and after, no local memory, shared 12288 -> 13312 B (nvcc 13.5, sm_120a); the other 40
+# kernels of the file are instruction-identical. The slot count is spelled in the executor's enum, the three metric
+# buffer allocations (dsl_run_state.cpp), the run-state comment, the struct, the binding and the CUDA test's mirror
+# (test-grpo-dloss.cu, whose fp64 reference counts it too); test_grpo_mismatch.py reads them all. trainer.py keeps
+# one hunk before "# 6. Logging" in _log_step (fork_mismatch.log_step, which also runs T118's step check).
+files = [
+    "csrc/src/kernels/fused_classifier.cu",
+    "csrc/src/runtime/dsl/dsl_model_execution.cpp",
+    "csrc/src/runtime/dsl/dsl_model.h",
+    "csrc/src/runtime/dsl/dsl_run_state.cpp",
+    "csrc/src/runtime/core/run_state_types.h",
+    "csrc/src/binding/py_train.cpp",
+    "csrc/src/testing/kernels/test-grpo-dloss.cu",
+    "surogate/grpo/trainer.py",
+    "surogate/grpo/native_colocate.py",
+]
+fork_files = [
+    "surogate/_fork/grpo_mismatch.py",
+    "fork/patches/tests/grpo/test_grpo_mismatch.py",
+]
+tests = [
+    "fork/patches/tests/grpo/test_grpo_mismatch.py",
+    "csrc/src/testing/kernels/test-grpo-dloss.cu",
+]
 conflict_history = []

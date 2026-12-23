@@ -98,8 +98,10 @@ class SharedModelServer:
         if hasattr(trainer, "set_decode_memory_budget"):
             trainer.set_decode_memory_budget(settings.get("decode_memory_bytes", 0))
         if hasattr(trainer, "decode_batch_logits"):
+            from surogate._fork.prefix_routing import wrap  # ledger T118: rows of restored prefixes (r3_corrected)
+
             self.scheduler = DecodeScheduler(
-                trainer, max_batch=self.capacity,
+                wrap(trainer), max_batch=self.capacity,
                 prefill_chunk=max(1, settings.get("prefill_chunk", 256)),
                 token_budget=settings.get("kv_capacity", self.context * self.capacity),
                 prefix_entries=settings.get("decode_prefix_entries", 32),
@@ -220,6 +222,9 @@ class SharedModelServer:
             self.trainer.reset_decode_state()
         if self.scheduler:
             self.scheduler.invalidate_prefixes()
+            from surogate._fork.prefix_routing import forget  # ledger T118: drop the rows of the invalidated prefixes
+
+            forget(self.scheduler.trainer)
 
     def publish(self, name, modules, version):
         with self.condition:

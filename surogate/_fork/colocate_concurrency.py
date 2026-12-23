@@ -15,11 +15,13 @@ rollouts one step needs (``orch.batch_size``, at most ``orch.max_inflight_rollou
 ``SUROGATE_FORK_COLOCATE_MAX_SEQS`` (default 256). The KV capacity becomes ``context * lanes`` as upstream computes it.
 
 - ``free`` is the smallest ``mem_free`` the trainer reports (``get_gpu_info``) at that point.
-- ``kv_bytes_per_token`` is 2 (K and V) x layers x KV heads x head dim x 2 bytes (BF16; the co-located server is not
-  given ``kv_cache_dtype``). It is computed only for configs whose every layer is full or sliding-window attention
-  with ordinary KV heads; for linear-attention hybrids (``layer_types`` with other entries, Qwen3.5, Qwen3-Next), MLA
-  (``kv_lora_rank``) and anything without the needed keys it is unknown, and auto keeps upstream's lanes. Sliding
-  layers are charged the full context, which overestimates.
+- ``kv_bytes_per_token`` is 2 (K and V) x layers x KV heads x head dim x 2 bytes (BF16), or x 1 byte when ledger
+  T119 passes an e4m3 cache to the SharedServer (``SUROGATE_FORK_COLOCATE_KV_DTYPE``, read from
+  ``settings['kv_cache_dtype']``, which native_colocate sets before this hook runs). It is computed only for configs
+  whose every layer is full or sliding-window attention with ordinary KV heads; for linear-attention hybrids
+  (``layer_types`` with other entries, Qwen3.5, Qwen3-Next), MLA (``kv_lora_rank``) and anything without the needed
+  keys it is unknown, and auto keeps upstream's lanes. Sliding layers are charged the full context, which
+  overestimates.
 - ``lane_bytes`` = 8 x vocabulary + 1 MiB per lane: FP32 logits and probabilities of one row plus sampling state; an
   estimate of what the engine holds per lane besides KV, not read from the engine.
 - ``graph_bytes`` (serve path only) is the SharedServer's ordinary CUDA-graph allowance, which the engine books in its
@@ -251,7 +253,10 @@ def resize_concurrency(trainer, model_config: dict, settings: dict, infer_config
         total = max(int(i.mem_total) for i in infos)
         text = model_config.get("text_config", model_config)
         context = int(settings["max_context"])
-        choice = choose(free=free, total=total, context=context, per_token=kv_bytes_per_token(text),
+        from surogate._fork.colocate_kv_dtype import kv_dtype_bytes
+
+        per_token = kv_bytes_per_token(text, kv_dtype_bytes(settings) if execution == "serve" else 2)
+        choice = choose(free=free, total=total, context=context, per_token=per_token,
                         vocab=int(text.get("vocab_size", 0)), floor=floor,
                         cap=max(floor, cap_lanes(orch_config.batch_size,
                                                  getattr(orch_config, "max_inflight_rollouts", None),

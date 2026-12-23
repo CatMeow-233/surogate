@@ -4372,6 +4372,7 @@ std::unordered_map<std::string, float> MultiGPUPyTrainer::get_grpo_native_metric
             {"teacher_kl", metrics.teacher_kl},
             {"keep_tokens", metrics.keep_tokens},
             {"total_tokens", metrics.total_tokens},
+            {"ratio_gt2", metrics.ratio_gt2},  // fork ledger T120
         };
     });
     return result;

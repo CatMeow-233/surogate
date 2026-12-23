@@ -56,6 +56,11 @@ class SampleRouting:
         self.dims: tuple[int, int] | None = None
         self.valid = True
         self.length = 0
+        # Fork ledger T118: under SUROGATE_FORK_MOE_ROLLOUT_POLICY=r3_corrected a later request's prefill rows also fill
+        # generated positions still at -1 (a turn's final sampled token, never run by its own request).
+        from surogate._fork.moe_rollout_policy import fills_generated
+
+        self.fill_generated = fills_generated()
 
     def _grow(self, length: int) -> None:
         if length <= self.length:
@@ -83,6 +88,8 @@ class SampleRouting:
                 lo, hi = max(start, 0), min(start + arr.shape[0], total)
                 if hi > lo:
                     take = ~self.generated[lo:hi]  # completion rows already owned by their generating request
+                    if self.fill_generated:
+                        take |= self.rows[lo:hi, 0, 0] < 0
                     self.rows[lo:hi][take] = arr[lo - start : hi - start][take]
         self.generated[prompt_len:total] = True
 
