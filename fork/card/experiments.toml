@@ -4610,7 +4610,7 @@ excluded = [
     "T34–T37：只作用于 fp8-hybrid 的冻结权重",
     "T13–T15、T39、T92：只作用于 cpu_training",
 ]
-priority = 8
+priority = 12
 est_s = 1500
 
 # T110–T112：FP8 矩阵指令的速率（train-native #13、#14，零代码实验 Z7）----------------------------------------

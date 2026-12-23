@@ -18,18 +18,20 @@ fork/dev card report --out build/card/quick                          # 用已有
 
 | 行 | 负载 | 一起打开的开关（profile） | 估计 |
 |---|---|---|---|
-| `ALL-gguf-27b-mtp1` | 27B UD-Q4_K_M GGUF（`q38-27b-udq4km`），1 用户，`--spec mtp --draft-tokens 1`，生成 tok/s；公开的对照行 83.3 tok/s | T58、T62、T63、T82、T89、T78（`serve-gguf`） | 0.4 h |
+| `ALL-gguf-27b-mtp1` | 27B UD-Q4_K_M GGUF（`q38-27b-udq4km`），1 用户，`--spec mtp --draft-tokens 1`，生成 tok/s；公开的对照行 83.3 tok/s | T58、T62、T63、T82、T89、T78、T129（`serve-gguf`） | 0.4 h |
 | `ALL-gguf-9b-mtp1` | Qwen3.5-9B Q5_K_M GGUF（`q35-9b-q5km`），同上；对照行 221.9 tok/s | 同上 | 0.3 h |
-| `ALL-nvfp4-27b-mtp1` | 27B nvfp4-all（`s27b-nvfp4`），1 用户，MTP 1 个草稿，固定 fp8 KV；对照行 107.3 tok/s | T78、T89（`serve-nvfp4`） | 0.4 h |
+| `ALL-nvfp4-27b-mtp1` | 27B nvfp4-all（`s27b-nvfp4`），1 用户，MTP 1 个草稿，固定 fp8 KV；对照行 107.3 tok/s | T78、T89、T129（`serve-nvfp4`） | 0.4 h |
 | `ALL-kv-q8b-w8` | Qwen3-8B W8（`q8b-w8`），128 lane，启动时的 KV 容量 | T66、T67（`serve-memory`） | 0.4 h |
-| `ALL-cpu-8b` | cpu_training，Qwen3-8B 全参（`examples/training/cpu-offload.yaml`，8 步），步时间 | T14 的两个开关、T15、T39（`train-cpu`；T13、T92 默认已开） | 1.2 h |
-| `ALL-lora-fp8-8b` | fp8-hybrid LoRA，Qwen3-8B（`qwen3-lora-fp8.yaml`，30 步），步时间 | T34、T35（`train-lora-fp8`；T31 在 fp8-hybrid 下不起作用，不在这一行） | 0.9 h |
-| `ALL-qwen35-packed` | 打包的 Qwen3.5-0.8B LoRA bf16（`qwen35-text-lora-bf16.yaml`，30 步），步时间 | T102（`train-qwen35-packed`；容差类的 T103 不在这一行） | 0.5 h |
-| `ALL-lora-long-0.6b` | 长文档打包的 LoRA，Qwen3-0.6B（所有者给的 `longdoc-sft` 配置，32k 行，30 步；缺少这个输入时跳过），步时间 | T117（`train-lora-long`；T116 默认已开，容差类的 T115 不在这一行） | 0.4 h |
+| `ALL-cpu-8b` | cpu_training，Qwen3-8B 全参（`examples/training/cpu-offload.yaml`，8 步），步时间 | T14 的两个开关、T15、T39、T122、T123（`train-cpu`；T13、T92 默认已开） | 1.2 h |
+| `ALL-lora-fp8-8b` | fp8-hybrid LoRA，Qwen3-8B（`qwen3-lora-fp8.yaml`，30 步），步时间 | T34、T35、T113（`train-lora-fp8`；T31 在 fp8-hybrid 下不起作用，不在这一行） | 0.9 h |
+| `ALL-ring-06b` | Qwen3-0.6B BF16，1 用户，4096 token 的 prompt、生成 256，BF16 KV，解码 tok/s | T96（`serve-bf16kv`） | 0.4 h |
+| `ALL-lora-bf16-06b` | BF16 LoRA，Qwen3-0.6B（`qwen3-lora-bf16.yaml`，30 步），步时间 | T31、T107 的 `forward_grad`（`train-lora-bf16`；T108 默认已开） | 0.9 h |
+| `ALL-qwen35-packed` | 打包的 Qwen3.5-0.8B LoRA bf16（`qwen35-text-lora-bf16.yaml`，30 步），步时间 | T102（`train-qwen35-packed`；容差类的 T103 不在这一行） | 0.8 h |
+| `ALL-lora-long-0.6b` | 长文档打包的 LoRA，Qwen3-0.6B（所有者给的 `longdoc-sft` 配置，32k 行，30 步；缺少这个输入时跳过），步时间 | T117（`train-lora-long`；T116 默认已开，容差类的 T115 不在这一行） | 2.9 h |
 
 三个对照行都在 [surogate/serve/BENCHMARKS.md](../../surogate/serve/BENCHMARKS.md)：83.3 与 107.3 tok/s 在 “Earlier comparisons” 的 Board of record、Qwen3.8-27B 表（RTX 5090，512/128，`--spec mtp --draft-tokens 1`；107.3 那一行还有 `--max-num-seqs 1`，2026-09-07 15:56），221.9 tok/s 在 “Local models”（2026-09-11，RTX 5090，400 W 功率上限）的 Generation 表。各行的 A 侧用那些行写明的设置；它们没有写的由本目录表选定：三行都是 1 个 lane、`--max-model-len 4096`（serve-board 的值），83.3 与 221.9 两行的 KV 精度用默认的 auto，107.3 一行用 `--kv-cache-dtype fp8` 固定。那一行没有写 KV 精度，fp8 是推断：同一文件 2026-09-04 起默认 `auto`，对 GDN 3:1 的层组选 e4m3。A 与公开数字的差说明这次的卡、构建、时钟或这些设置与那次不同，不是开关的效果。
 
-- 时长是目录表 `est_s` 的估计，不是测量：八行合计约 4.4 小时（服务的四行约 1.5 小时；长文档一行缺输入时跳过，其余七行约 4 小时），之后是二分。每一行单独一层：一行的正确性与速度都测完才开始下一行，**页面在每一行测完后重写**，所以第一行的结论大约半小时后就在 `build/card/quick/index.html` 里，服务的四行约 1.5 小时后都在。
+- 时长是目录表 `est_s` 的估计，不是测量：十行合计约 8.6 小时（前四行服务约 1.5 小时；长文档一行约 2.9 小时，排在最后，缺输入时跳过，其余九行约 5.7 小时），之后是二分。每一行单独一层：一行的正确性与速度都测完才开始下一行，**页面在每一行测完后重写**，所以第一行的结论大约半小时后就在 `build/card/quick/index.html` 里，前四行约 1.5 小时后都在。
 - 与完整会话的区别：每侧 2 次（A B B A，`--repeats` 可改），没有 A/A 噪声运行与预热（噪声底取 A 侧自身的离散，页面写明），没有合并运行；ALL-* 行不进 `best.env`。快速会话与完整会话不能共用一个输出目录（退出码 4）。
 - 每一行先比较输出（服务是 `serve_greedy_diff.py`，训练是每步 loss 与梯度范数，基线先跑两次），只有逐位相同的行才测速度。
 - **二分**：一行的正确性不通过（输出不同或运行失败），或者主指标不是“更好”（未定、更差、否定规则成立、B 的速度运行失败），就把它的开关按 profile 文件里的顺序对半拆开，每一半对同一个默认设置先查正确性、（不更快时）再测速度；有问题的一半继续拆，直到单个开关。正确性不通过、而两半各自都通过时（只有一起打开才不同），接着找相互作用的一对：前一半加上后一半逐个增加的前缀，找出补上失败的那个开关 x，再用前一半逐个增加的前缀找出它的搭档 y，最后单独查 {y, x}；这一对单独也不通过就记为相互作用的一对，否则记为两个以上开关的相互作用，并列出找到的那组。最后去掉找到的原因（单个的原因，以及每一对里的 x）再测一次其余的开关，正确性与速度都测：这是下一次可以一起打开的组合。结果在页面“全部开关一起打开”一节的“下一步：二分”：哪个开关或哪一对是原因、去掉之后其余的是否通过、快多少；速度上两半都没有变差时的结论是收益都在噪声内，不是某个开关拖慢。单项的条目各自只开一个开关，查不出一对开关的相互作用。二分在时间预算之内进行，用不完的部分续跑时接着做；A 侧（默认）自己失败的行不二分，页面上标为“默认设置失败”（不是“正确性未通过”）。快速会话页面上“怎么判定”一节写的是快速会话的规则（每侧次数、没有 A/A、没有合并运行、best.env 不导出、二分）。
