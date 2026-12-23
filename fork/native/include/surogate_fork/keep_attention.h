@@ -23,14 +23,21 @@
 // bit, the backward now reads the forward's attention output instead of a recomputed one.
 // Not used: when recompute is off (no replay), in sequence-chunk mode, for decoding, for layers with
 // attention sinks (GPT-OSS: the sinks rescale out/lse in place after the kernel), under MoE rollout parity,
-// and in forwards no backward follows (Eval, scoring and prefill with disable_forward_saves, and the DPO
-// reference forward that runs with the LoRA run state detached), which invalidate the layer's slot.
+// and in forwards no backward follows (Eval, told apart by reduce_loss_on_completion because execute_eval runs it
+// as a Forward request; scoring and prefill with disable_forward_saves; the DPO reference forward that runs with the
+// LoRA run state detached), which invalidate the layer's slot.
+// FP8 weight cache (fp8-hybrid): the forward images are primed before the forward, the W^T images upstream primes
+// at the first backward, after the slots took free memory down to the margin; with the switch able to keep slots
+// (may_keep) GraphExecutor primes the decided W^T images before the forward as well, so the slots see them. Not
+// for native co-located GRPO on the serve path: the free memory there includes the KV the sleeping SharedServer
+// gave back and must map again (surogate/_fork/keep_attention.py turns the switch off for that run).
 //
 // Graphs: whether a slot holds the current forward's bytes is a host flag, and no host code runs while a
 // captured graph replays. A captured forward graph records into the slot on every replay only if the slot
 // existed when it was captured, and a captured restore reads the block it saw at capture time. So a layer
 // is never kept again (Book: poisoned) once a capture reached its record point without recording (no slot
-// yet, the margin refused it, or a forward no backward follows), or once a block that a capture used would
+// yet, the margin refused it, or a forward without record a backward can follow, such as the DPO reference
+// forward; an evaluation capture only invalidates the slot, Book::eval_forward), or once a block that a capture used would
 // have to grow. For a layer that is not poisoned every training forward writes the block every restore
 // reads (eager forwards record, replays of captured forwards record, the block does not move); a poisoned
 // layer keeps writing a block that fits, so a restore captured before the poisoning stays fresh. In
@@ -39,6 +46,7 @@
 // yet and every layer is poisoned (the log says so once).
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -87,9 +95,45 @@ inline bool fits(std::size_t free_bytes, std::size_t total_bytes, std::size_t wa
     return free_bytes >= want && free_bytes - want >= margin;
 }
 
+/// Slot bytes every live executor of the process keeps (the dispatch adds what it allocates, a Store's destructor
+/// takes its bytes off). Another consumer that sizes itself from free memory later reads it for its log line: T121
+/// plans its resident gradients at micro-step 1, after the slots of micro-step 0 took memory down to this margin.
+inline std::atomic<std::size_t>& kept_bytes_total() {
+    static std::atomic<std::size_t> n{0};
+    return n;
+}
+
 /// Kept bytes per token and layer: Hq*Hs attention outputs of `att_elem` bytes plus Hq fp32 LSE values.
 inline long bytes_per_token(long Hq, long Hs, long att_elem) {
     return Hq * Hs * att_elem + Hq * 4;
+}
+
+/// A forward a backward follows: ExecutionMode::Forward with its saves on (scoring and prefill disable them), not
+/// an evaluation (GraphExecutor::execute_eval hands execute_forward a copy of the Eval request with mode Forward;
+/// only that request sets reduce_loss_on_completion in Forward mode, as fused_lm_head_loss.cpp reads it too) and,
+/// with LoRA configured, the LoRA run state attached (compute_ref_logprobs detaches it for the DPO reference).
+inline bool is_training_forward(bool forward_mode,
+                                bool saves_disabled,
+                                bool eval_loss_reduction,
+                                bool lora_configured,
+                                bool lora_state_attached) {
+    if (!forward_mode || saves_disabled || eval_loss_reduction) return false;
+    return !lora_configured || lora_state_attached;
+}
+
+/// The evaluation forward (the same reading of reduce_loss_on_completion as is_training_forward). No backward follows
+/// it or any replay of its graph, and a training forward records again before the next backward restores, so it
+/// invalidates a slot without poisoning the layer, also inside a capture (Book::eval_forward).
+inline bool is_eval_forward(bool forward_mode, bool eval_loss_reduction) {
+    return forward_mode && eval_loss_reduction;
+}
+
+/// Whether a training forward of row length `row_len` may keep slots (the switch is on and the row is long enough,
+/// recompute replays layers). GraphExecutor asks it to allocate the FP8 W^T images it decided to cache before the
+/// forward instead of at the first backward, so the slots cannot take the room those images were decided into.
+inline bool may_keep(long row_len, bool recompute) {
+    const long n = min_row_len();
+    return n > 0 && row_len >= n && recompute;
 }
 
 enum class Route {
@@ -194,6 +238,15 @@ public:
     }
 
     void invalidate(int layer) { forward_without_record(layer, false); }
+
+    /// An evaluation forward of layer `layer`, eager or captured: the slot no longer holds the latest forward, but
+    /// the layer is not poisoned. The evaluation graph's replays neither record nor restore, and no backward follows
+    /// them before a training forward (eager, captured or replayed from a graph captured with the slot) writes the
+    /// block again; restores read it only after such a record set `valid`.
+    void eval_forward(int layer) {
+        if (layer < 0 || static_cast<std::size_t>(layer) >= slots_.size()) return;
+        slots_[static_cast<std::size_t>(layer)].valid = false;
+    }
 
     int poisoned_layers() const { return poisoned_; }
 

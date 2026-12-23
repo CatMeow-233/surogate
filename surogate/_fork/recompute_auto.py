@@ -29,7 +29,8 @@ holds, so the choice is left to the user. ``recompute: auto`` makes it from a me
    the first step, from the free memory then (``fp8_weight_caches_fit``: copies + max(2 GiB, 10% of the card)), so
    recompute=false can switch off a cache that recompute=true would keep, and the probe's free figure cannot tell
    whether that is a gain. Setting ``fp8_weight_cache`` to ``on`` or ``off`` (or SUROGATE_ENABLE_FP8_WEIGHT_CACHE)
-   makes the cache the same in both and lets ``auto`` probe. Likewise ``cpu_training`` with
+   makes the cache the same in both and lets ``auto`` probe (with ``off``, the evaluation graphs keep to it too once
+   the probe has run: ``hold_fp8_cache_decision``). Likewise ``cpu_training`` with
    ``SUROGATE_FORK_CPU_GRAD_RESIDENT`` set (ledger T121): its accumulators take the free memory down to their own
    margin at the probe's first step with GA > 1, so the probe would measure that margin.
 
@@ -205,6 +206,18 @@ def measure(surogate, config, steps: int) -> tuple[list[int], int]:
         gc.collect()
 
 
+ENV_CACHE_STRICT = "SUROGATE_FORK_FP8_CACHE_STRICT"
+
+
+def hold_fp8_cache_decision() -> None:
+    """Called before the first probe of T93 or T100: from here on the executor's own graph captures build no FP8
+    images that fp8_weight_cache decided against (ledger T35, ``captures_follow_decision``). Upstream's first
+    evaluation capture builds all of them (3.1-6.5 GiB on Qwen3-8B), and the probes only train, so the margin they
+    leave does not cover it. The evaluation then quantizes on the fly, as the training capture does. A value the
+    user set stays."""
+    os.environ.setdefault(ENV_CACHE_STRICT, "1")
+
+
 def plan_recompute(config, logger, surogate=None) -> Decision | None:
     """Trainer hook: resolve ``recompute: auto`` before the trainer is built. None unless the config said auto."""
     if not getattr(config, "fork_recompute_auto", False):
@@ -216,6 +229,7 @@ def plan_recompute(config, logger, surogate=None) -> Decision | None:
         decision = Decision(True, "not probed: " + ", ".join(reasons))
     else:
         steps = probe_steps(os.environ.get(ENV_STEPS))
+        hold_fp8_cache_decision()
         started = time.monotonic()
         try:
             free, total = measure(surogate, config, steps)

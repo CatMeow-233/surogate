@@ -30,7 +30,10 @@ T100, the planner (opt-in: ``SUROGATE_FORK_MICRO_BATCH=auto``; unset, empty, ``0
 5. Settings it does not cover keep the configured values without probing: accumulation 1, dispatch-PP,
    distillation, vision training, ``sequence_chunks`` > 1, ``long_context``, MoE models unless the config sets
    ``router_aux_loss_coef: 0`` and an explicit ``router_z_loss_coef`` (see "Results"), and ``cpu_training`` with
-   ``SUROGATE_FORK_CPU_GRAD_RESIDENT`` (T121 takes the free memory the probes would measure).
+   ``SUROGATE_FORK_CPU_GRAD_RESIDENT`` (T121 takes the free memory the probes would measure), and
+   ``SUROGATE_FORK_KEEP_ATTENTION`` with ``sequence_len`` at or above its row length and recompute on (T117: the
+   probes' rows have no document boundaries, so under CUDA graphs their forward is one capture that keeps no slot,
+   while a packed run keeps slots down to T117's margin, which is T100's default margin).
 6. A retry: ``surogate sft`` recovers from an out-of-memory error by halving B, doubling GA and building a new
    trainer from the same config object (``train_with_oom_recovery``). ``prepare_attempt``, the first statement of
    ``SurogateTrainerWrapper.__init__``, puts back every value the plan wrote (the split when a larger one was taken,
@@ -72,6 +75,7 @@ import weakref
 from dataclasses import dataclass, field
 
 from surogate._fork import recompute_auto as ra
+from surogate._fork.keep_attention import min_row_len
 
 ENV = "SUROGATE_FORK_MICRO_BATCH"
 ENV_MARGIN = "SUROGATE_FORK_MICRO_BATCH_MARGIN_MIB"
@@ -160,11 +164,23 @@ def blockers(config, env: dict | None = None) -> list[str]:
                            "planner can keep its weight per step)")
     # Fork ledger T121: its device accumulators take the free memory down to their own margin at the first step with
     # GA > 1, the probes' included, so the free figure of every probe would be that margin (T93 stops the same way).
-    resident = env.get("SUROGATE_FORK_CPU_GRAD_RESIDENT", "").strip()
-    if getattr(config, "cpu_training", False) and resident not in ("", "0"):
+    # Fork ledger T117: with recompute on, its slots take free memory down to its own margin (the default is T100's)
+    # wherever attention runs eagerly; the probes' rows carry no document boundaries, so under graphs their forward is
+    # one capture and keeps nothing, while a packed run keeps slots: either way the probes do not measure the run.
+    keep = min_row_len(env.get("SUROGATE_FORK_KEEP_ATTENTION"))
+    if keep > 0 and getattr(config, "recompute", True) is not False and int(config.sequence_len or 0) >= keep:
+        reasons.append(f"SUROGATE_FORK_KEEP_ATTENTION with rows of {keep} tokens or more and recompute on (T117 keeps "
+                       "attention slots down to its margin where the probes' forward would keep none or the same)")
+    if cpu_grad_resident(config, env):
         reasons.append("cpu_training with SUROGATE_FORK_CPU_GRAD_RESIDENT (T121 sizes its device accumulators from "
                        "the free memory the probes would measure)")
     return reasons
+
+
+def cpu_grad_resident(config, env) -> bool:
+    """cpu_training with T121's switch set (anything but empty or 0, as cpu_grad_resident.cu reads it)."""
+    resident = env.get("SUROGATE_FORK_CPU_GRAD_RESIDENT", "").strip()
+    return bool(getattr(config, "cpu_training", False)) and resident not in ("", "0")
 
 
 def file_chunks(path: str, unit_tokens: int) -> int:
@@ -497,6 +513,7 @@ def plan_micro_batch(wrapper, config, logger, eval_files=None, surogate=None, en
         max_k, limit = 1, f"evaluation files not readable ({type(error).__name__}: {error})"
     if limit:
         note += f"; {limit}"
+    ra.hold_fp8_cache_decision()
     started = time.monotonic()
     decision = search(surogate, config, configured, recompute_options, env, logger, max_k)
     elapsed = time.monotonic() - started
@@ -533,6 +550,10 @@ def warn_cpu_training_accumulation(wrapper, logger, env: dict | None = None) -> 
     config = wrapper.config
     accum = int(config.gradient_accumulation_steps or 1)
     if not getattr(config, "cpu_training", False) or accum <= 1 or enabled(env):
+        return False
+    if cpu_grad_resident(config, env):
+        # T121 keeps its device accumulators until about its margin stays free, its resident layers no longer send
+        # gradients to the host per micro-step, and the planner this warning recommends keeps the split under it.
         return False
     try:
         infos = wrapper.trainer.get_gpu_info()

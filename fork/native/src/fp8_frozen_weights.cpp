@@ -80,6 +80,10 @@ const Switches& switches() {
     return s;
 }
 
+bool captures_follow_decision() {
+    return switches().tiers || env_on("SUROGATE_FORK_FP8_CACHE_STRICT");
+}
+
 Store::~Store() {
     if (mStats.entries > 0) {
         std::fprintf(stderr,

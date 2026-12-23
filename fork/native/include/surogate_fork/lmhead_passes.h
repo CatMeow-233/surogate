@@ -135,6 +135,13 @@ void learn_dx_dtype(const void* logits, int dtype);
 /// for that capture). Throws on a CUDA error.
 void* gradient_buffer(const void* logits, std::size_t bytes, bool capturing);
 
+/// Frees the gradient buffer of this logits buffer and every buffer it outgrew, and forgets the entry (its learned
+/// dtype too). MultiGPUPyTrainer's destructor calls it after the device is synchronized, before the run state frees
+/// the logits, so a trainer built later (a T93/T100 probe, then the real run) neither inherits the old entry at a
+/// reused address nor finds the card short by the buffers of the trainers before it. No graph that addresses the
+/// buffers launches again by then. Unknown or null pointer: nothing to do.
+void release(const void* logits);
+
 /// Called by the backward with d_xF's size: under forward_grad, allocates the gradient buffer outside a capture, so
 /// a forward captured later (train_step_graphed captures after an eager warmup step) finds it.
 void prepare_forward_grad(const void* logits, std::size_t bytes, bool capturing);

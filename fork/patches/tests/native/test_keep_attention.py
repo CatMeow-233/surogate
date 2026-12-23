@@ -36,6 +36,7 @@ COMPILED_OPS_H = REPO / "csrc/src/runtime/executor/compiled_ops.h"
 DISPATCH = REPO / "fork/native/src/keep_attention_dispatch.cpp"
 CMAKE = REPO / "fork/native/cmake/fork_native.cmake"
 ATTENTION_PY = REPO / "surogate/dsl/modules/attention.py"
+GRAPH_EXECUTOR = REPO / "csrc/src/runtime/executor/graph_executor.cpp"
 
 PROBE = r"""
 #include <cstdio>
@@ -72,6 +73,21 @@ int main() {
     { auto x = in; x.parity = true; EXPECT(ka::route(x) == ka::Route::Off); }
     { auto x = in; x.training_forward = false; EXPECT(ka::route(x) == ka::Route::Off); }   // Eval
     { auto x = in; x.min_row_len = 0; EXPECT(ka::route(x) == ka::Route::Off); }
+
+    // Which forwards are training forwards. The evaluation reaches the dispatch as a Forward request (execute_eval
+    // copies the Eval request and sets mode Forward) whose reduce_loss_on_completion stays set.
+    EXPECT(ka::is_training_forward(true, false, false, false, false));     // full fine-tune
+    EXPECT(ka::is_training_forward(true, false, false, true, true));       // LoRA, state attached
+    EXPECT(!ka::is_training_forward(true, false, false, true, false));     // DPO reference forward
+    EXPECT(!ka::is_training_forward(true, true, false, false, false));     // scoring, prefill
+    EXPECT(!ka::is_training_forward(true, false, true, false, false));     // evaluation
+    EXPECT(!ka::is_training_forward(true, false, true, true, true));       // evaluation with LoRA
+    EXPECT(!ka::is_training_forward(false, false, false, false, false));   // any other mode
+    // The test runs the probe with SUROGATE_FORK_KEEP_ATTENTION=auto.
+    EXPECT(ka::min_row_len() == 8192);
+    EXPECT(ka::kept_bytes_total().load() == 0);
+    EXPECT(ka::may_keep(8192, true) && ka::may_keep(32768, true));
+    EXPECT(!ka::may_keep(8191, true) && !ka::may_keep(32768, false));
 
     // A training sequence with a fake allocator.
     std::vector<std::vector<char>> heap;
@@ -151,6 +167,25 @@ int main() {
         { ka::Slot* s = b3.slot_for_record(0, att, lse, true, alloc3); EXPECT(s != nullptr); b3.mark_recorded(*s, att, lse); }
         EXPECT(b3.slot_for_restore(0, att, lse, true) != nullptr && b3.poisoned_layers() == 0);
     }
+    // Packed training with evaluations: a training step records (eager), an evaluation forward is captured, then
+    // the training full-step graph is captured again (the micro-step count changed). The evaluation invalidates the
+    // slot without poisoning it, so the recaptured forward records and the recaptured backward restores.
+    {
+        ka::Book b4;
+        auto alloc4 = [&](std::size_t n) -> void* { heap.emplace_back(n); return heap.back().data(); };
+        const int layers = 3;
+        for (int L = 0; L < layers; ++L) { ka::Slot* s = b4.slot_for_record(L, att, lse, false, alloc4); EXPECT(s != nullptr); if (s) b4.mark_recorded(*s, att, lse); }
+        for (int L = 0; L < layers; ++L) EXPECT(b4.slot_for_restore(L, att, lse, true) != nullptr);  // first graph
+        EXPECT(ka::is_eval_forward(true, true) && !ka::is_eval_forward(true, false) && !ka::is_eval_forward(false, true));
+        for (int L = 0; L < layers; ++L) b4.eval_forward(L);                     // evaluation, inside a capture
+        b4.eval_forward(layers + 4);                                             // a layer without a slot: nothing
+        EXPECT(b4.slots().size() == std::size_t(layers));
+        for (int L = 0; L < layers; ++L) EXPECT(b4.slot_for_restore(L, att, lse, false) == nullptr);  // stale
+        EXPECT(b4.poisoned_layers() == 0);
+        for (int L = 0; L < layers; ++L) { ka::Slot* s = b4.slot_for_record(L, att, lse, true, alloc4); EXPECT(s != nullptr); if (s) b4.mark_recorded(*s, att, lse); }
+        for (int L = 0; L < layers; ++L) EXPECT(b4.slot_for_restore(L, att, lse, true) != nullptr);
+        EXPECT(b4.poisoned_layers() == 0);
+    }
 
     // Memory and an estimate of the saving.
     struct M { const char* name; long layers, Hq, Hs; double linear_flop_per_token; } ms[] = {
@@ -183,7 +218,8 @@ def test_keep_attention_policy_and_book(tmp_path):
     exe = tmp_path / "probe"
     subprocess.run([cxx, "-std=c++17", "-O1", "-Wall", "-Werror", f"-I{INCLUDE}", str(src), "-o", str(exe)], check=True,
                    capture_output=True, text=True)
-    run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=120)
+    env = {**os.environ, "SUROGATE_FORK_KEEP_ATTENTION": "auto"}
+    run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=120, env=env)
     assert run.returncode == 0 and "KEEP OK" in run.stdout, run.stdout + run.stderr
     rows = re.findall(r"(Qwen3-\S+) T=(\d+): (\d+) B per token and layer, ([0-9.]+) GiB", run.stdout)
     got = {(name, int(t)): (int(b), float(g)) for name, t, b, g in rows}
@@ -215,14 +251,49 @@ def test_dispatch_inputs_pinned():
     text = DISPATCH.read_text(encoding="utf-8")
     # Only forwards a backward follows record: saves on, and the LoRA run state attached when LoRA is configured
     # (scoring/prefill disable saves; compute_ref_logprobs detaches the LoRA state for the DPO reference).
-    assert "request->mode != ExecutionMode::Forward || request->disable_forward_saves) return false;" in text
-    assert "return !lora_configured || lora_state_attached;" in text
+    flat = " ".join(text.split())
+    assert ("return ka::is_training_forward(request->mode == ExecutionMode::Forward, request->disable_forward_saves, "
+            "request->reduce_loss_on_completion, lora_configured, lora_state_attached);") in flat
     assert "training_forward(mExecutionRequest, mLoRAConfig != nullptr, mLoRARunState != nullptr)" in text
     assert "in.parity = options.MoeRolloutParity;" in text
     assert "mForkKeepAttention->book.forward_without_record(layer_idx, cap);" in text
+    # the evaluation is told apart before the poisoning branch and only invalidates (captured or not)
+    ev = flat.index("ka::is_eval_forward(mExecutionRequest->mode == ExecutionMode::Forward, "
+                    "mExecutionRequest->reduce_loss_on_completion)) { if (mForkKeepAttention) "
+                    "mForkKeepAttention->book.eval_forward(layer_idx); return; }")
+    assert ev < flat.index("mForkKeepAttention->book.forward_without_record(layer_idx, cap);")
     assert "store.book.slot_for_record(layer_idx, att_bytes, lse_bytes, cap, alloc);" in text
     assert "slot_for_restore(layer_idx, out.bytes(), lse.bytes(), capturing(mRunState.MainStream))" in text
     assert 'std::getenv("SUROGATE_FORK_KEEP_ATTENTION_MARGIN_MIB")' in text
+    # the process-wide count T121's plan line reads: every allocation added, every store's bytes taken off
+    assert "store.bytes += want; ka::kept_bytes_total() += want;" in flat
+    assert "~Store() { kept_bytes_total() -= bytes;" in flat
+
+
+def test_eval_request_shape_the_predicate_reads():
+    # make_eval_request sets reduce_loss_on_completion; execute_eval forwards a copy with mode Forward, so the mode
+    # alone does not tell the evaluation apart. Every other Forward builder leaves the flag false.
+    profile = (REPO / "csrc/src/runtime/executor/causal_lm_execution_profile.cpp").read_text(encoding="utf-8")
+    ev = profile[profile.index("CausalLMExecutionProfile::make_eval_request(") :]
+    ev = ev[: ev.index("return request;")]
+    assert "request.mode = ExecutionMode::Eval;" in ev and "request.reduce_loss_on_completion = true;" in ev
+    assert "disable_forward_saves" not in ev
+    ge = GRAPH_EXECUTOR.read_text(encoding="utf-8")
+    assert re.search(r"ExecutionRequest fwd = request;\s*fwd\.mode = ExecutionMode::Forward;\s*execute_forward\(fwd, comm\);", ge)
+
+
+def test_fp8_transposed_images_primed_before_the_slots():
+    # Both eager forward branches that prime the decided FP8 forward images also prime the W^T images when slots
+    # may be kept, so the slots' margin test sees them (upstream primes W^T at the first backward).
+    ge = GRAPH_EXECUTOR.read_text(encoding="utf-8")
+    fwd = ge[ge.index("void GraphExecutor::execute_forward(") :]
+    fwd = fwd[: fwd.index("auto run_ops = [&]()")]
+    hook = ("if (fp8_weight_cache_enabled()) {\n            prime_fp8_weight_cache({});\n"
+            "            // fork T117: kept attention slots fill free memory down to their margin during this forward\n"
+            "            if (surogate_fork::keep_attention::may_keep(T, recompute_active)) prime_fp8_weight_cache_transposed({});")
+    assert fwd.count(hook) == 2
+    assert fwd.index("const bool recompute_active =") < fwd.index(hook)
+    assert '#include "surogate_fork/keep_attention.h"  // fork T117' in ge
 
 
 def test_upstream_policy_the_switch_works_around():

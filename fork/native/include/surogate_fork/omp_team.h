@@ -200,11 +200,31 @@ inline const void*& omp_thread_serial_group() {
     return group;
 }
 
+// Whether the calling thread runs beside its group's rank thread (set_omp_serial_group_beside).
+inline bool& omp_thread_beside() {
+    thread_local bool beside = false;
+    return beside;
+}
+
+// The CPUs the calling thread's OmpTeam(n) regions leave to the rank thread of their group: 1 beside it, else 0.
+inline int omp_thread_reserved() {
+    return omp_thread_serial_group() != nullptr && omp_thread_beside() ? 1 : 0;
+}
+
 }  // namespace detail
 
 // Puts the calling thread's later OmpTeam(n) regions in serial group `group`; nullptr takes it out of any group.
 inline void set_omp_serial_group(const void* group) {
     detail::omp_thread_serial_group() = group;
+    detail::omp_thread_beside() = false;
+}
+
+// The same for a thread that runs while the rank thread of `group` keeps running outside any region: a CUDA host
+// function whose code builds OmpTeam(n) (T123's norm partials reach cpu_gradient_norm_squared that way). Its
+// OmpTeam(n) regions then leave one CPU of the group's share, as OmpTeam(n, OmpHostFunction{group}) does.
+inline void set_omp_serial_group_beside(const void* group) {
+    detail::omp_thread_serial_group() = group;
+    detail::omp_thread_beside() = group != nullptr;
 }
 
 // A region run by a CUDA host function that the rank thread of serial group `group` enqueued (see the top of this
@@ -216,9 +236,10 @@ struct OmpHostFunction {
 // The team for one region over `n` elements; keep it alive until the region has finished.
 class OmpTeam {
 public:
-    // A region of the calling thread, in the serial group set_omp_serial_group() gave it.
+    // A region of the calling thread, in the serial group set_omp_serial_group() or set_omp_serial_group_beside()
+    // gave it; beside the rank thread it leaves that thread one CPU of the group's share.
     explicit OmpTeam(std::size_t n)
-        : OmpTeam(n, detail::omp_thread_serial_group(), 0) {
+        : OmpTeam(n, detail::omp_thread_serial_group(), detail::omp_thread_reserved()) {
     }
 
     // A host function's region in serial group `caller.group`, whatever group the calling thread is in. With a

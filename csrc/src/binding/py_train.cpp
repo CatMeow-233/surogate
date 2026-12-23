@@ -2286,6 +2286,11 @@ void MultiGPUPyTrainer::main_loop(NCCLCommunicator& comm) {
         ctx.FullStepGraph->reset_capture();
         ctx.FullStepGraph.reset();
     }
+    // fork T107: free the forward-gradient buffers kept for this trainer's logits. This
+    // thread owns ctx.Model; the run state and its logits are still alive and no graph
+    // can launch again.
+    if (auto* fork_rs = ctx.Model ? dynamic_cast<dsl::DslRunState*>(&ctx.Model->get_run_state()) : nullptr)
+        surogate_fork::lmhead::release(fork_rs->non_block_activations().output.Data);
     ctx.Model.reset();
     ctx.GPUUtil.reset();
     CUDA_CHECK(cudaDeviceSynchronize());

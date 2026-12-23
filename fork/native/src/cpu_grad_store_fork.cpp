@@ -19,6 +19,7 @@
 #include "surogate_fork/cpu_norm_partials.h"
 #include "surogate_fork/cpu_step_pipeline.h"
 #include "surogate_fork/host_grad_overwrites.h"
+#include "surogate_fork/keep_attention.h"
 #include "surogate_fork/omp_team.h"
 #include "utilities/utils.h"
 
@@ -153,6 +154,14 @@ void DslGradStore::fork_plan_resident(int total_steps) {
                  taken / 1048576.0,
                  free_bytes / 1048576.0,
                  margin / 1048576.0);
+    // T117 allocates its slots at micro-step 0, down to its own margin, before this plan reads the free memory.
+    if (const std::size_t kept = surogate_fork::keep_attention::kept_bytes_total().load(); kept > 0) {
+        std::fprintf(stderr,
+                     "[surogate fork T121] %.1f MiB of the card are SUROGATE_FORK_KEEP_ATTENTION's slots (T117, "
+                     "allocated at the first forward); raise SUROGATE_FORK_KEEP_ATTENTION_MARGIN_MIB to leave room "
+                     "for resident gradients\n",
+                     kept / 1048576.0);
+    }
 }
 
 bool DslGradStore::fork_offload_resident(int layer_idx, GradBufferSlot& slot, cudaStream_t copy_stream) {

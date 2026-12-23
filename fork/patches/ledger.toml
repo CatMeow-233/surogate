@@ -1270,7 +1270,7 @@ conflict_history = []
 id = "T35"
 title = "fp8-hybrid: tiered Auto FP8 weight cache, dgrad from the forward image"
 commits = ["1d478894"]
-switch = "SUROGATE_FORK_FP8_CACHE_TIERS=1 (default off, read once per process): bit-identical (a cached image is the image the on-the-fly path builds; a square weight's forward image is never handed to the dgrad), off until measured because it keeps up to the free memory minus upstream's Auto margin in persistent FP8 images"
+switch = "SUROGATE_FORK_FP8_CACHE_TIERS=1 (default off, read once per process): bit-identical (a cached image is the image the on-the-fly path builds; a square weight's forward image is never handed to the dgrad), off until measured because it keeps up to the free memory minus upstream's Auto margin in persistent FP8 images; SUROGATE_FORK_FP8_CACHE_STRICT=1 (default off; implied by the tiers, and set by the T93 and T100 planners before their first probe unless the user set it): with fp8_weight_cache off or an Auto that declined, GraphExecutor's own forward and backward graph captures (the evaluation capture, executor graphs) build no FP8 images where upstream builds them all, and quantize on the fly inside those graphs instead (same bits, less memory, possibly slower there: pending RTX 5090 measurement)"
 # Roadmap train-native item 8 (B). fp8_weight_cache: auto caches the forward (N,K) and the W^T (K,N) images of every
 # frozen weight, or nothing when both do not fit with max(2 GiB, total/10) to spare (Qwen3-8B: about 13.9 GB, so
 # nothing on a 32 GB card). With the switch, a no-fit Auto decision becomes a plan (surogate_fork::fp8_frozen::
@@ -1283,16 +1283,24 @@ switch = "SUROGATE_FORK_FP8_CACHE_TIERS=1 (default off, read once per process): 
 # weight, and the host check recipe_dgrad_layout runs the recipe's shape test (pinned) on every source. Upstream
 # edits: graph_executor_weight_cache.cpp (the
 # Auto branch of fp8_weight_cache_enabled, one filter line in each priming loop), graph_executor.h (the plan
-# member), matmul.cpp (the forward-image lookup in dispatch_matmul_backward). The per-executor graph capture branch
-# primes before any Auto decision, as upstream does, so the plan applies there only once it exists.
+# member), matmul.cpp (the forward-image lookup in dispatch_matmul_backward). graph_executor.cpp: the forward and
+# backward capture branches of GraphExecutor's own graphs ask fp8_weight_cache_enabled() before they prime the block
+# images, as the eager branches do, when captures_follow_decision() holds (the tiers or SUROGATE_FORK_FP8_CACHE_STRICT).
+# Upstream primes them unconditionally there, so with fp8_weight_cache: off (or an Auto that declined, T35 off) the first
+# evaluation's forward capture builds every forward image (Qwen3-8B 3.1-6.5 GiB) after T93/T100 have sized the run
+# without them. matmul reads only initialized entries and quantizes on the fly otherwise (what the training forward
+# inside train_step_graphed's capture always did): same images, same bits. With neither switch nor planner the captures
+# are upstream's, because leaving the images out can make those graphs slower.
 files = [
     "csrc/src/runtime/executor/graph_executor_weight_cache.cpp",
     "csrc/src/runtime/executor/graph_executor.h",
     "csrc/src/runtime/ops/matmul.cpp",
+    "csrc/src/runtime/executor/graph_executor.cpp",   # the decision in the capture branches (shared with T1, T17, T18, T113, T117)
 ]
 fork_files = [
     "fork/native/include/surogate_fork/fp8_frozen_policy.h",
     "fork/native/src/fp8_frozen_weights.cpp",
+    "surogate/_fork/recompute_auto.py",   # hold_fp8_cache_decision, called by the T93 and T100 planners
     "fork/native/tests/host/fp8_frozen_check.cpp",
     "fork/patches/tests/native/test_fp8_frozen_weights.py",
 ]
@@ -2397,7 +2405,9 @@ switch = "SUROGATE_FORK_COLOCATE_CONCURRENCY=auto (default unset: upstream's inf
 # first training phase; the per-lane graph allowance (layouts_impl.h build_sequence_candidate) and the FP8 weight cache
 # (graph_executor_weight_cache.cpp, decided at the first forward while the server sleeps, T35 tiers fill free memory)
 # are priced on their own since a review found they took most of the 4 GiB reserve. A guess until the 5090 check. Not done: stopping surplus issue at the batch end (R6 second
-# half), FP8 KV (R17).
+# half), FP8 KV (R17). The FP8 term is unreachable today: validate_configs, the first statement of grpo_native_colocate,
+# refuses every recipe but bf16 before lanes are sized; the code and its tests stay for when upstream lifts that.
+# T117 (SUROGATE_FORK_KEEP_ATTENTION) is turned off on the serve path before the trainer is built (see T117).
 files = ["surogate/grpo/native_colocate.py"]
 fork_files = [
     "surogate/_fork/colocate_concurrency.py",
@@ -2582,7 +2592,10 @@ switch = "SUROGATE_FORK_MICRO_BATCH=auto (default unset/off/0: upstream). Candid
 # are unchanged when this switch is off. The host program fork/native/tests/host/micro_batch_loader_check.cpp drives
 # the production DataLoader through the configured and the planned call sequences. Found while writing it: upstream's
 # DataLoader does not skip a following file that holds no chunk (load_seq indexes an empty chunk list); the planner
-# keeps splits away from evaluation files that would hit it. Speed and memory: unmeasured, fork/card/experiments.toml T100-*.
+# keeps splits away from evaluation files that would hit it. blockers() also keeps the split for T117
+# (SUROGATE_FORK_KEEP_ATTENTION at or below sequence_len, recompute on): the probes' rows have no document boundaries,
+# so under graphs their forward is one capture that keeps no slot, while a packed run keeps slots down to T117's
+# margin, the same default as T100's. Speed and memory: unmeasured, fork/card/experiments.toml T100-*.
 files = ["surogate/train/trainer.py"]
 fork_files = [
     "surogate/_fork/micro_batch_auto.py",
@@ -2599,7 +2612,9 @@ commits = ["2e0424da"]
 switch = "always on, log only: under cpu_training with gradient_accumulation_steps > 1 and SUROGATE_FORK_MICRO_BATCH not auto, the first executed step ends with one warning when the smallest mem_free is at least the margin (SUROGATE_FORK_MICRO_BATCH_MARGIN_MIB, else max(2 GiB, 6% of the card)); a failing get_gpu_info is ignored; results identical (nothing but a log line and one get_gpu_info call)"
 # train-native #2 'Boundary / switch': a GA > 1 warning for cpu_training. Placed after the first step rather than in
 # sft_config.py because only then does the free memory say whether a larger micro-batch could fit. One hunk in
-# trainer.py run_training_loop, after the post-step stack shrink.
+# trainer.py run_training_loop, after the post-step stack shrink. Silent with SUROGATE_FORK_CPU_GRAD_RESIDENT set
+# (T121): its accumulators hold free memory near their margin, resident layers no longer reach the host per
+# micro-step, and the planner the warning recommends keeps the split there (the same cpu_grad_resident() test).
 files = ["surogate/train/trainer.py"]
 fork_files = ["surogate/_fork/micro_batch_auto.py"]
 tests = ["fork/patches/tests/native/test_micro_batch_auto.py"]
@@ -2899,7 +2914,7 @@ conflict_history = []
 id = "T107"
 title = "LM head: the backward reuses the last forward chunk's logits; opt-in forward_grad moves the input gradient into the forward"
 commits = ["bc6a2d90"]
-switch = "SUROGATE_FORK_LMHEAD_GRAD=reuse or unset (default: the backward walks the chunks last first and skips the last chunk's logits GEMM) | recompute (upstream: every chunk's GEMM again) | forward_grad (opt-in: the forward also runs the per-chunk cross-entropy backward with d_loss = 1 and the input-gradient GEMM into a fork buffer of B*T x C in d_xF's dtype, +8 MiB at 0.6B and +32 MiB at 8B for 4096 rows, and the backward copies it; off by default because it holds that memory); any other value throws std::invalid_argument naming the variable; read once per process. Every value is bit-identical to upstream by construction wherever it applies, provided the logits and input-gradient GEMMs reproduce themselves for the same shapes (the premise of upstream's backward, which reads the forward's logsumexp); not yet confirmed on a GPU. reuse applies to training forwards (no evaluation loss reduction) with a frozen head and no distillation, and not to softcap together with per-token temperatures; forward_grad needs in addition the constant d_loss of SFT (no custom d_loss), no per-token temperatures, no FP8 LM head, one earlier backward of the same buffer (it learns d_xF's dtype there), and train_step_graphed's full-step capture: the stream must be capturing outside GraphExecutor's own graphs (CompiledExecutor::mCapturing false), and the backward copies only inside the same capture (capture ids compared), because a backward graph GraphExecutor captured on its own replays its captured plan without host code; eager forwards and the executor's own graphs get reuse; where a fact differs the backward recomputes, so a GRPO or DPO step under forward_grad pays its forward work for nothing"
+switch = "SUROGATE_FORK_LMHEAD_GRAD=reuse or unset (default: the backward walks the chunks last first and skips the last chunk's logits GEMM) | recompute (upstream: every chunk's GEMM again) | forward_grad (opt-in: the forward also runs the per-chunk cross-entropy backward with d_loss = 1 and the input-gradient GEMM into a fork buffer of B*T x C in d_xF's dtype, +8 MiB at 0.6B and +32 MiB at 8B for 4096 rows per live trainer, and the backward copies it; off by default because it holds that memory); any other value throws std::invalid_argument naming the variable; read once per process. Every value is bit-identical to upstream by construction wherever it applies, provided the logits and input-gradient GEMMs reproduce themselves for the same shapes (the premise of upstream's backward, which reads the forward's logsumexp); not yet confirmed on a GPU. reuse applies to training forwards (no evaluation loss reduction) with a frozen head and no distillation, and not to softcap together with per-token temperatures; forward_grad needs in addition the constant d_loss of SFT (no custom d_loss), no per-token temperatures, no FP8 LM head, one earlier backward of the same buffer (it learns d_xF's dtype there), and train_step_graphed's full-step capture: the stream must be capturing outside GraphExecutor's own graphs (CompiledExecutor::mCapturing false), and the backward copies only inside the same capture (capture ids compared), because a backward graph GraphExecutor captured on its own replays its captured plan without host code; eager forwards and the executor's own graphs get reuse; where a fact differs the backward recomputes, so a GRPO or DPO step under forward_grad pays its forward work for nothing"
 # train-native #17. fused_lm_head_loss.cpp keeps eight hooks: forget() at the forward's entry (every LM-head forward
 # dispatch forgets what the logits buffer held, so a backward pairs only with the latest forward, as upstream's
 # logsumexp scratch does), the forward's plan and hold() after its chunk loop (uncompacted and compacted), the
@@ -2914,7 +2929,13 @@ switch = "SUROGATE_FORK_LMHEAD_GRAD=reuse or unset (default: the backward walks 
 # the logits buffer and compares targets, row counts, chunk rows, V, C, softcap and the inverse-temperature
 # pointer; the hidden-state pointer is left out on purpose (xF is force-persisted, the backward may read a copy).
 # The forward_grad buffer is allocated by a backward outside a capture, sized for d_xF (the forward never allocates; a
-# buffer too small means reuse only), and lives until the process ends. forward_grad is restricted to the full-step
+# buffer too small means reuse only), and lives until the trainer is destroyed: each worker thread, at the end of
+# main_loop on the normal exit path (after the device sync, the barrier and the full-step graph's reset, right
+# before it resets ctx.Model, which that thread owns; the destructor only signals the thread and never reads
+# ctx.Model), calls release(logits), which frees the buffer and every
+# buffer it outgrew and erases the entry (learned dtype too). The first version kept them until the process ended, so
+# every T93/T100 probe trainer left one behind (8B, 4096 rows, micro-batch 8: 256 MiB) and a later trainer at a reused
+# address inherited the entry. forward_grad is restricted to the full-step
 # capture because GraphExecutor captures its backward graph on the first backward (mBackwardGraph[micro_step > 0])
 # independently of its forward graph, which ZeRO-3 block gathers keep off: an eager forward that switched to
 # forward_grad after that capture would overwrite the logits the replayed reuse reads (reachable through
@@ -2945,7 +2966,10 @@ switch = "SUROGATE_FORK_LMHEAD_GRAD=reuse or unset (default: the backward walks 
 # hook without the reset or the stack margin, and 4C instead of 6C per margin row. Both TUs, fused_lm_head_loss.cpp
 # and py_train.cpp compile with the surogate-common flags (g++ 13, -O3 -std=c++20); GPU-unverified
 # (fork/docs/performance.md "LM 头的 logits 复用与 forward_grad（T107）").
-files = ["csrc/src/runtime/ops/fused_lm_head_loss.cpp"]   # shared with T71, T108, T109
+files = [
+    "csrc/src/runtime/ops/fused_lm_head_loss.cpp",   # shared with T71, T108, T109
+    "csrc/src/binding/py_train.cpp",                 # release() at the end of main_loop (shared with T1, T17, T20, T109, T120)
+]
 fork_files = [
     "fork/native/cmake/fork_native.cmake",   # compiles src/lmhead_passes.{cpp,cu} and src/lmhead_dispatch.cpp (shared, see T70)
     "fork/native/include/surogate_fork/lmhead_passes.h",   # shared with T108, T109
@@ -3027,7 +3051,9 @@ switch = "SUROGATE_FORK_LMHEAD_COMPACT=graph_safe (default off or unset: upstrea
 # planned count. A launch with more valid rows than planned (the host count disagreeing with the device; cannot
 # happen while the host targets are the ones the graph copies) sets a mapped pinned flag that the next
 # plan_graph_step turns into std::runtime_error. Composes with T107 (reuse and forward_grad over the planned rows)
-# and T108. GRPO and DPO keep CUDA graphs off themselves, so the switch does not reach them.
+# and T108. GRPO and DPO keep CUDA graphs off themselves, so the switch does not reach them; their configs run
+# SFTConfig.__post_init__ first, whose graphs_stay_on line under graph_safe would then contradict the run, so
+# grpo/config.py and dpo/config.py call lmhead_compact.note_graphs_off in the block that turns graphs off (one line).
 # Estimate (not measured, 150-222 TF/s as T107): at 0.6B the three head GEMMs are 3 x 2 x 4096 x 1024 x 151936 =
 # 3.8 TF a micro-step, 17-25 ms of 136 ms; with the largest micro-step at 75% valid rows (padded to the granule) a
 # quarter of that and of the cross-entropy traffic goes: 3.1-4.7%; at 65% (34.6% ignored, the roadmap's GSM8K figure,
@@ -3045,6 +3071,8 @@ files = [
     "csrc/src/runtime/ops/fused_lm_head_loss.cpp",   # shared with T71, T107, T108
     "csrc/src/binding/py_train.cpp",                 # shared with T1, T17, T20, T120
     "surogate/core/config/sft_config.py",            # shared with T70, T93
+    "surogate/grpo/config.py",
+    "surogate/dpo/config.py",
 ]
 fork_files = [
     "fork/native/cmake/fork_native.cmake",   # compiles src/lmhead_passes.cu, attaches the GPU test (shared, see T70)
@@ -3153,17 +3181,38 @@ switch = "SUROGATE_FORK_KEEP_ATTENTION=<min row length>|auto (= 8192; default un
 # is inert; picking true it adds at most what recompute off would hold for att/lse. T31 (replay DCE) never skips the
 # attention op, which then copies. Upstream edits: flash_attention.cpp (two calls), compiled_ops.h (a
 # forward declaration, the store member and two member declarations). GPU-unverified.
+# Combinations with other switches, fixed: (1) the evaluation reaches the dispatch as a Forward
+# request (GraphExecutor::execute_eval copies the Eval request and sets mode Forward), so the first version recorded in
+# every eval forward; is_training_forward also rejects reduce_loss_on_completion, which only that request sets in
+# Forward mode (fused_lm_head_loss.cpp reads it the same way). An evaluation forward then only invalidates the slot
+# (Book::eval_forward), also inside a capture: no backward follows its graph's replays and a training forward records
+# again before the next restore. Poisoning it, as the non-recording branch does for other captured forwards, would
+# have cost every training graph captured after the first evaluation its kept layers (packed rows recapture the
+# full-step graph whenever the micro-step count changes). (2) fp8-hybrid with the FP8 weight cache on (Auto
+# fitting, on, or T35's tiers): upstream primes the W^T images at the first backward, after the slots took free memory
+# down to their margin, so the backward could run out of memory; graph_executor.cpp's two eager forward branches now
+# also prime the decided W^T images when may_keep(T, recompute) (same bytes, allocated before the slots). (3) native
+# co-located GRPO on the serve path: the training forward runs while the SharedServer sleeps with its KV released, so
+# the slots would sit in memory the next wake must map again; native_colocate.py calls
+# surogate/_fork/keep_attention.py disable_under_sleeping_server before GRPOTrainer is built (unsets the variable,
+# one log line; the native side reads it at the first record). (4) kept_bytes_total() counts the slots of the
+# process; T121's plan prints it (T117 takes memory at micro-step 0, T121 plans at micro-step 1), and T100's
+# blockers keep the configured split while the switch applies (micro_batch_auto.py imports keep_attention.min_row_len).
 files = [
     "csrc/src/runtime/attention/flash_attention.cpp",   # shared with T115, T116
     "csrc/src/runtime/executor/compiled_ops.h",         # shared with T34, T36, T37, T102
+    "csrc/src/runtime/executor/graph_executor.cpp",     # the W^T priming before the forward (shared with T1, T17, T18, T35, T113)
+    "surogate/grpo/native_colocate.py",                 # the serve-path refusal (shared with T94, T104, T118, T119, T120)
 ]
 fork_files = [
     "fork/native/cmake/fork_native.cmake",
     "fork/native/include/surogate_fork/keep_attention.h",
     "fork/native/src/keep_attention_dispatch.cpp",
     "fork/patches/tests/native/test_keep_attention.py",
+    "surogate/_fork/keep_attention.py",
+    "fork/patches/tests/grpo/test_keep_attention_colocate.py",
 ]
-tests = ["fork/patches/tests/native/test_keep_attention.py"]
+tests = ["fork/patches/tests/native/test_keep_attention.py", "fork/patches/tests/grpo/test_keep_attention_colocate.py"]
 conflict_history = []
 
 [[topic]]
@@ -3300,7 +3349,9 @@ switch = "SUROGATE_FORK_CPU_GRAD_RESIDENT=auto | <N> (default unset or 0: upstre
 # runs that shared protocol against a model of upstream's host path with the real T13 recorder, BF16 and FP32
 # tensors, early-ending and GA=1 steps, memset mode on and off, T13 zeroing no more, and is rebuilt against five planted
 # mutants of the header, each of which must fail). Device memory: auto takes what is free at that moment minus the
-# margin and keeps it until the grad store is destroyed; see the switch text for the combinations. GPU-unverified (fork/docs/performance.md "cpu_training 的 CPU 步与下一步重叠（T121–T123）").
+# margin and keeps it until the grad store is destroyed; see the switch text for the combinations. T117's slots are
+# allocated at micro-step 0, down to their own margin, before this plan reads the free memory; when they exist the
+# plan line is followed by one naming their MiB (keep_attention::kept_bytes_total()). No share is reserved. GPU-unverified (fork/docs/performance.md "cpu_training 的 CPU 步与下一步重叠（T121–T123）").
 files = [
     "csrc/src/runtime/dsl/dsl_grad_store.h",
     "csrc/src/runtime/dsl/dsl_grad_store.cpp",
@@ -3314,6 +3365,7 @@ fork_files = [
     "fork/native/tests/host/cpu_grad_resident_protocol_check.cpp",
     "fork/patches/tests/native/test_cpu_step_overlap.py",
     "fork/native/bench/cpu-step-overlap/model.py",
+    "fork/native/include/surogate_fork/keep_attention.h",   # kept_bytes_total, read by the plan line (shared with T117)
     "surogate/_fork/recompute_auto.py",
     "fork/patches/tests/native/test_recompute_auto.py",
 ]
@@ -3383,7 +3435,10 @@ switch = "SUROGATE_FORK_CPU_NORM_IN_BACKWARD=1 (default unset or 0: upstream's n
 # after it for wait_all_offloads. run_layer calls upstream's cpu_gradient_norm_squared with the one tensor (same code
 # and switches, T39 included), in the grad store's OpenMP serial group. step_cpu_streaming calls combine(), which
 # repeats upstream's visit (names in order, missing or null skipped, a seen pointer skipped) and uses a sum taken in
-# this step's generation, else computes it (non-block gradients, steps ending early). Hooks: the one-line ternary at
+# this step's generation, else computes it (non-block gradients, steps ending early). run_layer sets the group with
+# set_omp_serial_group_beside (omp_team.h): it runs during the backward while the rank thread enqueues or spins, so its
+# OmpTeam(n) regions leave that thread one CPU as T14's host additions do (team sizes change no bit of the sum); the
+# first version took the group's full share. T122's worker still takes it (a 5090 item). Hooks: the one-line ternary at
 # step 3 of step_cpu_streaming, fork_after_final_host_write in offload_layer_grads after upstream's push of
 # accum_done, the accessor fork_norm_partials() in dsl_grad_store.h. Estimate (model.py): hides 0.21 s of 8B's 0.25 s
 # norm pass, -0.7% at C8, -2.1% at GA=1. CPU proof: combine() against cpu_gradient_norm_squared bit for bit (tied and
@@ -3400,8 +3455,12 @@ fork_files = [
     "fork/native/cmake/fork_native.cmake",
     "fork/native/tests/host/cpu_step_overlap_check.cpp",
     "fork/patches/tests/native/test_cpu_step_overlap.py",
+    "fork/native/include/surogate_fork/omp_team.h",   # set_omp_serial_group_beside (shared with T5, T14, T39)
+    "fork/native/openmp-contract/team.cpp",            # fork_team_reserved (shared with T5, T14, T39)
+    "fork/native/openmp-contract/team_api.h",          # shared with T5, T14, T39
+    "fork/native/openmp-contract/team_check.cpp",      # shared with T5, T14, T39
 ]
-tests = ["fork/patches/tests/native/test_cpu_step_overlap.py"]
+tests = ["fork/patches/tests/native/test_cpu_step_overlap.py", "fork/native/openmp-contract/team_check.cpp"]
 conflict_history = []
 
 [[topic]]

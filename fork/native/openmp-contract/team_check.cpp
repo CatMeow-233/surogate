@@ -272,6 +272,16 @@ void check_serial_groups() {
     fork_slot_leave(21, t + 21);
     for (int id : {20, 21, 22, 23, 24})
         fork_slot_destroy(id);
+    // What OmpTeam(n) passes as `reserved` for the calling thread (T123's host function calls code that builds
+    // OmpTeam(n), so it sets its group beside the rank thread; the rank thread's own setter clears that).
+    got = fork_team_reserved(&group_a, true);
+    expect(got == 1, "beside its rank thread a thread's OmpTeam(n) leaves one CPU", got, 1);
+    got = fork_team_reserved(nullptr, true);
+    expect(got == 0, "beside no group nothing is left", got, 0);
+    got = fork_team_reserved(&group_a, true);
+    got = fork_team_reserved(&group_a, false);
+    expect(got == 0, "the rank thread's setter clears it", got, 0);
+    fork_set_omp_serial_group(nullptr);
 }
 
 std::vector<float> wide_range(std::size_t n) {

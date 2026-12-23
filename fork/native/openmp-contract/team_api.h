@@ -38,3 +38,6 @@ void fork_slot_leave(int id, long long now_ns);
 void fork_slot_destroy(int id);
 // set_omp_serial_group() for the calling thread, run inside the library, whose thread_local it sets.
 void fork_set_omp_serial_group(const void* group);
+// set_omp_serial_group_beside() (beside = true) or set_omp_serial_group(), then the `reserved` the calling thread's
+// OmpTeam(n) would pass (ledger T123: the norm-partials host function runs beside the rank thread).
+int fork_team_reserved(const void* group, bool beside);

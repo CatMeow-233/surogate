@@ -192,3 +192,6 @@ class GRPOTrainConfig(SFTConfig):
         if self.use_cuda_graphs:
             self.use_cuda_graphs = False
             self.runtime_config.use_cuda_graphs = False
+            from surogate._fork.lmhead_compact import note_graphs_off  # fork ledger T109
+
+            note_graphs_off(logger, "GRPO")

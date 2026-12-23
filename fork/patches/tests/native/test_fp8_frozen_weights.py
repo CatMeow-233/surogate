@@ -37,6 +37,7 @@ RECIPE = REPO / "csrc/src/recipes/fp8_hybrid/fp8_hybrid_recipe.cpp"
 WEIGHT_CACHE = REPO / "csrc/src/runtime/executor/graph_executor_weight_cache.cpp"
 COMPILED_OPS_H = REPO / "csrc/src/runtime/executor/compiled_ops.h"
 GRAPH_EXECUTOR_H = REPO / "csrc/src/runtime/executor/graph_executor.h"
+GRAPH_EXECUTOR = REPO / "csrc/src/runtime/executor/graph_executor.cpp"
 CAPS = REPO / "csrc/src/recipes/capability_predicates.h"
 DISPATCH = NATIVE / "src/fp8_frozen_dispatch.cpp"
 ARITH = NATIVE / "include/surogate_fork/fp8_frozen_arith.h"
@@ -426,6 +427,29 @@ def test_the_tiered_plan_filters_the_priming():
     assert "const std::size_t margin = std::max<std::size_t>(std::size_t{2} << 30, total_bytes / 10);" in fit
     assert "mForkFp8CachePlan" in squash(GRAPH_EXECUTOR_H.read_text(encoding="utf-8"))
     assert "mForkFp8Frozen" in squash(COMPILED_OPS_H.read_text(encoding="utf-8"))
+
+
+def test_priming_in_the_executor_captures_can_follow_the_decision():
+    """The eager branches prime the FP8 block images when fp8_weight_cache_enabled() says so. The two capture branches
+    of the executor's own graphs do the same under captures_follow_decision() (T35's tiers, or
+    SUROGATE_FORK_FP8_CACHE_STRICT=1, which T93/T100 set); otherwise they prime everything, as upstream: the first
+    evaluation capture of a run with fp8_weight_cache: off then builds every forward image (Qwen3-8B 3.1-6.5 GiB)."""
+    text = GRAPH_EXECUTOR.read_text(encoding="utf-8")
+    eager = "if (fp8_weight_cache_enabled()) {"
+    capture = ("if (!surogate_fork::fp8_frozen::captures_follow_decision() || fp8_weight_cache_enabled()) {")
+    for function, guards in (("execute_forward", [capture, eager, eager, eager, eager]),
+                             ("execute_backward", [capture, capture, eager])):
+        body = text[text.index(f"void GraphExecutor::{function}("):]
+        body = squash(body[:body.index("auto run_ops = [&]()")])
+        found = []
+        for m in re.finditer(r"prime_fp8_weight_cache(_transposed)?\(\{\}\);", body):
+            guard, at = max(((g, body.rfind(g, 0, m.start())) for g in (eager, capture)), key=lambda x: x[1])
+            assert at >= 0 and "}" not in body[at:m.start()].replace("({})", ""), body[max(0, m.start() - 300):m.end()]
+            found.append(guard)
+        assert found == guards, function
+    source = squash((NATIVE / "src/fp8_frozen_weights.cpp").read_text(encoding="utf-8"))
+    assert ('bool captures_follow_decision() { return switches().tiers || env_on("SUROGATE_FORK_FP8_CACHE_STRICT"); }'
+            in source)
 
 
 def test_the_sources_are_compiled_into_the_library():

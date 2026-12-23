@@ -99,6 +99,7 @@
 | distill | train | 仅函数内 |
 | distill | utils | 模块级 |
 | dpo | (包根) | 模块级 |
+| dpo | _fork | 仅函数内 |
 | dpo | _surogate | 模块级 |
 | dpo | core | 模块级 |
 | dpo | dsl | 仅函数内 |

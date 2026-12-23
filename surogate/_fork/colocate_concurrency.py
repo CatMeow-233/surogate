@@ -39,6 +39,9 @@ rollouts one step needs (``orch.batch_size``, at most ``orch.max_inflight_rollou
   again. So that amount is set aside here: 2 x the elements of every layer's attention and MLP projections. For a
   config whose projections are not plain dense ones (MoE experts, MLA, missing keys) the amount is unknown and auto
   keeps upstream's lanes. Deciding the cache before the server takes its KV would avoid the reservation; not done.
+  Today the term is never taken: grpo_native_colocate's validate_configs refuses every recipe but bf16 before lanes
+  are sized, so no FP8 learner reaches this function (``fp8_cache_applies``). When the floor wins (``fits`` at or
+  below upstream's lanes) the reservation changes nothing either, although the reason still names it.
 - ``reserve`` is ``SUROGATE_FORK_COLOCATE_RESERVE_MIB`` if set, else max(4 GiB, 12% of the card): the server's own
   workspaces and its startup prefill graphs, and what the trainer allocates lazily at its first training phase
   (optimizer state, saved-tensor buffers) after the server has taken its KV. It does not cover the graph allowance or
@@ -157,7 +160,11 @@ def frozen_projection_elements(text: dict) -> int | None:
 
 
 def fp8_cache_applies(train_config, env: dict) -> bool:
-    """Whether the trainer may allocate its FP8 weight cache lazily (see the module docstring)."""
+    """Whether the trainer may allocate its FP8 weight cache lazily (see the module docstring).
+
+    Not reachable from grpo_native_colocate today: its validate_configs refuses every recipe but bf16 before the
+    trainer is built, so this is False in every run that sizes lanes and the FP8 term stays 0. Kept for the day
+    upstream lifts that restriction; the tests exercise it directly."""
     if train_config is None:
         return False
     recipe = str(getattr(train_config, "recipe", "") or "").lower()

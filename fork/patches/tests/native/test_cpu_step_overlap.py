@@ -504,6 +504,8 @@ def test_resident_members_only_forward_the_shared_protocol():
     )
     assert "cudaMemGetInfo(&free_bytes, &total_bytes)" in plan
     assert "surogate_fork::cpu_grad_resident::plan_layers(bytes, eligible, free_bytes, margin, mode.max_layers)" in plan
+    # T117's slots, allocated at micro-step 0 down to their own margin, are named when they took memory first
+    assert "if (const std::size_t kept = surogate_fork::keep_attention::kept_bytes_total().load(); kept > 0) {" in plan
     entries = body(STORE_SRC, r"std::vector<rg::Entry> resident_entries\(")
     assert entries == (
         "return rg::layer_entries(names, grads, accs, cpu, [](const Tensor& g) { return g.DType == ETensorDType::BF16; });"
@@ -558,6 +560,17 @@ def test_resident_members_only_forward_the_shared_protocol():
     assert after.endswith(
         "CUDA_CHECK(cudaEventRecord(slot.accum_done, copy_stream)); mPendingD2HEvents.push_back(slot.accum_done);"
     )
+
+
+def test_the_norm_partials_leave_the_rank_thread_a_cpu():
+    # The host function runs during the backward like T14's additions; its sums reach OmpTeam(n) through upstream's
+    # cpu_gradient_norm_squared, so the group is set beside the rank thread (omp_team.h) and restored afterwards.
+    run = body(FORK_NATIVE / "src/cpu_norm_partials.cpp", r"void NormPartials::run\(int layer\)")
+    assert "set_omp_serial_group_beside(mGroup);" in run and "set_omp_serial_group(mGroup)" not in run
+    assert run.endswith("detail::omp_thread_serial_group() = previous; detail::omp_thread_beside() = previous_beside;")
+    team = flat(FORK_NATIVE / "include/surogate_fork/omp_team.h")
+    assert ("explicit OmpTeam(std::size_t n) : OmpTeam(n, detail::omp_thread_serial_group(), "
+            "detail::omp_thread_reserved()) {") in team
 
 
 def test_the_norm_hook():

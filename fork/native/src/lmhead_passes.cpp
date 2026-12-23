@@ -45,7 +45,7 @@ struct BufferEntry {
     int dx_dtype = -1;
     void* buffer = nullptr;
     std::size_t buffer_bytes = 0;
-    std::vector<void*> retired;  // kept alive: a captured graph may still address them
+    std::vector<void*> retired;  // kept alive until release(): a captured graph may still address them
 };
 
 struct Registry {
@@ -149,6 +149,17 @@ void* gradient_buffer(const void* logits, std::size_t bytes, bool capturing) {
     e.buffer = p;
     e.buffer_bytes = bytes;
     return p;
+}
+
+void release(const void* logits) {
+    if (!logits) return;
+    auto& r = registry();
+    std::lock_guard<std::mutex> lock(r.mu);
+    auto it = r.buffers.find(logits);
+    if (it == r.buffers.end()) return;
+    if (it->second.buffer) (void)cudaFree(it->second.buffer);
+    for (void* p : it->second.retired) (void)cudaFree(p);
+    r.buffers.erase(it);
 }
 
 void prepare_forward_grad(const void* logits, std::size_t bytes, bool capturing) {

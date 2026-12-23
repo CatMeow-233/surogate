@@ -20,7 +20,9 @@
 #include "runtime/executor/graph_executor_utils.h"
 #include "surogate_fork/doc_mask_staging.h"  // fork T17, T18
 
+#include "surogate_fork/fp8_frozen_weights.h"  // fork T35
 #include "surogate_fork/frozen_base_storage.h"  // fork T113
+#include "surogate_fork/keep_attention.h"  // fork T117
 
 #include <algorithm>
 #include <cctype>
@@ -1730,7 +1732,10 @@ void GraphExecutor::execute_forward(long B,
 
         // Prime FP8/FP4 weight caches BEFORE capture so matmul dispatch can consume cached weights
         // without allocating during cudaStreamBeginCapture.
-        prime_fp8_weight_cache({});
+        // fork T35: under captures_follow_decision() no image is built that the cache decision left out
+        if (!surogate_fork::fp8_frozen::captures_follow_decision() || fp8_weight_cache_enabled()) {
+            prime_fp8_weight_cache({});
+        }
         prime_profile_fp8_weight_caches(/*backward=*/false, /*transposed=*/false);
         prime_fp4_weight_cache({});
     } else if (!use_graphs && !in_capture && !mCompiledExecutor->force_linear()) {
@@ -1754,6 +1759,8 @@ void GraphExecutor::execute_forward(long B,
         // cached weights to avoid re-quantizing on every matmul.
         if (fp8_weight_cache_enabled()) {
             prime_fp8_weight_cache({});
+            // fork T117: kept attention slots fill free memory down to their margin during this forward
+            if (surogate_fork::keep_attention::may_keep(T, recompute_active)) prime_fp8_weight_cache_transposed({});
         }
         if (!mWeightCachesPrimed) {
             prime_fp4_weight_cache({});
@@ -1770,6 +1777,8 @@ void GraphExecutor::execute_forward(long B,
         // OOM on memory-constrained GPUs with QLoRA.
         if (fp8_weight_cache_enabled()) {
             prime_fp8_weight_cache({});
+            // fork T117: kept attention slots fill free memory down to their margin during this forward
+            if (surogate_fork::keep_attention::may_keep(T, recompute_active)) prime_fp8_weight_cache_transposed({});
         }
         prime_fp4_weight_cache({});
         mWeightCachesPrimed = true;
@@ -1842,8 +1851,11 @@ void GraphExecutor::execute_backward(long B,
     const bool capturing = use_graphs && mBackwardGraph[graph_idx] == nullptr;
     if (capturing) {
         // Same reason as forward: avoid allocating inside capture when a recipe wants cached weights.
-        prime_fp8_weight_cache({});
-        prime_fp8_weight_cache_transposed({});
+        // fork T35: under captures_follow_decision() no image is built that the cache decision left out
+        if (!surogate_fork::fp8_frozen::captures_follow_decision() || fp8_weight_cache_enabled()) {
+            prime_fp8_weight_cache({});
+            prime_fp8_weight_cache_transposed({});
+        }
         prime_profile_fp8_weight_caches(/*backward=*/true, /*transposed=*/false);
         prime_profile_fp8_weight_caches(/*backward=*/true, /*transposed=*/true);
         prime_fp4_weight_cache({});

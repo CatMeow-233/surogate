@@ -78,8 +78,11 @@ void NormPartials::run_layer(void* payload) {
 
 void NormPartials::run(int layer) {
     // A CUDA host function must not throw: a tensor whose sum fails here is computed again by combine().
+    // It runs during the backward, while the rank thread enqueues kernels or spins (omp_team.h, T14): its teams leave
+    // that thread one CPU, as T14's host additions do. Team sizes do not change a bit of ordered_block_sum.
     const void* previous = detail::omp_thread_serial_group();
-    set_omp_serial_group(mGroup);
+    const bool previous_beside = detail::omp_thread_beside();
+    set_omp_serial_group_beside(mGroup);
     const std::uint64_t gen = mGeneration.load(std::memory_order_acquire);
     for (Entry* e : mLayers[static_cast<std::size_t>(layer)]) {
         try {
@@ -89,7 +92,8 @@ void NormPartials::run(int layer) {
             e->generation.store(0, std::memory_order_release);
         }
     }
-    set_omp_serial_group(previous);
+    detail::omp_thread_serial_group() = previous;
+    detail::omp_thread_beside() = previous_beside;
 }
 
 double NormPartials::combine(const std::unordered_map<std::string, Tensor>& cpu_grads,

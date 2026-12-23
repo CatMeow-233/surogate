@@ -222,6 +222,11 @@ def grpo_native_colocate(train_config, infer_config, orch_config):
     from surogate._fork.colocate_kv_dtype import apply_kv_dtype
 
     apply_kv_dtype(settings, infer_config, execution, logger)
+    # Fork ledger T117: SUROGATE_FORK_KEEP_ATTENTION is turned off on the serve path (its slots would sit in the KV
+    # the sleeping SharedServer releases).
+    from surogate._fork.keep_attention import disable_under_sleeping_server
+
+    disable_under_sleeping_server(execution, logger)
     with tempfile.TemporaryDirectory(prefix="surogate-shared-grpo-") as temporary:
         artifact = Path(temporary) / "model.sinfer"
         bindings = write_shared_artifact(train_config.model_dir, artifact) if execution == "serve" else None

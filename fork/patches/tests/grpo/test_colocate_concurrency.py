@@ -306,3 +306,14 @@ def test_fp8_cache_figures_match_the_trainer():
     assert "!mWeights.is_trainable(name)" in cache  # frozen weights only: LoRA's base
     config = (REPO / "surogate/core/config/sft_config.py").read_text(encoding="utf-8")
     assert 'fp8_weight_cache: Literal["auto", "on", "off"] | None = "auto"' in config
+
+
+def test_native_colocate_refuses_the_fp8_recipes_before_lanes_are_sized():
+    # The FP8 term cannot take effect in a run today: validate_configs, the first statement of grpo_native_colocate,
+    # refuses every recipe but bf16 before the trainer is built and before resize_concurrency runs.
+    text = (REPO / "surogate/grpo/native_colocate.py").read_text(encoding="utf-8")
+    assert 'if not train.lora or train.recipe != "bf16" or train.qlora_config is not None:' in text
+    body = text[text.index("def grpo_native_colocate(") :]
+    assert body.index("validate_configs(train_config, infer_config, orch_config)") < body.index("resize_concurrency(")
+    assert "Not reachable from grpo_native_colocate today" in (REPO / "surogate/_fork/colocate_concurrency.py").read_text(
+        encoding="utf-8")

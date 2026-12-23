@@ -106,3 +106,11 @@ void fork_slot_destroy(int id) {
 void fork_set_omp_serial_group(const void* group) {
     surogate_fork::set_omp_serial_group(group);
 }
+
+int fork_team_reserved(const void* group, bool beside) {
+    if (beside)
+        surogate_fork::set_omp_serial_group_beside(group);
+    else
+        surogate_fork::set_omp_serial_group(group);
+    return surogate_fork::detail::omp_thread_reserved();
+}

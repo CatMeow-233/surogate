@@ -27,6 +27,7 @@ public:
     int kept_layers = 0;
 
     ~Store() {
+        kept_bytes_total() -= bytes;
         for (const Slot& s : book.slots()) {
             if (s.att) cudaFree(s.att);
         }
@@ -48,12 +49,12 @@ bool capturing(cudaStream_t stream) {
 
 }  // namespace
 
-// A forward a backward follows: ExecutionMode::Forward with its saves on (scoring and prefill disable them)
-// and, with LoRA configured, the LoRA run state attached (compute_ref_logprobs detaches it for the DPO
-// reference forward). Other Forward passes must not leave a record the next backward could take.
+// A forward a backward follows (ka::is_training_forward). Other Forward passes, the evaluation among them, must not
+// leave a record the next backward could take.
 static bool training_forward(const ExecutionRequest* request, bool lora_configured, bool lora_state_attached) {
-    if (request == nullptr || request->mode != ExecutionMode::Forward || request->disable_forward_saves) return false;
-    return !lora_configured || lora_state_attached;
+    if (request == nullptr) return false;
+    return ka::is_training_forward(request->mode == ExecutionMode::Forward, request->disable_forward_saves,
+                                   request->reduce_loss_on_completion, lora_configured, lora_state_attached);
 }
 
 static ka::Route fork_keep_route(const RuntimeOptions& options,
@@ -108,8 +109,17 @@ void CompiledExecutor::fork_keep_attention_record(int layer_idx, const Tensor& o
                                         sequence_chunk_active(), has_sinks, static_cast<long>(mT));
     const bool cap = capturing(mRunState.MainStream);
     if (r != ka::Route::Record) {
-        // An Eval forward (or any other forward that does not record) leaves no stale record behind; inside a
-        // capture its graph would not record on replay either, so the layer is not kept again.
+        // The evaluation only invalidates the slot, captured or not: no backward follows its graph's replays, and a
+        // training forward records again before the next restore. Poisoning here would cost every training graph
+        // captured after the first evaluation its kept layers.
+        if (mExecutionRequest != nullptr &&
+            ka::is_eval_forward(mExecutionRequest->mode == ExecutionMode::Forward,
+                                mExecutionRequest->reduce_loss_on_completion)) {
+            if (mForkKeepAttention) mForkKeepAttention->book.eval_forward(layer_idx);
+            return;
+        }
+        // Any other forward that does not record leaves no stale record behind; inside a capture its graph would
+        // not record on replay either, and a backward can follow it, so the layer is not kept again.
         if (!mForkKeepAttention && !cap) return;
         if (!mForkKeepAttention) mForkKeepAttention = std::make_shared<ka::Store>();
         const int before = mForkKeepAttention->book.poisoned_layers();
@@ -137,6 +147,7 @@ void CompiledExecutor::fork_keep_attention_record(int layer_idx, const Tensor& o
             return nullptr;
         }
         store.bytes += want;
+        ka::kept_bytes_total() += want;
         ++store.kept_layers;
         std::fprintf(stderr, "[fork T117] keep attention: layer %d kept, %zu MiB (total %zu MiB, T=%ld)\n", layer_idx,
                      want >> 20, store.bytes >> 20, static_cast<long>(mT));

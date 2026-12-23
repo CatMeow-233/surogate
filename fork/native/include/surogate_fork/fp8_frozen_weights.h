@@ -48,6 +48,14 @@ namespace surogate_fork::fp8_frozen {
 /// The process-wide switches (environment, read once).
 const Switches& switches();
 
+/// Whether GraphExecutor's own graph captures (the evaluation forward, training that fell back to executor graphs)
+/// prime the FP8 block images only when fp8_weight_cache_enabled() says so. Upstream primes all of them there
+/// whatever was decided, so a run without the cache gets it at the first evaluation. True with T35's tiers (the plan
+/// is a decision about free memory) or with SUROGATE_FORK_FP8_CACHE_STRICT=1, which the T93 and T100 planners set
+/// before they probe: the probes only train, and the memory they leave free does not cover those images. Otherwise
+/// false, upstream's captures.
+bool captures_follow_decision();
+
 /// Per-weight state of the amax store.
 struct Entry {
     float* amax = nullptr;     ///< device float: abs_max of the BF16 weight, written once

@@ -156,6 +156,8 @@ def plan(cfg, table, monkeypatch, wrap=None, eval_files=None, fail_at=None, firs
     monkeypatch.setattr(mba, "time", clock)
     fake = FakeSurogate(table, clock, fail_at=fail_at, first=first)
     log = Log()
+    monkeypatch.setenv(ra.ENV_CACHE_STRICT, "")  # so that the value the planner sets is taken back after the test
+    monkeypatch.delenv(ra.ENV_CACHE_STRICT)
     environment = {mba.ENV: "auto", **env}
     wrap = wrapper() if wrap is None else wrap
     decision = mba.plan_micro_batch(wrap, cfg, log, eval_files, surogate=fake, env=environment)
@@ -316,6 +318,14 @@ def test_the_switch_off_and_the_blockers_build_nothing(monkeypatch):
     assert mba.plan_micro_batch(wrapper(), cfg, Log(), surogate=fake, env={}) is None and fake.built == []
 
 
+def test_a_probe_makes_the_evaluation_captures_keep_to_the_fp8_cache_decision(monkeypatch):
+    table = {(b, True): (1.0 / b, 20 * GIB) for b in (2, 4, 8, 16)}
+    plan(config(), table, monkeypatch)
+    assert os.environ[ra.ENV_CACHE_STRICT] == "1"
+    plan(config(gradient_accumulation_steps=1), table, monkeypatch)
+    assert ra.ENV_CACHE_STRICT not in os.environ  # nothing probed
+
+
 def test_cpu_training_with_resident_gradients_keeps_the_split(monkeypatch):
     # T121 sizes its accumulators from the free memory at the first GA > 1 step, the probes' included.
     table = {(b, True): (1.0 / b, 20 * GIB) for b in (2, 4, 8, 16)}
@@ -325,6 +335,20 @@ def test_cpu_training_with_resident_gradients_keeps_the_split(monkeypatch):
     for value, cpu in (("0", True), ("auto", False)):
         decision, fake, *_ = plan(config(cpu_training=cpu), table, monkeypatch, SUROGATE_FORK_CPU_GRAD_RESIDENT=value)
         assert decision.candidate.k > 1 and fake.built
+
+
+def test_kept_attention_keeps_the_split(monkeypatch):
+    # T117 keeps slots down to its margin (T100's default) where attention runs eagerly, and nothing in the probes'
+    # captured forward (their rows have no document boundaries): the probes would not measure the run.
+    table = {(b, True): (1.0 / b, 20 * GIB) for b in (2, 4, 8, 16)}
+    for value, seq in (("auto", 8192), ("4096", 4096), ("64", 64)):
+        decision, fake, *_ = plan(config(sequence_len=seq, trainer_seq_len=seq), table, monkeypatch,
+                                  SUROGATE_FORK_KEEP_ATTENTION=value)
+        assert decision.candidate.k == 1 and "SUROGATE_FORK_KEEP_ATTENTION" in decision.reason and fake.built == []
+    # inert: off, rows shorter than the switch's length, recompute off
+    for value, seq, recompute in (("0", 8192, True), ("", 8192, True), ("auto", 4096, True), ("auto", 8192, False)):
+        cfg = config(sequence_len=seq, trainer_seq_len=seq, recompute=recompute)
+        assert not any("KEEP_ATTENTION" in r for r in mba.blockers(cfg, {"SUROGATE_FORK_KEEP_ATTENTION": value}))
 
 
 @pytest.mark.parametrize("override, text", [
@@ -795,6 +819,10 @@ def test_lora_dropout_masks_follow_the_micro_step():
     (False, 4, 20 * GIB, {}, False),
     (True, 4, 20 * GIB, {mba.ENV: "auto"}, False),  # the planner already decided
     (True, 4, 1 * GIB, {mba.ENV_MARGIN: "512"}, True),
+    # T121 holds the free memory down to about its margin and keeps the split under the planner: no advice
+    (True, 4, 20 * GIB, {"SUROGATE_FORK_CPU_GRAD_RESIDENT": "auto"}, False),
+    (True, 4, 20 * GIB, {"SUROGATE_FORK_CPU_GRAD_RESIDENT": "8"}, False),
+    (True, 4, 6 * GIB, {"SUROGATE_FORK_CPU_GRAD_RESIDENT": "0"}, True),
 ])
 def test_cpu_training_warning(cpu, accum, free, env, warned):
     trainer = SimpleNamespace(get_gpu_info=lambda: [SimpleNamespace(mem_free=free, mem_total=CARD)])
@@ -822,6 +850,16 @@ def test_the_warning_names_what_repeats_in_each_mode(lora, says, not_says):
     assert mba.warn_cpu_training_accumulation(wrap, log, env={})
     text = log.lines[0].split("first step. ", 1)[1].split("; at the same", 1)[0]
     assert says in text and not_says not in text
+
+
+def test_the_warning_never_recommends_a_planner_that_would_not_run():
+    # whenever the warning fires, the planner it recommends would probe (blockers() says nothing for cpu_training)
+    for env in ({}, {"SUROGATE_FORK_CPU_GRAD_RESIDENT": "auto"}, {"SUROGATE_FORK_CPU_GRAD_RESIDENT": "0"}):
+        cfg = config(cpu_training=True, gradient_accumulation_steps=4)
+        trainer = SimpleNamespace(get_gpu_info=lambda: [SimpleNamespace(mem_free=20 * GIB, mem_total=CARD)])
+        warned = mba.warn_cpu_training_accumulation(SimpleNamespace(config=cfg, trainer=trainer), Log(), env=env)
+        cpu_reasons = [r for r in mba.blockers(cfg, env) if "cpu_training" in r]
+        assert warned != bool(cpu_reasons), env
 
 
 def test_the_warning_never_stops_training():

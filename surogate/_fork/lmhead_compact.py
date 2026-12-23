@@ -34,3 +34,16 @@ def graphs_stay_on(logger) -> bool:
         "capture is planned from the host targets, fork ledger T109)."
     )
     return True
+
+
+def note_graphs_off(logger, trainer: str) -> bool:
+    """GRPO and DPO turn CUDA graphs off after ``SFTConfig`` ran ``graphs_stay_on``; with ``graph_safe`` set, that line
+    said graphs stay on, so this one says the switch has nothing to plan (the rows are planned per full-step capture,
+    and the native GRPO and DPO steps run eagerly). True when it logged."""
+    if mode() != "graph_safe":
+        return False
+    logger.info(
+        f"[lmhead_drop_ignored_rows]: {trainer} turns CUDA graphs off, so {ENV}=graph_safe has no effect in this run "
+        "(the eager LM head compacts its rows as upstream does; fork ledger T109)."
+    )
+    return True

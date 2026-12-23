@@ -123,6 +123,8 @@ struct ProbeCopy { void* dst = nullptr; const void* src = nullptr; std::size_t b
 inline ProbeCopy& probe_last_copy() { static ProbeCopy c; return c; }
 inline const char* cudaGetErrorString(cudaError_t) { return "stub"; }
 inline cudaError_t cudaMalloc(void** p, std::size_t n) { *p = std::calloc(n ? n : 1, 1); return *p ? 0 : 2; }
+inline int& probe_frees() { static int n = 0; return n; }
+inline cudaError_t cudaFree(void* p) { if (p) { std::free(p); ++probe_frees(); } return 0; }
 inline cudaError_t cudaHostAlloc(void** p, std::size_t n, unsigned) { *p = std::calloc(n ? n : 1, 1); return *p ? 0 : 2; }
 inline cudaError_t cudaHostGetDevicePointer(void** d, void* h, unsigned) { *d = h; return 0; }
 inline cudaError_t cudaStreamIsCapturing(cudaStream_t, cudaStreamCaptureStatus* s) { *s = probe_capture().status; return 0; }
@@ -1055,6 +1057,25 @@ static void prepare_checks() {  // run with SUROGATE_FORK_LMHEAD_GRAD=forward_gr
     probe_capture() = {};
 }
 
+static void release_checks() {  // a destroyed trainer frees its buffers (the probes of T93/T100 come before the run)
+    static int key = 0, other = 0;
+    void* a = lh::gradient_buffer(&key, 64, false);
+    void* b = lh::gradient_buffer(&key, 128, false);           // grows: the first is retired, not freed
+    CHECK(a && b && a != b && probe_frees() == 0);
+    lh::learn_dx_dtype(&key, (int)ETensorDType::BF16);
+    void* c = lh::gradient_buffer(&other, 32, false);
+    lh::release(&key);
+    CHECK(probe_frees() == 2);                                 // the current buffer and the retired one
+    CHECK(lh::learned_dx_dtype(&key) == -1);                   // a later trainer at this address learns afresh
+    CHECK(lh::gradient_buffer(&key, 16, true) == nullptr);     // and finds no buffer of the earlier one
+    CHECK(lh::gradient_buffer(&other, 32, true) == c);         // other trainers' entries stay
+    lh::release(&key);
+    lh::release(nullptr);
+    CHECK(probe_frees() == 2);
+    lh::release(&other);
+    CHECK(probe_frees() == 3);
+}
+
 static void note_checks() {  // stderr: each kind once, the copy even after a reuse (the warmup step reuses)
     lh::Resident logits; logits.held = lh::Held::LastLogits;
     lh::Resident grad; grad.held = lh::Held::Gradient;
@@ -1186,6 +1207,7 @@ int main(int argc, char** argv) {
         if (what == "units") { unit_checks(); kernel_checks(); dispatch_checks(); }
         else if (what == "notes") note_checks();
         else if (what == "prepare") prepare_checks();
+        else if (what == "release") release_checks();
         else if (what == "plan") plan_checks();
         else if (what == "plan_off") plan_off_checks();
         else if (what == "model") { for (const Config& c : configs()) run_config(c); }
@@ -1460,6 +1482,11 @@ def test_only_an_eager_backward_allocates_the_forward_grad_buffer(probe):
     assert out.returncode == 0 and out.stdout.strip().endswith("ok"), out.stdout[-3000:]
 
 
+def test_a_destroyed_trainer_frees_its_forward_grad_buffers(probe):
+    out = run(probe, "release", SUROGATE_FORK_LMHEAD_GRAD="forward_grad")
+    assert out.returncode == 0 and out.stdout.strip().endswith("ok"), out.stdout[-3000:]
+
+
 def test_backward_notes_name_each_kind_once(probe, models):
     """V2-F1: the card rows of forward_grad look for the copy line; the eager warmup step's reuse comes first."""
     for mode in ("forward_grad", "reuse"):
@@ -1581,6 +1608,17 @@ def test_hooks_in_the_upstream_files():
     assert pt.count(flat("surogate_fork::lmhead::stack_margin_bytes_tensors(gs.targets, micro_steps, B * T_step, "
                          "mConfig->HiddenSize, mOptions.SkipIgnoredLMHeadRows)")) == 1
     assert pt.count(flat("shrink_stack_to_high_water_mark(safety_mb * 1024 * 1024 + fork_margin,")) == 1
+    # the worker thread that owns ctx.Model frees the forward_grad buffers on its normal exit, after the device
+    # sync and the full-step graph, right before the model (and with it the run state and the logits) goes; the
+    # destructor must not read ctx.Model, which that thread resets concurrently
+    dtor = flat(definition(PY_TRAIN, r"MultiGPUPyTrainer::~MultiGPUPyTrainer\(\)"))
+    rel = flat("surogate_fork::lmhead::release(fork_rs->non_block_activations().output.Data);")
+    assert rel not in dtor and "ctx.Model" not in dtor
+    loop = flat(definition(PY_TRAIN, r"void MultiGPUPyTrainer::main_loop\(NCCLCommunicator& comm\)"))
+    assert loop.count(rel) == 1
+    tail = loop[loop.index("comm.barrier();"):]
+    assert rel in tail
+    assert tail.index("ctx.FullStepGraph.reset();") < tail.index(rel) < tail.index("ctx.Model.reset();")
     sc = SFT_CONFIG.read_text(encoding="utf-8")
     assert "and not graphs_stay_on(logger):" in sc
     cm = CMAKE.read_text(encoding="utf-8")
@@ -1609,3 +1647,32 @@ def test_the_python_switch_matches_the_native_one(monkeypatch):
     with pytest.raises(ValueError, match=mod.ENV):
         mod.mode()
     assert re.search(r'"off"\) == 0\) return false;\s*if \(std::strcmp\(value, "graph_safe"\)', FORK_CPP.read_text())
+
+
+def test_grpo_and_dpo_say_the_switch_is_inert(monkeypatch):
+    """SFTConfig logs that graphs stay on under graph_safe; GRPO and DPO turn graphs off right after, and say so."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("lmhead_compact", PY_MODULE)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    class Log:
+        def __init__(self):
+            self.lines = []
+
+        def info(self, s):
+            self.lines.append(s)
+
+    for value, said in (("", False), ("off", False), ("graph_safe", True)):
+        monkeypatch.setenv(mod.ENV, value)
+        log = Log()
+        assert mod.note_graphs_off(log, "GRPO") is said and len(log.lines) == int(said)
+    assert "GRPO turns CUDA graphs off" in log.lines[0] and "has no effect" in log.lines[0]
+    for path, who in (("surogate/grpo/config.py", "GRPO"), ("surogate/dpo/config.py", "DPO")):
+        body = flat((REPO / path).read_text(encoding="utf-8"))
+        block = flat("if self.use_cuda_graphs: self.use_cuda_graphs = False self.runtime_config.use_cuda_graphs = False "
+                     "from surogate._fork.lmhead_compact import note_graphs_off # fork ledger T109 "
+                     f'note_graphs_off(logger, "{who}")')
+        assert body.count(block) == 1, path
+        assert body.index("self.__post_init__()") < body.index(block)

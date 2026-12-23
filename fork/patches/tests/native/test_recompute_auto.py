@@ -8,6 +8,7 @@ hooks in upstream files. Whether the probe's free memory predicts the real run i
 fork/docs/performance.md.
 """
 
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -116,8 +117,9 @@ def config(**overrides):
 
 
 def plan(cfg, fake, monkeypatch, **env):
-    for name in (ra.ENV_MARGIN, ra.ENV_STEPS):
-        monkeypatch.delenv(name, raising=False)
+    for name in (ra.ENV_MARGIN, ra.ENV_STEPS, ra.ENV_CACHE_STRICT):
+        monkeypatch.setenv(name, "")  # so that a value the planner sets is taken back after the test
+        monkeypatch.delenv(name)
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     fake.seq = cfg.sequence_len
@@ -196,6 +198,17 @@ def test_uncovered_settings_keep_true_without_probing(monkeypatch, override):
     decision, log = plan(cfg, fake, monkeypatch)
     assert decision.recompute is True and decision.reason.startswith("not probed:")
     assert fake.built == [] and cfg.runtime_config.recompute == "true"
+
+
+def test_a_probe_makes_the_evaluation_captures_keep_to_the_fp8_cache_decision(monkeypatch):
+    # The probe only trains: upstream's first evaluation capture would build FP8 images its margin does not cover.
+    plan(config(), FakeSurogate([20 * GIB]), monkeypatch)
+    assert os.environ[ra.ENV_CACHE_STRICT] == "1"
+    plan(config(), FakeSurogate([20 * GIB]), monkeypatch, **{ra.ENV_CACHE_STRICT: "0"})
+    assert os.environ[ra.ENV_CACHE_STRICT] == "0"  # the user's value stays
+    not_probed, fake = config(cpu_training=True), FakeSurogate([20 * GIB])
+    plan(not_probed, fake, monkeypatch, SUROGATE_FORK_CPU_GRAD_RESIDENT="auto")
+    assert fake.built == [] and ra.ENV_CACHE_STRICT not in os.environ
 
 
 def test_cpu_training_with_resident_gradients_is_not_probed(monkeypatch):
