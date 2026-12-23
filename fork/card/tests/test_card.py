@@ -728,3 +728,46 @@ def test_the_estimate_uses_runs_only(tmp_path):
     assert fallback != 5.0
     j.steps["capture:good:A"] = {"experiment": "good", "purpose": "capture", "wall_s": 900.0, "ok": True}
     assert sess.estimate(e) == 900.0
+
+
+# ---- two sessions on one machine -----------------------------------------------------------------------------------
+def test_a_picked_port_is_held_until_the_run_ends(tmp_path, monkeypatch):
+    """The server binds its port only after loading: until then only the lock keeps a second session off it."""
+    import tempfile
+
+    from surogate_card import execute as X
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    first = X.pick_port(28080)
+    second = X.pick_port(28080)
+    assert second > first and X.port_free(first)  # nothing listens on it, and it is still not offered again
+    other = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, tempfile\nsys.path.insert(0, sys.argv[1])\ntempfile.tempdir = sys.argv[2]\n"
+            "from surogate_card import execute as X\nprint(X.pick_port(28080))",
+            str(Path(X.__file__).parents[1]),
+            str(tmp_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert int(other.stdout) not in (first, second)  # another process sees both locks
+    first.release()
+    again = X.pick_port(28080)
+    assert again == first
+    again.release()
+    second.release()
+
+
+def test_a_run_gives_its_port_back(monkeypatch, tmp_path):
+    from surogate_card import execute as X
+
+    picked = []
+    orig = X.pick_port
+    monkeypatch.setattr(X, "pick_port", lambda start: picked.append(orig(start)) or picked[-1])
+    out = tmp_path / "o"
+    assert cli.main(["run", "--dry-run", "--out", str(out), "--ids", "ALL-ring-06b"]) == 0
+    assert picked and all(p.lock is None for p in picked)

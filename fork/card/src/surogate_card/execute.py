@@ -6,6 +6,7 @@ Every child runs in its own process group; an interrupt, a timeout or an error k
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
@@ -14,6 +15,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from dataclasses import dataclass, field
@@ -238,10 +240,38 @@ def port_free(port: int) -> bool:
     return True
 
 
-def pick_port(start: int) -> int:
+class Port(int):
+    """A port number that this process keeps for one run: `lock` is an flock on a file named after the port."""
+
+    lock = None
+
+    def release(self) -> None:
+        if self.lock is not None:
+            self.lock.close()
+            self.lock = None
+
+
+def pick_port(start: int) -> Port:
+    """The first free port from `start` that no other session holds, held until release() or the process ends.
+
+    A server binds its port only after it has loaded the model. Without the lock a second session finds the same port
+    free in the meantime, and its clients measure whichever server binds first.
+    """
     for p in range(start, start + 200):
+        try:
+            lock = open(Path(tempfile.gettempdir()) / f"surogate-card-port-{p}.lock", "a", encoding="utf-8")
+        except OSError:  # another user's lock file
+            continue
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            lock.close()
+            continue
         if port_free(p):
-            return p
+            port = Port(p)
+            port.lock = lock
+            return port
+        lock.close()
     raise RuntimeError("no free port")
 
 
@@ -407,6 +437,8 @@ class Runner:
             rec.update(ok=False, error=f"缺少工具 {t}")
         except (OSError, KeyError) as err:
             rec.update(ok=False, error=f"{type(err).__name__}: {err}")
+        finally:
+            port.release()
         specs = {**w.get("metrics", {}), **w.get("series", {})}
         specs = {
             n: {k: (substitute(v, mp) if isinstance(v, str) and k == "file" else v) for k, v in s.items()}
