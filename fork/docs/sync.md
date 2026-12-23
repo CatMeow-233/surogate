@@ -616,6 +616,27 @@ git log --oneline HEAD..MERGE_HEAD -- <文件>                # 上游改了什�
 - 解决：以上游为准，再把各处放回。`combine()` 重复上游 `cpu_gradient_norm_squared` 访问名字的方式（`test_the_norm_hook` pin 住其中三句）；上游改了范数（顺序、去重、跳过的条件、FP32/BF16 之外的 dtype）时，按新代码改 `combine()`，主机检查的逐位比较会失败。
 - 测试：同上。
 
+### T124 成组 prompt 的共享前缀扣住（`SUROGATE_FORK_SERVE_PREFIX_HOLD=1`，默认关闭）
+
+- 文件：`runtime/engine/concurrent_executor.h`（include 一行；`kPrefixHoldCapable`；`try_admit_one` 的快照去掉 `const` 并调用 `prefix_hold_followers(queued)`；`admit_planned_request` 在 `release_planning_state` 之前算 `fork_leader`、在 `start_prefill_lane` 之后调用 `prefix_hold_plan_leader`；`SegmentTimer` 之前带 `ledger T124` 标记的成员（开放 lane、迟到的 leader、只读已有 base plan 的页哈希），与 T86、T125 共用这个文件）；`api/family/runtime.h`（`Program` 的三个调用与 `<utility>`、`<vector>`）与 `family/impl/runtime/api_impl.h`（转发，与 T125 共用）；`program.h`（include 两行、声明、`hold_lane_capture` 与 `prefix_hold_reservations`，与 T43、T67、T78、T125 共用）；`prefix_cache_impl.h`（include 一行；`drop_shared_prefixes` 之前的三个定义；`capture_shared_prefix` 里逐出的比较换成 `evict_first`、插入条目后一行 `captured`、状态存储分配的两行 trace）；`program_impl.h`（include 一行与 `shared_prefix_page_budget` 一行改为 `page_budget(...)`）。原因与 5090 检查见 [performance.md](performance.md#服务调度成组-prompt-只-prefill-一次批量收尾按积压决定轮次窗口ledger-t124t126)。
+- 反向回放：还没有做；照“测量依据”的方法补上，记进 T124 的 `conflict_history`。
+- 解决：以上游为准，再把各处放回。前提由 `test_prefix_hold.py` 的 pin 检查：页哈希的链式写法（模拟按同样的写法造哈希，二分依赖链式）、只有缓存打开时才有页哈希、`capture_shared_prefix` 在任何拒绝之前先清掉计划（被拒的截取因此放开 follower）、截取点同时是单独 prefill 与混合轮的切块边界、推迟首块的 leader 在 `start_prefill_lane` 返回时已是 `Prefilling`、请求 id 随到达递增、`capture_shared_prefix` 的两个拒绝条件（借来的页、页预算；`lane_capture` 照它们判断截取是否在途）与逐出顺序（`evict_first` 在没有保留时就是上游的比较）。上游改了其中任何一项时先看扣住是否仍然只等在途的截取，改了逐出或拒绝条件时把 `lane_capture` 与 `evict_first` 跟着改。上游自己在同时到达的请求之间共享前缀（例如 n>1 的 fork 或按组标签）时，比较两种做法，再决定是否删去 T124。
+- 测试：`fork/patches/tests/native/test_prefix_hold.py`、`test_serve_group_prefill.py`（`fork/dev test patches`，不需要 GPU）。
+
+### T125 同一轮结束的 prompt 一次收尾（`SUROGATE_FORK_SERVE_BATCHED_FINISH=1`，默认关闭）
+
+- 文件：`runtime/engine/concurrent_executor.h`（include 一行；eager finish 分支的 `run_prefill_step(*finishing)` 改为 `if (!finish_staged_together()) { run_prefill_step(*finishing); }`；`kBatchedFinishCapable` 与 `finish_staged_together()`，与 T86、T124 共用）；`api/family/runtime.h`、`api_impl.h`（`finish_staged_prompts`，与 T124 共用）；`program.h`（两个声明与六个缓冲成员）；`program_impl.h` 末尾 include `surogate_fork/batched_finish_impl.h`（定义在 fork 文件里；选 lane、Candidate、收集与结果映射是 `batched_finish.h` 的函数，`batched_finish_probe.cpp` 在主机上检查它们）。
+- 反向回放：还没有做；照“测量依据”的方法补上，记进 T125 的 `conflict_history`。
+- 解决：以上游为准，再把各处放回。`batched_finish_impl.h` 复制了 `advance_prefill` 同步之后的记账与 `sample_from_hidden` 的设备部分：`test_batched_finish.py` 按摘要 pin 住这两段上游代码，上游改了其中任何一段时测试失败，把改动搬进 twin（新的字段、检查或分支要么照做，要么加进 `batched_finish.h` 的排除条件），再更新摘要。上游让混合轮在轮内为 prompt 采样（去掉 `.finalize = false`）时，T125 没有用处，删去。
+- 测试：`fork/patches/tests/native/test_batched_finish.py`。
+
+### T126 按积压决定轮次窗口（`SUROGATE_FORK_SERVE_ROUND_BUDGET=backlog`，默认 `fixed`）
+
+- 文件：`program_impl.h`（include 一行；`launch_mixed_round` 中 `mixed_chunk_cap` 之前求暂存 prompt 的积压，`prefill_chunk` 换成 `round_window`；单 prompt 混合图的 `graph_cap` 改为 `graph_chunk_cap(round_window, batch_bucket)`，固定窗口时与上游的式子相同）。
+- 反向回放：还没有做；照“测量依据”的方法补上，记进 T126 的 `conflict_history`。
+- 解决：以上游为准，再把这两处放回，第一处在逐个检查 prefill lane 之后；上游改了 `graph_cap` 的式子时把 `graph_chunk_cap` 跟着改（`test_round_budget.py` 检查它与上游的式子在固定窗口下相同）。上游自己有了轮次预算策略（例如 `RoundBudgetPolicy`）时比较两种做法，再决定是否删去 T126。
+- 测试：`fork/patches/tests/native/test_round_budget.py`。
+
 ### 移动过的上游笔记与删除的文件
 
 - 上游修改已移动的笔记：没有冲突，修改合入 `docs/upstream-notes/` 中的文件。

@@ -39,6 +39,7 @@
 | [SharedServer 的 KV 精度](#sharedserver-的-kv-精度ledger-t119) | T119 |
 | [失配度量](#失配度量ledger-t120) | T120 |
 | [cpu_training 的 CPU 步与下一步重叠（T121–T123）](#cpu_training-的-cpu-步与下一步重叠t121t123) | T121、T122、T123 |
+| [服务调度：成组 prompt 只 prefill 一次、批量收尾、按积压决定轮次窗口](#服务调度成组-prompt-只-prefill-一次批量收尾按积压决定轮次窗口ledger-t124t126) | T124、T125、T126 |
 
 尚未实现的改进项、要先在 5090 上跑的零代码实验和研究中发现的缺陷见[性能路线图](perf-roadmap/README.md)（2026 年 10 月无 GPU 的效率研究，按收益排序，标出各项在本分支的状态）。
 
@@ -2979,3 +2980,81 @@ T38 的 8-bit 状态（10.25 B/参数）时：8B GA=4 基线 8.61 s，T121+T122+
 ### 复现（本机）
 
 `fork/dev test patches` 中的 `fork/patches/tests/native/test_cpu_step_overlap.py`（需要 T21 主机检查所需的 CUDA 头文件、libcudart 与 fmt/json 头文件，没有时跳过；不需要 GPU）。本机（4 vCPU KVM 虚拟机，与其他会话共用）上 37 项全部通过，主机程序约 15 s，其中 2^32 个操作数对的比较占大部分。四个改动的上游编译单元（`dsl_grad_store.cpp`、`dsl_weight_manager.cpp`、`adamw_8bit_optimizer.cpp`）与 fork 的 `cpu_grad_store_fork.cpp`、`cpu_step_pipeline.cpp`、`cpu_step_slot.cpp`、`cpu_norm_partials.cpp`、`cpu_adamw_checkpoint.cpp` 用 `surogate-common` 的编译命令（g++ 13，`-O3 -std=gnu++20 -fopenmp`）编译通过，`cpu_grad_resident.cu` 用 nvcc 13.5 按 sm_120a 编译并读过 SASS；没有链接整个训练库，GPU 上没有运行过。
+
+## 服务调度：成组 prompt 只 prefill 一次、批量收尾、按积压决定轮次窗口（ledger T124–T126）
+
+路线图 serve 的 R12、R23、R11 三项，以及 R20 的核对（没有改代码，原因见下）。三个开关都默认关闭，都不是逐位相同；下面的收益除注明“主机上测得”的以外都是按代码计算的估计，没有在 GPU 上测过。
+
+| topic | 开关 | 结果 | 默认 | 为什么默认关闭 |
+|---|---|---|---|---|
+| T124 | `SUROGATE_FORK_SERVE_PREFIX_HOLD=1`（调参：`_MIN_TOKENS` 默认 128、`_MS` 默认 5000、`_SCAN` 默认 64）；`SUROGATE_FORK_SERVE_SHARED_PREFIX_PAGE_FRACTION=f` | 不同（容差）：follower 从 leader 截下的 KV 与循环状态续算，剩下的 prompt 切块不同，贪心 token 可能在接近平局处改变（与上游任何共享前缀 fork 相同）；准入顺序改变（被扣住的 follower 被越过） | 关闭；页预算不设时为上游的 capacity/8 | 改变准入与数值；等待的代价与省下的 prefill 要在卡上比 |
+| T125 | `SUROGATE_FORK_SERVE_BATCHED_FINISH=1` | 不同（容差）：n 列的 LM head 可能走另一个 GEMM kernel，logit 的末位可能不同，token 可能在接近平局处改变；采样的随机数按行的 seed、位置与用途取，与行号无关 | 关闭 | 改变数值；收尾的节省要在卡上确认 |
+| T126 | `SUROGATE_FORK_SERVE_ROUND_BUDGET=backlog`（`_BASE` 默认窗口的一半，`_BACKLOG` 默认窗口的两倍） | 不同（容差）：prompt 的切块与哪一轮结束哪个 prompt 都改变，与改 `--max-num-batched-tokens` 一样 | 关闭（`fixed`） | 是 TTFT 与 TPOT 之间的取舍，要按负载在卡上选 |
+
+与 base 中已有开关的组合：
+
+- T124 只在上游的共享前缀缓存打开时起作用（`SUROGATE_SERVE_SHARED_PREFIX_SLOTS`，默认 4；DFlash、`--batch-invariant` 与流水线引擎上没有这个缓存，T124 不起作用），需要前缀复用（`--no-prefix-reuse` 或请求关闭复用时没有页哈希，什么也不扣）。leader 只在空槽够用时才被接受（在途的截取加上仍为 follower 保留的条目少于槽数），所以要按同时在途的组数设槽数（32 组设 32 到 64）；GDN 混合模型每个槽存一份循环状态快照（估计几十 MB），所有槽的存储在第一次截取时一次分配、不在显存计划里，分配失败时上游整场关掉缓存，槽数的显存代价在 Qwen3.5 上要计入（`SUROGATE_SERVE_SHARED_PREFIX_TRACE=1` 时 `shared-prefix: state storage …` 一行给出大小或失败）。LoRA：页哈希以适配器槽为种子，不同适配器之间不共享，co-located GRPO（一个适配器）的组照常共享。MTP（含 T78、T85、T86）：上游的截取在 MTP 下也取草稿头的 KV 与边界的 hidden（PATCHES.md #150），T124 只决定在哪里截、让谁等；T86 打包的零 lane 轮里截取照常发生（`launch_mixed_round` 按段检查截取点）。T67 的列池与 T68 的 checkpoint 只影响 `can_admit_lane`，被扣住的请求还没有计划 lane。T94 让 lane 更多，同时在途的组更多，槽数要跟着调大。T12 与 T28 是训练路径的服务（SharedModelServer / DecodeScheduler），不经过这个执行器，与 T124 无关；co-located 的 `serve` 路径（原生 SharedServer）经过它。
+- T125 只处理没有草稿头、没有 LoRA、不是流水线 stage、不要 top/prompt logprobs、没有语法掩码、不是 readout、图像或决策候选的 prompt；其余（包括 GRPO 的 rollout：它们要 logprob 且在带 LoRA 的服务里）走上游的单个步。与 T124 叠加时，fork 出来的 follower 只剩几十个 token，常常同一轮结束，正是 T125 合并的情形。T42（FP32 采样归一化）与 T43（语法掩码）作用于采样器与掩码本身，T125 用同一个采样器，带语法掩码的请求不合并。
+- T126 只改有 decode 行的混合轮的窗口；零 lane 轮（T86 的打包轮与上游没有草稿头时的打包轮）、`--batch-invariant`、流水线 stage 与 DFlash 的 decode 轮（`launch_dflash_round`）不变。`SUROGATE_SERVE_DECODE_SHARE`（默认 0.25）按混合轮的时长给 decode 让出时间，窗口变小时它让出的也变少。
+
+### T124：成组同时到达的同一 prompt 只 prefill 一次
+
+上游的共享前缀缓存（`prefix_cache_impl.h`，PATCHES.md #150）只为“更早的请求的页哈希已经带过”、且至少 1024 token（`SUROGATE_SERVE_SHARED_PREFIX_MIN_TOKENS`）的前缀计划截取，请求只在为 lane 做计划时才与已截下的条目匹配。一个 GRPO 组的 G 个成员一起排队时，推迟首块的准入（#30）在一次准入中把它们都暂存：第一个不计划截取（之前没见过），其余每个都计划一次，第一个截下的赢，其余被拒（`shared_prefixes.contains(hash)`），G 个成员都 prefill 整个 prompt；不到 1024 token 时根本不共享。
+
+打开开关后执行器做三件事（`fork/native/include/surogate_fork/prefix_hold.h`）：
+
+- leader：准入一个请求时，看在它之后到达的请求（最多 `SCAN` 个，请求 id 随到达递增），用链式页哈希二分求出各自与它共有几页，选使“页数 × 至少共有这么多页的请求数”最大的深度（至少 `MIN_TOKENS`），请程序在 leader 的暂存 prefill 上截取（`Program::plan_shared_prefix_leader`）。程序在缓存关闭、槽会被在途截取与仍为 follower 保留的条目占满、或页数超过预算时拒绝，这时什么也不扣。
+- 迟到的 leader：一组的成员是一个个 HTTP 请求，空闲的引擎往往在其余成员排队之前就准入了第一个。准入时没有截取的 lane 在 prefill 期间保持“开放”；之后到达的请求与某个开放 lane 共有至少 `MIN_TOKENS` 的页时，对这个 lane 按它后面的队列重新做同样的决定（`elect_late`）。lane 的游标已经过了共享深度时程序拒绝，这时照上游。
+- 扣住：有截取在途时（某个 prefill lane 的游标还没到它计划的截取点，而且 `capture_shared_prefix` 到时会收下它：自己拥有的页不超过页预算，`lane_capture`；会被拒的截取不扣任何人，`Program::shared_prefix_captures_in_flight`），页哈希包含这个前缀的排队请求被准入跳过：它留在队列里、不做计划，排在它后面的请求照常准入。leader 的那一块到达边界后条目就存在，下一次准入为 follower 做计划时它 fork 这个前缀，只 prefill 剩下的部分。leader 被取消、抢占、失败或截取被拒时没有在途的截取，follower 立即按上游准入。一个 follower 总共最多被扣 `MS` 毫秒（之后照常准入），队列的超时照旧。不会死锁：扣住只等一个已经准入、正在 prefill 的 lane，它的进度不依赖任何被扣的请求，时间上限兜住其他情况。
+
+保留：T124 计划的截取得到的条目被“保留”，直到它计划的 follower 都 fork 过，或截取之后 `MS` 毫秒（`Reservations`）。保留的条目计入 leader 的槽规则，并且在 `capture_shared_prefix` 腾位置时排在所有未保留的条目之后才被逐出（`evict_first`；没有保留时与上游的顺序相同：没命中过的先走，再按最久没用）。没有这一条时，缓存被已 fork 过的条目占满后，同一轮落地的两个截取中后一个会把前一个刚截下、follower 还没来得及 fork 的条目逐出：上一版只在 leader 的槽规则里数“没被 fork 过的条目”、逐出时不看它们，同一模拟里从没被命中过的条目被逐出 9 次（64 lane、8 个槽）与 26 次（32 lane、4 个槽）。从没被 fork 过、也不再保留的条目（follower 被取消或超时、follower 用了别的 lane、上游自己的截取）不计入槽规则，所以不会让扣住永久失效。执行器只从已经存在的 base plan 读排队请求的页哈希；它为最新到达的请求（每次准入最多 `SCAN` 个，不含 GPU prefix 请求，它们的 base plan 会分配状态存储）与 leader 后面的 `SCAN` 个请求做 base plan，与 backfill 扫描相同。
+
+页预算：`SUROGATE_FORK_SERVE_SHARED_PREFIX_PAGE_FRACTION=f` 把共享前缀能占的页从上游写死的 capacity/8 改为 f × capacity（不设时与上游相同，关着 T124 时也可以用）。32 组 × 15 页（1000 token）= 480 页；Qwen3-8B 的 BF16 KV 每 token 147,456 字节，64 token 的页 9.4 MB，20 GB 的 KV 约 2,100 页，capacity/8 约 265 页，只够 17 组，所以卡上的检查用 0.5。条目在最后一个 fork 结束之后仍占着页，直到被逐出（最久没用的先走）或 KV 压力让上游释放它们。
+
+主机上的证据（`fork/patches/tests/native/prefix_hold_sim.cpp`，由 `test_prefix_hold.py` 编译运行；对页哈希二分、深度选择、在途视图、保留、逐出顺序、leader 决定、迟到的 leader、扣住时钟的穷举/随机 oracle 检查，以及一个按轮的准入模拟：128 lane、每轮 2048 token 的窗口、64 个槽；模拟的执行器与缓存调用的正是执行器和程序调用的那些头文件函数，缓存的拒绝条件与逐出照 `prefix_cache_impl.h`。除注明的行以外，一组的成员在第 0 轮同时排队，这是最好的情形）：
+
+| 负载（每组 8 个） | 关闭：prefill token | 打开：prefill token | 首 token 的平均轮次（关/开） |
+|---|---|---|---|
+| 32 组 × 1000 token | 256,000 | 40,960（32 × 1000 + 224 × 40） | 62.2 / 29.7 |
+| 32 组 × 300 token | 76,800 | 19,456（32 × 300 + 224 × 44） | 24.5 / 20.1 |
+| 32 组 × 2048 token（上游会截取，但成员都已准入） | 524,288 | 79,872 | 128.4 / 44.4 |
+| 32 组 × 1000、上游默认 4 个槽 | 256,000 | 182,080 | 62.2 / 53.7 |
+| 32 组 × 1000、成员每隔一轮到达一个 | 256,000 | 42,880（32 个迟到的 leader）；只在准入时决定：163,840 | 62.2 / 30.4 |
+| 32 组 × 1000、64 lane、8 个槽（各组陆续到达，缓存被 fork 过的条目占满） | 256,000 | 88,000（被逐出的保留条目 0） | 62.4 / 62.1 |
+| 32 组 × 1000、64 个槽里先有 64 个从没 fork 过的旧条目 | 256,000 | 40,960（与空缓存相同） | 62.2 / 29.7 |
+| 8 组 × 4000、页预算 40 页（截取会在边界被拒） | 256,000 | 256,000，没有人被扣 | 63.8 / 63.8 |
+| 4 组 × 4000、第一组的 leader 在第 1 轮被取消 | — | 第一组另选 leader，其余 27 个 follower 都 fork | — |
+| 4 组 × 1000、每次截取都在边界被拒 | 32,000 | 32,000（没有多算一个 token） | 7.50 / 8.38 |
+| 64 个互不相同的 prompt | 64,000 | 64,000（逐项相同） | 23.0 / 23.0 |
+
+模拟的“轮”不随每轮的 token 数变短，所以首 token 的轮次只说明顺序，不是时间；截取被拒的那一行是扣住的代价：follower 白等了一轮左右。主机上还测了扣住本身的开销（本机 4 核虚拟机，`-O3`）：256 个排队请求、32 个在途截取时一次过滤约 10 µs（含队列快照的拷贝），leader 扫描 64 个请求 0.44 µs；一个 step 开头约 128 次准入，合计约 1.3 ms。
+
+预期（计算，未测量）：路线图的 step 模型（Qwen3-8B、Q=32、G=8、P=1000、每 step 约 128 s、prefill 8–15k tok/s）下省下的 215k token 是 14–27 s，即一个 step 的 11–22%；P=300 时 3–6%。prompt 的 KV 每组从 8 × 16 页降到 16 + 7 页（共享 15 页，leader 与每个 follower 各有自己的最后一页），prompt 的 KV 约除以 G（这里 128/23 = 5.6）。
+
+### T125：同一轮结束的 prompt 一次收尾
+
+混合轮从不为 prompt 采样（`launch_mixed_round` 的每段都是 `.finalize = false`）：最后一块跑完的 prompt 要等自己的零后缀步（执行器的 `staged_prompt_at_end` → `run_prefill_step`），每个 prompt 一步、每次一个 worker 循环。每步把一列送过整个 LM head（`sample_from_hidden` 的 `logits_from_hidden`，[hidden, 1]），采样，把 token 拷回主机，同步一次设备。开关打开后，至少两个符合条件的 prompt 同时处在末尾时（条件见上），`Program::finish_staged_prompts`（`fork/native/include/surogate_fork/batched_finish_impl.h`）把它们的 tail hidden 收进普通轮的 hidden 帧，一次 n 列的 head GEMM，一次按各 lane 自己配置的采样，一次 `sampled_logprob`，一次拷回、一次同步；其余每个 prompt 之后的记账照 `advance_prefill` 同步之后的那段逐个做（测试按摘要 pin 住上游的那段与 `sample_from_hidden`，上游改了就要重新对照）。普通轮的 workspace 计划本来就覆盖 n 列的 head 与 n 行的采样；配置、位置、token 与 logprob 用自己的 25 KB 缓冲。
+
+预期（计算，未测量）：Qwen3-8B 的 BF16 head 是 151,936 × 4,096 × 2 B = 1.245 GB，1.79 TB/s 下读一次 0.70 ms（按 1.5 TB/s 的实际带宽 0.83 ms），上游每个结束的 prompt 读一次；一轮 2048 token 里有 10 个约 200 token 的 prompt 结束时，省下约 9 × 0.7–0.83 ms 加 9 次同步。Qwen3-0.6B 的 head 311 MB，每个约 0.17–0.2 ms。小模型的 burst 阶段占比最大（0.6B 一轮 2048 token 约 20 ms 时 10 个收尾约 2–3 ms），8B 的一轮更长，占比约 3%（估计）。GRPO 的 rollout 走上游的步（见上）；路线图估计它在 GRPO step 里不到 0.4%。没有做：在轮内收尾（路线图的第二阶段）。
+
+### T126：按积压决定轮次窗口
+
+上游每个混合轮都拿整个窗口（`mixed_chunk_cap` = `--max-num-batched-tokens` 减去 decode 列）。路线图 R11 的闭环恒等式：32 用户 × 2048/16 时 TTFT = L − 15 τ，L = 32 × 2048 / 52.5k = 1.248 s 由 prefill 吞吐决定，τ = 39 ms；窗口变大使每轮变长，TTFT 少 15 × Δτ，TPOT 多 Δτ，吞吐不变。开关打开后（`fork/native/include/surogate_fork/round_budget.h`），有 decode 行的轮只在暂存的 prompt 还剩至少 `BACKLOG` token 时拿整个窗口，否则最多 `BASE`。只有一个暂存 prompt 时混合轮常走 CUDA 图，图的块上限也按这一轮的窗口算（`graph_chunk_cap`，向下取整到 128）：按配置的窗口算时，`--max-num-batched-tokens 4096`、`BASE 2048`、32 行 decode、还剩 3000 token 的那一轮会跑 3000 token 而不是 2016。用法是配一个更大的 `--max-num-batched-tokens`（例如 4096，`BASE` 2048）：积压大时得到 4096 的轮（TTFT 低），积压小时保持 2048 的轮（TPOT 与固定 2048 相同）；显存代价是 4096 的 activation workspace 与混合轮图（按配置的窗口计划）。先跑零代码的扫描（目录表 `T126-sweep-3072`、`T126-sweep-4096`），再看规则是否值得。
+
+### R20（每行每轮的主机开销）：核对后没有改
+
+路线图估计 B=128 时每轮 25–35 µs（+0.5–2%）。在本机（4 核虚拟机，g++ 13 `-O3`，独立的计时程序）测得：`getenv("SUROGATE_SERVE_LORA_DEBUG")` 每次 120 ns（196 个环境变量）到 154 ns（276 个），环境只有 1 个变量时 2.8 ns，即与环境的大小成正比；B=128 时每轮 15–20 µs。`preview_state = state`（前端的 `DecoderState`，含 2 个 marker id）每行 14 ns，128 行 1.8 µs；前缀里 `std::find` 的去重检查每轮 1.8 µs。合计约 19–24 µs。普通 decode 的逐行循环在一次 burst（满 lane 时最多 8 轮串在设备上）之前只运行一次，所以满 lane 时摊到每轮只有 2–3 µs。Qwen3-0.6B、B=128、平均上下文 1000 时一轮的 KV 读取是 128 × 1000 × 114,688 B = 14.7 GB，8.2 ms，加上权重约 9 ms；20 µs 是 0.2%，上下文 300 时（约 3.2 ms）是 0.6%，摊到 burst 后不到 0.1%。都低于约 1%，按本批的规则没有做。
+
+### 本机检查
+
+- `fork/dev test patches`：`test_prefix_hold.py`（29 项，含上面的模拟与执行器、程序调用这些头文件函数的 pin）、`test_serve_group_prefill.py`（客户端对假服务器，含 `--stagger-ms`）、`test_batched_finish.py`（资格规则对 1024 种输入；`batched_finish_probe.cpp` 在主机缓冲上跑程序调用的选 lane、Candidate、收集与结果映射，lane 乱序、帧带步长，对照 oracle；开关、上游 body 的摘要与前提）、`test_round_budget.py`（窗口规则对 Python oracle、环境变量、积压求和、单 prompt 混合图的块上限、hook）。
+- 变异检查：在一份拷贝里逐一植入 23 个单行错误（采样位置差一、所有行报第 0 行的 token、配置都取 lane 0、忽略语法掩码、积压按整个 prompt 算、图的块上限按配置的窗口算、逐出不看保留、保留永不过期、没有迟到的 leader、超预算的截取算在途等），每个都让对应的测试失败。
+- 编译（没有 GPU）：`engine.cpp` 用 g++ 13 与 clang 18 做语法检查（执行器的 14 个非流水线实例都打开了 T124/T125 的分支），每个目标的 `variant.cpp` 用 g++ 13 做语法检查，qwen3 的 `variant.cpp` 也用 clang 18，`test_executor_failure_lock.cpp` 语法检查。
+
+### 在 RTX 5090 上测量（未验证）
+
+目录表的 `T124-*`、`T125-*`、`T126-*`（`fork/dev card run --ids …`）：
+
+1. T124：`serve-groups` 负载（`fork/patches/bench/serve_group_prefill.py`，每波 32 组 × 8 个、约 1000 token 的 prompt、256 token 输出、温度 1，两侧都设 `SUROGATE_SERVE_SHARED_PREFIX_TRACE=1`；Qwen3-8B W8 两侧 64 个槽，Qwen3.5 W8 两侧 32 个槽，因为每个槽是一份循环状态快照）。先看 `storage_failed`：大于 0 时槽的状态存储没有分配成，整场没有缓存，这次运行无效。证实：B 侧 `prefill_tokens_total` 的增量不到 A 侧的 30%（模拟 16%），`prefix_cache_hit_tokens_total{tier="shared_prefix"}` 与截取次数大于 0，一波用时在噪声之外变短。证伪：prefill token 不减（看 `prefix-hold:` 一行是否写 `not planned`），或一波更慢。`T124-stagger-q8b-w8` 让一组的成员每隔 20 ms 发出一个：证实是 prefill token 不到 A 侧的 35% 并且有 `(late)` 的 `capture planned`；只在准入时决定 leader 时模拟是 64%。输出比较：温度改为 0 再跑一次，`serve_group_prefill.py diff` 比较两侧的 `groups.jsonl`，个别不同是容差，大量不同按缺陷处理。`T124-p300`（约 300 token）检查上游 1024 token 下限之下的情形。还要记下 `kv_preemptions_total` 与显存峰值。
+2. T125：`serve-burst-plain`（没有草稿头的引擎上 32 个约 200 token 的 prompt 同时到达，`SUROGATE_SERVE_ROUND_TIMING=1`），Qwen3-8B W8 与 Qwen3.5 小模型 NVFP4。证实：`round-timing` 一行的 `finish ms/count`（开关打开时 count 是结束的 prompt 数）的比值下降，burst 的最大 TTFT 变短；`T125-steady`（32 用户 × 256/32 的闭环）TTFT p50 下降且生成 tok/s 不降超过 2%。证伪：收尾不变快或 TTFT 变长。
+3. T126：先 `T126-sweep-{3072,4096}`（固定窗口 2048 对 3072/4096，32 用户 × 2048/16），检查 TTFT ≈ L − 15 τ，TTFT、TPOT（(latency − TTFT)/15）与吞吐一起记；再 `T126-32x2048` 与 `T126-100x512`（4096 的窗口，固定对 backlog BASE 2048）：前者两侧应接近（积压一直在阈值之上），后者 B 的请求延迟应低于固定 4096、TTFT 不高于固定 2048。

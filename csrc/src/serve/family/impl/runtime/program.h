@@ -30,6 +30,8 @@
 #include "family/impl/runtime/vision_prefill.h"
 #include "surogate_fork/sampling_row_pool.h"
 #include "surogate_fork/lookup_draft.h" // ledger T78
+#include "surogate_fork/prefix_hold.h" // ledger T124
+#include "surogate_fork/batched_finish.h" // ledger T125
 
 #include <cstddef>
 #include <cstdlib>
@@ -842,6 +844,24 @@ public:
     void restore_shared_prefix(SequenceState& sequence, const RequestPlanImpl& plan);
     [[nodiscard]] std::uint32_t shared_prefix_pages() const noexcept;
     void drop_shared_prefixes() noexcept;
+    // Fork (ledger T124): captures in flight as (pages, hash), and a capture planned on a staged
+    // leader by the executor's in-flight hold (surogate_fork/prefix_hold.h).
+    void shared_prefix_captures_in_flight(std::vector<std::pair<std::uint32_t, std::uint64_t>>& out) const;
+    bool plan_shared_prefix_leader(std::uint32_t lane, std::uint32_t pages, std::uint64_t hash,
+                                   std::uint32_t followers) noexcept;
+    [[nodiscard]] std::optional<surogate_fork::prefix_hold::Capture> hold_lane_capture(std::uint32_t lane) const;
+    surogate_fork::prefix_hold::Reservations prefix_hold_reservations;
+    // Fork (ledger T125): the zero-suffix step of several staged prompts at once
+    // (surogate_fork/batched_finish_impl.h).
+    [[nodiscard]] bool batched_finish_eligible(std::uint32_t lane) const noexcept;
+    std::size_t finish_staged_prompts(std::span<const std::uint32_t> lanes, std::vector<std::uint32_t>& finished,
+                                      std::vector<runtime::PrefillStepResult>& results);
+    std::shared_ptr<void> batched_finish_rows;
+    std::size_t batched_finish_row_capacity = 0;
+    std::vector<std::int32_t> batched_finish_host_positions;
+    std::vector<TokenId> batched_finish_host_tokens;
+    std::vector<float> batched_finish_host_logprobs;
+    std::vector<surogate_fork::batched_finish::Copy> batched_finish_copies;
     [[nodiscard]] static ReusePath reported_reuse(const RequestControl::Prefill& staged) noexcept {
         return staged.shared_restore ? ReusePath::SharedPrefix : staged.reuse;
     }

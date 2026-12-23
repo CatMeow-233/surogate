@@ -3398,3 +3398,122 @@ fork_files = [
 ]
 tests = ["fork/patches/tests/native/test_cpu_step_overlap.py"]
 conflict_history = []
+
+[[topic]]
+id = "T124"
+title = "serve: requests that share a prompt and arrive together prefill it once (in-flight shared-prefix hold)"
+commits = []
+switch = "SUROGATE_FORK_SERVE_PREFIX_HOLD=1 (default off: upstream's admission and capture planning); tuning, read only when on: SUROGATE_FORK_SERVE_PREFIX_HOLD_MIN_TOKENS (default 128, the shortest prefix a leader captures), SUROGATE_FORK_SERVE_PREFIX_HOLD_MS (default 5000, the longest a follower is held in total), SUROGATE_FORK_SERVE_PREFIX_HOLD_SCAN (default 64, the requests after the leader it looks at); SUROGATE_FORK_SERVE_SHARED_PREFIX_PAGE_FRACTION=f in (0, 1] (default unset: upstream's capacity/8 page budget, which applies with the hold off too); all read once per process; the hold needs upstream's shared-prefix cache (SUROGATE_SERVE_SHARED_PREFIX_SLOTS, default 4; a leader is refused once the slots are full of captures in flight and entries still reserved for their followers, so set it to the groups in flight; on a GDN hybrid each slot is a recurrent-state snapshot in one lazy allocation outside the memory plan) and prefix reuse on (--no-prefix-reuse and requests that opt out give no page hashes); inert under DFlash, --batch-invariant and on pipelined engines (no cache there); results differ within tolerance: a follower forks the leader's captured KV and recurrent state as any later request forks a shared prefix upstream, so its remaining prompt is cut into other chunks and greedy tokens can change at near-ties; admission order changes (a held follower is overtaken)"
+# Serve roadmap R12. Upstream plans a capture only for a prefix an earlier request's page hashes already carried and that is
+# at least 1024 tokens (plan_shared_prefix_capture), so when a GRPO group's G members are queued together the first plans
+# none, the others each plan one, the first capture wins and all G prefill the whole prompt (nothing at all under 1024).
+# Hooks: concurrent_executor.h includes surogate_fork/prefix_hold.h and gains kPrefixHoldCapable (a requires-clause, false
+# for pipeline programs) and fork-marked members (prefix_hold_hashes, prefix_hold_followers, prefix_hold_leader,
+# prefix_hold_plan_capture, prefix_hold_plan_leader, the open lanes and the newest id seen); try_admit_one's snapshot loses
+# its const and is filtered (followers waiting on a capture in flight are dropped from it); admit_planned_request computes
+# the leader choice before release_planning_state (the base plan holds the hashes) and plans the capture after
+# start_prefill_lane (deferred first chunk, so the lane is Prefilling and nothing ran); a lane admitted without a capture
+# stays open, and a request that arrives while it prefills and shares its prompt makes it a late leader (elect_late:
+# the members of a group arrive one HTTP request at a time). The hold reads hashes only from base plans that exist; it
+# plans the base of the newest arrivals (at most `scan` a pass, none with a GPU prefix, whose base plan allocates).
+# api/family/runtime.h and api_impl.h: three Program calls (shared_prefix_page_hashes, shared_prefix_captures_in_flight,
+# plan_shared_prefix_leader with the follower count). program.h declares them, hold_lane_capture and the reservations;
+# prefix_cache_impl.h defines them: a capture counts as in flight only when capture_shared_prefix would take it (owned
+# pages within the budget, lane_capture), so a prefix the cache will refuse holds nobody; the leader is refused when
+# captures in flight plus reserved entries would fill the slots, or the pages would pass the budget (decide_leader); an
+# entry the hold planned is reserved until its planned followers forked it or hold_ms after its capture, and
+# capture_shared_prefix evicts every unreserved entry before a reserved one (evict_first; with nothing reserved, upstream's
+# order) and notes the capture; never-forked entries from cancelled followers, timeouts or upstream's own captures are
+# not reserved, so they cannot switch the hold off. capture_shared_prefix also traces (SUROGATE_SERVE_SHARED_PREFIX_TRACE)
+# the size of the slots' state storage and its allocation failure. program_impl.h computes the page budget with
+# page_budget() (unset: capacity/8 as upstream).
+# Host proof: fork/patches/tests/native/prefix_hold_sim.cpp (oracles for the hash bisection, the depth choice, the in-flight
+# view, the reservations, the eviction order, the leader decision, the late leaders, the hold clock; a round simulation of
+# admission and of the cache on the same header functions the executor and the program call). 32 groups x 8 x 1000
+# tokens queued together, 128 lanes, 2048-token window: prefill tokens 256,000 -> 40,960 (32 x 1000 + 224 x 40), mean
+# first-token round 62 -> 30; members arriving one round apart: 256,000 -> 42,880 (163,840 with the admission-time
+# decision alone); waves into a full 8- or 16-slot cache: no reserved entry evicted; 64 stale entries in 64 slots: the
+# result of an empty cache; a prefix over the page budget: no hold, first tokens as off; a cancelled leader's group
+# elects a new one; refused captures cost no prefill, only the holds. Calculated, not measured: the roadmap's step model
+# (8-15k tok/s prefill on Qwen3-8B, ~128 s step) puts the 215k saved tokens at 11-22% of a step.
+# Compiled without a GPU: engine.cpp (g++ 13 and clang 18, syntax; all 14 non-pipelined executor instantiations take the
+# hold), every target's variant.cpp (g++ syntax; qwen3 with clang 18 too), test_executor_failure_lock.cpp. Not done: a
+# group tag from the orchestrator (the page hashes find the group without one).
+files = [
+    "csrc/src/serve/runtime/engine/concurrent_executor.h",   # shared with T86, T125
+    "csrc/src/serve/api/family/runtime.h",                   # shared with T125
+    "csrc/src/serve/family/impl/runtime/api_impl.h",         # shared with T125
+    "csrc/src/serve/family/impl/runtime/program.h",          # shared with T43, T67, T78, T125
+    "csrc/src/serve/family/impl/runtime/prefix_cache_impl.h",
+    "csrc/src/serve/family/impl/runtime/program_impl.h",     # shared with T43, T67, T78, T85, T125, T126
+]
+fork_files = [
+    "fork/native/include/surogate_fork/prefix_hold.h",
+    "fork/patches/tests/native/prefix_hold_sim.cpp",
+    "fork/patches/tests/native/test_prefix_hold.py",
+    "fork/patches/bench/serve_group_prefill.py",   # group waves for the 5090 check
+    "fork/patches/tests/native/test_serve_group_prefill.py",
+]
+tests = ["fork/patches/tests/native/test_prefix_hold.py", "fork/patches/tests/native/test_serve_group_prefill.py"]
+conflict_history = []
+
+[[topic]]
+id = "T125"
+title = "serve: staged prompts that end in the same round sample their first tokens in one head pass"
+commits = []
+switch = "SUROGATE_FORK_SERVE_BATCHED_FINISH=1 (default off: upstream, one zero-suffix step per prompt, each reading the whole LM head and synchronising once; read once per process); on, when two or more staged prompts at their end qualify (no draft head, no LoRA engine, not a pipeline stage, no readout, image, decision candidates, top or prompt logprobs, grammar or GPU prefix), their tail hiddens go through one head GEMM over n columns, one sampler launch with each lane's own config and one sampled_logprob, one copy back and one synchronisation; the rest keep the one-prompt step; results differ within tolerance: the n-column head can take another GEMM kernel than the one-column GEMV, so logits can differ in their last bits and tokens can change at near-ties (the sampler's key is the row's seed, position and purpose, not its index)"
+# Serve roadmap R23 phase 1. launch_mixed_round stages every prompt segment with `.finalize = false`, so each prompt that
+# finishes in a round waits for its own zero-suffix step (the eager finish, staged_prompt_at_end -> run_prefill_step).
+# Hooks: concurrent_executor.h includes surogate_fork/batched_finish.h and gains kBatchedFinishCapable and
+# finish_staged_together(); the eager-finish branch calls it and runs upstream's run_prefill_step when it returns false.
+# runtime.h and api_impl.h: Program::finish_staged_prompts. program.h declares it, batched_finish_eligible and five
+# buffers; program_impl.h includes fork/native/include/surogate_fork/batched_finish_impl.h at its end, which defines them
+# (the device half mirrors sample_from_hidden over n columns on the ordinary round's hidden and logits frames, whose
+# workspace the ordinary round's plan already covers; a 25 KB row buffer of its own for configs, positions, tokens and
+# log-probabilities; the host half twins advance_prefill's tail, pinned by digest in the test). The lane choice, the
+# Candidate of a lane, the gather (hidden columns, sampling configs, sampler positions as copy descriptors) and the
+# row-to-result mapping are header functions in batched_finish.h; batched_finish_probe.cpp runs them on host buffers
+# and mock request types against oracles (shuffled lanes, strided frames). Calculated, not measured:
+# Qwen3-8B's BF16 head is 151,936 x 4,096 x 2 B = 1.245 GB, 0.70 ms at 1.79 TB/s, read once per finished prompt upstream;
+# 10 prompts finishing in one 2048-token round save about 9 x 0.7-0.83 ms plus 9 synchronisations; Qwen3-0.6B's head
+# (311 MB) about 0.17-0.2 ms each. GRPO rollouts ask for logprobs (top_logprobs 0) and run with LoRA in the co-located
+# server, so they keep upstream's step (the roadmap puts the GRPO share under 0.4%). Phase 2 (finalize inside the round)
+# not done. Compiled without a GPU like T124.
+files = [
+    "csrc/src/serve/runtime/engine/concurrent_executor.h",   # shared with T86, T124
+    "csrc/src/serve/api/family/runtime.h",                   # shared with T124
+    "csrc/src/serve/family/impl/runtime/api_impl.h",         # shared with T124
+    "csrc/src/serve/family/impl/runtime/program.h",          # shared with T43, T67, T78, T124
+    "csrc/src/serve/family/impl/runtime/program_impl.h",     # shared with T43, T67, T78, T85, T124, T126
+]
+fork_files = [
+    "fork/native/include/surogate_fork/batched_finish.h",
+    "fork/native/include/surogate_fork/batched_finish_impl.h",
+    "fork/patches/tests/native/batched_finish_probe.cpp",
+    "fork/patches/tests/native/test_batched_finish.py",
+]
+tests = ["fork/patches/tests/native/test_batched_finish.py"]
+conflict_history = []
+
+[[topic]]
+id = "T126"
+title = "serve: a static backlog rule for the prompt window of a mixed round"
+commits = []
+switch = "SUROGATE_FORK_SERVE_ROUND_BUDGET=backlog (default unset or fixed: upstream, every mixed round takes the whole --max-num-batched-tokens window); on, a round with decode rows takes the whole window while the staged prompts have at least SUROGATE_FORK_SERVE_ROUND_BUDGET_BACKLOG tokens left (default twice the window) and at most SUROGATE_FORK_SERVE_ROUND_BUDGET_BASE otherwise (default half the window); zero-lane rounds, --batch-invariant and pipeline stages keep the whole window; DFlash decode rounds (launch_dflash_round) are not touched; all read once per process; meant with a larger --max-num-batched-tokens than the one it replaces (memory is planned for the configured window); results differ within tolerance: prompts are cut into other chunks, as for any change of --max-num-batched-tokens"
+# Serve roadmap R11 (static rule; the adaptive controllers it cites lost or were simulated). One hook in program_impl.h's
+# launch_mixed_round: the staged prompts' remaining tokens are summed after the lanes are validated and
+# surogate_fork::round_budget::window_for replaces prefill_chunk in mixed_chunk_cap; the lone-prompt mixed graph's chunk
+# cap is taken from the same round window (graph_chunk_cap, upstream's formula on prefill_chunk otherwise), so a
+# graph-planned round keeps to BASE too (with the fixed policy both are upstream's numbers). Closed-loop identity from the roadmap:
+# TTFT = L - 15 tau with L fixed by prefill throughput, so a longer round (larger window) lowers TTFT by 15 x delta tau and
+# raises TPOT by delta tau; the backlog rule takes the long rounds only while the backlog is large. Unmeasured; the
+# zero-code sweep (--max-num-batched-tokens 2048/3072/4096, card T126-sweep-*) comes first.
+files = [
+    "csrc/src/serve/family/impl/runtime/program_impl.h",     # shared with T43, T67, T78, T85, T124, T125
+]
+fork_files = [
+    "fork/native/include/surogate_fork/round_budget.h",
+    "fork/patches/tests/native/test_round_budget.py",
+]
+tests = ["fork/patches/tests/native/test_round_budget.py"]
+conflict_history = []

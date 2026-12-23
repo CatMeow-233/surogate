@@ -8,6 +8,8 @@
 #include "family/impl/runtime/instance.h"
 #include "family/impl/runtime/program.h"
 #include "surogate_fork/mtp_graph_allowance.h"
+#include "surogate_fork/prefix_hold.h" // ledger T124
+#include "surogate_fork/round_budget.h" // ledger T126
 #include <cstdio>
 #include <cstdlib>
 #include <string_view>
@@ -585,7 +587,8 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
         !pipeline_stage() && !ops::batch_invariant()) {
         const char* raw = std::getenv("SUROGATE_SERVE_SHARED_PREFIX_SLOTS");
         shared_prefix_slots = raw ? static_cast<std::uint32_t>(std::strtoul(raw, nullptr, 10)) : 4U;
-        shared_prefix_page_budget = decoder->text_kv.pool().capacity_pages() / 8;
+        shared_prefix_page_budget = surogate_fork::prefix_hold::page_budget( // ledger T124 (unset: capacity/8)
+            decoder->text_kv.pool().capacity_pages());
     }
     configure_host_tier(plan.prefix_cache_host_bytes, plan.weights_identity);
 }
@@ -3870,9 +3873,18 @@ ProgramImplCore::launch_mixed_round(std::span<const std::uint32_t> prefill_lanes
 
         // The workspace plan covers prefill_chunk columns; the decode batch
         // rides in the same window, so the chunk shrinks by the batch size.
+        // Fork (ledger T126, surogate_fork/round_budget.h): the backlog rule may give a round with
+        // decode rows less than the configured window; unset, round_window is prefill_chunk.
+        const std::uint64_t staged_backlog = surogate_fork::round_budget::staged_backlog(
+            prefill_lanes, [&](std::uint32_t lane) -> std::uint64_t {
+                const RequestControl::Prefill& entry = *requests[lane].prefill;
+                return entry.prompt_tokens - entry.cursor;
+            });
+        const std::uint32_t round_window = surogate_fork::round_budget::window_for(
+            prefill_chunk, staged_backlog, decode_columns == 0 || ops::batch_invariant() || pipeline_stage());
         const std::uint32_t mixed_chunk_cap =
-            prefill_chunk > decode_columns
-                ? prefill_chunk - decode_columns
+            round_window > decode_columns
+                ? round_window - decode_columns
                 : 1U;
         // Every staged prompt draws from the same window: give each one its remaining
         // tokens in turn until the window is spent, so a round packs as many short prompts
@@ -3948,10 +3960,10 @@ ProgramImplCore::launch_mixed_round(std::span<const std::uint32_t> prefill_lanes
         // So decide the plan first, from state every stage shares, and let only the *mechanism*
         // vary.
         static const bool kNoMixedGraph = std::getenv("SUROGATE_SERVE_NO_MIXED_GRAPH") != nullptr;
+        // Fork (ledger T126): from the round's window, so a lone prompt's graph chunk keeps to the
+        // backlog rule's BASE too; unset, round_window is prefill_chunk and this is upstream's cap.
         const std::uint32_t graph_cap =
-            prefill_chunk > static_cast<std::uint32_t>(batch_bucket)
-                ? ((prefill_chunk - static_cast<std::uint32_t>(batch_bucket)) / 128U) * 128U
-                : 0U;
+            surogate_fork::round_budget::graph_chunk_cap(round_window, static_cast<std::uint32_t>(batch_bucket));
         const std::uint32_t graph_nominal =
             std::min(graph_cap, staged.prompt_tokens - staged.cursor);
         const auto boundary = staged.chunk_boundary();
@@ -5597,3 +5609,5 @@ void ProgramImplCore::reset_memory_peaks() noexcept {
 }
 
 } // namespace sinfer::family::detail::SINFER_FAMILY_RUNTIME_NS
+
+#include "surogate_fork/batched_finish_impl.h" // ledger T125

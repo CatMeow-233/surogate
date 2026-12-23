@@ -12,6 +12,8 @@
 #include "runtime/generation/generation_budget.h"
 #include "runtime/generation/readout_policy.h"
 #include "surogate_fork/mtp_packed_prefill.h"
+#include "surogate_fork/prefix_hold.h" // ledger T124
+#include "surogate_fork/batched_finish.h" // ledger T125
 #include "api/family/frontend.h"
 #include "api/family/prepared_prompt.h"
 
@@ -71,6 +73,15 @@ public:
             p.kv_growth_refusals();
         };
     using Clock    = std::chrono::steady_clock;
+    // Fork (ledger T124): the in-flight shared-prefix hold needs the family program's capture
+    // view; pipeline programs (no shared-prefix cache on stages) do not have it.
+    static constexpr bool kPrefixHoldCapable =
+        !kPipelined && requires(Program& p, const BasePlan& plan,
+                                std::vector<std::pair<std::uint32_t, std::uint64_t>>& captures) {
+            p.shared_prefix_page_hashes(plan);
+            p.shared_prefix_captures_in_flight(captures);
+            p.plan_shared_prefix_leader(std::uint32_t{0}, std::uint32_t{0}, std::uint64_t{0}, std::uint32_t{0});
+        };
 
     /// The KV pool takes a retained lane back: its conversation goes to the host prefix tier
     /// where the program has one (--prefix-cache-host-gb), else it is evicted.
@@ -1596,6 +1607,7 @@ private:
         request->lane_plans[lane].reset();
         if (!erase_pending(request)) { return AdmissionProgress::None; }
         if (!request->admitted) { request->admitted = Clock::now(); }
+        surogate_fork::prefix_hold::Admission fork_leader = prefix_hold_leader(request); // ledger T124
         release_planning_state(request);
 
         const RequestPlanSummary summary = selected_plan.summary();
@@ -1662,6 +1674,7 @@ private:
                 lane, std::move(request->prompt), std::move(selected_plan), transient,
                 /*defer_first_chunk=*/true);
             admit_trace_step("start prefill", request->id, start_started);
+            prefix_hold_plan_leader(lane, fork_leader); // ledger T124
             if (!first.complete && !prefill_lanes_.contains(lane)) {
                 // A fully cached prompt can still defer its first-token step (DFlash
                 // pipeline stages do this to preserve execution order). Register it
@@ -1724,7 +1737,8 @@ private:
     AdmissionProgress try_admit_one() {
         bool control_progress = false;
         for (;;) {
-            const std::vector<std::shared_ptr<Request>> queued = pending_snapshot();
+            std::vector<std::shared_ptr<Request>> queued = pending_snapshot();
+            prefix_hold_followers(queued); // ledger T124
             if (queued.empty()) {
                 protection_.reset();
                 return control_progress ? AdmissionProgress::ControlProgress
@@ -2674,7 +2688,7 @@ private:
                     if (const auto finishing = staged_prompt_at_end()) {
                         const auto t_finish = Clock::now();
                         last_round_ = LastRound{"prefill", 0, *finishing, last_round_.index + 1};
-                        run_prefill_step(*finishing);
+                        if (!finish_staged_together()) { run_prefill_step(*finishing); } // ledger T125
                         seg_timer_.finish +=
                             std::chrono::duration<double>(Clock::now() - t_finish).count();
                         seg_timer_.finish_steps += 1;
@@ -2985,6 +2999,187 @@ private:
     double last_mixed_tokens_per_lane_ = 1.0;
     static constexpr double kDecodeShareCreditCap     = 2.0;
     static constexpr double kDecodeShareMinMixedRound = 0.25;
+
+    // ---- Fork (ledger T125): batched finish (surogate_fork/batched_finish.h) ------------------
+    static constexpr bool kBatchedFinishCapable =
+        !kPipelined && requires(Program& p, std::span<const std::uint32_t> lanes, std::vector<std::uint32_t>& finished,
+                                std::vector<PrefillStepResult>& results) {
+            p.finish_staged_prompts(lanes, finished, results);
+        };
+    std::vector<std::uint32_t> batched_finish_lanes_, batched_finish_done_;
+    std::vector<PrefillStepResult> batched_finish_results_;
+
+    /// Every staged prompt at its end that the program can finish in one head pass, when two or more
+    /// can; false leaves the front one to run_prefill_step, as upstream.
+    bool finish_staged_together() {
+        if constexpr (kBatchedFinishCapable) {
+            if (!surogate_fork::batched_finish::enabled()) { return false; }
+            batched_finish_lanes_.clear();
+            for (const std::uint32_t lane : prefill_lanes_.span()) {
+                const auto& owner = slots_[lane];
+                if (owner != nullptr && !owner->decode_ready && owner->prefill_remaining == 0) {
+                    batched_finish_lanes_.push_back(lane);
+                }
+            }
+            if (batched_finish_lanes_.size() < 2) { return false; }
+            const std::size_t count = instance_.program->finish_staged_prompts(
+                std::span<const std::uint32_t>(batched_finish_lanes_), batched_finish_done_, batched_finish_results_);
+            if (count == 0) { return false; }
+            for (std::size_t i = 0; i < count; ++i) {
+                const auto owner = slots_[batched_finish_done_[i]];
+                if (owner == nullptr) { throw std::logic_error("batched finish lane has no request"); }
+                const bool cancel_at_boundary = owner->cancelled.load(std::memory_order_acquire);
+                resolve_prefill_step(owner, batched_finish_results_[i], cancel_at_boundary);
+            }
+            seg_timer_.finish_steps += count - 1; // ROUND_TIMING counts finished prompts
+            publish_runtime_stats();
+            return true;
+        } else {
+            return false;
+        }
+    }
+
+    // ---- Fork (ledger T124): in-flight shared-prefix hold (surogate_fork/prefix_hold.h) ------
+    surogate_fork::prefix_hold::HoldClock prefix_hold_clock_;
+    std::vector<std::pair<std::uint32_t, std::uint64_t>> prefix_hold_raw_;
+    std::vector<surogate_fork::prefix_hold::Capture> prefix_hold_captures_;
+    std::vector<surogate_fork::prefix_hold::OpenLane> prefix_hold_open_;
+    std::uint64_t prefix_hold_seen_ = 0;  // the newest request id an admission pass has looked at
+
+    /// A queued request's page hashes. `plan`: plan its base first if it has none (as the backfill
+    /// scan does), except for GPU-prefix requests (their base plan allocates state storage, and they
+    /// never share); otherwise only a base plan that already exists is read. Null for a request the
+    /// normal path will refuse or retire, or that cannot share.
+    const std::vector<std::uint64_t>* prefix_hold_hashes(const std::shared_ptr<Request>& request, bool plan) {
+        if constexpr (kPrefixHoldCapable) {
+            if (request->cancelled.load(std::memory_order_acquire) || Clock::now() >= request->deadline) {
+                return nullptr;
+            }
+            if (!request->base_plan) {
+                const auto& execution = request->options.execution;
+                if (!plan || execution.gpu_prefix || execution.save_gpu_prefix) { return nullptr; }
+                try {
+                    ensure_base_plan(request);
+                } catch (...) {
+                    return nullptr; // the admission path plans it again and fails it there
+                }
+            }
+            return instance_.program->shared_prefix_page_hashes(*request->base_plan);
+        } else {
+            (void)request;
+            (void)plan;
+            return nullptr;
+        }
+    }
+
+    /// Skips the queued requests that wait on a capture a prefilling lane is about to take, after
+    /// giving an open lane (a prefilling request that leads nothing yet) a capture when a request
+    /// that arrived since the last pass shares its prompt.
+    void prefix_hold_followers(std::vector<std::shared_ptr<Request>>& queued) {
+        if constexpr (kPrefixHoldCapable) {
+            namespace ph = surogate_fork::prefix_hold;
+            const auto& settings = ph::settings();
+            if (!settings.enabled) { return; }
+            const auto id_of = [](const std::shared_ptr<Request>& r) { return r->id; };
+            const auto read_hashes = [&](const std::shared_ptr<Request>& r) { return prefix_hold_hashes(r, false); };
+            std::erase_if(prefix_hold_open_, [&](const ph::OpenLane& open) {
+                const auto& owner = slots_[open.lane];
+                return owner == nullptr || owner->id != open.id || owner->decode_ready || owner->prefill_remaining == 0;
+            });
+            // Hashes of the newest arrivals (the first `scan` of them), so the late decision and the
+            // hold below can see them without planning the rest of the queue.
+            std::size_t planned_new = 0;
+            for (const auto& request : queued) {
+                if (planned_new >= settings.scan) { break; }
+                if (request->id > prefix_hold_seen_) {
+                    ++planned_new;
+                    (void)prefix_hold_hashes(request, true);
+                }
+            }
+            const std::size_t late = ph::elect_late(
+                prefix_hold_open_, queued, prefix_hold_seen_, read_hashes, id_of,
+                [&](std::uint32_t lane, const ph::LeaderChoice& choice) {
+                    return prefix_hold_plan_capture(lane, choice, "late");
+                },
+                ph::kPageTokens, settings);
+            (void)late;
+            prefix_hold_seen_ = ph::newest_id(queued, prefix_hold_seen_, id_of);
+            if (queued.empty()) { return; }
+            instance_.program->shared_prefix_captures_in_flight(prefix_hold_raw_);
+            prefix_hold_captures_.clear();
+            for (const auto& [pages, hash] : prefix_hold_raw_) {
+                prefix_hold_captures_.push_back({.pages = pages, .hash = hash});
+            }
+            const std::size_t held = ph::filter_held(queued, std::span<const ph::Capture>(prefix_hold_captures_),
+                                                     read_hashes, id_of, prefix_hold_clock_, Clock::now(), settings);
+            static const bool trace = std::getenv("SUROGATE_SERVE_SHARED_PREFIX_TRACE") != nullptr;
+            if (trace && held != 0) {
+                std::fprintf(stderr, "prefix-hold: %zu queued request(s) wait on %zu capture(s)\n", held,
+                             prefix_hold_captures_.size());
+            }
+        } else {
+            (void)queued;
+        }
+    }
+
+    /// Before an admitted request's plans go: the capture depth its queued followers share, and its
+    /// own hashes in case the lane stays open.
+    surogate_fork::prefix_hold::Admission prefix_hold_leader(const std::shared_ptr<Request>& request) {
+        if constexpr (kPrefixHoldCapable) {
+            const auto& settings = surogate_fork::prefix_hold::settings();
+            if (!settings.enabled || !request->base_plan) { return {}; }
+            const std::vector<std::uint64_t>* own =
+                instance_.program->shared_prefix_page_hashes(*request->base_plan);
+            if (own == nullptr || own->empty()) { return {}; }
+            const std::vector<std::shared_ptr<Request>> queued = pending_snapshot();
+            surogate_fork::prefix_hold::Admission admission{.id = request->id, .hashes = *own};
+            admission.choice = surogate_fork::prefix_hold::leader_for(
+                std::span<const std::uint64_t>(*own), request->id, queued,
+                [&](const std::shared_ptr<Request>& r) { return prefix_hold_hashes(r, true); },
+                [](const std::shared_ptr<Request>& r) { return r->id; },
+                surogate_fork::prefix_hold::kPageTokens, settings);
+            return admission;
+        } else {
+            (void)request;
+            return {};
+        }
+    }
+
+    /// Asks the program to capture `choice` on `lane`; traced.
+    bool prefix_hold_plan_capture(std::uint32_t lane, const surogate_fork::prefix_hold::LeaderChoice& choice,
+                                  const char* when) {
+        if constexpr (kPrefixHoldCapable) {
+            const bool planned =
+                instance_.program->plan_shared_prefix_leader(lane, choice.pages, choice.hash, choice.followers);
+            static const bool trace = std::getenv("SUROGATE_SERVE_SHARED_PREFIX_TRACE") != nullptr;
+            if (trace) {
+                std::fprintf(stderr, "prefix-hold: lane %u leads %u follower(s) over %u pages (%s): %s\n", lane,
+                             choice.followers, choice.pages, when, planned ? "capture planned" : "not planned");
+            }
+            return planned;
+        } else {
+            (void)lane;
+            (void)choice;
+            (void)when;
+            return false;
+        }
+    }
+
+    /// After the leader is staged: its prefill captures the shared prefix (when the cache can);
+    /// otherwise its lane stays open for requests that arrive while it prefills.
+    void prefix_hold_plan_leader(std::uint32_t lane, surogate_fork::prefix_hold::Admission& admission) {
+        if constexpr (kPrefixHoldCapable) {
+            if (admission.hashes.empty()) { return; }
+            if (admission.choice.pages != 0 && prefix_hold_plan_capture(lane, admission.choice, "admitted")) { return; }
+            std::erase_if(prefix_hold_open_, [&](const auto& open) { return open.lane == lane; });
+            try {
+                prefix_hold_open_.push_back({.lane = lane, .id = admission.id, .hashes = std::move(admission.hashes)});
+            } catch (...) {} // an optimisation only: without it the lane is not open
+        } else {
+            (void)lane;
+            (void)admission;
+        }
+    }
 
     struct SegmentTimer {
         bool enabled = std::getenv("SUROGATE_SERVE_ROUND_TIMING") != nullptr;

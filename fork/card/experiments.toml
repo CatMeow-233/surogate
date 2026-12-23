@@ -4846,3 +4846,238 @@ refute_text = "任何一步的 loss 或梯度范数与 A 不同，或两次 B �
 reads_text = "第 2–6 步的 loss 与梯度范数逐位比较：自动（identical 类）。"
 priority = 3
 est_s = 600
+
+# -- 服务调度：成组 prompt 只 prefill 一次、批量收尾、按积压决定轮次窗口（T124–T126）---------------------------
+[tool.group_client]
+candidates = [[".venv/bin/python", "-I", "fork/patches/bench/serve_group_prefill.py"], ["python3", "-I", "fork/patches/bench/serve_group_prefill.py"]]
+
+# 同一 prompt 成组同时到达（一个 GRPO step 的 rollout，T124）：每一波 groups x members 个流式请求同时发出，一组的成员
+# prompt 相同，组与组、波与波不同。开着前缀复用（没有 --no-prefix-reuse：共享前缀缓存要用页哈希）；两侧都给 64 个
+# 共享前缀槽（上游默认 4 个，T124 的 leader 不会超过空槽数），所以 A 侧就是上游在同样槽数下的行为。
+[workload.serve-groups]
+kind = "serve"
+domain = "serve"
+desc = "surogate serve（开着前缀复用）+ serve_group_prefill.py"
+server = ["{tool.surogate}", "serve", "{model}", "--host", "127.0.0.1", "--port", "{port}", "--served-model-name", "bench", "--max-num-seqs", "{lanes}", "--max-model-len", "{max_len}", "--request-log-jsonl", "{work}/requests.jsonl", "{args}"]
+ready = "http://127.0.0.1:{port}/health"
+env = { SUROGATE_SERVE_SHARED_PREFIX_SLOTS = "64", SUROGATE_SERVE_SHARED_PREFIX_TRACE = "1" }
+client = [["{tool.group_client}", "--url", "http://127.0.0.1:{port}", "--model", "bench", "--groups", "{groups}", "--members", "{members}", "--prompt-words", "{words}", "--max-tokens", "{output}", "--temperature", "{temperature}", "--waves", "{waves}", "--stagger-ms", "{stagger}", "--out", "{work}/groups.jsonl"]]
+compare = false
+vars = { lanes = "128", max_len = "4096", groups = "32", members = "8", words = "750", output = "256", temperature = "1", waves = "3", stagger = "0" }
+warmup_runs = 1
+est_s = 600
+[workload.serve-groups.metrics]
+wave_s = { reader = "regex", source = "client", pattern = 'wave time p50 ([\d.]+) s', better = "lower", kind = "speed", unit = "s", label = "一波（一个 step 的 rollout）用时中位数" }
+ttft_p50_ms = { reader = "regex", source = "client", pattern = 'TTFT p50 ([\d.]+) ms', better = "lower", kind = "speed", unit = "ms", label = "TTFT p50" }
+ttft_p99_ms = { reader = "regex", source = "client", pattern = 'TTFT p50 [\d.]+ ms, p99 ([\d.]+) ms', better = "lower", kind = "speed", unit = "ms", label = "TTFT p99" }
+prefill_tokens = { reader = "regex", source = "client", pattern = 'prefill_tokens_total: \+([\d.eE+]+)', better = "lower", kind = "info", unit = "token", label = "实际 prefill 的 prompt token" }
+shared_hits = { reader = "regex", source = "client", pattern = 'shared_prefix_hit_tokens: \+([\d.eE+]+)', better = "higher", kind = "info", unit = "token", label = "共享前缀复用的 token" }
+preemptions = { reader = "regex", source = "client", pattern = 'kv_preemptions_total: \+([\d.eE+]+)', better = "lower", kind = "info", label = "KV 抢占次数" }
+captures = { reader = "regex", source = "server", pattern = 'shared-prefix: captured \d+ tokens', agg = "count", better = "higher", kind = "info", label = "共享前缀截取次数（SHARED_PREFIX_TRACE）" }
+storage_mib = { reader = "regex", source = "server", pattern = 'shared-prefix: state storage ([\d.]+) MiB', better = "lower", kind = "memory", unit = "MiB", label = "共享前缀槽的状态存储（第一次截取时一次分配，不在显存计划里）" }
+storage_failed = { reader = "regex", source = "server", pattern = 'shared-prefix: state storage of [\d.]+ MiB \(\d+ slots\) failed', agg = "count", better = "lower", kind = "info", label = "状态存储分配失败（> 0：缓存整场关闭，这次运行无效）" }
+peak_mib = { reader = "gpu", field = "peak_mib", better = "lower", kind = "memory", unit = "MiB", label = "显存峰值", min_noise = 0.003 }
+
+# 没有草稿头的空闲引擎上同时到达的一批短 prompt（T125）：与 serve-burst 相同的客户端，服务不带 --spec。
+[workload.serve-burst-plain]
+kind = "serve"
+domain = "serve"
+desc = "surogate serve + mtp_burst_ttft.py（无草稿头）"
+server = ["{tool.surogate}", "serve", "{model}", "--host", "127.0.0.1", "--port", "{port}", "--served-model-name", "bench", "--no-prefix-reuse", "--max-num-seqs", "{lanes}", "--max-model-len", "{max_len}", "{args}"]
+ready = "http://127.0.0.1:{port}/health"
+env = { SUROGATE_SERVE_ROUND_TIMING = "1" }
+client = [["{tool.burst_client}", "--url", "http://127.0.0.1:{port}", "--model", "bench", "--burst", "{burst}", "--bursts", "{bursts}", "--out", "{work}/burst.jsonl"]]
+compare = false
+vars = { lanes = "64", max_len = "4096", burst = "32", bursts = "20" }
+warmup_runs = 0
+est_s = 300
+[workload.serve-burst-plain.metrics]
+burst_max_ttft_ms = { reader = "regex", source = "client", pattern = 'per-burst max p50 ([\d.]+) ms', better = "lower", kind = "speed", unit = "ms", label = "每次 burst 最大 TTFT 的中位数" }
+ttft_p50_ms = { reader = "regex", source = "client", pattern = 'complete bursts: TTFT p50 ([\d.]+) ms', better = "lower", kind = "speed", unit = "ms", label = "TTFT p50" }
+finish_ms_per_prompt = { reader = "regex", source = "server", pattern = 'finish (\d+)ms/(\d+)', agg = "ratio_of_sums", better = "lower", kind = "speed", unit = "ms", label = "收尾（首 token 采样）每个 prompt 的毫秒数（ROUND_TIMING）" }
+peak_mib = { reader = "gpu", field = "peak_mib", better = "lower", kind = "memory", unit = "MiB", label = "显存峰值", min_noise = 0.003 }
+
+[[experiment]]
+id = "T124-q8b-w8"
+topic = "T124"
+title = "成组同时到达的同一 prompt 只 prefill 一次：follower 等 leader 截下共享前缀（32 组 x 8 个、约 1000 token）"
+source = "fork/docs/performance.md#服务调度成组-prompt-只-prefill-一次批量收尾按积压决定轮次窗口ledger-t124t126"
+workload = "serve-groups"
+model = "q8b-w8"
+class = "tolerance"
+b = { env = { SUROGATE_FORK_SERVE_PREFIX_HOLD = "1", SUROGATE_FORK_SERVE_SHARED_PREFIX_PAGE_FRACTION = "0.5" } }
+primary = "wave_s"
+reads = ["wave_s", "ttft_p50_ms", "ttft_p99_ms", "prefill_tokens", "shared_hits", "captures", "storage_mib", "storage_failed", "preemptions", "peak_mib"]
+expect = [{ metric = "wave_s", verdict = "better" }, { metric = "prefill_tokens", max_ratio = 0.3 }]
+refute = [{ metric = "wave_s", verdict = "worse" }]
+pass = "B 侧实际 prefill 的 prompt token 不到 A 侧的 30%（主机模拟：32 x 1000 + 224 x 40 = 40,960 对 256,000，即 16%；模拟假定一组的成员同时排队），共享前缀命中 token 与截取次数大于 0，一波用时在噪声之外变短（路线图按 8–15k tok/s 的 prefill 估计一个 step 少 11–22%，是估计）。"
+refute_text = "prefill token 没有减少（leader 被拒：看 prefix-hold 行的 not planned / refused），或一波更慢（follower 等待的代价大于省下的 prefill）。"
+reads_text = "先看 B 侧的 storage_failed：大于 0 表示第一次截取时槽的状态存储分配失败，整场没有缓存，这次运行无效（不是 T124 的结论）。storage_mib 是这块不在显存计划里的存储，一并写进结果。温度 1 时两侧的文本本来就不同；要比较输出时把 temperature 设为 0 再跑一次，用 serve_group_prefill.py diff 比较两侧的 groups.jsonl：fork 的续算与上游的共享前缀 fork 一样只在容差内相同。抢占次数与显存峰值：B 侧的共享页最多占页池的一半（PAGE_FRACTION 0.5）。"
+priority = 3
+est_s = 900
+
+[[experiment]]
+id = "T124-q35-w8"
+topic = "T124"
+title = "混合 GDN 模型上成组的同一 prompt 只 prefill 一次（32 组 x 8 个、约 1000 token；共享前缀槽 32 个）"
+source = "fork/docs/performance.md#服务调度成组-prompt-只-prefill-一次批量收尾按积压决定轮次窗口ledger-t124t126"
+workload = "serve-groups"
+model = "q35-w8"
+class = "tolerance"
+a = { env = { SUROGATE_SERVE_SHARED_PREFIX_SLOTS = "32" } }
+b = { env = { SUROGATE_SERVE_SHARED_PREFIX_SLOTS = "32", SUROGATE_FORK_SERVE_PREFIX_HOLD = "1", SUROGATE_FORK_SERVE_SHARED_PREFIX_PAGE_FRACTION = "0.5" } }
+primary = "wave_s"
+reads = ["wave_s", "ttft_p50_ms", "ttft_p99_ms", "prefill_tokens", "shared_hits", "captures", "storage_mib", "storage_failed", "preemptions", "peak_mib"]
+expect = [{ metric = "wave_s", verdict = "better" }, { metric = "prefill_tokens", max_ratio = 0.3 }]
+refute = [{ metric = "wave_s", verdict = "worse" }]
+pass = "同 T124-q8b-w8：prefill token 不到 30%，命中与截取次数大于 0，一波变短。"
+refute_text = "同 T124-q8b-w8。"
+reads_text = "GDN 模型的每个槽存一份循环状态快照，存储在第一次截取时一次分配、不在显存计划里（估计每槽数十 MB，32 槽约 1 GB 上下，是估计）：先看 storage_failed，大于 0 时这次运行无效；把 storage_mib 写进结果。槽数取一波的组数（32），不是 64：一波里同时 prefill 的组不会超过它。"
+priority = 3
+est_s = 900
+
+[[experiment]]
+id = "T124-stagger-q8b-w8"
+topic = "T124"
+title = "一组的成员一个接一个到达（间隔 20 ms）：第一个成员先被接纳，后到的成员仍然共享它的前缀（迟到的 leader）"
+source = "fork/docs/performance.md#服务调度成组-prompt-只-prefill-一次批量收尾按积压决定轮次窗口ledger-t124t126"
+workload = "serve-groups"
+model = "q8b-w8"
+class = "tolerance"
+vars = { stagger = "20" }
+b = { env = { SUROGATE_FORK_SERVE_PREFIX_HOLD = "1", SUROGATE_FORK_SERVE_SHARED_PREFIX_PAGE_FRACTION = "0.5" } }
+primary = "prefill_tokens"
+reads = ["wave_s", "ttft_p50_ms", "ttft_p99_ms", "prefill_tokens", "shared_hits", "captures", "storage_failed", "preemptions", "peak_mib"]
+expect = [{ metric = "prefill_tokens", max_ratio = 0.35 }, { metric = "wave_s", verdict = "better" }]
+refute = [{ metric = "prefill_tokens", min_ratio = 0.6 }]
+pass = "B 侧 prefill token 不到 A 侧的 35%（主机模拟：成员间隔一轮时 42,880 对 256,000；只在接纳时决定 leader 时是 163,840），一波变短；prefix-hold 行里有 (late) 的 capture planned。"
+refute_text = "prefill token 还有 A 侧的 60% 以上：迟到的成员没有被认出（看 (late) 行），或第一个成员在第二个到达前已经 prefill 过了共享深度（prompt 太短、间隔太长）。"
+reads_text = "先看 storage_failed（大于 0：运行无效）。每个成员的 TTFT 从它自己发出时算起。"
+priority = 3
+est_s = 900
+
+[[experiment]]
+id = "T124-p300"
+topic = "T124"
+title = "短 prompt（约 300 token，上游 1024 token 的下限之下）也只 prefill 一次"
+source = "fork/docs/performance.md#服务调度成组-prompt-只-prefill-一次批量收尾按积压决定轮次窗口ledger-t124t126"
+workload = "serve-groups"
+model = "q8b-w8"
+class = "tolerance"
+vars = { words = "230" }
+b = { env = { SUROGATE_FORK_SERVE_PREFIX_HOLD = "1", SUROGATE_FORK_SERVE_SHARED_PREFIX_PAGE_FRACTION = "0.5" } }
+primary = "wave_s"
+reads = ["wave_s", "ttft_p50_ms", "prefill_tokens", "shared_hits", "captures", "storage_failed", "peak_mib"]
+expect = [{ metric = "prefill_tokens", max_ratio = 0.5 }]
+refute = [{ metric = "wave_s", verdict = "worse" }]
+pass = "B 侧 prefill token 不到一半（模拟 25%），一波不变慢（路线图估计 step 少 3–6%，是估计）。"
+refute_text = "一波变慢：短 prompt 时 follower 的等待比省下的 prefill 贵，SUROGATE_FORK_SERVE_PREFIX_HOLD_MIN_TOKENS 提高到 512 再测。"
+priority = 4
+est_s = 600
+
+[[experiment]]
+id = "T125-burst-{m}"
+topic = "T125"
+title = "同一轮结束的多个 prompt 一次收尾：一次 LM head、一次采样、一次同步（32 个约 200 token 的 prompt 同时到达）"
+source = "fork/docs/performance.md#服务调度成组-prompt-只-prefill-一次批量收尾按积压决定轮次窗口ledger-t124t126"
+workload = "serve-burst-plain"
+model = "{m}"
+class = "tolerance"
+matrix = { m = ["q8b-w8", "q35-small-nvfp4"] }
+id_format = "T125-burst-{m}"
+b = { env = { SUROGATE_FORK_SERVE_BATCHED_FINISH = "1" } }
+primary = "burst_max_ttft_ms"
+reads = ["burst_max_ttft_ms", "ttft_p50_ms", "finish_ms_per_prompt", "peak_mib"]
+expect = [{ metric = "finish_ms_per_prompt", verdict = "better" }, { metric = "burst_max_ttft_ms", verdict = "better" }]
+refute = [{ metric = "burst_max_ttft_ms", verdict = "worse" }]
+pass = "每个 prompt 的收尾毫秒数下降（估计：8B 的 BF16 头一次读 1.25 GB，约 0.8 ms，n 个 prompt 一次读；0.6B 约 0.2 ms），burst 的最大 TTFT 在噪声之外变短。"
+refute_text = "收尾不变快，或 TTFT 变长：多列的头 GEMM 比一列的 GEMV 慢得多，或批量路径没有生效（ROUND_TIMING 的 finish 计数里每个 prompt 仍是一步）。"
+reads_text = "批量的头 GEMM 可能走另一个 kernel，接近平局处的 token 可能不同：用 mtp_burst_ttft.py diff 比较两侧的 burst.jsonl；个别不同是容差，大量不同是缺陷。"
+priority = 3
+est_s = 300
+
+[[experiment]]
+id = "T125-steady"
+topic = "T125"
+title = "批量收尾打开时的闭环：32 个用户、256 token prompt、32 token 输出"
+source = "fork/docs/performance.md#服务调度成组-prompt-只-prefill-一次批量收尾按积压决定轮次窗口ledger-t124t126"
+workload = "serve-board"
+model = "q8b-w8"
+class = "tolerance"
+vars = { lanes = "32", users = "32", prompt = "256", output = "32", greedy_conc = "32" }
+b = { env = { SUROGATE_FORK_SERVE_BATCHED_FINISH = "1" } }
+primary = "ttft_p50_ms"
+reads = ["ttft_p50_ms", "ttft_p99_ms", "decode_tok_s", "latency_p50_ms", "peak_mib"]
+expect = [{ metric = "ttft_p50_ms", verdict = "better" }, { metric = "decode_tok_s", min_ratio = 0.98 }]
+refute = [{ metric = "ttft_p50_ms", verdict = "worse" }]
+pass = "TTFT p50 下降，生成 tok/s 不降超过 2%（路线图估计 burst 阶段 prefill 快 6–25%，稳态约 1%，是估计）。"
+refute_text = "TTFT 不变或变长。"
+reads_text = "greedy_diff 的比较：容差类，个别不同可以接受。"
+priority = 4
+est_s = 420
+
+[[experiment]]
+id = "T126-sweep-{w}"
+topic = "T126"
+title = "零代码扫描：闭环 32 用户 x 2048/16 时固定窗口 2048 对 {w}（TTFT 与 TPOT 一起看）"
+source = "fork/docs/perf-roadmap/serve.md#r11-round-budget-policy-ttfttpot"
+workload = "serve-board"
+model = "q8b-w8"
+class = "different"
+matrix = { w = [3072, 4096] }
+id_format = "T126-sweep-{w}"
+vars = { lanes = "32", users = "32", prompt = "2048", output = "16", greedy_conc = "8" }
+a = { args = ["--max-num-batched-tokens", "2048"] }
+b = { args = ["--max-num-batched-tokens", "{w}"] }
+compare = false
+primary = "ttft_p50_ms"
+reads = ["ttft_p50_ms", "ttft_p99_ms", "latency_p50_ms", "decode_tok_s", "runtime_mib", "kv_tokens", "peak_mib"]
+expect = [{ metric = "ttft_p50_ms", verdict = "better" }]
+refute = [{ metric = "decode_tok_s", max_ratio = 0.98 }]
+pass = "TTFT p50 下降（闭环恒等式 TTFT = L - 15 tau：L 不变时每轮长 tau 增加多少，TTFT 就少 15 倍），总吞吐在 2% 以内不变；同时记下 runtime 预留与 KV 容量的代价。"
+refute_text = "吞吐下降 2% 以上，或 TTFT 不降：瓶颈不是轮次窗口。"
+reads_text = "TPOT（每个输出 token 的时间）没有单独的指标：用 latency_p50 减 TTFT p50 再除以 15 估计，A 与 B 都写进结果。"
+priority = 3
+est_s = 420
+
+[[experiment]]
+id = "T126-32x2048"
+topic = "T126"
+title = "按积压决定轮次窗口：--max-num-batched-tokens 4096，积压不足 8192 token 时每轮最多 2048（对照：固定 4096），闭环 32 用户 x 2048/16"
+source = "fork/docs/performance.md#服务调度成组-prompt-只-prefill-一次批量收尾按积压决定轮次窗口ledger-t124t126"
+workload = "serve-board"
+model = "q8b-w8"
+class = "tolerance"
+vars = { lanes = "32", users = "32", prompt = "2048", output = "16", greedy_conc = "8" }
+args = ["--max-num-batched-tokens", "4096"]
+b = { env = { SUROGATE_FORK_SERVE_ROUND_BUDGET = "backlog", SUROGATE_FORK_SERVE_ROUND_BUDGET_BASE = "2048" } }
+primary = "latency_p50_ms"
+reads = ["ttft_p50_ms", "ttft_p99_ms", "latency_p50_ms", "decode_tok_s", "runtime_mib", "peak_mib"]
+expect = [{ metric = "decode_tok_s", min_ratio = 0.98 }]
+refute = [{ metric = "decode_tok_s", max_ratio = 0.98 }]
+pass = "两侧在噪声内相同：这一负载的积压（约 17 个等待的 2048 token prompt）一直在阈值之上，B 每轮都用 4096。"
+refute_text = "两侧不同：积压的计算或阈值与预期不符。"
+reads_text = "TPOT 按 (latency_p50 - TTFT p50) / (输出 token 数 - 1) 估计，两侧都写进结果；与 T126-sweep-4096 的 A 侧（固定 2048）比较 TTFT。"
+priority = 4
+est_s = 420
+
+[[experiment]]
+id = "T126-100x512"
+topic = "T126"
+title = "按积压决定轮次窗口：--max-num-batched-tokens 4096，积压不足 8192 token 时每轮最多 2048（对照：固定 4096），闭环 100 用户 x 512/128"
+source = "fork/docs/performance.md#服务调度成组-prompt-只-prefill-一次批量收尾按积压决定轮次窗口ledger-t124t126"
+workload = "serve-board"
+model = "q8b-w8"
+class = "tolerance"
+vars = { lanes = "64", users = "100", prompt = "512", output = "128", greedy_conc = "32" }
+args = ["--max-num-batched-tokens", "4096"]
+b = { env = { SUROGATE_FORK_SERVE_ROUND_BUDGET = "backlog", SUROGATE_FORK_SERVE_ROUND_BUDGET_BASE = "2048" } }
+primary = "latency_p50_ms"
+reads = ["ttft_p50_ms", "ttft_p99_ms", "latency_p50_ms", "decode_tok_s", "runtime_mib", "peak_mib"]
+expect = [{ metric = "decode_tok_s", min_ratio = 0.98 }, { metric = "latency_p50_ms", verdict = "better" }]
+refute = [{ metric = "decode_tok_s", max_ratio = 0.98 }]
+pass = "吞吐在 2% 以内不变，请求延迟（主要是 128 个输出 token 的 TPOT）低于固定 4096；TTFT 不高于固定 2048。"
+refute_text = "吞吐下降，或延迟不比固定 4096 低：窗口不是这一负载的 TPOT 来源，规则没有用。"
+reads_text = "TPOT 按 (latency_p50 - TTFT p50) / (输出 token 数 - 1) 估计，两侧都写进结果；与 T126-sweep-4096 的 A 侧（固定 2048）比较 TTFT。"
+priority = 4
+est_s = 420

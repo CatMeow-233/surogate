@@ -68,7 +68,7 @@
 | R8 | 打包训练的 varlen 分块 GDN，SFT 重新打开 graph | Qwen3.5-0.8B 打包 LoRA SFT 示例 +7–13% tok/s；GRPO 打包 +2–5% | H | M | 未做 |
 | R9 | SM120 用细粒度的解码分区（D≤256 加两槽 ring） | Gemma 4 12B，BF16 KV，1 用户，32K：全局层约 185 µs 降到约 40 µs，约 1.25–1.5 倍 tok/s | M | S | 已实现，默认关闭：T95 `SUROGATE_SERVE_GQA_FINE_PARTITIONS=1\|long`（结果不同；另加 64K 以后 512 键的 long 表；窗口层也受益），T96 `SUROGATE_SERVE_GQA_DECODE_RING=1`（逐位相同，只在一个 wave 以内的网格）；未在 GPU 上测 |
 | R10 | 语法掩码改由线程池填充，一次锁页 H2D | Qwen3-8B 的 JSON schema 与工具调用，16–64 用户：每轮遮住 0.4–16 ms 主机时间（+5–30%） | M | S | 第一阶段已实现，默认关闭（T43）；本机实测串行掩码时间每行约 17–37 µs（JSON）与 4–8 µs（工具调用），低于这里的假设；在那台超载的主机上线程池在所有有效设置下都比串行慢，主机侧收益尚未证明；第二阶段未做 |
-| R11 | 轮次预算策略（TTFT/TPOT） | 32 用户 × 2048 prompt / 16 输出：TTFT p50 接近 vLLM 的 0.8–1.0 倍，TPOT 按比例变慢，吞吐不变 | H | S-M | 未做（先做零代码 sweep） |
+| R11 | 轮次预算策略（TTFT/TPOT） | 32 用户 × 2048 prompt / 16 输出：TTFT p50 接近 vLLM 的 0.8–1.0 倍，TPOT 按比例变慢，吞吐不变 | H | S-M | 静态的积压规则已实现，默认关闭（T126：`SUROGATE_FORK_SERVE_ROUND_BUDGET=backlog`）；零代码 sweep 仍要先做（目录表 T126-sweep-*）。R12（成组 prompt 只 prefill 一次，T124）与 R23 的第一阶段（批量收尾，T125）也已实现，默认关闭；R20 按本机测量低于 1%，没有做，见 [performance.md](../performance.md#r20每行每轮的主机开销核对后没有改) |
 
 ### python-rl
 
@@ -158,7 +158,7 @@ serve 组另有两个应同时启动的门槛实验，它们需要少量新代�
 
 ## 本分支实现的快速改进
 
-默认开启的只有七项，它们只去掉可证明是冗余或重复、结果不变的工作，每项都有恢复上游的开关：T11 的 `final`（对给定的 token 序列，每个请求的响应与上游相同；`SUROGATE_GRPO_DETOK=per_token` 恢复上游的循环）、T13（`SUROGATE_FORK_HOST_GRAD_MEMSET=1`）、T20（`SUROGATE_FORK_FORCE_GRAPH_WARMUP=1`）、T29（`SUROGATE_SHARED_SLEEP_KEEP_KV=1`）、T92（`SUROGATE_FORK_CPU_NONBLOCK_REUSE=0`）、T107 的 `reuse`（`SUROGATE_FORK_LMHEAD_GRAD=recompute`）与 T108（`SUROGATE_FORK_LMHEAD_SKIP_NOOP=0`）。其余默认关闭，不设开关时与上游相同：T11 的 `incremental`、T12、T14 的两个开关、T15、T16、T30、T31、T34–T39、T42、T43、T46、T50、T58、T62、T63、T66–T68、T70、T71、T75、T78、T82、T85、T86、T89、T93–T98、T100、T102–T105、T107 的 `forward_grad`、T109、T113、T114、T118 与 T119（T46 之后的见 [performance.md](../performance.md) 开头的主题表）；T74 只为上游拒绝的架构增加声明，没有开关；T101 只在 `cpu_training` 累加且显存有余时打印一行提示，没有开关；T120 只增加一个指标与一行日志，结果不变，总是打开。全部没有在 GPU 上运行过，下表的 5090 检查都未做；完整的设计、CPU 测量和检查步骤见 [performance.md](../performance.md) 中链接的一节。
+默认开启的只有八项，它们只去掉可证明是冗余或重复、结果不变的工作，每项都有恢复上游的开关：T11 的 `final`（对给定的 token 序列，每个请求的响应与上游相同；`SUROGATE_GRPO_DETOK=per_token` 恢复上游的循环）、T13（`SUROGATE_FORK_HOST_GRAD_MEMSET=1`）、T20（`SUROGATE_FORK_FORCE_GRAPH_WARMUP=1`）、T29（`SUROGATE_SHARED_SLEEP_KEEP_KV=1`）、T92（`SUROGATE_FORK_CPU_NONBLOCK_REUSE=0`）、T107 的 `reuse`（`SUROGATE_FORK_LMHEAD_GRAD=recompute`）、T108（`SUROGATE_FORK_LMHEAD_SKIP_NOOP=0`）与 T116（`SUROGATE_FORK_DOCMASK_ROW_BOUND=0`）。其余默认关闭，不设开关时与上游相同：T11 的 `incremental`、T12、T14 的两个开关、T15、T16、T30、T31、T34–T39、T42、T43、T46、T50、T58、T62、T63、T66–T68、T70、T71、T75、T78、T82、T85、T86、T89、T93–T98、T100、T102–T105、T107 的 `forward_grad`、T109、T110、T112–T115、T117–T119 与 T121–T129（T46 之后的见 [performance.md](../performance.md) 开头的主题表）；T74 只为上游拒绝的架构增加声明，没有开关；T101 只在 `cpu_training` 累加且显存有余时打印一行提示，没有开关；T120 只增加一个指标与一行日志，结果不变，总是打开；T111 是测量工具，不改训练。全部没有在 GPU 上运行过，下表的 5090 检查都未做；完整的设计、CPU 测量和检查步骤见 [performance.md](../performance.md) 中链接的一节。
 
 | 改动 | 来源 | ledger | 开关 | 提交 | 5090 检查 |
 |---|---|---|---|---|---|

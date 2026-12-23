@@ -295,6 +295,32 @@ bool Program<Variant>::kv_under_pressure() const noexcept {
     return impl_->kv_under_pressure();
 }
 
+// Fork (ledger T124): the in-flight shared-prefix hold.
+template <>
+const std::vector<std::uint64_t>*
+Program<Variant>::shared_prefix_page_hashes(const RequestBasePlan<Variant>& plan) const noexcept {
+    return plan.impl_ != nullptr ? plan.impl_->page_hashes.get() : nullptr;
+}
+
+template <>
+void Program<Variant>::shared_prefix_captures_in_flight(
+    std::vector<std::pair<std::uint32_t, std::uint64_t>>& out) const {
+    impl_->shared_prefix_captures_in_flight(out);
+}
+
+template <>
+bool Program<Variant>::plan_shared_prefix_leader(std::uint32_t lane, std::uint32_t pages, std::uint64_t hash,
+                                                 std::uint32_t followers) noexcept {
+    return impl_->plan_shared_prefix_leader(lane, pages, hash, followers);
+}
+
+template <>
+std::size_t Program<Variant>::finish_staged_prompts(std::span<const std::uint32_t> lanes,
+                                                    std::vector<std::uint32_t>& finished,
+                                                    std::vector<runtime::PrefillStepResult>& results) {
+    return impl_->finish_staged_prompts(lanes, finished, results); // ledger T125
+}
+
 template <>
 bool Program<Variant>::kv_service_pressure() noexcept {
     return impl_->kv_service_pressure();

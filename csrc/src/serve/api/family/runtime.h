@@ -14,6 +14,8 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <utility> // ledger T124
+#include <vector>  // ledger T124
 
 namespace sinfer {
 struct DeviceContext;
@@ -232,6 +234,21 @@ public:
     /// True while the device this program's elastic pool lives on is short of KV memory:
     /// the executor gives up its retained (prefix-cache) lanes until it clears.
     [[nodiscard]] bool kv_under_pressure() const noexcept;
+    // Fork (ledger T124, fork/native/include/surogate_fork/prefix_hold.h): the in-flight
+    // shared-prefix hold. The plan's chained page hashes (null when it cannot share a prefix),
+    // the captures prefilling lanes will take as (pages, hash), and a capture planned on a
+    // staged leader for `followers` queued requests; false when the cache cannot take it.
+    [[nodiscard]] const std::vector<std::uint64_t>*
+    shared_prefix_page_hashes(const RequestBasePlan<Variant>& plan) const noexcept;
+    void shared_prefix_captures_in_flight(std::vector<std::pair<std::uint32_t, std::uint64_t>>& out) const;
+    bool plan_shared_prefix_leader(std::uint32_t lane, std::uint32_t pages, std::uint64_t hash,
+                                   std::uint32_t followers) noexcept;
+    // Fork (ledger T125, surogate_fork/batched_finish.h): the zero-suffix step of the staged
+    // prompts among `lanes` that qualify, in one head pass, when at least two do; returns how many
+    // it finished (their lanes in `finished`, their results in `results`), 0 to leave them all to
+    // advance_prefill_lane.
+    std::size_t finish_staged_prompts(std::span<const std::uint32_t> lanes, std::vector<std::uint32_t>& finished,
+                                      std::vector<runtime::PrefillStepResult>& results);
     /// Round boundary on the executor thread: gives back the reserve if another engine on the
     /// device asked, and reports whether the device is under pressure.
     bool kv_service_pressure() noexcept;

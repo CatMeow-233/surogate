@@ -2,6 +2,7 @@
 // fixed; snapshots use bounded host memory and restore into the admitted slot's pages.
 #include "family/impl/runtime/target_support.h"
 #include "family/impl/runtime/program.h"
+#include "surogate_fork/prefix_hold.h" // ledger T124
 
 namespace sinfer::family::detail::SINFER_FAMILY_RUNTIME_NS {
 
@@ -371,6 +372,84 @@ std::uint32_t ProgramImplCore::shared_prefix_pages() const noexcept {
     return pages;
 }
 
+// Fork (ledger T124): the in-flight hold's view of the cache (surogate_fork/prefix_hold.h). A capture
+// is in flight while its lane's cursor has not reached the planned boundary (capture_shared_prefix
+// resets the plan when the chunk gets there, whether or not the entry is taken), and only when the
+// cache would take it at the boundary (prefix_hold::lane_capture).
+std::optional<surogate_fork::prefix_hold::Capture> ProgramImplCore::hold_lane_capture(std::uint32_t lane) const {
+    const RequestControl& request = requests[lane];
+    if (request.lifecycle != Lifecycle::Prefilling || !request.prefill) { return std::nullopt; }
+    const SequenceState& sequence = sequences[lane];
+    return surogate_fork::prefix_hold::lane_capture(
+        true, request.prefill->shared_capture, request.prefill->shared_capture_hash, request.prefill->cursor,
+        sequence.kv ? sequence.kv->text.borrowed_pages() : 0U, shared_prefix_page_budget);
+}
+
+void ProgramImplCore::shared_prefix_captures_in_flight(
+    std::vector<std::pair<std::uint32_t, std::uint64_t>>& out) const {
+    out.clear();
+    if (shared_prefix_slots == 0) { return; }
+    for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
+        if (const auto capture = hold_lane_capture(lane)) { out.emplace_back(capture->pages, capture->hash); }
+    }
+}
+
+bool ProgramImplCore::plan_shared_prefix_leader(std::uint32_t lane, std::uint32_t pages, std::uint64_t hash,
+                                                std::uint32_t followers) noexcept {
+    if (shared_prefix_slots == 0 || lane >= max_concurrency || pages == 0) { return false; }
+    RequestControl& request = requests[lane];
+    if (request.lifecycle != Lifecycle::Prefilling || !request.prefill || request.target_only) { return false; }
+    RequestControl::Prefill& staged = *request.prefill;
+    if (staged.vision_plan) { return false; }
+    namespace ph = surogate_fork::prefix_hold;
+    const auto now = ph::Reservations::Clock::now();
+    const std::uint32_t hold_ms = ph::settings().hold_ms;
+    const auto hits_of = [&](std::uint64_t h) -> std::optional<std::uint32_t> {
+        const auto it = shared_prefixes.find(h);
+        return it == shared_prefixes.end() ? std::nullopt : std::optional<std::uint32_t>(it->second->hits);
+    };
+    const auto in_flight = [&](std::uint64_t h) {
+        for (std::uint32_t other = 0; other < max_concurrency; ++other) {
+            if (const auto capture = hold_lane_capture(other); capture && capture->hash == h) { return true; }
+        }
+        return false;
+    };
+    prefix_hold_reservations.prune(now, hold_ms, in_flight, hits_of); // erases only: does not throw
+    // Room without evicting an entry a follower still needs: captures in flight on other lanes and
+    // the entries the reservations protect hold their slots; the new prefix's own pages and those of
+    // the entries and the captures in flight stay within the page budget.
+    const SequenceState& sequence = sequences[lane];
+    const ph::LeaderInputs inputs{
+        .pages            = pages,
+        .hash             = hash,
+        .cursor           = staged.cursor,
+        .prompt_tokens    = staged.prompt_tokens,
+        .entry_exists     = shared_prefixes.contains(hash),
+        .planned_tokens   = staged.shared_capture,
+        .planned_hash     = staged.shared_capture_hash,
+        .others           = ph::in_flight_load(max_concurrency, lane,
+                                               [&](std::uint32_t other) { return hold_lane_capture(other); }),
+        .reserved_entries = ph::protected_entries(
+            shared_prefixes, [](const auto& item) { return item.first; },
+            [](const auto& item) { return item.second->hits; }, prefix_hold_reservations, now, hold_ms),
+        .slots            = shared_prefix_slots,
+        .borrowed_pages   = sequence.kv ? sequence.kv->text.borrowed_pages() : 0U,
+        .entry_pages      = shared_prefix_pages(),
+        .page_budget      = shared_prefix_page_budget,
+    };
+    const ph::LeaderPlan decision = ph::decide_leader(inputs);
+    if (decision == ph::LeaderPlan::Refuse) { return false; }
+    // Reserved first: the only step that allocates; a failure leaves the lane's plan as it was.
+    try {
+        prefix_hold_reservations.planned(hash, followers, now);
+    } catch (...) {
+        return false;
+    }
+    staged.shared_capture      = pages * static_cast<std::uint32_t>(kPagedKVPageSize);
+    staged.shared_capture_hash = hash;
+    return true;
+}
+
 void ProgramImplCore::drop_shared_prefixes() noexcept {
     if (shared_prefixes.empty()) { shared_prefix_storage.reset(); return; }
     // Pages a running or retained fork still borrows stay with it until it lets them go.
@@ -403,12 +482,23 @@ void ProgramImplCore::capture_shared_prefix(SequenceState& sequence, RequestCont
     const std::uint32_t owned = pages - sequence.kv->text.borrowed_pages();
     if (owned > shared_prefix_page_budget) { return; }
     // Make room: the least useful entry goes first (never hit, then least recently used).
+    // Fork (ledger T124): an entry the in-flight hold reserves for its followers goes last
+    // (prefix_hold::evict_first); with no reservation the order is upstream's.
+    const auto hold_now     = surogate_fork::prefix_hold::Reservations::Clock::now();
+    const auto hold_ms      = surogate_fork::prefix_hold::settings().hold_ms;
+    const auto hold_reserved = [&](const SharedPrefix& e) {
+        return prefix_hold_reservations.protects(e.hash, e.hits, hold_now, hold_ms);
+    };
     while (!shared_prefixes.empty() && (shared_prefixes.size() >= shared_prefix_slots ||
                                         shared_prefix_pages() + owned > shared_prefix_page_budget)) {
         auto victim = shared_prefixes.begin();
         for (auto it = shared_prefixes.begin(); it != shared_prefixes.end(); ++it) {
             const bool cold = it->second->hits == 0, victim_cold = victim->second->hits == 0;
-            if (cold != victim_cold ? cold : it->second->last_use < victim->second->last_use) { victim = it; }
+            if (surogate_fork::prefix_hold::evict_first(cold, it->second->last_use, hold_reserved(*it->second),
+                                                        victim_cold, victim->second->last_use,
+                                                        hold_reserved(*victim->second))) {
+                victim = it;
+            }
         }
         shared_prefixes.erase(victim);
         ++shared_prefix_revision;
@@ -419,13 +509,24 @@ void ProgramImplCore::capture_shared_prefix(SequenceState& sequence, RequestCont
         for (const auto& t : tensors) { bytes = (bytes + 255) / 256 * 256 + t.bytes(); }
         if (mtp) { bytes = (bytes + 255) / 256 * 256 + boundary_hidden.bytes(); }
         bytes = (bytes + 255) / 256 * 256;
+        // Fork (ledger T124): the one lazy allocation of the slots' state storage, on the trace, so a
+        // measurement can tell a cache that was never on from one that captured nothing.
+        static const bool storage_trace = std::getenv("SUROGATE_SERVE_SHARED_PREFIX_TRACE") != nullptr;
         try {
             shared_prefix_storage = std::make_shared<GpuPrefixStorage>(bytes, shared_prefix_slots);
         } catch (const std::exception&) {
             // Opportunistic like the host archive: no room for the states means no cache.
             (void)cudaGetLastError(); // the failed cudaMalloc must not fail a later launch check
+            if (storage_trace) {
+                std::fprintf(stderr, "shared-prefix: state storage of %.1f MiB (%u slots) failed; cache off\n",
+                             static_cast<double>(bytes) * shared_prefix_slots / 1048576.0, shared_prefix_slots);
+            }
             shared_prefix_slots = 0;
             return;
+        }
+        if (storage_trace) {
+            std::fprintf(stderr, "shared-prefix: state storage %.1f MiB (%u slots of %zu bytes)\n",
+                         static_cast<double>(bytes) * shared_prefix_slots / 1048576.0, shared_prefix_slots, bytes);
         }
     }
     // A plan that still holds an evicted entry keeps its slot until the plan is dropped.
@@ -483,6 +584,7 @@ void ProgramImplCore::capture_shared_prefix(SequenceState& sequence, RequestCont
                      tokens, sequence.lane, shared_prefixes.size() + 1, shared_prefix_pages() + owned);
     }
     shared_prefixes.emplace(hash, std::move(entry));
+    prefix_hold_reservations.captured(hash, surogate_fork::prefix_hold::Reservations::Clock::now()); // ledger T124
     ++shared_prefix_revision;
 }
 
