@@ -492,6 +492,13 @@ git log --oneline HEAD..MERGE_HEAD -- <文件>                # 上游改了什�
 - 解决：以上游为准，再把各处放回；表必须排在显式的 `SUROGATE_SERVE_NVFP4_CUTLASS` 与 GB10 规则之后。`test_nvfp4_sm120_table.py` pin 住上游的 tile 编号（`cutlass_tile_setting` 的解析与 `bench_nvfp4_routes.cpp` 的表）、stream-K tile 用 CUTLASS 的默认分解（头文件的 `stream_k_spreads` 照它写成）与 `streamk_workspace` 的存在。上游改 tile 编号、增加 tile、改 stream-K 的分解或工作区时，按新代码改头文件与工具；上游自己给 SM 12.0 做了按形状的小 token 规则时，比较两种做法，再决定是否删去 T98。实测行与上游无关，但 tile 编号变了要重新跑一次 route bench。
 - 测试：`fork/patches/tests/native/test_nvfp4_sm120_table.py`（`fork/dev test patches`，不需要 GPU）；GPU 上 ctest `sinfer_fork_nvfp4_sm120_widths_test`（`fork/native/tests/test-fork-nvfp4-sm120-widths.cpp`，serve 测试：六个 tile 在 2–63 的每个宽度上对 cuBLASLt）。它沿用 route bench 的 `Operands` 写法与 `linear_test_common.cpp` 的权重生成；上游改了这两处或让 route bench 自己检查所有宽度时（pin 住的是 `{8, 32, 128}` 那一行），按新代码改它或删去它。
 
+### T100、T101 原生 SFT 的 micro-batch 规划（`SUROGATE_FORK_MICRO_BATCH=auto`，默认关闭）与 `cpu_training` 的累加提示
+
+- 文件：`surogate/train/trainer.py`，T100 四处、T101 一处：`SurogateTrainerWrapper.__init__` 的第一条语句是局部导入并调用 `prepare_attempt(config, logger)`（必须在任何读取 config 的语句之前：`sft.py` 的显存不足重试用同一个 config 再建一次 wrapper）；T93 的 `plan_recompute` 调用之前局部导入并调用 `plan_micro_batch(self, config, logger, eval_files)`（必须在加载器、行打包器与 `check_step_budget` 之后，第一个 `SurogateTrainer(` 之前）；`run_training_loop` 里 `_batches_per_step` 的非 dispatch 分支改为 `self.total_batch_size // self.chunk_size`；`_load_training_microbatch` 的 `self.train_loader.load_batch(...)` 改为 `load_rows(self, ...)`；T101 在训练步之后的 `_maybe_shrink_stack_after_warmup()` 后面，`step == self.start_step` 时调用 `warn_cpu_training_accumulation`。代码在 `surogate/_fork/micro_batch_auto.py`，原因与 5090 检查见 [performance.md](performance.md#同样-b--ga-时更大的-micro-batchledger-t100t101)。
+- 反向回放：还没有做；照“测量依据”的方法补上，记进 T100 的 `conflict_history`。
+- 解决：以上游为准，再把五处放回。上游改了训练循环读加载器的方式（步开始的 `has_next(n)`、每个 micro-step 之前的 `has_next()`、`chunk_size` 作为加载器单位）时，`test_the_trainer_loop_issues_the_calls_the_host_check_models` 失败：按新循环改 `load_rows` 与主机检查 `micro_batch_loader_check.cpp` 的两个循环。上游改了损失的归一化（`global_norm.cu` 的 `token_scale`、`dsl_model.cpp` 的 `total_tokens`）或路由损失（`moe_losses.cu` 的 `inv_tokens`）时，`test_the_gradient_is_normalised_by_the_step_token_count` 或 `test_router_loss_gradients_fp64` 失败，重新判断 `runtime_values` 里的乘数。上游改了 `surogate/train/sft.py` 的 `train_with_oom_recovery`（不再复用同一个 config、改了减半的规则）时，`test_hooks_in_upstream_files` 的 pin 失败：按新做法重新判断 `prepare_attempt`。上游修好 `DataLoader` 跳过没有块的文件之后，`evaluation_limit` 可以删去。上游自己做了按显存选 micro-batch 时，比较两种做法，再决定是否删去 T100。
+- 测试：`fork/patches/tests/native/test_micro_batch_auto.py`（`fork/dev test patches`，不需要 GPU；主机检查需要 C++20 编译器、CUDA 头文件与 libcudart、fmt 与 nlohmann_json 头文件，没有时跳过）。
+
 ### 移动过的上游笔记与删除的文件
 
 - 上游修改已移动的笔记：没有冲突，修改合入 `docs/upstream-notes/` 中的文件。

@@ -189,6 +189,7 @@ Other hardware facts:
 - **Success.** ≥1.8x tok/s, identical loss for 100 steps, peak within ±1%.
 
 ### 2. cpu_training FFT: GA=1 with the largest micro-batch that fits
+- **Status: implemented as a measuring planner, opt-in (ledger T100: `SUROGATE_FORK_MICRO_BATCH=auto`; T101: the cpu_training warning).** For every native SFT run, not only cpu_training: each split (k×B, GA/k) is probed with a disposable trainer (T93's), the fastest one that keeps the margin wins if it is at least 3% faster per step, and with `recompute: auto` both are decided by step time. The training loader keeps its configured unit, so the rows, their order and resume positions are unchanged. The warning comes after the first step, not from sft_config.py, because only then is the free memory known. Not measured on a GPU: [performance.md](../performance.md#同样-b--ga-时更大的-micro-batchledger-t100t101).
 - **Evidence.**
   - On micro-steps ≥1, a serial BF16 add (dsl_grad_store.cpp:1055-1072) runs in `cudaLaunchHostFunc` on `side_stream`, the same stream that carries the H2D prefetch (compiled_ops.cpp:1093-1106). Backward then runs at host-loop speed.
   - On a desktop core that is ~80-115 ms per W8 layer against 26 ms of compute, adding +7.5-11 s per GA=4 step to 6 s of GPU work.

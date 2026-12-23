@@ -42,7 +42,7 @@
 | 项 | 内容 | 预期收益（5090，负载） | 置信度 | 工作量 | 本分支 |
 |---|---|---|---|---|---|
 | #1 | 不能捕获的 MoE 整步不再每步多跑一遍 eager 前向+反向 | 1.9–2.0 倍 tok/s（非 QLoRA、非预量化的 M10 SFT） | H | S | 已实现，默认开启（T20） |
-| #2 | `cpu_training` 全参微调用 GA=1 和放得下的最大 micro-batch | 同样每步 token 数时步时约快 1.6–1.9 倍（F8，前提是 B=8×2048 放得下） | M | S | 未做（只改配置，见 Z4） |
+| #2 | `cpu_training` 全参微调用 GA=1 和放得下的最大 micro-batch | 同样每步 token 数时步时约快 1.6–1.9 倍（F8，前提是 B=8×2048 放得下） | M | S | 已实现，默认关闭（T100：`SUROGATE_FORK_MICRO_BATCH=auto` 用探测训练器测各切分的步时间与空闲显存，所有原生 SFT 都可用；T101：`cpu_training` 在 GA>1 且显存有余时提示）；未测量，见 Z4 |
 | #3 | MoE GRPO colocate 用 `r3_corrected`（关闭 parity，R3 路由回放，TIS/CISPO）替代逐位 rollout parity | learner 步至少快 1.5 倍（G-MoE） | M | S | 未做 |
 | #4 | 重计算时不再把 MoE 中间张量复制进持久缓冲 | 峰值约 −15 GB（M10，BT=4096），每 micro-step 少约 31 GB 的 D2D（约 2–4%），可能决定 M10 放不放得下 | H | S | 已实现，默认关闭（T30） |
 | #5 | 长文档的确定性 dQ（先用现有的非确定性开关，再做整数网格的 dQ 后端） | 打包 24k+8k 行上注意力反向快 4.8–9.6 倍；2k 文档时 −2–3% | M | M | 未做（先跑 Z5） |
@@ -155,7 +155,7 @@ serve 组另有两个应同时启动的门槛实验，它们需要少量新代�
 
 ## 本分支实现的快速改进
 
-默认开启的只有五项，它们只去掉可证明是冗余或重复、结果不变的工作，每项都有恢复上游的开关：T11 的 `final`（对给定的 token 序列，每个请求的响应与上游相同；`SUROGATE_GRPO_DETOK=per_token` 恢复上游的循环）、T13（`SUROGATE_FORK_HOST_GRAD_MEMSET=1`）、T20（`SUROGATE_FORK_FORCE_GRAPH_WARMUP=1`）、T29（`SUROGATE_SHARED_SLEEP_KEEP_KV=1`）与 T92（`SUROGATE_FORK_CPU_NONBLOCK_REUSE=0`）。其余默认关闭，不设开关时与上游相同：T11 的 `incremental`、T12、T14 的两个开关、T15、T16、T30、T31、T34–T39、T42、T43、T46、T50、T58、T62、T63、T66–T68、T70、T71、T75、T78、T82、T85、T86、T89、T93 与 T94（T46 之后的见 [performance.md](../performance.md) 开头的主题表）；T74 只为上游拒绝的架构增加声明，没有开关。全部没有在 GPU 上运行过，下表的 5090 检查都未做；完整的设计、CPU 测量和检查步骤见 [performance.md](../performance.md) 中链接的一节。
+默认开启的只有五项，它们只去掉可证明是冗余或重复、结果不变的工作，每项都有恢复上游的开关：T11 的 `final`（对给定的 token 序列，每个请求的响应与上游相同；`SUROGATE_GRPO_DETOK=per_token` 恢复上游的循环）、T13（`SUROGATE_FORK_HOST_GRAD_MEMSET=1`）、T20（`SUROGATE_FORK_FORCE_GRAPH_WARMUP=1`）、T29（`SUROGATE_SHARED_SLEEP_KEEP_KV=1`）与 T92（`SUROGATE_FORK_CPU_NONBLOCK_REUSE=0`）。其余默认关闭，不设开关时与上游相同：T11 的 `incremental`、T12、T14 的两个开关、T15、T16、T30、T31、T34–T39、T42、T43、T46、T50、T58、T62、T63、T66–T68、T70、T71、T75、T78、T82、T85、T86、T89、T93、T94 与 T100（T46 之后的见 [performance.md](../performance.md) 开头的主题表）；T74 只为上游拒绝的架构增加声明，没有开关；T101 只在 `cpu_training` 累加且显存有余时打印一行提示，没有开关。全部没有在 GPU 上运行过，下表的 5090 检查都未做；完整的设计、CPU 测量和检查步骤见 [performance.md](../performance.md) 中链接的一节。
 
 | 改动 | 来源 | ledger | 开关 | 提交 | 5090 检查 |
 |---|---|---|---|---|---|

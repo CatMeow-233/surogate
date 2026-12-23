@@ -844,6 +844,7 @@ excluded = [
     "T30（MoE 中间张量）与 T20（MoE 整步预热）：只作用于 MoE；T30 还要求不开 saved-tensor offload，这个配置开着",
     "T34–T37（冻结权重的 FP8 操作数）：只作用于 fp8-hybrid 配方的冻结权重，这个配置是 bf16 全参",
     "T93（recompute: auto，容差类）：开了 offload_saved_tensors 与 offload_residual 时 auto 不探测、直接选 true，与默认相同",
+    "T100（SUROGATE_FORK_MICRO_BATCH=auto）：结果不同类（micro-batch 的切分改变求和顺序、dropout 与评估）；T101 只多一行日志，没有开关",
     "T50（评估打包）：packed 与默认相比是结果不同类（按 token 加权的 loss）",
 ]
 priority = 5
@@ -868,6 +869,7 @@ excluded = [
     "T36、T37（QLoRA 跳过反量化、直接转 E4M3）：只作用于 QLoRA 的存储格式，这个配方是 LoRA",
     "T31（回放跳过不读的 op）：fp8-hybrid 总是建 FP8 delayed scaling 的状态，T31 在这个配方下一个 op 也不跳（只在 bf16 与 nvfp4 下生效，见 T31-0.6b-bf16 与 T31-0.6b-fp4）",
     "T93（recompute: auto，容差类）：fp8-hybrid LoRA 加 fp8_weight_cache auto 时 auto 不探测、直接选 true，与默认相同",
+    "T100（SUROGATE_FORK_MICRO_BATCH=auto）：结果不同类（micro-batch 的切分改变求和顺序、dropout 与评估）；T101 只多一行日志，没有开关",
     "T50（评估打包）：packed 与默认相比是结果不同类",
     "T70、T71：结果不同类，也不作用于这个配方（8-bit AdamW 的 master、蒸馏损失）",
     "T13–T15、T39、T92：只作用于 cpu_training，在 ALL-cpu-8b 一行",
@@ -3675,3 +3677,91 @@ refute_text = "1 用户变慢：表外的代价（预热的工作区、日志或
 reads_text = "greedy 输出预期与 A 相同（1 token 的解码轮不经过表）；若有分歧，查哪一轮的 token 数落在 2–63：人工。"
 priority = 4
 est_s = 1800
+
+# -- T100/T101：同样 B × GA 时用更大的 micro-batch（SUROGATE_FORK_MICRO_BATCH=auto） --------------------------------
+
+[[experiment]]
+id = "T100-cpu-8b"
+topic = "T100"
+title = "cpu_training 8B 全参：SUROGATE_FORK_MICRO_BATCH=auto 对 B=2/GA=4"
+source = "fork/docs/performance.md#同样-b--ga-时更大的-micro-batchledger-t100t101"
+workload = "sft"
+model = "qwen3-8b"
+class = "different"
+vars = { base_yaml = "examples/training/cpu-offload.yaml", steps = "20" }
+set = { per_device_train_batch_size = "2", gradient_accumulation_steps = "4" }
+b = { env = { SUROGATE_FORK_MICRO_BATCH = "auto" } }
+b_expect = ['\[micro-batch\] B=\d+/GA=\d+ \(configured B=2/GA=4\)']
+compare = false
+primary = "step_ms"
+reads = ["step_ms", "tok_s", "peak_mib", "wall_s"]
+expect = [{ metric = "step_ms", verdict = "better" }]
+refute = [{ metric = "step_ms", verdict = "worse" }]
+pass = "规划选了更大的 micro-batch（B 日志的 [micro-batch] 一行），同样每步 token 时步时间短于默认：train-native #2 的估计是 1.6–1.9 倍（未测量），并应接近 Z4 的显式 B=8/GA=1；20 步内不 OOM。规划保留 B=2/GA=4 时两侧相同，记下 probe 行里各 split 的步时间与空闲显存。墙钟包含探测。"
+refute_text = "选了更大的 micro-batch 却更慢或中途 OOM：探测步时间或余量不代表真实运行，提高 SUROGATE_FORK_MICRO_BATCH_MARGIN_MIB 或 SUROGATE_FORK_MICRO_BATCH_PROBE_STEPS 再测。"
+reads_text = "[micro-batch] probe 各行（split、ms/step、最小空闲）与决定行；主机内存峰值用 sft-hostmem 另测：人工。"
+priority = 3
+est_s = 1500
+
+[[experiment]]
+id = "T100-lora-{m}"
+topic = "T100"
+title = "LoRA bf16（B=2/GA=4）：SUROGATE_FORK_MICRO_BATCH=auto 对默认"
+source = "fork/docs/performance.md#同样-b--ga-时更大的-micro-batchledger-t100t101"
+workload = "sft"
+model = "{m}"
+class = "different"
+matrix = { m = ["qwen3-0_6b", "qwen3-4b", "qwen3-8b"] }
+id_format = "T100-lora-{m}"
+vars = { base_yaml = "examples/sft/qwen3/qwen3-lora-bf16.yaml", steps = "50" }
+b = { env = { SUROGATE_FORK_MICRO_BATCH = "auto" } }
+b_expect = ['\[micro-batch\] B=\d+/GA=\d+ \(configured B=2/GA=4\)']
+compare = false
+primary = "tok_s"
+reads = ["tok_s", "step_ms", "peak_mib", "wall_s"]
+refute = [{ metric = "tok_s", verdict = "worse" }]
+pass = "B 不比默认慢（第 6 步起）；选了更大的 micro-batch 时 tok/s 高于默认，估计 0.6B 约 3–7%、8B 约 2% 以内（按代码的估计，未测量），所以 8B 上规划多半保留 B=2/GA=4（增益不到 3% 的门槛），这也是结果。50 步内不 OOM。"
+refute_text = "选了更大的 micro-batch 却在噪声之外更慢：探测的步时间不代表真实运行（常数以外的 batch、打包），提高 SUROGATE_FORK_MICRO_BATCH_MIN_GAIN。"
+reads_text = "[micro-batch] probe 各行与决定行，以及 B 侧 50 步的 loss 曲线与 A 的差（不同类，只记录）：人工。"
+priority = 4
+est_s = 900
+
+[[experiment]]
+id = "T100-joint-4b"
+topic = "T100"
+title = "recompute: auto 加 SUROGATE_FORK_MICRO_BATCH=auto 一起决定（Qwen3-4B LoRA）对只有 recompute: auto"
+source = "fork/docs/performance.md#同样-b--ga-时更大的-micro-batchledger-t100t101"
+workload = "sft"
+model = "qwen3-4b"
+class = "different"
+vars = { base_yaml = "examples/sft/qwen3/qwen3-lora-bf16.yaml", steps = "50" }
+a = { set = { recompute = "auto" } }
+b = { set = { recompute = "auto" }, env = { SUROGATE_FORK_MICRO_BATCH = "auto" } }
+b_expect = ['\[micro-batch\] B=\d+/GA=\d+', '\[recompute: auto\] recompute=(true|false): decided with SUROGATE_FORK_MICRO_BATCH=auto']
+compare = false
+primary = "tok_s"
+reads = ["tok_s", "step_ms", "peak_mib", "wall_s"]
+refute = [{ metric = "tok_s", verdict = "worse" }]
+pass = "B 不比 A（T93 单独按显存选）慢；按步时间比较的组合（例如 B=2 不重算对 B=8 重算）由 probe 各行给出，选中的那个在真实运行里也最快。50 步内不 OOM。"
+refute_text = "B 选的组合在真实运行里比 A 慢：探测的步时间排序不可靠，记下各 probe 行与两侧 tok/s。"
+reads_text = "两侧的 [recompute: auto] 行与 B 的 [micro-batch] probe 各行：人工。"
+priority = 4
+est_s = 1200
+
+[[experiment]]
+id = "T101-cpu-8b"
+topic = "T101"
+title = "cpu_training 在 GA>1 且显存有余时第一步之后的提示（Qwen3-8B 全参，B=2/GA=4）"
+source = "fork/docs/performance.md#同样-b--ga-时更大的-micro-batchledger-t100t101"
+mode = "record"
+workload = "sft"
+model = "qwen3-8b"
+class = "identical"
+vars = { base_yaml = "examples/training/cpu-offload.yaml", steps = "8" }
+a = { set = { per_device_train_batch_size = "2", gradient_accumulation_steps = "4" } }
+reads = ["step_ms", "peak_mib"]
+pass = "日志在第一步之后有一行 [micro-batch] cpu_training with gradient_accumulation_steps=4（空闲显存不少于余量时），全参时写的是 repeats the weight and gradient transfers，没有其他行为变化。"
+refute_text = "空闲显存明显多于 2 GiB 却没有这一行，或训练因它出错。"
+reads_text = "日志里的提示行与它写出的空闲显存：人工。"
+priority = 5
+est_s = 500

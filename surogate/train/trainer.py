@@ -286,6 +286,10 @@ class SurogateTrainerWrapper:
         return plan_stages(self.config.model_info.config, self.config.gpus)
 
     def __init__(self, config: SFTConfig, train_files: list[str], eval_files: list[str] | None = None):
+        # Fork ledger T100: another attempt with the same config (sft.py's OOM recovery) undoes an earlier plan.
+        from surogate._fork.micro_batch_auto import prepare_attempt
+
+        prepare_attempt(config, logger)
         self.config = config
         self._block_types = None
         self._train_vision = bool(config.train_vision and config.is_multimodal)
@@ -499,6 +503,12 @@ class SurogateTrainerWrapper:
             dataset_tokens=self.train_loader.num_tokens if self.train_loader else None,
             tokens_per_step=self.total_batch_size,
         )
+
+        # Fork ledger T100: SUROGATE_FORK_MICRO_BATCH=auto may trade accumulation for a larger micro-batch at the same
+        # B x GA (deciding recompute too when recompute: auto is on); the train loader keeps its configured unit.
+        from surogate._fork.micro_batch_auto import plan_micro_batch
+
+        plan_micro_batch(self, config, logger, eval_files)
 
         # Fork ledger T93: `recompute: auto` measures a disposable recompute-off trainer first.
         from surogate._fork.recompute_auto import plan_recompute
@@ -1421,7 +1431,8 @@ class SurogateTrainerWrapper:
             # Check if we need to advance epoch. Dispatch consumes _dpp_chunks loader batches
             # per step (gpus*bsz each, chunks already folds in grad-accum); other paths consume
             # gradient_accumulation_steps.
-            _batches_per_step = self._dpp_chunks if self._dispatch_pp else self.config.gradient_accumulation_steps
+            # Fork ledger T100: in loader chunks (GA unless SUROGATE_FORK_MICRO_BATCH planned a larger micro-batch).
+            _batches_per_step = self._dpp_chunks if self._dispatch_pp else self.total_batch_size // self.chunk_size
             if not self.train_loader.has_next(_batches_per_step):
                 self.train_loader.advance_epoch()
                 if not use_full_step_graphs:
@@ -1613,6 +1624,11 @@ class SurogateTrainerWrapper:
             # can use the Python post-step shrink path.
             if (not use_full_step_graphs) or (use_full_step_graphs and not self.config.use_cuda_graphs):
                 self._maybe_shrink_stack_after_warmup()
+            if step == self.start_step:
+                # Fork ledger T101: cpu_training accumulating while the card keeps memory free.
+                from surogate._fork.micro_batch_auto import warn_cpu_training_accumulation
+
+                warn_cpu_training_accumulation(self, logger)
 
             # Build structured metrics for this step
             step_time = time.time() - step_start
@@ -1974,7 +1990,10 @@ class SurogateTrainerWrapper:
 
     def _load_training_microbatch(self, inputs, targets, positions, *sidecars):
         """Preserve native batch geometry and optionally audit consumed input rows."""
-        self.train_loader.load_batch(inputs, targets, positions, *sidecars)
+        # Fork ledger T100: a planned micro-batch is read in loader chunks of the configured size.
+        from surogate._fork.micro_batch_auto import load_rows
+
+        load_rows(self, inputs, targets, positions, *sidecars)
         if os.environ.get("SUROGATE_AUDIT_TRAIN_BATCHES") == "1":
             record = {"epoch": self.train_loader.epoch(),
                       "rows": [hashlib.sha256(row.tobytes()).hexdigest() for row in inputs]}

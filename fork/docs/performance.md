@@ -32,6 +32,7 @@
 | [cpu_training 的非块权重与梯度](#cpu_training-的非块权重与梯度ledger-t92) | T92 |
 | [recompute: auto](#recompute-autoledger-t93) | T93 |
 | [原生 co-located GRPO 的 rollout 并发](#原生-co-located-grpo-的-rollout-并发ledger-t94) | T94 |
+| [同样 B × GA 时更大的 micro-batch](#同样-b--ga-时更大的-micro-batchledger-t100t101) | T100、T101 |
 
 尚未实现的改进项、要先在 5090 上跑的零代码实验和研究中发现的缺陷见[性能路线图](perf-roadmap/README.md)（2026 年 10 月无 GPU 的效率研究，按收益排序，标出各项在本分支的状态）。
 
@@ -2342,3 +2343,62 @@ python3 -I fork/tools/nvfp4_sm120_table.py from-bench <运行目录>/stdout.txt 
 1. T98-route-bench（先过 widths 检查：2–63 每个宽度上没有 `WRONG`），然后用上面的命令写出实测行，记下 SUMMARY（行规则对表的时间和）。否定：256 tile 在多数格上最快，或 cuBLASLt 在所有 4096 行以上的格上都最快（推导不成立，表只应放实测行）。
 2. 重新编译 serve，跑 T98-u1 到 T98-u16（Qwen3.5-9B NVFP4，A 不设开关，B 为 `table`）：4–16 用户生成 tok/s 至少 1.2 倍（路线图标准），1 用户与 A 相同（不经过表），512 token prompt 的 TTFT 不变；显存峰值多约 64 MiB（每个捕获线程一份 stream-K 工作区）。
 3. nsys：一轮内 CUTLASS kernel 的个数与 memset 节点（stream-K 每次调用清零屏障标志）；memset 节点使小形状变慢时，把那些形状的实测行改成 128swap 或 cuBLASLt。
+
+## 同样 B × GA 时更大的 micro-batch（ledger T100、T101）
+
+路线图 train-native #2，从 `cpu_training` 全参推广到所有原生 SFT 运行。很多配置用 `per_device_train_batch_size` B 加 `gradient_accumulation_steps` GA（上游的 LoRA 示例是 2 × 4），卡上留着大片空闲显存。B × GA 不变时，更大的 micro-batch 配更少的累加，用更少、更大的前向与反向跑同样的 token。
+
+### 依据与核查（按当前代码）
+
+- `cpu_training`：micro-step 1 起每层的主机 BF16 加法仍在 `dsl_grad_store.cpp` 的 `cudaLaunchHostFunc(copy_stream, &DslGradStore::accumulate_staged_layer, ...)`（`mMicroStep == 0` 才不走它）；权重流与梯度 D2H 每个 micro-step 重复一次。路线图按代码算出 F8 在 GA=4 时 H2D 每步 111 GB、D2H 55.6 GB，GA=1 时约 26 GB 与 13.9 GB，步时间约快 1.6–1.9 倍（估计，未测量）。T13–T15、T39、T92 只减轻这部分，不去掉它。这里瓶颈是 PCIe 与主机，更大的 micro-batch 减少总线上的字节，不需要更多带宽。
+- 显卡上常驻的 LoRA（估计，算式如下，未测量）：D8（Qwen3-8B，B=2、T=2048）每个 micro-step 4096 token；上游基准表的 3.8k tok/s 对应约 1.08 s。冻结权重约 16.4 GB（BF16），前向、重算回放与反向各读一遍，约 49 GB ÷ 1.79 TB/s ≈ 27 ms，即 2.5%，而且大多与计算重叠；k=4 时最多省下其中的四分之三，约 2%。D0.6（Qwen3-0.6B，30.1k tok/s，每 micro-step 约 136 ms）：权重 1.2 GB × 3 ≈ 2 ms（1.5%）；MLP GEMM 4096 × 3072 按 128 × 128 的 tile 是 768 个 tile、170 个 SM 上 4.5 波（向上取整 5 波，90%），16384 行时 3072 个 tile、18.1 波（19 波，95%）；每个 micro-step 约 1100 个 kernel，每个约 3 µs 的固定开销约 3.4 ms（2.5%）。合计估计 0.6B 约 3–7%，8B 约 2% 以内；cuBLAS 自己选 tile，波数只是量级。所以显卡常驻的运行多半只有几个百分点，门槛（默认 3%）以下规划保留配置；收益主要在 `cpu_training`，以及和 T93 一起决定重算的时候。
+- 损失的缩放（`fork/patches/tests/native/test_micro_batch_auto.py` 用源码 pin 检查）：LM head 的 dloss 每个有效 token 为 1（求和语义），优化器把所有 micro-step 的梯度之和乘以 1/ValidTokenCount（`global_norm.cu` 的 `token_scale = reduction_scale / valid`；CPU 优化器同样），不按 token 缩放时用 B × T × GA × world。两者在每种切分下都一样，梯度在精确算术下相同，只是求和顺序变了（更大的 GEMM 归约、更少的累加）。
+
+### 做法
+
+`SUROGATE_FORK_MICRO_BATCH=auto`（不设、空、`0` 或 `off` 与上游相同）。`surogate/_fork/micro_batch_auto.py` 的 `plan_micro_batch` 在 T93 的 `plan_recompute` 之前、第一个 `SurogateTrainer` 之前运行：
+
+1. 候选是 GA 的每个因子 k 给出的 (k × B, GA / k)；`lmhead_chunks` 与 `attn_bwd_chunks` 大于 1 时乘以 k，每块的行数不变。
+2. 每个候选用 T93 的一次性探测训练器测量：这次运行的选项加上候选的切分，`init_weights`，固定的伪随机 token（低于 1000 的 id），`SUROGATE_FORK_MICRO_BATCH_PROBE_STEPS`（默认 3，至少 2）个完整训练步；第一步（捕获、延迟分配）不计时，其余步里最快的一步是它的步时间，步后各卡最小的 `mem_free` 是它的显存数字。从 k=1（配置的切分）往上测，第一个留不下余量（`SUROGATE_FORK_MICRO_BATCH_MARGIN_MIB`，不设时用 T93 的 max(2 GiB, 卡的 6%)）或显存不足的候选之后不再测更大的。
+3. 留得下余量的候选中步时间最短的那个，比配置的切分快至少 `SUROGATE_FORK_MICRO_BATCH_MIN_GAIN`（默认 0.03）时采用，否则保留配置。最多测 `SUROGATE_FORK_MICRO_BATCH_MAX_PROBES`（默认 8）个。探测中的显存不足算作“放不下”；其他任何异常保留配置（T93 的 auto 也在等时，重算选 true，与 T93 失败时相同）。
+4. 同时开着 `recompute: auto`（T93）时一起决定：每个切分都测重算开，T93 的 `blockers()` 不拦时再测重算关（只测到重算开时放得下的最大 k），按步时间比较，因为小 micro-batch 不重算可能比大 micro-batch 重算更快。T93 的规划于是不再探测，另打印一行 `[recompute: auto] recompute=…: decided with SUROGATE_FORK_MICRO_BATCH=auto …`。这时重算的选择按时间、而不是 T93 单独时的“放得下就关”，两者可能不同。
+5. 不探测、保留配置：GA 为 1、dispatch-PP、蒸馏、`train_vision`、`sequence_chunks` > 1、`long_context`，以及 MoE，除非配置里写了 `router_aux_loss_coef: 0` 并明确写出 `router_z_loss_coef`（见“数值”）；会让某个评估文件一个块都没有的 k 也不测（见下）。
+6. 决定打印为 `[micro-batch] probe …` 各行（切分、ms/step、最小空闲）和一行 `[micro-batch] B=…/GA=… (configured B=…/GA=…): …`。
+7. 再试一次：`surogate sft` 遇到显存不足时（`sft.py` 的 `train_with_oom_recovery`）把同一个 config 的 B 减半、GA 加倍，再建一个新的 wrapper。规划过的运行里这两个数是规划写进去的。`SurogateTrainerWrapper.__init__` 的第一条语句 `prepare_attempt` 在建加载器之前把规划写过的值全部放回（采用了更大切分时连切分一起回到配置的 B/GA；还有两个分块数、路由系数、`recompute` 与 T93 的 `auto` 标志），之后这次运行不再规划：第一次重试跑配置的切分，再往后是上游对它的减半。日志里 `sft.py` 先打印它按规划值算出的新 B/GA，接着一行 `[micro-batch] another attempt with the same config (B=…/GA=… asked): back to the configured B=…/GA=…`。规划的运行成功结束时，`sft.py` 的 “Training completed with adjusted batch size” 一行写的是配置值到规划值（例如 2 → 8），那就是这次运行实际用的切分。
+8. 代价：每个候选一次训练器构建（权重随机初始化，不导入）加上探测步，决定行写出总耗时。`cpu_training` 的 8B 全参每次构建还要分配与释放主机上的 master 与优化器状态，每个探测步含 CPU 的优化器步；按路线图的步时间（GPU 约 6 s、CPU 步 2.6–4.3 s）估计每个候选约 1 分钟，三个候选约 3 分钟（估计，未测量），`T100-cpu-8b` 的 `wall_s` 记录它。
+
+数据：训练 `DataLoader` 在规划之前按配置的单位（gpus × B 行一块）建好，规划不重建它。`_load_training_microbatch` 改为调用 `load_rows`：规划了更大的 micro-batch 时，k 个块一次读一块，每块之前做配置的循环在每个 micro-step 之前做的 `has_next()`/`advance_epoch()`；步开始的检查改数加载器的块（`total_batch_size // chunk_size`，没有规划时就是 GA）。所以每个优化器步读到的行和顺序、epoch 在哪里结束（步开始时丢掉的尾巴、步中间的 epoch 结束）、checkpoint 里加载器的位置都与配置的切分相同，从 checkpoint 恢复时可以换另一种切分。主机检查 `fork/native/tests/host/micro_batch_loader_check.cpp` 用生产的 `dataloader.cpp` 按两种调用顺序读三个文件、十二个 epoch（文件比一步短、epoch 在步中间结束、尾巴被丢掉都出现），每一行与每步之后的加载器状态都相同；三个反例说明每一处都需要：整个 micro-batch 一次读会在 epoch 末尾读过最后一个文件，步检查数 micro-step 会读进本该丢掉的尾巴，按新单位建的加载器换了行的顺序。评估加载器按规划的单位重建（评估缓冲是规划的形状），所以周期评估（最多 100 批）读到最多 k 倍的行。写主机检查时发现上游的 `DataLoader` 在用完一个文件后只前进一次，不跳过下一个一个块都没有的文件（`load_seq` 这时按空的块列表取下标）；规划因此不让任何一个原本有块的评估文件在新单位下变成没有块。行打包换成规划的 slot 数的打包器。
+
+T101：`cpu_training`、GA > 1、规划没开时，第一个执行的训练步之后，最小 `mem_free` 不低于余量就打印一行警告（空闲显存、B × GA 与这个开关）。警告按模式写重复的是什么：全参时是权重与梯度的传输和主机上的梯度加法；LoRA 的 `cpu_training` 只设 `offload_master`（`sft_config.py`：LoRA 的梯度与优化器留在显卡上），重复的只有基础权重的流式传输。只多一行日志和一次 `get_gpu_info`，结果逐位相同；读不到显存信息时什么也不做。放在第一步之后而不是 `sft_config.py`，因为那时的空闲显存才说明更大的 micro-batch 有没有可能放得下。
+
+### 数值
+
+结果不同类，默认关闭。保留配置时（包括失败）运行就是配置的运行，只有一个例外：NVFP4 加 CUDA graph 时探测推进 T24 的进程级 SR 计数器，与 T93 的探测相同，SR 噪声与没有探测的运行不同。采用了更大的 micro-batch 时：
+
+- 交叉熵的梯度：同样的 token、同样的分母，求和顺序不同，只在舍入内相同；报告的 loss 同样。
+- LoRA dropout：掩码按 micro-step 与缓冲位置取种子（`moe_grouped_gemm_gate_up.cpp` 的 `micro_step * 10000u` 等），换切分就换掩码（同分布）。
+- MoE 路由损失：aux 与 z-loss 的梯度在每个 micro-step 内按 token 平均（`moe_losses.cu` 的 `inv_tokens`），再与交叉熵一起除以有效 token 数，所以每 token 的权重随 micro-step 数缩小。规划把 z 的系数乘以 k：fp64 模型（同一个测试）表明 z-loss 的梯度因此与配置的切分在精确算术下相同。aux 的梯度不能这样补：它用每个 micro-step 自己的专家占比 f，近乎均匀的路由下 f_e 与 Σ p·f 几乎相等，两者之差主要是每个 micro-step 的抽样噪声。按 `moe_losses.cu` 写的独立 fp64 模型（E=128、top-8、每个配置的 micro-step 4096 token、GA=4、k=4、随机路由 logits）里，规划的 aux 梯度与配置的之差的范数是配置梯度范数的 0.86 倍，k=2 时 0.67（`test_router_aux_gradient_of_another_split` 复现这两个数）。这是另一个正则项，不是舍入误差，所以 aux 系数不为 0 的 MoE 不规划。配置里没写 z 的系数（用模型的默认值）时同样不规划，因为不知道要乘的数。
+- FP8 delayed scaling：每个 micro-step 记一次 amax 历史，步数不同历史就不同。
+- 行打包：`plan_windows` 在更多的 slot 上分配，窗口布局不同（同样的行、文档仍互相隔离）。
+- 周期评估读更多的行，值不同；训练结束的完整评估读同样的文件，尾巴按新单位丢。
+- 步数、学习率计划、warmup、checkpoint 的步都不变（只依赖 B × GA）；不开行打包时 `tokens` 记录也不变。开行打包时 `tokens_processed` 是规划的 B × T × 波数（每波 k 倍的行），`Row packing step` 一行里的 “(N padded)” 按规划的 GA 计 micro-step，两者都与配置的切分不同。
+
+### 与已有开关的组合
+
+- T93：见“做法”第 4 条；本开关关着时 T93 不变。
+- T13–T15、T39、T92（`cpu_training`）：GA 变小后主机加法与 D2H 的次数变少，这些开关照常作用于剩下的 micro-step；GA=1 时 T14 的加法不再运行。
+- T35（FP8 缓存分层，按第一步的空闲显存填满）与 fp8-hybrid 的 `fp8_weight_cache: auto`：更大的 micro-batch 留下的空闲更少，缓存可能更小；探测按真实运行的方式做同样的决定，步时间里已经包含它的影响。
+- T50（打包评估）与行打包：都读重建后的评估加载器或打包器，照常工作。
+- T24（NVFP4 SR）：见上面的例外。
+- 蒸馏（T71）与 dispatch-PP：不探测。
+
+### RTX 5090 上的测量
+
+目录表 `fork/card/experiments.toml` 的 `T100-cpu-8b`、`T100-lora-{0.6B,4B,8B}`、`T100-joint-4b`、`T101-cpu-8b`：
+
+1. `T100-cpu-8b`：`examples/training/cpu-offload.yaml` 改 Qwen3-8B，B=2/GA=4，20 步，不设与设 `SUROGATE_FORK_MICRO_BATCH=auto`。记下各 probe 行与决定行。选了更大的 micro-batch 时第 6 步起的步时间应短于默认，路线图估计 1.6–1.9 倍（未测量），并接近 Z4 的显式 B=8/GA=1；慢了或中途 OOM 就否定探测或余量。主机内存峰值用 `sft-hostmem` 负载另测。
+2. `T100-lora-*`：`qwen3-lora-bf16.yaml`（B=2/GA=4），50 步。规划不应让 tok/s 变差；按上面的估计，0.6B 可能选更大的 micro-batch（约 3–7%），8B 多半保留配置。选了却更慢就提高门槛。
+3. `T100-joint-4b`：两侧都 `recompute: auto`，B 侧再加本开关；B 不应比 A 慢，probe 各行给出“小 batch 不重算对大 batch 重算”的实测排序。
+4. 正确性（不同类，只记录）：同一配置设开关跑两次 200 步，两次的决定相同时每步 loss 应逐位相同（探测不改变训练的随机数；NVFP4 加 graph 除外，见“数值”）。显式写成同一 B/GA 的运行不是对照：它的训练加载器按新单位建，读的行顺序不同。再与不设开关的 B=2/GA=4 比较 loss 曲线，差应在 bf16 的运行间噪声内（先跑两次不设开关的运行定噪声）。
+5. 恢复：B 侧在第 10 步保存 checkpoint，用不设开关的配置恢复，日志的加载器位置（epoch、file、chunk）应与不规划的运行在同一步相同。
+6. `T101-cpu-8b`：默认配置的日志在第一步之后应有一行 `[micro-batch] cpu_training with gradient_accumulation_steps=4`（空闲显存不少于余量时）。

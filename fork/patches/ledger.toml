@@ -2562,3 +2562,40 @@ tests = [
     "fork/native/tests/test-fork-nvfp4-sm120-widths.cpp",
 ]
 conflict_history = []
+
+[[topic]]
+id = "T100"
+title = "native SFT: SUROGATE_FORK_MICRO_BATCH=auto measures larger micro-batches at the same B x GA and keeps the fastest that fits"
+commits = []
+switch = "SUROGATE_FORK_MICRO_BATCH=auto (default unset/off/0: upstream). Candidates (k*B, GA/k) for every k dividing GA, lmhead_chunks and attn_bwd_chunks above 1 times k; each built as a disposable trainer (T93's _probe_trainer: run options, init_weights) and run SUROGATE_FORK_MICRO_BATCH_PROBE_STEPS (default 3, min 2) train_step_graphed steps on fixed pseudo-random tokens, the first untimed; probed from k=1 upwards, stopping at the first that leaves less than SUROGATE_FORK_MICRO_BATCH_MARGIN_MIB (default T93's max(2 GiB, 6%)) free or runs out of memory; the fastest that keeps the margin wins if it is SUROGATE_FORK_MICRO_BATCH_MIN_GAIN (default 0.03) faster per step than the configured split, else the configured values stay; at most SUROGATE_FORK_MICRO_BATCH_MAX_PROBES (default 8) probes; any other probe exception keeps the configured values. With recompute: auto (T93) also on, every split is probed with recompute on and (unless T93's blockers apply) off, the decision is made by step time, and T93's planner is left nothing. Not probed (configured kept): GA 1, dispatch_pp, distillation, train_vision, sequence_chunks > 1, long_context, MoE unless router_aux_loss_coef is 0 and router_z_loss_coef is explicit (z is multiplied by k: a per-micro-step mean; the aux gradient of another split is another regularizer, 0.5-0.9 of its norm away in an fp64 model), and k that would leave an evaluation file without a loader chunk. The train DataLoader keeps the configured unit and a planned micro-batch reads its k chunks one at a time with the per-chunk epoch check (same rows, order, epoch ends and checkpoint loader state as configured; a resume may use another split); the eval loader is rebuilt with the planned unit; row packing gets a packer with the planned slots. Another attempt with the same config (sft.py train_with_oom_recovery halves B and doubles GA and builds a new wrapper) first restores every value the plan wrote, the configured split too when a larger one was taken, and the planner stays off for the rest of the run. Results differ (class different, hence off): the CE gradient is the same sum over the same tokens divided by the same token count, but summed in another order; LoRA dropout masks, FP8 delayed-scaling histories, the row-packing layout and periodic evaluation (up to k times the rows) change, and under NVFP4 with CUDA graphs the probes offset T24's SR counters even when the configured split is kept"
+# train-native #2, generalised from cpu_training FFT to every native SFT run. trainer.py keeps four hunks: the
+# prepare_attempt(config, logger) call that opens SurogateTrainerWrapper.__init__ (before anything reads the config), the
+# plan_micro_batch(self, config, logger, eval_files) call before T93's plan_recompute (after the loaders, the row packer
+# and check_step_budget, before the first SurogateTrainer), the step check `_batches_per_step = ... else
+# self.total_batch_size // self.chunk_size` (GA for an unplanned run) and _load_training_microbatch calling load_rows
+# (upstream's single load_batch when no split is planned). The probe API is T93's; T93's own probe and decision rule
+# are unchanged when this switch is off. The host program fork/native/tests/host/micro_batch_loader_check.cpp drives
+# the production DataLoader through the configured and the planned call sequences. Found while writing it: upstream's
+# DataLoader does not skip a following file that holds no chunk (load_seq indexes an empty chunk list); the planner
+# keeps splits away from evaluation files that would hit it. Speed and memory: unmeasured, fork/card/experiments.toml T100-*.
+files = ["surogate/train/trainer.py"]
+fork_files = [
+    "surogate/_fork/micro_batch_auto.py",
+    "fork/native/tests/host/micro_batch_loader_check.cpp",
+    "fork/patches/tests/native/test_micro_batch_auto.py",
+]
+tests = ["fork/patches/tests/native/test_micro_batch_auto.py"]
+conflict_history = []
+
+[[topic]]
+id = "T101"
+title = "native SFT: cpu_training warns after the first step when it accumulates while the margin stays free"
+commits = []
+switch = "always on, log only: under cpu_training with gradient_accumulation_steps > 1 and SUROGATE_FORK_MICRO_BATCH not auto, the first executed step ends with one warning when the smallest mem_free is at least the margin (SUROGATE_FORK_MICRO_BATCH_MARGIN_MIB, else max(2 GiB, 6% of the card)); a failing get_gpu_info is ignored; results identical (nothing but a log line and one get_gpu_info call)"
+# train-native #2 'Boundary / switch': a GA > 1 warning for cpu_training. Placed after the first step rather than in
+# sft_config.py because only then does the free memory say whether a larger micro-batch could fit. One hunk in
+# trainer.py run_training_loop, after the post-step stack shrink.
+files = ["surogate/train/trainer.py"]
+fork_files = ["surogate/_fork/micro_batch_auto.py"]
+tests = ["fork/patches/tests/native/test_micro_batch_auto.py"]
+conflict_history = []
