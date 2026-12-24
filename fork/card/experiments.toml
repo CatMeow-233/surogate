@@ -5452,7 +5452,7 @@ args = ["--kv-cache-dtype", "fp8", "--max-num-batched-tokens", "{c}"]
 checks = [{ name = "ctest-t148", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_sampler_sort_tile_test$", "--output-on-failure"], expect = '100% tests passed', reject = 'No tests were found|\*\*\*Skipped|The following tests did not run' }]
 a = { env = { SUROGATE_SERVE_CONVERSATION_CHECKPOINTS = "1" } }
 b = { env = { SUROGATE_SERVE_CONVERSATION_CHECKPOINTS = "1", SUROGATE_FORK_SERVE_SORT_TILE = "16" } }
-b_expect = ["[fork T148] SUROGATE_FORK_SERVE_SORT_TILE=16: sampler sort keys booked for 16 columns"]
+b_expect = ['\[fork T148\] SUROGATE_FORK_SERVE_SORT_TILE=16: sampler sort keys booked for 16 columns']
 primary = "kv_tokens"
 reads = ["kv_tokens", "runtime_mib", "decode_tok_s", "ttft_p99_ms", "latency_p50_ms", "peak_mib"]
 expect = [{ metric = "kv_tokens", verdict = "better" }]
@@ -5475,7 +5475,7 @@ matrix = { u = [32] }
 id_format = "T148-sampled-llama-u{u}"
 vars = { users = "{u}" }
 b = { env = { SUROGATE_FORK_SERVE_SORT_TILE = "16" } }
-b_expect = ["[fork T148] SUROGATE_FORK_SERVE_SORT_TILE=16: sampler sort keys booked for 16 columns"]
+b_expect = ['\[fork T148\] SUROGATE_FORK_SERVE_SORT_TILE=16: sampler sort keys booked for 16 columns']
 primary = "output_tok_s"
 reads = ["output_tok_s", "tpot_p50_ms", "tpot_p99_ms", "requests_failed", "peak_mib"]
 expect = [{ metric = "output_tok_s", min_ratio = 0.98 }]
@@ -5497,11 +5497,11 @@ class = "identical"
 args = ["--batch-invariant", "--no-thinking"]
 vars = { users = "32", diff_conc = "32" }
 b = { env = { SUROGATE_FORK_SERVE_SORT_TILE = "16" } }
-b_expect = ["[fork T148] SUROGATE_FORK_SERVE_SORT_TILE=16: sampler sort keys booked for 16 columns"]
+b_expect = ['\[fork T148\] SUROGATE_FORK_SERVE_SORT_TILE=16: sampler sort keys booked for 16 columns']
 primary = "output_tok_s"
 reads = ["output_tok_s", "requests_failed", "peak_mib"]
 refute = [{ metric = "requests_failed", verdict = "worse" }]
-pass = "serve_sampled_diff（并发 32，156 个请求，13 种采样设置）的文本与 logprob 逐请求相同，没有请求失败。32 个 lane 同时解码时一轮有 17–32 列，排序与宽 kernel 分两个 tile（Qwen3 的 V 约 151,700–151,936，每个 tile 1 次排序 + 8 次归并 + 1 次宽 kernel）。"
+pass = "serve_sampled_diff（并发 32，144 个请求，12 种采样设置）的文本与 logprob 逐请求相同，没有请求失败。32 个 lane 同时解码时一轮有 17–32 列，排序与宽 kernel 分两个 tile（Qwen3 的 V 约 151,700–151,936，每个 tile 1 次排序 + 8 次归并 + 1 次宽 kernel）。"
 refute_text = "输出不同：tile 的 logits、config、位置或输出没有随 tile 移动，或排序键的缓冲区不够一个 tile（缺陷）。一轮超过 16 列是按负载推算的（32 个 lane、并发 32，没有按轮列数的日志）；lane 少于 17 时这个检查不经过 tile，不能算通过。"
 reads_text = "速度只作参考：--batch-invariant 本身较慢。"
 priority = 3

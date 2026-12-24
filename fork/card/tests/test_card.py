@@ -268,6 +268,14 @@ def _sort_launches_per_tile(vocab: int) -> int:
     src = (ROOT / "csrc/src/serve/ops/common/sampling_workspace.h").read_text(encoding="utf-8")
     items = int(re.search(r"kSamplerSortItems\s*=\s*(\d+)", src).group(1))
     assert re.search(r"kSamplerSortTile\s*=\s*256\s*\*\s*kSamplerSortItems", src)
+    # The schedule below is a copy of sampling_sort_launch: pin its one tile-sort launch and its merge loop, so an
+    # upstream change of the merge schedule fails here instead of leaving the card's launch counts stale.
+    sorted_src = (ROOT / "csrc/src/serve/ops/kernel/sampling_sorted.cuh").read_text(encoding="utf-8")
+    launch = sorted_src[sorted_src.index("sampling_sort_launch("):]
+    launch = launch[: launch.index("return input;")]
+    assert len(re.findall(r"<<<", launch)) == 2, "sampling_sort_launch: expected one tile sort and one merge launch"
+    assert "for (int64_t run = kSamplerSortTile; run < domain; run *= 2) {" in launch
+    assert "if (domain <= kSamplerSortTile) { return nullptr; }" in launch
     run, merges = 256 * items, 0
     while run < vocab:
         merges, run = merges + 1, run * 2
@@ -284,6 +292,52 @@ def test_t148_launch_counts_in_the_card_text_follow_the_vocabulary():
     # 27B, V = 248,077, B = 128 at T = 16: 8 tiles against upstream's one call.
     per = _sort_launches_per_tile(248_077)
     assert f"{8 * per} 次启动，上游 {per} 次，多 {7 * per} 次" in perf
+
+
+def test_t148_b_expect_matches_the_line_the_switch_prints():
+    """session.py runs re.search on b_expect: an unescaped '[fork T148]' is a one-character class and never matches.
+    The line is rebuilt from the fprintf format of sort_tile::tile() at T = 16."""
+    src = (ROOT / "fork/native/include/surogate_fork/sampler_sort_tile.h").read_text(encoding="utf-8")
+    body = src[src.index("inline std::int32_t tile()"):]
+    fmt = "".join(re.findall(r'"((?:[^"\\]|\\.)*)"', body[body.index("std::fprintf(stderr,"):body.index("kSwitch, parsed")]))
+    switch = re.search(r'kSwitch\s*=\s*"([^"]+)"', src).group(1)
+    line = fmt.replace("\\n", "").replace("%s", switch, 1).replace("%d", "16")
+    assert line.startswith("[fork T148] SUROGATE_FORK_SERVE_SORT_TILE=16: ")
+    rows = [e for e in _raw_catalog()["experiment"] if e["topic"] == "T148"]
+    assert rows
+    for e in rows:
+        assert e["b_expect"], e["id"]
+        for pat in e["b_expect"]:
+            assert re.search(pat, line, re.MULTILINE), f"{e['id']}: /{pat}/ does not match {line!r}"
+
+
+def test_fork_b_expect_escapes_the_log_bracket():
+    """Every fork log line starts with '[fork Tn]' or another bracket tag; a b_expect that starts with '[' is a
+    character class, not the tag."""
+    for e in _raw_catalog()["experiment"]:
+        for key in ("a_expect", "b_expect"):
+            for pat in e.get(key, []):
+                assert not pat.startswith("["), f"{e['id']}: {key} /{pat}/ starts with an unescaped '['"
+
+
+def test_t148_sampled_diff_counts_in_the_pass_text_follow_the_tool():
+    """serve_sampled_diff.py run sends len(PROMPTS) x len(VARIANTS) x --repeat requests; the card passes no
+    --repeat and no --penalties-only."""
+    import ast
+
+    tree = ast.parse((ROOT / "fork/patches/bench/serve_sampled_diff.py").read_text(encoding="utf-8"))
+    sizes = {n.targets[0].id: len(n.value.elts) for n in tree.body
+             if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name)
+             and n.targets[0].id in ("PROMPTS", "VARIANTS")}
+    repeat = next(c for c in ast.walk(tree) if isinstance(c, ast.Call) and c.args
+                  and isinstance(c.args[0], ast.Constant) and c.args[0].value == "--repeat")
+    default = next(k.value.value for k in repeat.keywords if k.arg == "default")
+    raw = _raw_catalog()
+    capture = " ".join(" ".join(c) for c in raw["workload"]["serve-sampled"]["capture"])
+    assert "--repeat" not in capture and "--penalties-only" not in capture
+    row = next(e for e in raw["experiment"] if e["id"] == "T148-sampled-q8b-bi")
+    n = sizes["PROMPTS"] * sizes["VARIANTS"] * default
+    assert f"{n} 个请求，{sizes['VARIANTS']} 种采样设置" in row["pass"]
 
 
 EVAL_KEYS = ("eval_steps", "validation_datasets", "validation_split_ratio")
