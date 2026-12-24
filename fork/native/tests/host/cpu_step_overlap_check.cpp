@@ -35,6 +35,7 @@
 
 #include <cuda_bf16.h>
 #include <omp.h>
+#include <sched.h>
 
 #include "runtime/optimizers/cpu_adamw.h"
 #include "surogate_fork/cpu_adamw_checkpoint.h"
@@ -329,8 +330,9 @@ static_assert(3 * kPipelinedHidden * kPipelinedHidden > static_cast<long>(suroga
 // Steps `steps` times serially and pipelined; after every pipelined start a reader thread reads the masters in the
 // next forward's order through wait_master, and compares each with the serial bytes as soon as its wait returns.
 // `worker_threads` > 0 sets the worker thread's OpenMP thread count (omp_set_num_threads inside a job: the worker is a
-// std::thread and keeps OMP_NUM_THREADS otherwise) and requires a large slot to get a team of more than one thread
-// (at most that many) when more than one is asked and the machine has them.
+// std::thread and keeps OMP_NUM_THREADS otherwise) and requires a large slot to get a team of at most that many
+// threads, and of more than one whenever the worker's share can be: min(asked, CPUs in its mask / 2) >= 2, because
+// OmpTeam divides the mask by its sharers and this thread, which ran the reference step's regions, may be one.
 std::string compare_pipelined(ETensorDType master_dtype,
                               ETensorDType grad_dtype,
                               bool tied,
@@ -347,20 +349,26 @@ std::string compare_pipelined(ETensorDType master_dtype,
     if (worker_threads > 0) {
         static int setup_master = 0;
         int team = 0;
+        int mask_cpus = 0;
         std::vector<pl::Job> setup;
         setup.push_back({&setup_master, 0, [&] {
                              omp_set_num_threads(worker_threads);
+                             cpu_set_t mask;
+                             CPU_ZERO(&mask);
+                             if (sched_getaffinity(0, sizeof(mask), &mask) == 0) mask_cpus = CPU_COUNT(&mask);
                              const surogate_fork::OmpTeam t(3 * kPipelinedHidden * kPipelinedHidden);
                              team = t.threads;
                          }});
         pipeline.start(std::move(setup));
         pipeline.drain();
-        // OmpTeam shares the CPUs with callers that ran regions shortly before (this thread's reference step), so the
-        // team may be smaller than asked; it must be a team whenever more than one thread was asked and exists.
-        const bool want_team = worker_threads > 1 && omp_get_num_procs() > 1;
-        if (team > worker_threads || (want_team ? team < 2 : team != 1)) {
+        // OmpTeam gives the worker the CPUs of its mask divided by its sharers, and this thread, which ran the
+        // reference step's regions shortly before, may count as one: the share is at least mask_cpus / 2. A team of
+        // two or more is required only when that share and the ask both allow it (4 CPUs or more for any ask > 1);
+        // with 2 or 3 CPUs the team may be 1 or more, never more than asked.
+        const int floor_share = std::min(worker_threads, mask_cpus / 2);
+        if (team < 1 || team > worker_threads || (floor_share >= 2 && team < 2)) {
             return "the worker's team for a qkv slot has " + std::to_string(team) + " threads with " +
-                   std::to_string(worker_threads) + " asked";
+                   std::to_string(worker_threads) + " asked and " + std::to_string(mask_cpus) + " CPUs in its mask";
         }
     }
     for (int s = 1; s <= steps; ++s) {
