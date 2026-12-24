@@ -268,7 +268,7 @@ def test_a_waiting_request_whose_client_left_is_never_admitted(serve):
         assert first.result().status_code == third.result().status_code == 200
     assert service.admitted == service.model.order == [3, 5]
     assert service.server.summary()["admission_disconnected_waiting"] == 1
-    assert service.server.active == 0
+    until(lambda: service.server.active == 0)  # the lane is given back just after the reply is sent
 
 
 @pytest.mark.parametrize("abort", ["1", "0"])
@@ -294,7 +294,7 @@ def test_an_admitted_request_stops_when_its_client_leaves(serve, abort):
     else:
         assert service.model.steps[3] == 1500
         assert service.server.summary()["admission_aborted_running"] == 0
-    assert service.server.active == 0
+    until(lambda: service.server.active == 0)  # the lane is given back just after the reply is sent
     # The lane is free again after the next publication.
     service.server.publish("policy", [], 1)
     assert requests.post(service.url, json=body(4), timeout=10).status_code == 200

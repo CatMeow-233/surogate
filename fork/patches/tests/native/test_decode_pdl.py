@@ -699,7 +699,7 @@ def test_sass_checker_run_of_the_serve_build(nvcc_objects):
     subprocess.run(["ar", "rcs", str(archive), *map(str, objects)], check=True)
     cmake = _read(FORK_CMAKE)
     block = cmake[cmake.index("add_test(NAME sinfer_fork_decode_pdl_sass_test") :]
-    block = block[: block.index('$>")')]  # this add_test alone; T145's follows it
+    block = block[: block.index("COMMAND_EXPAND_LISTS)")]  # this add_test alone; T145's follows it
     assert f'--select "{SASS_SELECT}"' in block
     assert "--min-arch 90 --expect-per-arch 34 --require-trigger" in block
     assert block.count("$<FILTER:$<TARGET_OBJECTS:sinfer_ops>,INCLUDE,") == 2  # one argument per object
