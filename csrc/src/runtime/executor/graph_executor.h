@@ -56,6 +56,9 @@ struct FP4WeightCacheEntry;
 namespace surogate_fork::fp8_frozen {
 struct CachePlan;  // fork ledger T35 (fork/native/include/surogate_fork/fp8_frozen_policy.h)
 }  // namespace surogate_fork::fp8_frozen
+namespace surogate_fork::fp8_trainable {
+struct State;  // fork ledger T135 (fork/native/include/surogate_fork/fp8_trainable_images.h)
+}  // namespace surogate_fork::fp8_trainable
 
 namespace dsl {
 
@@ -521,6 +524,11 @@ private:
     void fork_frozen_base_convert_at_compile();
     void fork_frozen_base_convert(bool in_capture);
     bool mForkFrozenBaseDone = false;
+    // fork ledger T135: FP8 images of trainable block weights (SUROGATE_FORK_FP8_TRAINABLE_CACHE=1;
+    // fork/native/src/fp8_trainable_images.cpp)
+    void fork_fp8_trainable_forward(const ExecutionRequest& request, int world_size);
+    void fork_fp8_trainable_backward_done(const ExecutionRequest& request);
+    std::shared_ptr<surogate_fork::fp8_trainable::State> mForkFp8Trainable;
 
     // Pre-computed layer boundaries for predictable prefetch
     struct LayerBoundary {

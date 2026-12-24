@@ -5714,3 +5714,51 @@ refute_text = "有行超过 30 ms，或条目未命中远多于模拟（几倍�
 reads_text = "graph-lru: miss 各行在服务端日志里，人工统计：条目未命中数、实例化次数、ms 的分布。"
 priority = 3
 est_s = 600
+
+[[experiment]]
+id = "T135-fft-06b"
+topic = "T135"
+title = "fp8-hybrid 全参：可训练块权重的 FP8 图像每步只建一次（Qwen3-0.6B，GA=4，gradient_dtype bf16，对照逐次量化）"
+source = "fork/docs/performance.md#可训练权重的-fp8-图像t135"
+workload = "sft"
+model = "qwen3-0_6b"
+class = "identical"
+vars = { base_yaml = "examples/training/full-finetune.yaml", steps = "50" }
+set = { recipe = "fp8-hybrid", gradient_dtype = "bf16" }
+a = { env = {} }
+b = { env = { SUROGATE_FORK_FP8_TRAINABLE_CACHE = "1" } }
+b_expect = ["\\[fork T135\\] SUROGATE_FORK_FP8_TRAINABLE_CACHE=1: FP8 images of [0-9]+ trainable block weights"]
+b_reject = ["SUROGATE_FORK_FP8_TRAINABLE_CACHE=1: not applied"]
+primary = "step_ms"
+reads = ["step_ms", "tok_s", "peak_mib"]
+expect = [{ metric = "step_ms", verdict = "better" }]
+refute = [{ metric = "step_ms", verdict = "worse" }]
+pass = "先确认两次 A 逐位相同；B 每步 loss 与梯度范数（以及评估 loss）与 A 逐位相同；日志有 FP8 images 一行、没有 not applied；步时间短于 A（估计 约 1.5–4%，每 micro-step 约 2–5 ms，未测量）；显存峰值多出约 0.9 GB（每块参数 2 字节），不更多；峰值里包括普通 AdamW 约 4.8 GB 的状态（8 字节/参数），它在第一个前向的显存检查之后才分配，检查看不到。"
+refute_text = "两次 A 逐位相同而 B 有一位不同（设 SUROGATE_DEBUG_MATMUL_HEURISTICS=1 看 GEMM 算法是否因图像地址而不同），评估 loss 不同，B 显存不足而 A 不会，或步时间不变短。"
+reads_text = "nsys stats --report cuda_gpu_kern_sum：quantize_with_abs_max_kernel 与 reduce_abs_max_kernel 每步少 28×4×(2×GA−1) 次，transpose_kernel 少 28×4×(GA−1) 次：人工。"
+priority = 4
+est_s = 1200
+
+[[experiment]]
+id = "T135-fft-17b"
+topic = "T135"
+title = "fp8-hybrid 全参：可训练块权重的 FP8 图像每步只建一次（Qwen3-1.7B，GA=4，gradient_dtype bf16，adamw_8bit，对照逐次量化）"
+source = "fork/docs/performance.md#可训练权重的-fp8-图像t135"
+workload = "sft"
+model = "qwen3-1_7b"
+class = "identical"
+vars = { base_yaml = "examples/training/full-finetune.yaml", steps = "50" }
+set = { recipe = "fp8-hybrid", gradient_dtype = "bf16", optimizer = "adamw_8bit" }
+a = { env = {} }
+b = { env = { SUROGATE_FORK_FP8_TRAINABLE_CACHE = "1" } }
+b_expect = ["\\[fork T135\\] SUROGATE_FORK_FP8_TRAINABLE_CACHE=1: FP8 images of [0-9]+ trainable block weights"]
+b_reject = ["SUROGATE_FORK_FP8_TRAINABLE_CACHE=1: not applied"]
+primary = "step_ms"
+reads = ["step_ms", "tok_s", "peak_mib"]
+expect = [{ metric = "step_ms", verdict = "better" }]
+refute = [{ metric = "step_ms", verdict = "worse" }]
+pass = "先确认两次 A 逐位相同；B 每步 loss 与梯度范数（以及评估 loss）与 A 逐位相同；日志有 FP8 images 一行、没有 not applied；步时间短于 A（估计 约 1.5–4.5%，每 micro-step 约 4–12 ms，未测量）；显存峰值多出约 2.8 GB（每块参数 2 字节），不更多，且峰值（含第一个前向之后才分配的优化器状态）低于卡的容量。用 adamw_8bit：配置里的普通 AdamW 有约 13.8 GB 状态（8 字节/参数），按静态估计 A 已常驻约 27.5 GB，B 加上图像多半在分配优化器状态时显存不足，而第一个前向的检查看不到它。"
+refute_text = "两次 A 逐位相同而 B 有一位不同（设 SUROGATE_DEBUG_MATMUL_HEURISTICS=1 看 GEMM 算法是否因图像地址而不同），评估 loss 不同，B 显存不足而 A 不会（在 adamw_8bit 下；普通 AdamW 下这是预期的，不算否定），或步时间不变短。"
+reads_text = "nsys stats --report cuda_gpu_kern_sum：quantize_with_abs_max_kernel 与 reduce_abs_max_kernel 每步少 28×4×(2×GA−1) 次，transpose_kernel 少 28×4×(GA−1) 次：人工。"
+priority = 4
+est_s = 1500

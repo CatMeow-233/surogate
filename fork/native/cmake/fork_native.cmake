@@ -34,6 +34,7 @@ function(surogate_fork_configure_common target)
         "${SUROGATE_FORK_NATIVE_DIR}/src/lmhead_passes.cu")
     target_sources(${target} PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/src/keep_attention_dispatch.cpp")   # T117: kept att/lse
     target_sources(${target} PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/src/keep_gemm_dispatch.cpp")   # T130: kept projection outputs
+    target_sources(${target} PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/src/fp8_trainable_images.cpp")   # T135: trainable FP8 images
     # T110: per-tensor FP8 GEMM on the unit-scale block-scaled instruction (kernels.cpp's dispatcher calls it)
     target_sources(${target} PRIVATE
         "${SUROGATE_FORK_NATIVE_DIR}/src/fp8_bs_gemm.cu"

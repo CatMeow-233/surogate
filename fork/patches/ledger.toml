@@ -4059,3 +4059,48 @@ fork_files = [
 ]
 tests = ["fork/patches/tests/native/test_replay_dce_fp8_delayed.py", "fork/patches/tests/native/test_replay_live_mask.py"]
 conflict_history = []
+
+[[topic]]
+id = "T135"
+title = "fp8-hybrid: FP8 images of trainable block weights, rebuilt once per optimizer step (roadmap #25a)"
+commits = ["0fb51b28", "ddd1cf99"]
+switch = "SUROGATE_FORK_FP8_TRAINABLE_CACHE=1 (default unset or 0: upstream's per-call quantization of every trainable weight); any other value throws std::invalid_argument naming the variable at the first forward request; read once per GraphExecutor. Applies under fp8-hybrid on one GPU to every trainable BF16 rank-2 block weight that upstream's FP8 caches would cover for a frozen weight (for_each_fp8_cacheable_weight: block matmul weights, not the gate half, not skipped layers, not released by T113, not streamed); one stderr line when a training forward first builds both images, one when the run refuses (not fp8-hybrid, more than one GPU, nothing admitted, the first forward that needs the images is captured -- a full-step graph without an eager warmup, which keeps the per-call path for the run -- or images larger than the free memory minus upstream's Auto margin max(2 GiB, 10%)). The memory check at the first forward cannot see optimizer state, allocated later (before the full-step capture or at the first update): plain AdamW is 8 B per parameter (about 4.8 GB for Qwen3-0.6B, 13.8 GB for 1.7B, more than the 3.2 GB margin of a 32 GB card), so a passed check can still end in an OOM when that state is allocated; that is the expected failure mode, not a `not applied` line, and the 1.7B card row uses adamw_8bit for that reason. Bit-identical by construction (the images are the operands the per-call path builds from the same weight value, with the same kernels); not confirmed on a GPU; off by default because it keeps +2 B per block parameter resident (0.88 GB for Qwen3-0.6B, 2.8 GB for 1.7B) and can be slower where forwards outnumber steps (GRPO scoring rebuilds the forward images at every forward request that is not a training forward)"
+# Roadmap #25a (N1i-4 of the floor analysis). Upstream's FP8 caches refuse trainable weights (they are built once and
+# never invalidated), so fp8-hybrid full fine-tuning runs abs_max + quantize_with_abs_max per forward use (and per
+# recompute replay) and abs_max + quantize + transpose + scale copy per dgrad, for every block weight and micro-step:
+# 6 (recompute off) or 8 (on) launches and about 12 (17) B per parameter per micro-step. The weight scale is JIT (the
+# weight's own amax; delayed scaling touches inputs only), so between two writes every call builds the same bytes.
+# Under the switch GraphExecutor::fork_fp8_trainable_forward (fork/native/src/fp8_trainable_images.cpp) writes the
+# forward image (abs_max, quantize_with_abs_max) and W^T (transpose of that image, scale copy) into mFP8WeightCache and
+# mFP8WeightCacheT, where the dispatch already looks (initialized entries only); 4 launches and about 7 B per
+# parameter per optimizer step. The contract (fp8_trainable_images.h, host-tested) replaces the per-tensor version
+# counter of the analysis's plan, which a graph replay could not keep (the full-step graph replays the optimizer and
+# the forwards without host code): host decisions only, recorded into a capture where the eager run makes them. A
+# training forward at micro-step 0 rebuilds both images unconditionally (every weight writer -- optimizer updates and
+# their work-copy refresh, checkpoint and weight import, LR-0 steps -- runs between a last backward and the next
+# micro-step 0); a training forward at k > 0 keeps them inside the window the last backward closes, and rebuilds
+# otherwise; every other forward (evaluation, scoring) rebuilds the forward image, because it may follow a write
+# without a training forward and an executor forward graph captured in training may be replayed for it. No image is
+# allocated while the main stream is capturing; when the first forward that needs them is captured, the run is
+# refused (that graph keeps the per-call path for good; later images would serve evaluation only). Not supported:
+# a weight written inside an accumulation window. Not built: N1i-5, an FP8 trainable LM head (changes numerics;
+# needs the card's loss A/B; the head path is T107/T134's): only block weights are admitted, so find_cached_lm_head
+# never finds a trainable head. Estimate, unmeasured: -2 to -5 ms (0.6B) and -4 to -12 ms (1.7B) per 4096-token
+# micro-step at GA 4 (less at GA 1, more with recompute on), L2 reuse of the 25-50 MB block weights being the main
+# uncertainty. Hooks: graph_executor.h (forward declaration, two members, the state pointer), graph_executor.cpp
+# (include; fork_fp8_trainable_forward right before execute_forward(request.batch, ...) after the decode branch;
+# fork_fp8_trainable_backward_done after the backward). CPU proof: test_fp8_trainable_images.py compiles the real
+# header and checks every GEMM operand against the per-call operand in eager, full-step-graph, executor-graph and
+# no-warmup capture orders, with evaluation, LR 0, a checkpoint load, short and abandoned windows; two header
+# mutations make it fail (fork/docs/performance.md "可训练权重的 FP8 图像（T135）").
+files = [
+    "csrc/src/runtime/executor/graph_executor.h",         # shared with T1, T17, T18, T35, T113
+    "csrc/src/runtime/executor/graph_executor.cpp",       # shared with T17, T18, T35, T113, T117, T134 and others
+]
+fork_files = [
+    "fork/native/include/surogate_fork/fp8_trainable_images.h",
+    "fork/native/src/fp8_trainable_images.cpp",
+    "fork/patches/tests/native/test_fp8_trainable_images.py",
+]
+tests = ["fork/patches/tests/native/test_fp8_trainable_images.py"]
+conflict_history = []

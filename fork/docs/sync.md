@@ -705,6 +705,14 @@ git log --oneline HEAD..MERGE_HEAD -- <文件>                # 上游改了什�
 - 解决：以上游为准，再放回这几处（先放 T31）。逐位相同的论证依赖这些上游事实，`test_replay_dce_fp8_delayed.py` 把它们 pin 住：记录是对 float 位的无符号 `atomicMax`（`handle_absmax_reduction`）；`begin_step` 只在 micro step 0 清零记录；只有优化器步里的 `delayed_scaling_update` 读记录；delayed scaling 下 SwiGLU、融合 gate/up 与融合残差 norm 不预量化；down 投影记录 `FWD_SWIGLU`。上游让记录变成覆盖写或求和、在前向与回放之间更新 scale、按调用计数、让反向读 FP8 前向缓冲，或改了 `fp8_quantizer_index` 的映射时，T131 不再成立，先关掉再重新判断；上游自己在回放中跳过这些 op 时删去 T131。
 - 测试：`fork/patches/tests/native/test_replay_dce_fp8_delayed.py`；GPU 检查见 [performance.md](performance.md#fp8-delayed-scaling-下的回放掩码t131)。
 
+### T135 可训练权重的 FP8 图像（`SUROGATE_FORK_FP8_TRAINABLE_CACHE=1`，默认关闭）
+
+- 文件：`csrc/src/runtime/executor/graph_executor.h`（`surogate_fork::fp8_trainable::State` 的前置声明；`mForkFrozenBaseDone` 之后两个成员函数声明与 `mForkFp8Trainable`）；`csrc/src/runtime/executor/graph_executor.cpp`（一行 include；`execute_forward(const ExecutionRequest&)` 中解码分支之后、`try { execute_forward(request.batch, ...)` 之前的 `fork_fp8_trainable_forward(request, comm.world_size())`；`execute_backward(const ExecutionRequest&)` 中反向之后、`mActiveExecutionRequest = nullptr;` 之后的 `fork_fp8_trainable_backward_done(request)`）。逻辑在 `fork/native/include/surogate_fork/fp8_trainable_images.h` 与 `fork/native/src/fp8_trainable_images.cpp`。原因与 5090 检查见 [performance.md](performance.md#可训练权重的-fp8-图像t135)。
+- 反向回放：还没有做；照“测量依据”的方法补上，记进 T135 的 `conflict_history`。
+- 解决：以上游为准，再把这三处放回；前向那一行必须在前向运行之前、在执行器自己的图捕获之外（`execute_forward(B, T, ...)` 里的 `trace_or_execute_cuda_graph_with_stack` 之前），反向那一行在反向之后。`test_fp8_trainable_images.py` 的 pin 检查图像要复现的上游代码：recipe 前向与 dgrad 的逐次量化（`abs_max`、`quantize_with_abs_max`、`transpose`、scale 拷贝、只对 BF16 权重、(K, N) 缓存当作 W^T）、分派只读 initialized 的缓存条目、`get_fp8_cached_weight(_transposed)` 继续拒绝可训练权重、`for_each_fp8_cacheable_weight` 只枚举块权重、评估请求设 `reduce_loss_on_completion` 而训练前向不设。上游改了其中任何一项（例如权重改用 delayed scaling、dgrad 改用融合的量化转置、缓存开始接受可训练权重或有了自己的失效机制、新增一个在累加窗口中间写权重的地方）时，先确认图像仍与逐次量化逐字节相同、重建时机仍覆盖每个写入者，再改头文件的 `Contract` 或 `rebuild`；上游自己缓存了可训练权重的图像时，比较两种做法，再决定是否删去 T135。
+- 上游的整步 graph 预热或优化器状态的分配时机变了时（`py_train.cpp` 的 `run_warmup`、`prepare_optimizer_state_for_graph`），重新核对 `fp8_trainable_images.h` 的 `admission`（捕获中第一次需要图像时拒绝）与 performance.md 里“检查看不到优化器状态”的说明。
+- 测试：`fork/patches/tests/native/test_fp8_trainable_images.py`（`fork/dev test patches`，需要 C++17 编译器，不需要 GPU）。
+
 ### 移动过的上游笔记与删除的文件
 
 - 上游修改已移动的笔记：没有冲突，修改合入 `docs/upstream-notes/` 中的文件。
