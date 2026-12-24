@@ -3734,7 +3734,7 @@ conflict_history = []
 id = "T136"
 title = "serve: ordinary decode graph executables kept for at most K batch sizes (LRU), instantiated on first use"
 commits = ["43ecfb6a"]
-switch = "SUROGATE_FORK_SERVE_GRAPH_LRU=K (an integer in [1, 4096]; default unset: upstream, one executable per (batch size, topology class) of the ordinary and the chained family instantiated at startup and booked as ordinary_graph_allowance_per_lane_bytes x decode_batch_capacity x round flavors; set, every definition is kept but executables only for the K most recently used batch sizes per round flavor, one entry covering both families and every class of a batch size, and the plan books min(K, capacity) batch sizes; acts only on engines without a draft head whose decode batch capacity is larger than K (lowers()), elsewhere nothing changes; a malformed value throws at plan time for every plan; read once per process and printed once; rounds are bit-identical (each batch size replays an executable instantiated from its own captured definition, as upstream's rebuild on a profile switch does), but a miss instantiates and uploads before its round (time, unmeasured) and the KV capacity an automatic plan resolves to grows, which can change admission and preemption under memory pressure; where it lowers the allowance, the startup refuses when the graphs exceed it also when the driver cannot attribute the footprint; SUROGATE_FORK_SERVE_GRAPH_LRU_TRACE=1 prints every miss with its time)"
+switch = "SUROGATE_FORK_SERVE_GRAPH_LRU=K (an integer in [1, 4096]; default unset: upstream, one executable per (batch size, topology class) of the ordinary and the chained family instantiated at startup and booked as ordinary_graph_allowance_per_lane_bytes x decode_batch_capacity x round flavors; set, every definition is kept but executables only for the K most recently used batch sizes per round flavor, one entry covering both families and every class of a batch size, and the plan books min(K, capacity) batch sizes; acts only on engines without a draft head whose decode batch capacity is larger than K (lowers()), elsewhere nothing changes; a malformed value throws at plan time for every plan; read once per process and printed once; rounds are bit-identical (each batch size replays an executable instantiated from its own captured definition, as upstream's rebuild on a profile switch does), but a miss instantiates and uploads before its round (time, unmeasured) and the KV capacity an automatic plan resolves to grows, which can change admission and preemption under memory pressure; where it lowers the allowance, the startup refuses when the graphs exceed it also when the driver cannot attribute the footprint; SUROGATE_FORK_SERVE_GRAPH_LRU_TRACE=1 (unset: off; any other value throws at plan time) prints one line per executable a round instantiates, timed with the stream synchronized before and after so the figure includes the upload's device time, and marks with entry=new the rounds whose batch size was not resident; with SUROGATE_FORK_COLOCATE_CONCURRENCY=auto the colocated serve path charges graphs for only the first min(K, 128) lanes)"
 # build_sequence_plan (layouts_impl.h) books an engine without a draft head 12 MiB a lane of ordinary graphs on
 # qwen3_5 (24 on the GGUF route), times decode_batch_capacity, times 2 with base rounds: 1.5 GiB at 128 lanes, which an
 # automatic KV capacity gives up. prepare_graphs captures one ordinary and one chained definition per (b, frontier
@@ -3761,7 +3761,10 @@ switch = "SUROGATE_FORK_SERVE_GRAPH_LRU=K (an integer in [1, 4096]; default unse
 # compiles upstream's select_graph_profile, select_graph_topology, install_graph_profile and instantiate_graph_family
 # cut from program_impl.h over a fake executable that accounts device bytes, and the planner's None branch cut from
 # layouts_impl.h. Compiled (qwen3_5 variant.cpp, the real command) without a GPU; the 5090 check is in
-# fork/docs/performance.md ("decode 图的 executable 只留 K 个批大小").
+# fork/docs/performance.md ("decode 图的 executable 只留 K 个批大小"). Review fixes: the trace switch is parsed (only
+# "1" turns it on), its time brackets the miss with stream synchronizations (cudaGraphUpload only enqueues), its lines
+# carry family= and entry=new|held so the entry-miss rate (the simulation's unit) can be read, and
+# surogate/_fork/colocate_concurrency.py (T94) charges the colocated lanes min(K, 128) graph columns.
 files = [
     "csrc/src/serve/family/impl/runtime/layouts_impl.h",   # shared with T67, T68, T85
     "csrc/src/serve/family/impl/runtime/program.h",        # shared with T43, T67, T78, T124, T125
@@ -3770,6 +3773,8 @@ files = [
 fork_files = [
     "fork/native/include/surogate_fork/decode_graph_lru.h",
     "fork/patches/tests/native/test_decode_graph_lru.py",
+    "surogate/_fork/colocate_concurrency.py",               # shared with T94: the colocated lanes' graph charge
+    "fork/patches/tests/grpo/test_colocate_concurrency.py",
 ]
-tests = ["fork/patches/tests/native/test_decode_graph_lru.py"]
+tests = ["fork/patches/tests/native/test_decode_graph_lru.py", "fork/patches/tests/grpo/test_colocate_concurrency.py"]
 conflict_history = []

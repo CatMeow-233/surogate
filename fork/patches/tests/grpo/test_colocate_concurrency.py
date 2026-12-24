@@ -240,6 +240,31 @@ def test_serve_path_prices_the_shared_servers_graph_allowance():
     assert cc.graph_lane_bytes("training") == 0 and cc.graph_lane_bytes("serve") == 24 * MIB
 
 
+def test_graph_lru_charges_only_k_lanes():
+    """Ledger T136: with SUROGATE_FORK_SERVE_GRAPH_LRU=K the engine books min(K, 128) batch sizes of graphs."""
+    per_token, vocab = cc.kv_bytes_per_token(QWEN3_06B), 151936
+    lane = 1024 * per_token + 8 * vocab + MIB
+    assert cc.graph_columns(None) == 128 and cc.graph_columns("32") == 32 and cc.graph_columns("4096") == 128
+    for bad in ("", "0", "4097", " 32", "1e3", "abc", "\u0663"):
+        with pytest.raises(ValueError, match=cc.ENV_GRAPH_LRU):
+            cc.graph_columns(bad)
+    common = dict(free=24 * GIB, total=32 * GIB, context=1024, per_token=per_token, vocab=vocab, floor=16, cap=256,
+                  reserve=4 * GIB, graph_lane=cc.graph_lane_bytes("serve"))
+    full, lru = cc.choose(**common), cc.choose(**common, columns=32)
+    assert lru.lanes == 32 + (20 * GIB - 32 * (lane + 24 * MIB)) // lane > full.lanes == 152
+    assert "graphs=0.75 GiB" in lru.reason and "for the first 32" in lru.reason
+    # Through the hook: the switch in the environment reaches the sizing on the serve path only.
+    s = settings(context=1024)
+    got = cc.resize_concurrency(Trainer([24 * GIB]), QWEN3_06B, s, SimpleNamespace(max_num_seqs=16), orch(256, 256),
+                                None, Log(), env={cc.ENV: "auto", cc.ENV_GRAPH_LRU: "32"}, execution="serve")
+    assert got.lanes == lru.lanes
+    with pytest.raises(ValueError, match=cc.ENV_GRAPH_LRU):
+        cc.resize_concurrency(Trainer([24 * GIB]), QWEN3_06B, settings(context=1024), SimpleNamespace(max_num_seqs=16),
+                              orch(), None, Log(), env={cc.ENV: "auto", cc.ENV_GRAPH_LRU: "0"}, execution="serve")
+    header = (REPO / "fork/native/include/surogate_fork/decode_graph_lru.h").read_text(encoding="utf-8")
+    assert f"kMaximum     = {cc.GRAPH_LRU_MAXIMUM};" in header and f'"{cc.ENV_GRAPH_LRU}"' in header
+
+
 def test_graph_allowance_constants_match_the_engine():
     policy = (REPO / "csrc/src/serve/family/impl/runtime/residual_policy.h").read_text(encoding="utf-8")
     assert "return 12ULL * 1024ULL * 1024ULL;" in policy and cc.GRAPH_LANE_BYTES == 12 * MIB

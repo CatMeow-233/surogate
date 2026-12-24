@@ -5429,8 +5429,8 @@ vars = { lanes = "128", max_len = "2304", users = "100", output = "512" }
 args = ["--kv-cache-dtype", "fp8"]
 a = { env = { SUROGATE_SERVE_CONVERSATION_CHECKPOINTS = "1", SUROGATE_FORK_SERVE_GRAPH_LRU = "32", SUROGATE_FORK_SERVE_GRAPH_LRU_TRACE = "1" } }
 reads = ["decode_tok_s", "kv_tokens"]
-pass = "服务端日志里每行 graph-lru: miss … ms：每次未命中在 30 ms 以内，次数占轮数的 1–2% 以内（模拟的估计是 0.9%）。"
-refute_text = "每次超过 30 ms，或次数远多于模拟：负载里的批大小变化比模型快，K 要调大。"
-reads_text = "graph-lru: miss 各行在服务端日志里，人工统计次数与 ms 的分布。"
+pass = "服务端日志里每行 graph-lru: miss … ms（trace 在计时前后同步流，ms 包括 upload 在设备上的时间）在 30 ms 以内；条目未命中（family=ordinary entry=new 的行，或最后一行的 entry misses）占轮数的比例与模拟同一量级（模拟是开环 Poisson 负载，估计 0.9%；这里是 100 个用户的闭环负载，只比较量级）。全部行数是实例化次数，一个条目未命中最多 2 × 类数 行，不拿它与模拟比。"
+refute_text = "有行超过 30 ms，或条目未命中远多于模拟（几倍以上）：负载里的批大小变化比模型快，K 要调大。trace 的同步让这一侧变慢，这里的 tok/s 不用于判断，tok/s 由 T136-k32-s27b 判断。"
+reads_text = "graph-lru: miss 各行在服务端日志里，人工统计：条目未命中数、实例化次数、ms 的分布。"
 priority = 3
 est_s = 600

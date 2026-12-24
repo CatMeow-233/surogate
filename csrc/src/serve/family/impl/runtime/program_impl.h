@@ -3433,7 +3433,8 @@ ProgramImplCore::launch_ordinary_round(std::span<const std::uint32_t> lanes,
                                      maximum_frontier, "ordinary batch");
             if (ordinary_graph_lru.enabled()) { // ledger T136: b most recent, its executable resident
                 ordinary_graph_lru.admit(base_round ? 1 : 0, profile.batch_size);
-                ordinary_graph_lru.ensure(base_round ? 1 : 0, graphs, profile, device.stream);
+                ordinary_graph_lru.ensure(base_round ? 1 : 0, graphs, profile, device.stream,
+                                          [&] { device.synchronize(); });
             }
             executable = &install_graph_profile(graphs, profile, "ordinary batch", device.stream);
             envelope   = {profile.min_execution_frontier + 1, profile.max_execution_frontier + 1};
@@ -3445,7 +3446,8 @@ ProgramImplCore::launch_ordinary_round(std::span<const std::uint32_t> lanes,
                     chained_graphs, static_cast<std::uint32_t>(lanes.size()),
                     maximum_frontier, "ordinary chained batch");
                 if (ordinary_graph_lru.enabled()) { // ledger T136
-                    ordinary_graph_lru.ensure(base_round ? 1 : 0, chained_graphs, chained_profile, device.stream);
+                    ordinary_graph_lru.ensure(base_round ? 1 : 0, chained_graphs, chained_profile, device.stream,
+                                              [&] { device.synchronize(); });
                 }
                 chained =
                     &install_graph_profile(chained_graphs, chained_profile, "ordinary chained batch", device.stream);

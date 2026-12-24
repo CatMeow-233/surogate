@@ -39,6 +39,7 @@ QWEN35_VARIANT = SERVE / "targets/qwen3_5/impl/variant.cpp"
 FORK_INCLUDE = REPO / "fork/native/include"
 HEADER = FORK_INCLUDE / "surogate_fork/decode_graph_lru.h"
 SWITCH = "SUROGATE_FORK_SERVE_GRAPH_LRU"
+TRACE = "SUROGATE_FORK_SERVE_GRAPH_LRU_TRACE"
 MIB = 1 << 20
 
 
@@ -82,6 +83,8 @@ struct Memory { std::size_t live = 0, peak = 0, cap = ~std::size_t{0}; std::uint
 Memory memory;
 std::vector<std::string> events;   // qualifying calls, in order
 bool record_events = false;
+std::vector<std::string> round_log;   // syncs, instantiations and uploads of rounds, in order
+bool log_rounds = false;
 
 struct DecodeGraphDefinition {
     int id = -1;
@@ -109,6 +112,7 @@ public:
             throw std::runtime_error("CUDA Graph instantiation failed: cudaErrorMemoryAllocation");
         }
         memory.live += d.bytes; memory.peak = std::max(memory.peak, memory.live); ++memory.instantiations;
+        if (log_rounds) { round_log.push_back("instantiate"); }
         def_ = d.id; bytes_ = d.bytes; uploaded_ = false;
     }
     bool update(const DecodeGraphDefinition& d) {
@@ -120,6 +124,7 @@ public:
     void upload(cudaStream_t) {
         if (!ready()) { throw std::logic_error("cannot upload an empty CUDA Graph executable"); }
         if (record_events) { events.push_back("upload " + std::to_string(def_)); }
+        if (log_rounds) { round_log.push_back("upload"); }
         uploaded_ = true;
     }
     void launch(cudaStream_t) {
@@ -142,7 +147,7 @@ private:
 
 struct DeviceContext {
     cudaStream_t stream = 7;
-    void synchronize() {}
+    void synchronize() { if (log_rounds) { round_log.push_back("sync"); } }
 };
 inline bool memory_trace_enabled() noexcept { return false; }
 inline void trace_memory_phase(const char*) noexcept {}
@@ -228,14 +233,17 @@ struct Engine {
     // launch_ordinary_round's order: ordinary profile (admit, ensure, install), then with a burst the chained one.
     std::pair<int, int> round(std::size_t f, std::uint32_t b, std::uint32_t frontier, bool burst) {
         DecodeGraphProfile& profile = select_graph_profile(ordinary[f], b, frontier, "ordinary batch");
-        if (cache.enabled()) { cache.admit(f, profile.batch_size); cache.ensure(f, ordinary[f], profile, device.stream); }
+        if (cache.enabled()) {
+            cache.admit(f, profile.batch_size);
+            cache.ensure(f, ordinary[f], profile, device.stream, [&] { device.synchronize(); });
+        }
         DecodeGraphExecutable& exe = install_graph_profile(ordinary[f], profile, "ordinary batch", device.stream);
         if (exe.def() != profile.definition.id || !exe.uploaded()) { throw std::logic_error("wrong ordinary executable"); }
         exe.launch(device.stream);
         int chained_def = -1;
         if (burst) {
             DecodeGraphProfile& cp = select_graph_profile(chained[f], b, frontier, "ordinary chained batch");
-            if (cache.enabled()) { cache.ensure(f, chained[f], cp, device.stream); }
+            if (cache.enabled()) { cache.ensure(f, chained[f], cp, device.stream, [&] { device.synchronize(); }); }
             DecodeGraphExecutable& ce = install_graph_profile(chained[f], cp, "ordinary chained batch", device.stream);
             if (ce.def() != cp.definition.id || !ce.uploaded()) { throw std::logic_error("wrong chained executable"); }
             ce.launch(device.stream);
@@ -260,7 +268,47 @@ int main(int argc, char** argv) {
     const std::string mode = argv[1];
     using namespace surogate_fork::graph_lru;
     try {
-        if (mode == "parse") {
+        if (mode == "parse_trace") {
+            std::printf("%d\n", int(parse_trace(argc > 2 ? argv[2] : nullptr)));
+        } else if (mode == "traced") {
+            // argv: lanes capacity classes flavors k rounds seed. Rounds as in "rounds" (pass 1 only), with the
+            // syncs, instantiations and uploads logged; stdout: the counters, how many consecutive pairs of syncs
+            // enclose exactly one instantiation and its upload (install_graph_profile's own rebuilds on a profile
+            // switch are neither synchronized nor counted), then each round's flavor and batch size.
+            const std::uint32_t lanes = std::stoul(argv[2]), cap = std::stoul(argv[3]), cls = std::stoul(argv[4]);
+            const std::size_t fl = std::stoul(argv[5]);
+            const std::uint32_t k = std::stoul(argv[6]);
+            const int rounds = std::stoi(argv[7]);
+            std::mt19937 rng(std::stoul(argv[8]));
+            Engine e(lanes, cap, cls, fl, k);
+            e.startup();
+            log_rounds = true;
+            std::string walk;
+            std::uint32_t b = 1 + rng() % lanes;
+            for (int r = 0; r < rounds; ++r) {
+                const std::uint32_t step = rng() % 10;
+                if (step < 3 && b > 1) { --b; } else if (step < 5 && b < lanes) { ++b; } else if (step == 9) { b = 1 + rng() % lanes; }
+                const std::uint32_t frontier = rng() % cap;
+                const std::size_t f = fl == 2 ? rng() % 2 : 0;
+                e.round(f, b, frontier, rng() % 3 != 0);
+                walk += " " + std::to_string(f) + ":" + std::to_string(b);
+            }
+            log_rounds = false;
+            std::size_t instantiations = 0, syncs = 0, bracketed = 0;
+            std::vector<std::size_t> at;
+            for (std::size_t i = 0; i < round_log.size(); ++i) {
+                instantiations += round_log[i] == "instantiate";
+                if (round_log[i] == "sync") { at.push_back(i); }
+            }
+            syncs = at.size();
+            for (std::size_t j = 0; j + 1 < at.size(); j += 2) {
+                bracketed += at[j + 1] == at[j] + 3 && round_log[at[j] + 1] == "instantiate" &&
+                             round_log[at[j] + 2] == "upload";
+            }
+            std::printf("misses=%llu entry_misses=%llu instantiations=%zu syncs=%zu bracketed=%zu\n%s\n",
+                        (unsigned long long)e.cache.misses(), (unsigned long long)e.cache.entry_misses(),
+                        instantiations, syncs, bracketed, walk.c_str() + 1);
+        } else if (mode == "parse") {
             const Setting s = parse(argc > 2 ? argv[2] : nullptr);
             std::printf("%d %u\n", int(s.enabled), s.entries);
         } else if (mode == "booked") {
@@ -382,14 +430,16 @@ def probe(tmp_path_factory):
                             "-o", str(work / "probe")], capture_output=True, text=True, timeout=180)
     assert build.returncode == 0, build.stderr[-3000:]
 
-    def run(*args: str, switch=None, stdin=None) -> str:
+    def run(*args: str, switch=None, stdin=None, trace=None, stderr=False):
         env = {k: v for k, v in os.environ.items() if not k.startswith(SWITCH)}
         if switch is not None:
             env[SWITCH] = switch
+        if trace is not None:
+            env[TRACE] = trace
         done = subprocess.run([str(work / "probe"), *args], env=env, capture_output=True, text=True,
                               timeout=120, input=stdin)
         assert done.returncode == 0, done.stdout + done.stderr
-        return done.stdout.strip()
+        return (done.stdout.strip(), done.stderr) if stderr else done.stdout.strip()
 
     return run
 
@@ -422,6 +472,18 @@ def test_booked_batches_and_the_log_line(probe):
     assert probe("booked", "16", switch="32") == "16 0"     # K >= capacity: upstream's booking, cache off
     assert probe("booked", "32", switch="32") == "32 0"
     assert probe("booked", "200", switch="300") == "200 0"
+
+
+def test_trace_switch(probe):
+    assert probe("parse_trace") == "0"
+    assert probe("parse_trace", "1") == "1"
+
+
+@pytest.mark.parametrize("value", ["0", "", "yes", "true", " 1", "2"])
+def test_trace_switch_refuses_other_values(probe, value):
+    # Presence alone does not turn the trace on: "=0" or "" are refused, naming the switch.
+    out = probe("parse_trace", value)
+    assert out.startswith("invalid: ") and TRACE in out
 
 
 # -- startup -----------------------------------------------------------------------------------------------------
@@ -466,6 +528,41 @@ def test_with_nothing_left_to_evict_the_error_reaches_the_round(probe):
     assert fields(out.split(" ", 1)[1]) == {"entries": 1, "live": 0}
 
 
+def miss_lines(stderr: str) -> list[dict]:
+    lines = [line for line in stderr.splitlines() if line.startswith("graph-lru: miss ")]
+    return [dict(item.split("=", 1) for item in line.split("(")[0].split() if "=" in item) for line in lines]
+
+
+@pytest.mark.parametrize("lanes, classes, flavors, k, seed", [(32, 1, 1, 8, 1), (48, 2, 2, 6, 2), (128, 1, 1, 32, 4)])
+def test_trace_lines_count_entry_misses_and_time_the_upload(probe, lanes, classes, flavors, k, seed):
+    out, err = probe("traced", str(lanes), "2304", str(classes), str(flavors), str(k), "3000", str(seed),
+                     trace="1", stderr=True)
+    counters, walk = out.split("\n")
+    got = fields(counters)
+    lines = miss_lines(err)
+    # One line per executable the LRU instantiates; each one timed between a sync before the clock starts and a
+    # sync after the upload, so the figure holds the upload's device time. (install_graph_profile's own rebuilds on
+    # a profile switch inside a class are upstream's and are neither synchronized nor printed.)
+    assert len(lines) == got["misses"] == got["bracketed"] > 0
+    assert got["syncs"] == 2 * got["misses"] and got["instantiations"] >= got["misses"]
+    # entry=new on the ordinary family marks exactly the rounds whose batch size was not resident: the unit of the
+    # simulation (an OrderedDict over the rounds' batch sizes, per flavor, starting from the K largest batch sizes
+    # that startup leaves resident). With bursts and classes there are more lines than entry misses.
+    rounds = [tuple(map(int, item.split(":"))) for item in walk.split()]
+    startup = range(lanes - k + 1, lanes + 1)
+    expected = sum(ordered_dict_misses([b for f, b in rounds if f == g], k, startup) for g in range(flavors))
+    new_ordinary = [x for x in lines if x["entry"] == "new" and x["family"] == "ordinary"]
+    assert len(new_ordinary) == got["entry_misses"] == expected
+    assert len(lines) > len(new_ordinary)
+    assert {x["family"] for x in lines} == {"ordinary", "chained"}
+
+
+def test_without_the_trace_rounds_never_synchronize(probe):
+    out, err = probe("traced", "32", "2304", "1", "1", "8", "3000", "1", stderr=True)
+    got = fields(out.split("\n")[0])
+    assert got["misses"] > 0 and got["syncs"] == 0 and "graph-lru:" not in err
+
+
 # -- the LRU against the simulation of the analysis (open-loop Poisson load, cap 128) -----------------------------
 
 
@@ -489,8 +586,8 @@ def poisson_batch_sizes(mean_active: int, rounds: int, mean_len: int = 512, cap:
     return out
 
 
-def ordered_dict_misses(sizes, k):
-    lru, misses = collections.OrderedDict(), 0
+def ordered_dict_misses(sizes, k, resident=()):
+    lru, misses = collections.OrderedDict((b, 1) for b in resident), 0
     for b in sizes:
         if b in lru:
             lru.move_to_end(b)
@@ -627,7 +724,8 @@ def test_hooks():
     ordinary = impl.index('select_graph_profile(graphs, static_cast<std::uint32_t>(lanes.size()),\n'
                           '                                     maximum_frontier, "ordinary batch");')
     admit = impl.index("ordinary_graph_lru.admit(base_round ? 1 : 0, profile.batch_size);", ordinary)
-    ensure = impl.index("ordinary_graph_lru.ensure(base_round ? 1 : 0, graphs, profile, device.stream);", admit)
+    ensure = impl.index("ordinary_graph_lru.ensure(base_round ? 1 : 0, graphs, profile, device.stream,\n"
+                        "                                          [&] { device.synchronize(); });", admit)
     install = impl.index('install_graph_profile(graphs, profile, "ordinary batch", device.stream)', ordinary)
     assert ordinary < admit < ensure < install
     chained_install = impl.index('install_graph_profile(chained_graphs, chained_profile, "ordinary chained batch"')

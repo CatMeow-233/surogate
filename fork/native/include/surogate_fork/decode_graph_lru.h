@@ -16,6 +16,9 @@
 // families) still bounds an entry. The plan books per_lane x min(K, batch capacity) x flavors.
 // The switch acts only where that is less than upstream's booking (K below the decode batch
 // capacity of an engine without a draft head, lowers()); elsewhere nothing changes.
+// SUROGATE_FORK_SERVE_GRAPH_LRU_TRACE=1 (unset: off; any other value throws) prints one line per
+// executable a round instantiates, timed with the stream synchronized before and after, so the
+// figure includes the upload's device time (and the trace perturbs the rounds it times).
 //
 // Startup (qualify) mirrors instantiate_graph_family's qualification for every definition --
 // instantiate the class's first profile, upload, launch it once on its representative state,
@@ -59,6 +62,7 @@ inline constexpr std::uint32_t kMaximum     = 4096;
 struct Setting {
     bool enabled          = false;
     std::uint32_t entries = 0;
+    bool trace            = false;
 };
 
 /// The switch's value. nullptr is upstream; anything but a decimal integer in [1, kMaximum] throws,
@@ -76,15 +80,26 @@ inline Setting parse(const char* raw) {
     return Setting{true, static_cast<std::uint32_t>(value)};
 }
 
+/// The trace switch's value: nullptr is off, "1" is on, anything else throws, naming the switch.
+inline bool parse_trace(const char* raw) {
+    if (raw == nullptr) { return false; }
+    if (std::string(raw) == "1") { return true; }
+    throw std::invalid_argument(std::string(kTraceSwitch) + "='" + raw + "': expected 1 or unset");
+}
+
 inline const Setting& setting() {
     static const Setting value = [] {
-        const Setting parsed = parse(std::getenv(kSwitch));
+        Setting parsed = parse(std::getenv(kSwitch));
+        parsed.trace   = parse_trace(std::getenv(kTraceSwitch));
         if (parsed.enabled) {
             std::fprintf(stderr,
                          "%s=%u: ordinary decode graph executables kept for at most %u batch sizes "
                          "per round flavor, the rest instantiated on first use (engines without a "
-                         "draft head whose decode batch capacity is larger)\n",
-                         kSwitch, parsed.entries, parsed.entries);
+                         "draft head whose decode batch capacity is larger)%s\n",
+                         kSwitch, parsed.entries, parsed.entries,
+                         parsed.trace ? "; trace on: one line per instantiation, the stream "
+                                        "synchronized before and after each"
+                                      : "");
             std::fflush(stderr);
         }
         return parsed;
@@ -202,7 +217,10 @@ class Cache {
 public:
     [[nodiscard]] bool enabled() const noexcept { return entries_ != 0; }
     [[nodiscard]] std::uint32_t entries() const noexcept { return entries_; }
+    /// Executables instantiated by rounds (each class of each family counts).
     [[nodiscard]] std::uint64_t misses() const noexcept { return misses_; }
+    /// Rounds whose batch size was not resident when admitted (what the simulation counts).
+    [[nodiscard]] std::uint64_t entry_misses() const noexcept { return entry_misses_; }
     [[nodiscard]] std::uint64_t evictions() const noexcept { return evictions_; }
     [[nodiscard]] std::uint64_t retries() const noexcept { return retries_; }
     [[nodiscard]] const Residency& residency(std::size_t flavor) const { return residency_.at(flavor); }
@@ -214,20 +232,27 @@ public:
         ordinary_ = ordinary;
         chained_  = chained;
         for (Residency& residency : residency_) { residency.configure(entries); }
-        trace_ = std::getenv(kTraceSwitch) != nullptr;
+        trace_ = setting().trace;
     }
 
-    /// Makes `b` the most recent entry of `flavor`, releasing the executables of what it evicts.
+    /// A round's admission: makes `b` the most recent entry of `flavor`, releasing the executables of
+    /// what it evicts, and counts an entry miss when `b` was not resident.
     void admit(std::size_t flavor, std::uint32_t b) {
-        for (const std::uint32_t evicted : residency_.at(flavor).touch(b)) { drop(flavor, evicted); }
+        entry_new_ = !residency_.at(flavor).contains(b);
+        if (entry_new_) { ++entry_misses_; }
+        enter(flavor, b);
     }
 
     /// Instantiates and uploads, on `stream`, the executable of `profile`'s topology in `family`
     /// unless it is resident. On failure, releases further entries and retries (see the header).
-    template <class Profile, class Stream>
-    void ensure(std::size_t flavor, Family& family, Profile& profile, Stream stream) {
+    /// `synchronize()` waits for the stream; only the trace calls it, before the clock starts (so
+    /// earlier rounds' work is not counted) and after the upload (cudaGraphUpload only enqueues), so
+    /// the printed time is host instantiation plus the upload's device time.
+    template <class Profile, class Stream, class Synchronize>
+    void ensure(std::size_t flavor, Family& family, Profile& profile, Stream stream, Synchronize&& synchronize) {
         auto& topology = topology_of(family, profile.topology_class);
         if (topology.executable.ready()) { return; }
+        if (trace_) { synchronize(); }
         const auto start = std::chrono::steady_clock::now();
         for (;;) {
             try {
@@ -243,11 +268,18 @@ public:
         topology.installed_profile = static_cast<std::size_t>(&profile - family.profiles.data());
         ++misses_;
         if (trace_) {
+            synchronize();
             const double ms =
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-            std::fprintf(stderr, "graph-lru: miss flavor=%zu b=%u class=%u %.2f ms (misses %llu, evictions %llu)\n",
-                         flavor, profile.batch_size, profile.topology_class, ms,
-                         static_cast<unsigned long long>(misses_), static_cast<unsigned long long>(evictions_));
+            // entry=new: the round's batch size was not resident when admitted (an LRU entry miss, the
+            // unit of the simulation); entry=held: a resident entry instantiating another topology class.
+            std::fprintf(stderr,
+                         "graph-lru: miss flavor=%zu b=%u class=%u family=%s entry=%s %.2f ms "
+                         "(entry misses %llu, instantiations %llu, evictions %llu)\n",
+                         flavor, profile.batch_size, profile.topology_class,
+                         &family == ordinary_[flavor] ? "ordinary" : "chained", entry_new_ ? "new" : "held", ms,
+                         static_cast<unsigned long long>(entry_misses_), static_cast<unsigned long long>(misses_),
+                         static_cast<unsigned long long>(evictions_));
         }
     }
 
@@ -279,7 +311,7 @@ public:
                 if (profile.topology_class != topology.topology_class) { continue; }
                 if (!first) {
                     first = i;
-                    admit(flavor, profile.batch_size);
+                    enter(flavor, profile.batch_size);
                     topology.executable.instantiate(profile.definition);
                     topology.installed_profile = i;
                     topology.executable.upload(stream);
@@ -336,6 +368,11 @@ private:
         synchronize();
     }
 
+    /// Admission without the round's accounting (startup).
+    void enter(std::size_t flavor, std::uint32_t b) {
+        for (const std::uint32_t evicted : residency_.at(flavor).touch(b)) { drop(flavor, evicted); }
+    }
+
     void drop(std::size_t flavor, std::uint32_t b) {
         if (ordinary_[flavor] != nullptr) { release(*ordinary_[flavor], b); }
         if (chained_[flavor] != nullptr) { release(*chained_[flavor], b); }
@@ -362,6 +399,8 @@ private:
     std::uint64_t misses_    = 0;
     std::uint64_t evictions_ = 0;
     std::uint64_t retries_   = 0;
+    std::uint64_t entry_misses_ = 0;
+    bool entry_new_          = false;
     bool trace_              = false;
 };
 
