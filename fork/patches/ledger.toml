@@ -4460,7 +4460,7 @@ conflict_history = []
 [[topic]]
 id = "T146"
 title = "serve: the vendored TensorRT-LLM fused MoE launches its own chain with PDL, and its finalize stores the FP32 routed sum (no widen kernel)"
-commits = []
+commits = ["0b973d75"]
 switch = "SUROGATE_FORK_SERVE_TRTLLM_MOE_CHAIN=1|2|3 (default off: unset, empty or 0 keep upstream's runMoe(enable_pdl = false), BF16 finalize and widen kernel; read once per process at the first served round; any other value throws std::invalid_argument naming the variable; bit 1 also off when SUROGATE_SERVE_NO_PDL is set or below sm_90; one stderr line [fork T146] when set). 1: trtllm_moe::run passes enable_pdl = true to the vendored runner (its seven kernels launch as programmatic dependents; tactic timing stays plain); 2: the unfused finalize is instantiated with a 32-bit output element and writes routed_sum itself (round to BF16 with upstream's converter, then __bfloat162float), the widen kernel is skipped; 3: both. Bit-identical by construction and by the SASS checks, not yet confirmed on a GPU; no memory; speed unmeasured"
 # Package P19 (idea S2i-4). trtllm_moe.cu: launch() gains a trailing `bool enable_pdl = false` that reaches runMoe
 # (the tactic timing in time_candidate keeps calling it without one, so prepare() and the cache are unchanged);
