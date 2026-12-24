@@ -76,7 +76,8 @@ Backend selected_backend() {
             std::fprintf(stderr,
                          "[fp8 gemm] SUROGATE_FORK_FP8_GEMM=cutlass_bs: per-tensor FP8 matmuls run the unit-scale "
                          "block-scaled CUTLASS kernel (%s)\n",
-                         kernels_built() ? "built" : "not built for this architecture: cuBLASLt stays");
+                         kernels_built() ? "where the device's image has it: the first matmul says"
+                                         : "not built for this architecture: cuBLASLt stays");
         }
         return b;
     }();
@@ -95,7 +96,7 @@ bool runnable_on_current_device() {
         return false;
     }
     // The compute capability first (the marker query would JIT older PTX on any device), then the image itself.
-    return kernel::device_is_sm12x(device) && arch::loaded_image_has_kernels(device);
+    return kernel::device_is_sm12x(device) && arch::loaded_image_has_kernels(device, "[fp8 gemm] SUROGATE_FORK_FP8_GEMM=cutlass_bs", "cuBLASLt");
 #else
     return false;
 #endif

@@ -31,7 +31,8 @@ ExpertGemm selected() {
             std::fprintf(stderr,
                          "[moe fp8] SUROGATE_FORK_MOE_EXPERT_GEMM=fp8_bs: frozen expert forwards run the unit-scale "
                          "FP8 grouped GEMM (%s)\n",
-                         SUROGATE_FORK_MOE_FP8_KERNELS ? "built" : "not built for this architecture: BF16 stays");
+                         SUROGATE_FORK_MOE_FP8_KERNELS ? "where the device's image has it: the first expert forward says"
+                                                       : "not built for this architecture: BF16 stays");
         }
         return b;
     }();
@@ -49,7 +50,8 @@ bool runnable_on(int device) {
         cudaGetLastError();
         return false;
     }
-    return major == 12 && fp8_bs::arch::loaded_image_has_kernels(device);
+    return major == 12 && fp8_bs::arch::loaded_image_has_kernels(device, "[moe fp8] SUROGATE_FORK_MOE_EXPERT_GEMM=fp8_bs",
+                                                                "BF16 experts");
 }
 
 }  // namespace

@@ -29,8 +29,12 @@
 // FP8 weight cache (fp8-hybrid): the forward images are primed before the forward, the W^T images upstream primes
 // at the first backward, after the slots took free memory down to the margin; with the switch able to keep slots
 // (may_keep) GraphExecutor primes the decided W^T images before the forward as well, so the slots see them. Not
-// for native co-located GRPO on the serve path: the free memory there includes the KV the sleeping SharedServer
-// gave back and must map again (surogate/_fork/keep_attention.py turns the switch off for that run).
+// for native co-located GRPO: on the serve path the free memory includes the KV the sleeping SharedServer gave back
+// and must map again, on the training path the decode pages each training phase trims and the next rollout phase
+// allocates again (surogate/_fork/keep_attention.py turns the switch off for both). Not for a full fine-tune (no
+// LoRA): its optimizer state is allocated at the first optimizer step, after the slots of the first forward took free
+// memory down to the margin (8 B per parameter for AdamW, several GiB, far above the 2 GiB floor), so the
+// dispatch keeps nothing there and says so once, as T130 does.
 //
 // Graphs: whether a slot holds the current forward's bytes is a host flag, and no host code runs while a
 // captured graph replays. A captured forward graph records into the slot on every replay only if the slot
@@ -52,6 +56,8 @@
 #include <cstdlib>
 #include <string_view>
 #include <vector>
+
+#include "surogate_fork/switch_value.h"
 
 namespace surogate_fork::keep_attention {
 
@@ -78,12 +84,13 @@ inline long min_row_len() {
 }
 
 /// Bytes that must stay free after a slot is allocated: SUROGATE_FORK_KEEP_ATTENTION_MARGIN_MIB, or
-/// max(2 GiB, 6% of the card).
+/// max(2 GiB, 6% of the card). The value is a whole number of MiB (switch_value.h count: '4G', '1.5', '0x800' or
+/// '-1' throw std::invalid_argument naming the variable; surogate/_fork/switch_values.py refuses them at start-up).
 inline std::size_t margin_bytes(std::size_t total, const char* env_mib) {
     if (env_mib != nullptr && *env_mib != '\0') {
-        char* end = nullptr;
-        const long long mib = std::strtoll(env_mib, &end, 10);
-        if (end != env_mib && mib >= 0) return static_cast<std::size_t>(mib) << 20;
+        const std::uint64_t mib = switch_value::count("SUROGATE_FORK_KEEP_ATTENTION_MARGIN_MIB", env_mib, 0,
+                                                      (std::uint64_t(1) << 40), "a whole number of MiB");
+        return static_cast<std::size_t>(mib) << 20;
     }
     const std::size_t pct = total / 100 * 6;
     const std::size_t floor = std::size_t(2) << 30;
@@ -135,6 +142,11 @@ inline bool may_keep(long row_len, bool recompute) {
     const long n = min_row_len();
     return n > 0 && row_len >= n && recompute;
 }
+
+/// Whether a run may keep slots at all: only with LoRA. A full fine-tune allocates its optimizer state (8 B per
+/// parameter for AdamW fp32 moments, 2 B for 8-bit) lazily at the first optimizer step, after the slots of the first
+/// training forward took free memory down to the margin (T130 keeps nothing there for the same reason).
+inline bool run_allows_slots(bool lora_configured) { return lora_configured; }
 
 enum class Route {
     Off,      ///< upstream: run the attention forward

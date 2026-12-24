@@ -127,6 +127,19 @@ void CompiledExecutor::fork_keep_attention_record(int layer_idx, const Tensor& o
         note_poisoned(mForkKeepAttention.get(), before, layer_idx);
         return;
     }
+    if (!ka::run_allows_slots(mLoRAConfig != nullptr)) {
+        // A full fine-tune allocates its optimizer state at the first optimizer step, after this forward: slots taken
+        // down to the margin here would leave no room for it (several GiB for AdamW), so nothing is kept. No Store is
+        // made, so no restore can find a slot.
+        static bool said = false;
+        if (!said) {
+            said = true;
+            std::fprintf(stderr,
+                         "[fork T117] keep attention: off in this run: no LoRA (a full fine-tune allocates its "
+                         "optimizer state after the first forward, into the memory the slots would take)\n");
+        }
+        return;
+    }
     if (!mForkKeepAttention) mForkKeepAttention = std::make_shared<ka::Store>();
     ka::Store& store = *mForkKeepAttention;
     const int poisoned_before = store.book.poisoned_layers();

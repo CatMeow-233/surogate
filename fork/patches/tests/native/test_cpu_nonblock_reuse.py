@@ -320,13 +320,14 @@ def results(probe):
 def test_switch(probe):
     lines = run(probe, "parse").splitlines()
     got = {line.split("[")[1].split("]")[0]: line.split("] ")[1] for line in lines if line.startswith("parse")}
-    assert got == {"1": "1 1", "0": "0 0", "gather": "1 0", "grads": "0 1", "": "refused", "true": "refused",
+    assert got == {"1": "1 1", "0": "0 0", "gather": "1 0", "grads": "0 1", "": "1 1", "true": "refused",
                    " 1": "refused", "GATHER": "refused", "2": "refused", "null": "1 1"}
     assert "env 1 1" in lines  # default: both parts on
     assert "defer 1 0 0 0" in lines  # one GPU and not the last micro-step, and only with the gradient part
     assert "env 0 0" in run(probe, "parse", env={ENV: "0"}).splitlines()
     refused = run(probe, "parse", env={ENV: "yes"})
-    assert "env refused" in refused and ENV in refused and "T92" in refused
+    assert "env refused" in refused and f"{ENV}=yes is not accepted: expected 1, 0, gather or grads" in refused
+    assert "env 1 1" in run(probe, "parse", env={ENV: ""}).splitlines()  # empty is unset, as for the siblings
 
 
 def test_every_read_sees_the_master_it_reads(results):
@@ -401,6 +402,13 @@ def body(path: Path, signature: str) -> str:
         if depth == 0:
             return " ".join(text[match.start(): end + 1].split())
     raise AssertionError(f"{path.relative_to(REPO)}: unbalanced braces after {signature!r}")
+
+
+def test_a_wrong_value_fails_when_the_streaming_buffers_are_allocated():
+    """The value is read in fork_init_streaming, before the multi-GPU return, not first in the first forward."""
+    init = body(REPO / "fork/native/src/cpu_grad_store_fork.cpp", r"void DslGradStore::fork_init_streaming\(")
+    call = "(void)surogate_fork::nonblock_reuse::mode();"
+    assert init.index(call) < init.index("if (mConfig.num_shards != 1) return;")
 
 
 def test_gather_hook_is_the_modelled_code():

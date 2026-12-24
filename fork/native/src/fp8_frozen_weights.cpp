@@ -4,6 +4,7 @@
 // Fork ledger T34-T37: the amax store and the image builders of surogate_fork/fp8_frozen_weights.h.
 
 #include "surogate_fork/fp8_frozen_weights.h"
+#include "surogate_fork/switch_value.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -18,9 +19,10 @@
 namespace surogate_fork::fp8_frozen {
 namespace {
 
+// Unset, empty or "0" is off, "1" is on; any other value ('false', 'off', 'true') throws naming the variable
+// (switch_value.h; surogate/_fork/switch_values.py refuses it at start-up).
 bool env_on(const char* name) {
-    const char* v = std::getenv(name);
-    return v && v[0] != '\0' && std::strcmp(v, "0") != 0;
+    return surogate_fork::switch_value::flag(name, std::getenv(name));
 }
 
 constexpr std::size_t kSlabFloats = 1024;

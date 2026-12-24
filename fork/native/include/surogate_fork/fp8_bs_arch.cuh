@@ -23,6 +23,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdio>
 #include <mutex>
 #include <unordered_map>
 
@@ -64,23 +65,58 @@ __global__ void arch_marker(unsigned* out) {
 #endif
 }
 
+/// Whether a failed attribute query says the loaded image can never run these kernels here (no image or PTX the
+/// driver can load for this device): only that answer is kept for the process. Any other error (an out-of-memory
+/// error while the driver loads the module lazily, say, inside a T93/T100 probe trainer near the margin) is an
+/// answer for this call only, so a trainer built later asks again.
+inline bool permanent_query_error(cudaError_t e) {
+    return e == cudaErrorInvalidDeviceFunction || e == cudaErrorNoKernelImageForDevice ||
+           e == cudaErrorInvalidKernelImage || e == cudaErrorInvalidPtx || e == cudaErrorUnsupportedPtxVersion ||
+           e == cudaErrorJitCompilerNotFound || e == cudaErrorInvalidSource || e == cudaErrorSharedObjectInitFailed;
+}
+
 /// True when the image loaded for `device` (the current device) holds the real sm_120 kernels of this translation
-/// unit; read once per device. False, with no error left behind, when there is no loadable image at all.
-bool loaded_image_has_kernels(int device) {
+/// unit; a definite answer is read once per device and said once on stderr whatever the trace switch (`what` names
+/// the switch, `fallback` the path that stays), so the start-up line is not the last word. False, with no error left
+/// behind, when the query fails; a failure that is not permanent_query_error is said once and not kept.
+bool loaded_image_has_kernels(int device, const char* what, const char* fallback) {
     static std::mutex mutex;
     static std::unordered_map<int, bool> known;
+    static std::unordered_map<int, bool> said_transient;
     std::lock_guard<std::mutex> lock(mutex);
     auto it = known.find(device);
     if (it != known.end()) {
         return it->second;
     }
     cudaFuncAttributes marker{}, control{};
-    bool ok = cudaFuncGetAttributes(&marker, arch_marker) == cudaSuccess &&
-              cudaFuncGetAttributes(&control, arch_marker_control) == cudaSuccess;
-    if (!ok) {
-        cudaGetLastError();  // no loadable image at all
+    cudaError_t e = cudaFuncGetAttributes(&marker, arch_marker);
+    if (e == cudaSuccess) e = cudaFuncGetAttributes(&control, arch_marker_control);
+    if (e != cudaSuccess) {
+        cudaGetLastError();
+        if (!permanent_query_error(e)) {
+            if (!said_transient[device]) {
+                said_transient[device] = true;
+                std::fprintf(stderr,
+                             "%s: the image query on device %d failed (%s); %s stays for this call, asked again at the "
+                             "next one\n",
+                             what, device, cudaGetErrorString(e), fallback);
+            }
+            return false;
+        }
+        std::fprintf(stderr, "%s: no loadable image of the kernels for device %d (%s); %s stays for this process\n",
+                     what, device, cudaGetErrorString(e), fallback);
+        known.emplace(device, false);
+        return false;
     }
-    ok = ok && marker.sharedSizeBytes >= control.sharedSizeBytes + kArchMarkerSharedBytes;
+    const bool ok = marker.sharedSizeBytes >= control.sharedSizeBytes + kArchMarkerSharedBytes;
+    if (ok) {
+        std::fprintf(stderr, "%s: device %d runs the sm_120 kernels\n", what, device);
+    } else {
+        std::fprintf(stderr,
+                     "%s: no sm_120a/sm_120f image of the kernels for device %d (a build with only older PTX); %s "
+                     "stays for this process\n",
+                     what, device, fallback);
+    }
     known.emplace(device, ok);
     return ok;
 }

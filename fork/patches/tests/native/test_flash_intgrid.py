@@ -83,6 +83,15 @@ def test_host_check_against_fp64_oracle(tmp_path):
     assert conv <= 1.0, out
     mean = re.search(r"fp64: mean \|dQ - oracle\| over all elements: intgrid \S+, fp32 in order \S+ \(ratio ([0-9.]+)\)", out)
     assert mean and float(mean.group(1)) <= 1.01, out
+    # Section 7: on long documents with diffuse heads and K outlier channels the grid's rounding is the larger error,
+    # growing with the length (the numbers fork/docs/performance.md quotes for T115; host emulation, not a GPU run)
+    long = {(int(m.group(1)), int(m.group(2)), float(m.group(3))): float(m.group(4)) for m in re.finditer(
+        r"long document L=(\d+) D=(\d+) kBlockN=\d+ K channels x(\d+): .*\(ratio ([0-9.]+)\)", out)}
+    assert len(long) == 5, out
+    assert long[(4096, 128, 20.0)] < 1.3 and long[(32768, 128, 1.0)] < 1.3, long
+    assert 1.2 < long[(16384, 128, 20.0)] < 2.0, long
+    assert 2.5 < long[(32768, 128, 20.0)] < 5.0, long
+    assert 10.0 < long[(65536, 256, 20.0)] < 30.0, long
 
 
 def test_host_check_catches_a_planted_grid_error(tmp_path):

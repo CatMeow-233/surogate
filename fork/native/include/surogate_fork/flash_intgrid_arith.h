@@ -35,6 +35,14 @@
 // 8 times the bound (one bit for each of the three exponent fields, a^2 and b^2 count half), so
 // |delta| <= C * bound * 2^-28 = C * a b c * 2^-26. At C = 512 (32k keys, kBlockN = 64) that is
 // a b c * 2^-17, below the worst case of the fp32 atomic sum it replaces ((C - 1) * 2^-24 * sum |x_c|).
+// kBlockN is 32 for head dim 256, so C = 1024 at 32k keys and 2048 at 64k.
+// That comparison is with the fp32 sum's worst case only. The step is absolute (it follows a b c, with c the largest
+// |K| over the whole document and every head dim), not the size of the row's dQ: with diffuse attention the true
+// elements shrink like 1/sqrt(L), and K outlier channels make c large against the typical |K|. On long documents
+// the grid's rounding then becomes the larger error. Host emulation (fork/native/tests/host/flash_intgrid_check.cpp
+// section 7, last rows of one document, two K channels 20x the others): mean |dQ - fp64| 1.08x the in-order fp32
+// sum's at 4k tokens / hdim 128, 1.53x at 16k, 3.52x at 32k (0.75 % of mean |dQ| against 0.21 %), 17.9x at
+// 64k / hdim 256 (3.9 % against 0.22 %); 1.05x at 32k without the outlier channels. No overflow in any case.
 //
 // Special rows: a, b or c non-finite (NaN/Inf in dO, K or V), or a bound above 2^156 (e_i < -126, no
 // normal float scale), get the NaN scale; so does a row whose Q or forward LSE is not finite (the row-scale

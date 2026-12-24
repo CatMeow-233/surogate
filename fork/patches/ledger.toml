@@ -1233,7 +1233,7 @@ conflict_history = [
 id = "T34"
 title = "fp8-hybrid: cached amax of frozen weights, fused W^T image for the dgrad"
 commits = ["1d478894"]
-switch = "SUROGATE_FORK_FP8_FROZEN_AMAX=1 (default off, read once per process): bit-identical images and scales (same kernels, same amax), off until measured because the fused quantize-and-transpose kernel replacing quantize + transpose is not timed and the store adds one device float per frozen weight"
+switch = "SUROGATE_FORK_FP8_FROZEN_AMAX=1 (default off; unset, empty or 0 is off, any other value is refused, also at start-up by surogate/_fork/switch_values.py; read once per process): bit-identical images and scales (same kernels, same amax), off until measured because the fused quantize-and-transpose kernel replacing quantize + transpose is not timed and the store adds one device float per frozen weight"
 # Roadmap train-native item 8 (A). Without an FP8 weight cache image, FP8HybridRecipe quantizes a frozen weight on
 # every call: forward and recompute replay run abs_max + quantize_with_abs_max (5 B/param), the dgrad runs abs_max +
 # quantize into an (N,K) temporary + transpose() into a (K,N) temporary + a D2D scale copy (7 B/param, two
@@ -1249,6 +1249,11 @@ switch = "SUROGATE_FORK_FP8_FROZEN_AMAX=1 (default off, read once per process): 
 # compiled_ops.h forward-declares the fork types and declares the store and the three members, which are defined
 # in fork/native/src/fp8_frozen_dispatch.cpp. The host check proves the fused image equal to quantize + transpose
 # on the cut-out upstream kernels. GPU-unverified; 5090 measurement in fork/docs/performance.md.
+# Switch values (review fix): env_on treated every value but 0 as on, so 'false', 'off' or 'no' turned T34-T37 and
+# SUROGATE_FORK_FP8_CACHE_STRICT on. All five now read switch_value.h flag (unset, empty or 0 off, 1 on, anything else
+# throws naming the variable), and surogate/_fork/switch_values.py refuses the same values when the configuration is
+# built (SFTConfig.__post_init__), before the model is loaded. A value such as 'true' that used to mean on now fails
+# at start-up.
 files = [
     "csrc/src/runtime/ops/matmul.cpp",
     "csrc/src/runtime/executor/compiled_ops.h",
@@ -1262,15 +1267,18 @@ fork_files = [
     "fork/native/tests/host/fp8_frozen_check.cpp",
     "fork/native/tests/host/fp8_frozen_cvt_ref.cpp",
     "fork/patches/tests/native/test_fp8_frozen_weights.py",
+    "fork/native/include/surogate_fork/switch_value.h",
+    "surogate/_fork/switch_values.py",
+    "fork/patches/tests/native/test_switch_values.py",
 ]
-tests = ["fork/patches/tests/native/test_fp8_frozen_weights.py"]
+tests = ["fork/patches/tests/native/test_fp8_frozen_weights.py", "fork/patches/tests/native/test_switch_values.py"]
 conflict_history = []
 
 [[topic]]
 id = "T35"
 title = "fp8-hybrid: tiered Auto FP8 weight cache, dgrad from the forward image"
 commits = ["1d478894"]
-switch = "SUROGATE_FORK_FP8_CACHE_TIERS=1 (default off, read once per process): bit-identical (a cached image is the image the on-the-fly path builds; a square weight's forward image is never handed to the dgrad), off until measured because it keeps up to the free memory minus upstream's Auto margin in persistent FP8 images; SUROGATE_FORK_FP8_CACHE_STRICT=1 (default off; implied by the tiers, and set by the T93 and T100 planners before their first probe unless the user set it): with fp8_weight_cache off or an Auto that declined, GraphExecutor's own forward and backward graph captures (the evaluation capture, executor graphs) build no FP8 images where upstream builds them all, and quantize on the fly inside those graphs instead (same bits, less memory, possibly slower there: pending RTX 5090 measurement)"
+switch = "SUROGATE_FORK_FP8_CACHE_TIERS=1 (default off; any value but unset, empty, 0 or 1 is refused, see T34, read once per process): bit-identical (a cached image is the image the on-the-fly path builds; a square weight's forward image is never handed to the dgrad), off until measured because it keeps up to the free memory minus upstream's Auto margin in persistent FP8 images; SUROGATE_FORK_FP8_CACHE_STRICT=1 (default off; implied by the tiers, and set by the T93 and T100 planners before their first probe unless the user set it): with fp8_weight_cache off or an Auto that declined, GraphExecutor's own forward and backward graph captures (the evaluation capture, executor graphs) build no FP8 images where upstream builds them all, and quantize on the fly inside those graphs instead (same bits, less memory, possibly slower there: pending RTX 5090 measurement)"
 # Roadmap train-native item 8 (B). fp8_weight_cache: auto caches the forward (N,K) and the W^T (K,N) images of every
 # frozen weight, or nothing when both do not fit with max(2 GiB, total/10) to spare (Qwen3-8B: about 13.9 GB, so
 # nothing on a 32 GB card). With the switch, a no-fit Auto decision becomes a plan (surogate_fork::fp8_frozen::
@@ -1311,7 +1319,7 @@ conflict_history = []
 id = "T36"
 title = "QLoRA fp8-hybrid: no dequantization when the FP8 image of the weight is cached"
 commits = ["1d478894"]
-switch = "SUROGATE_FORK_QLORA_RESOLVE_SKIP=1 (default off, read once per process): bit-identical (the GEMMs read the same cached image), off until measured; with it, a cuBLASLt rejection of the FP8 forward GEMM fails loudly instead of falling back to BF16"
+switch = "SUROGATE_FORK_QLORA_RESOLVE_SKIP=1 (default off; any value but unset, empty, 0 or 1 is refused, see T34, read once per process): bit-identical (the GEMMs read the same cached image), off until measured; with it, a cuBLASLt rejection of the FP8 forward GEMM fails loudly instead of falling back to BF16"
 # Roadmap train-native item 10 (resolve-skip). dispatch_matmul resolves the weight before the mFP8Cache lookup, and
 # dispatch_matmul_backward resolves it unconditionally; for a QLoRA weight that is a dequantization into the 4-buffer
 # pool (GenericWeightManager::ensure_dequantized, max_dequant_cache_size 4: a layer's forward and its recompute replay
@@ -1341,7 +1349,7 @@ conflict_history = []
 id = "T37"
 title = "QLoRA fp8-hybrid: storage converted straight to E4M3 with the cached amax"
 commits = ["1d478894"]
-switch = "SUROGATE_FORK_QLORA_DIRECT_FP8=1 (default off, read once per process): bit-identical by construction and checked per weight on the card at first touch (a weight whose direct image differs keeps the dequantize path and is named on stderr); off until measured because the direct kernels are not timed and the first touch synchronizes once per weight"
+switch = "SUROGATE_FORK_QLORA_DIRECT_FP8=1 (default off; any value but unset, empty, 0 or 1 is refused, see T34, read once per process): bit-identical by construction and checked per weight on the card at first touch (a weight whose direct image differs keeps the dequantize path and is named on stderr); off until measured because the direct kernels are not timed and the first touch synchronizes once per weight"
 # Roadmap train-native item 10 (direct storage -> FP8). A QLoRA weight without a cached image costs, per FP8 GEMM,
 # a dequantization into BF16 (s + 2 B/param) plus abs_max + quantize (5 B/param; 3 with T34). The fork's kernels
 # (fork/native/src/fp8_frozen_direct.cu, device code in surogate_fork/fp8_frozen_direct_kernels.cuh) read FP8
@@ -1918,7 +1926,7 @@ conflict_history = []
 id = "T70"
 title = "opt-in stochastic rounding of the BF16 master in the flash 8-bit AdamW"
 commits = ["901f833a"]
-switch = "SUROGATE_FORK_ADAMW8_SR_MASTER=1 (default off, read once per process; off runs upstream's kernel instantiations, whose sm_120a SASS is unchanged); SUROGATE_FORK_ADAMW8_SR_SEED=<uint32> (default 0) seeds the noise; results with the switch on differ from upstream (a quality change: unbiased stochastic rounding instead of round-to-nearest), unmeasured on loss curves"
+switch = "SUROGATE_FORK_ADAMW8_SR_MASTER=1 (default off, read once per process; off runs upstream's kernel instantiations, whose sm_120a SASS is unchanged); SUROGATE_FORK_ADAMW8_SR_SEED=<uint32> (decimal or 0x hex, default 0; a sign, spaces, octal or a value above 0xFFFFFFFF is refused when the configuration is built) seeds the noise; results with the switch on differ from upstream (a quality change: unbiased stochastic rounding instead of round-to-nearest), unmeasured on loss curves"
 # Upstream (282f9901, flash_adamw_8bit.cu unchanged since 2026-04-17) stores the updated parameter with
 # `p[idx] = T(param)`: round to nearest for a BF16 master, which a full fine-tune gets with optimizer adamw_8bit (the
 # default) and master_dtype unset (dsl_model.cpp: the master defaults to the model dtype; an FP32 master forces FP32
@@ -1946,6 +1954,14 @@ switch = "SUROGATE_FORK_ADAMW8_SR_MASTER=1 (default off, read once per process; 
 # full fine-tune with adamw_8bit below lr 1e-4 while the switch is off, and when the switch is on without effect.
 # Not covered: FP16 masters (refused by the optimizer), cpu_training's CPU AdamW, adamw (adamw.cu), normuon.
 # GPU-unverified; the card checks are fork/native/tests/test-fork-adamw8-sr.cu and fork/docs/performance.md.
+# Switch values (review fix): the seed was first parsed by sr_master_seed() at the first optimizer update, which with
+# CUDA graphs runs inside the full-step capture (a throw there leaves the capture open), after the start-up note had
+# echoed the raw value as accepted; strtoull also took leading spaces and octal. The shared reading
+# fork/native/include/surogate_fork/switch_value.h (flag, whole-number count, uint32) now parses it, and
+# surogate/_fork/switch_values.py check_native_switches, called next to the T70 note in SFTConfig.__post_init__ (the
+# same hunk), refuses a wrong value of every variable it lists (T34-T37, T70, T92, T117's margin, T122) before the
+# model is loaded, naming the variable and the accepted values; test_switch_values.py compares the two rules value by
+# value. The full-step capture still has no catch that ends it on a throw (an upstream region, not changed here).
 files = [
     "csrc/src/runtime/optimizers/flash_adamw_8bit.cu",       # kSrMaster instantiations, dispatch, fork launchers
     "csrc/src/runtime/optimizers/adamw_8bit_optimizer.cpp",  # BF16 call site passes master_key (shared with T10, T21, T38, T122, T123)
@@ -1959,11 +1975,15 @@ fork_files = [
     "fork/native/tests/test-fork-adamw8-sr.cu",
     "fork/patches/tests/native/test_adamw8_sr_master.py",
     "surogate/_fork/adamw8_sr_master.py",
+    "fork/native/include/surogate_fork/switch_value.h",
+    "surogate/_fork/switch_values.py",
+    "fork/patches/tests/native/test_switch_values.py",
 ]
 tests = [
     "fork/patches/tests/native/test_adamw8_sr_master.py",
     "fork/native/tests/host/bf16_sr_store_check.cpp",
     "fork/native/tests/test-fork-adamw8-sr.cu",
+    "fork/patches/tests/native/test_switch_values.py",
 ]
 conflict_history = [
     "2026-12-22 reverse replay of the worktree change onto the 2026-10-23 sync point (git merge-file, base 282f9901), conflict blocks at 90/30/14 days with/without the change: flash_adamw_8bit.cu 0/0/0 (upstream last changed it 2026-04-17), adamw_8bit_optimizer.cpp 1/1/0 against 0/0/0 (the BF16 call site that 7ff79100, #281, 2026-10-04, rewrote for the ZeRO-1 slices), sft_config.py 0/0/0",
@@ -2342,7 +2362,7 @@ conflict_history = []
 id = "T92"
 title = "cpu_training: non-block weights gathered once per content, non-block gradients copied to the host once per step"
 commits = ["db5b37fc"]
-switch = "SUROGATE_FORK_CPU_NONBLOCK_REUSE=1 or unset (default: both parts; bit-identical by construction and each part only removes copies) | 0 (upstream: every gather converts, every micro-step copies every non-block gradient) | gather | grads (one part only); any other value throws std::invalid_argument naming the variable; read once per process"
+switch = "SUROGATE_FORK_CPU_NONBLOCK_REUSE=1 or unset (default: both parts; bit-identical by construction and each part only removes copies) | 0 (upstream: every gather converts, every micro-step copies every non-block gradient) | gather | grads (one part only); empty counts as unset; any other value throws std::invalid_argument naming the variable; read once per process"
 # train-native #12. Full-parameter cpu_training (resident_nonblock off): embedding and lm_head share one device staging
 # buffer and gather_non_block refuses its version skip for every cpu_training gather, so a micro-step converts the
 # embedding, the final norm, lm_head (forward fused loss), the final norm and lm_head again (backward group, or the
@@ -2367,6 +2387,10 @@ switch = "SUROGATE_FORK_CPU_NONBLOCK_REUSE=1 or unset (default: both parts; bit-
 # untied, lmhead_chunks 1/4, T13 memset on/off): every read sees its master's current generation, host gradients equal
 # upstream's sequence byte for byte, T13 zeroes no more. Both TUs (host C++, no device code) compiled with the
 # surogate-common host compile command (g++ 13, -O3 -std=gnu++20 -fopenmp); GPU-unverified (fork/docs/performance.md "cpu_training 的非块权重与梯度（T92）").
+# Switch values (review fix): the value was first read in the first forward's gather, after cpu_training's whole host
+# load, and an empty value threw although unset is the default. Empty now counts as unset (as for the sibling
+# switches), the refusal names the accepted values (switch_value.h), DslGradStore::fork_init_streaming reads it before
+# its multi-GPU return, and surogate/_fork/switch_values.py refuses a wrong value when the configuration is built.
 files = [
     "csrc/src/runtime/dsl/dsl_weight_manager.h",
     "csrc/src/runtime/dsl/dsl_weight_manager.cpp",
@@ -2376,8 +2400,11 @@ files = [
 fork_files = [
     "fork/native/include/surogate_fork/nonblock_reuse.h",
     "fork/patches/tests/native/test_cpu_nonblock_reuse.py",
+    "fork/native/include/surogate_fork/switch_value.h",
+    "surogate/_fork/switch_values.py",
+    "fork/patches/tests/native/test_switch_values.py",
 ]
-tests = ["fork/patches/tests/native/test_cpu_nonblock_reuse.py"]
+tests = ["fork/patches/tests/native/test_cpu_nonblock_reuse.py", "fork/patches/tests/native/test_switch_values.py"]
 conflict_history = []
 
 [[topic]]
@@ -2636,6 +2663,11 @@ switch = "SUROGATE_FORK_MICRO_BATCH=auto (default unset/off/0: upstream). Candid
 # (SUROGATE_FORK_KEEP_ATTENTION at or below sequence_len, recompute on): the probes' rows have no document boundaries,
 # so under graphs their forward is one capture that keeps no slot, while a packed run keeps slots down to T117's
 # margin, the same default as T100's. Speed and memory: unmeasured, fork/card/experiments.toml T100-*.
+# Review fix: a packed micro-step of a k-fold micro-batch carries about k times the documents, and the probes' rows
+# carry no document boundaries, so with SUROGATE_OUTER_CAPTURE_MAX_DOCS set explicitly a packed CUDA-graph run that
+# picked k > 1 failed at its first step with 'outer capture doc cap exceeded' (not an OOM, so no retry). blockers()
+# keeps the configured split when that variable is set, rows are packed (sample_packing or row_packing, doc_masking
+# on) and graphs are on. T117's blocker now also needs LoRA (T117 keeps nothing in a full fine-tune).
 files = ["surogate/train/trainer.py"]
 fork_files = [
     "surogate/_fork/micro_batch_auto.py",
@@ -2716,6 +2748,10 @@ switch = "SUROGATE_GDN_VARLEN_GRAPHS=1 together with SUROGATE_GDN_VARLEN=1 (defa
 # because the per-document loops read host cu_seqlens and fall back to the whole row under a capture. One hunk there
 # asks surogate._fork.gdn_varlen.keeps_graphs_for_packing(); binding.cpp exports FORK_GDN_VARLEN so an older extension
 # (without the plan) keeps graphs off. GRPO keeps graphs off regardless (unchanged). Unmeasured.
+# Review fix: the Refuse message inside a capture advised raising SUROGATE_MIN_STACK_MB, which only sizes the stack
+# before the full-step warmup's one-time shrink (shrink_stack_to_high_water_mark keeps the peak plus
+# SUROGATE_FULLSTEP_STACK_SHRINK_SAFETY_MB); it now names SUROGATE_OUTER_CAPTURE_MAX_DOCS,
+# SUROGATE_FULLSTEP_STACK_SHRINK_SAFETY_MB and SUROGATE_DISABLE_STACK_SHRINK=1.
 files = [
     "surogate/train/row_packing.py",   # the keep-graphs hunk
     "csrc/src/binding/binding.cpp",    # FORK_GDN_VARLEN
@@ -3023,6 +3059,11 @@ switch = "SUROGATE_FORK_LMHEAD_GRAD=reuse or unset (default: the backward walks 
 # hook without the reset or the stack margin, and 4C instead of 6C per margin row. Both TUs, fused_lm_head_loss.cpp
 # and py_train.cpp compile with the surogate-common flags (g++ 13, -O3 -std=c++20); GPU-unverified
 # (fork/docs/performance.md "LM 头的 logits 复用与 forward_grad（T107）").
+# Review fix: release() ran only on the clean exit of main_loop. A work item that threw (an out-of-memory error of a
+# T93/T100 probe trainer, which they expect) and a peer's crash skipped it, so a forward_grad buffer and its retired
+# buffers stayed allocated for the process at that logits address. py_train.cpp's fork_release_lmhead_buffers (best
+# effort, CUDA errors ignored and cleared) now runs on all three exits: the clean one, the peer-crash branch, and in
+# the worker's catch before the rethrow, while ctx.Model is alive.
 files = [
     "csrc/src/runtime/ops/fused_lm_head_loss.cpp",   # shared with T71, T108, T109
     "csrc/src/binding/py_train.cpp",                 # release() at the end of main_loop (shared with T1, T17, T20, T109, T120)
@@ -3124,6 +3165,14 @@ switch = "SUROGATE_FORK_LMHEAD_COMPACT=graph_safe (default off or unset: upstrea
 # no spills, no calls (cuobjdump -sass). fork/native/tests/test-fork-lmhead-passes.cu (integration-tests
 # [lmhead-passes], GPU) runs the launchers after upstream's compaction, also captured in a CUDA graph and replayed
 # on new targets. GPU-unverified (fork/docs/performance.md "SFT 的 LM 头行压缩保留 CUDA graph（T109）").
+# Review fix (stack margin): stack_margin_for counted only the (rows - needed) x (6C + 16) bytes of the compacted
+# backward's per-row buffers and called it an upper bound, but the backward also takes V-sized temporaries per chunk
+# row: the FP8 head's E5M2 dlogits {nano, V} (fp8-hybrid with lm_head in the backward FP8 cache, LMHeadChunks <= 1; V
+# bytes per row, 25x the counted 6160 B at C 1024 and V 151936) and, with softcap, a copy of the logits (V x dtype).
+# The compacted backward now reports each with note_row_temporary (two hunks in fused_lm_head_loss.cpp, graph_safe
+# only), and the margin adds (min(rows, max_nano) - min(needed, max_nano)) rows of them, one chunk being alive at a
+# time; py_train.cpp passes the run state's logits buffer to find them. Over-reserving only shrinks the stack less.
+# Not run on a GPU.
 files = [
     "csrc/src/runtime/ops/fused_lm_head_loss.cpp",   # shared with T71, T107, T108
     "csrc/src/binding/py_train.cpp",                 # shared with T1, T17, T20, T120
@@ -3152,7 +3201,7 @@ conflict_history = [
 id = "T115"
 title = "deterministic FA2 varlen backward: order-free int32 dQ accumulation on the full grid (flash_varlen_intgrid)"
 commits = ["a8c915b6"]
-switch = "SUROGATE_FORK_FLASH_DQ_INTGRID=1|auto (default unset, read once per process): 1 = every deterministic flash-varlen backward runs the new backend, auto = only where the split path is scratch-bound (flash_varlen_max_dq_splits < 4: long rows); dQ results differ within tolerance from the split path (another summation, partials rounded to a per-row 2^-e grid; error bound in flash_intgrid_arith.h) and are the same bits across runs, packings, grids and SM counts; dK/dV are expected to equal the split path's bits (same code; not run on a GPU); SUROGATE_FLASH_ATTN_VARLEN_BWD_NONDETERMINISTIC=1 wins (the backend takes deterministic calls only); off by default until measured"
+switch = "SUROGATE_FORK_FLASH_DQ_INTGRID=1|auto (default unset, read once per process): 1 = every deterministic flash-varlen backward runs the new backend, auto = only where the split path is scratch-bound (flash_varlen_max_dq_splits < 4: long rows); dQ results differ from the split path (another summation, partials rounded to a per-row 2^-e grid; error bound in flash_intgrid_arith.h): within tolerance on short documents, but the grid step is absolute, so on long documents with diffuse heads and K outlier channels the dQ error is several times the split path's (host emulation, mean |dQ - fp64| over the in-order fp32 sum: 1.5x at 16k tokens / hdim 128, 3.5x at 32k, 17.9x at 64k / hdim 256); dQ is the same bits across runs, packings, grids and SM counts; dK/dV are expected to equal the split path's bits (same code; not run on a GPU); SUROGATE_FLASH_ATTN_VARLEN_BWD_NONDETERMINISTIC=1 wins (the backend takes deterministic calls only); off by default until measured"
 # train-native #5, python-rl R24. Upstream's deterministic backward gives each of S splits a full fp32 dQ copy and
 # sums them in order; S = clamp(ceil(170 / (rows x Hq)), 1, min(4, 512 MiB / stride)) is 1 for long rows (32k tokens,
 # 16 heads: stride 269 MB), so a packed 24k+8k row runs 1 x 2 x 16 = 32 thread blocks on 170 SMs (16 once the 8k
@@ -3223,7 +3272,7 @@ conflict_history = []
 id = "T117"
 title = "recompute replay: attention output and LSE kept from the forward above a row length"
 commits = ["a8c915b6"]
-switch = "SUROGATE_FORK_KEEP_ATTENTION=<min row length>|auto (= 8192; default unset = off, read once per process); SUROGATE_FORK_KEEP_ATTENTION_MARGIN_MIB (default max(2 GiB, 6% of the card)); bit-identical where the replay reproduces the forward's qkv (the recompute contract): the kept bytes are what the replay's attention forward would compute; costs Hq x Hs x 2 + Hq x 4 bytes per token and layer (Qwen3-0.6B 3.55 GiB at one 32k row, Qwen3-8B 9.14 GiB) and two device copies per layer and micro-step, so it stays off by default until measured"
+switch = "SUROGATE_FORK_KEEP_ATTENTION=<min row length>|auto (= 8192; default unset = off, read once per process); SUROGATE_FORK_KEEP_ATTENTION_MARGIN_MIB (a whole number of MiB, default max(2 GiB, 6% of the card); '4G', '1.5', '0x800' or '-1' are refused, at start-up by surogate/_fork/switch_values.py); LoRA runs only (a full fine-tune keeps nothing); off under native co-located GRPO on both execution paths; bit-identical where the replay reproduces the forward's qkv (the recompute contract): the kept bytes are what the replay's attention forward would compute; costs Hq x Hs x 2 + Hq x 4 bytes per token and layer (Qwen3-0.6B 3.55 GiB at one 32k row, Qwen3-8B 9.14 GiB) and two device copies per layer and micro-step, so it stays off by default until measured"
 # train-native #26. att and lse are share_policy always_recompute, so with recompute on replay_layer_forward reruns
 # flash_attention before every layer's backward: at 32k tokens about 19% of a Qwen3-0.6B LoRA step's FLOPs (estimate,
 # test_keep_attention.py). With the switch, dispatch_flash_attention copies out/lse into a per-layer slot after the
@@ -3255,6 +3304,17 @@ switch = "SUROGATE_FORK_KEEP_ATTENTION=<min row length>|auto (= 8192; default un
 # one log line; the native side reads it at the first record). (4) kept_bytes_total() counts the slots of the
 # process; T121's plan prints it (T117 takes memory at micro-step 0, T121 plans at micro-step 1), and T100's
 # blockers keep the configured split while the switch applies (micro_batch_auto.py imports keep_attention.min_row_len).
+# Review fixes: (5) native co-located GRPO on the training path: every begin_training calls reset_decode_state, which
+# trims the decode page pool (cudaFree of every cached page), so the training forward's slots took that memory down to
+# the margin and the next rollout phase's lazily growing pool found only the margin left (DecodeCapacityError, or far
+# fewer sessions; T94 auto sized its lanes before any slot existed). disable_under_sleeping_server now removes the
+# variable on both paths, with a line naming the path; the first version kept the switch on the training path and the
+# docs said it was unaffected. (6) A full fine-tune allocates its optimizer state (8 B per parameter for AdamW) at the
+# first optimizer step, after the first forward's slots took free memory down to the margin, so the first step could
+# run out of memory where upstream fits: keep_attention.h run_allows_slots keeps nothing without LoRA, with one line
+# (as T130), and T100's blocker for T117 needs LoRA. (7) The margin variable was read with strtoll and no end check
+# ('4G' gave 4 MiB, '0x800' 0, a negative value the default); it is now a whole decimal number (switch_value.h count,
+# at most 2^40 MiB).
 files = [
     "csrc/src/runtime/attention/flash_attention.cpp",   # shared with T115, T116
     "csrc/src/runtime/executor/compiled_ops.h",         # shared with T34, T36, T37, T102
@@ -3268,6 +3328,9 @@ fork_files = [
     "fork/patches/tests/native/test_keep_attention.py",
     "surogate/_fork/keep_attention.py",
     "fork/patches/tests/grpo/test_keep_attention_colocate.py",
+    "fork/native/include/surogate_fork/switch_value.h",
+    "surogate/_fork/switch_values.py",
+    "fork/patches/tests/native/test_switch_values.py",
 ]
 tests = ["fork/patches/tests/native/test_keep_attention.py", "fork/patches/tests/grpo/test_keep_attention_colocate.py"]
 conflict_history = []
@@ -3276,7 +3339,7 @@ conflict_history = []
 id = "T110"
 title = "per-tensor FP8 matmuls on the sm_120 block-scaled instruction with unit scales"
 commits = ["8f00c90f"]
-switch = "SUROGATE_FORK_FP8_GEMM=cublaslt|cutlass_bs (default cublaslt, also unset or empty: upstream's cuBLASLt path unchanged; any other value warns once and keeps cuBLASLt); read once per process; SUROGATE_FORK_FP8_GEMM_TRACE=1 prints each shape it ran and each fallback reason once; within tolerance of cuBLASLt (another tile shape and K order, the same per-tensor scale arithmetic), not bit-identical, hence off"
+switch = "SUROGATE_FORK_FP8_GEMM=cublaslt|cutlass_bs (default cublaslt, also unset or empty: upstream's cuBLASLt path unchanged; any other value warns once and keeps cuBLASLt); read once per process; SUROGATE_FORK_FP8_GEMM_TRACE=1 prints each shape it ran and each fallback reason once; whether the device's image has the sm_120 kernels is printed once per device without TRACE; within tolerance of cuBLASLt (another tile shape and K order, the same per-tensor scale arithmetic), not bit-identical, hence off"
 # train-native #13. matmul(Tensor&, ..., bool accumulate) in kernels.cpp is where every FP8 x FP8 call of
 # fp8_hybrid_recipe.cpp lands (forward E4M3 x E4M3 -> BF16, input gradient and weight gradient E4M3 x E5M2 -> BF16,
 # accumulating), all TN with scalar scale pointers. One hook before the dtype chain: surogate_fork::fp8_bs::
@@ -3297,6 +3360,14 @@ switch = "SUROGATE_FORK_FP8_GEMM=cublaslt|cutlass_bs (default cublaslt, also uns
 # fork/native/tests/host/fp8_bs_layout_check.cu (nvcc, host only).
 # SASS (nvcc 13.5, sm_120a): the three kernels issue only QMMA.SF.16832.F32.E4M3.{E4M3,E5M2}.E8 with the scale
 # register MOV 0x7f7f7f7f, 168 registers, no local memory. GPU-unverified.
+# Review fix (start-up line and image cache): the start-up line said '(built)' from SUROGATE_FORK_FP8_BS_KERNELS,
+# which CUTLASS defines in every pass of a 12.8+ compiler whatever the target, so a build without an sm_120a/sm_120f
+# image said 'built' and then stayed on cuBLASLt silently unless TRACE was set. The line now defers to the first
+# matmul, and loaded_image_has_kernels (fp8_bs_arch.cuh, shared with T112) prints the answer once per device without
+# TRACE. It also kept any failed query as 'no image' for the process, so an out-of-memory error while a T93/T100 probe
+# trainer near the margin loaded the module lazily turned the kernel off for the real run; only a definite answer is
+# kept now (a successful query, or an error that means no loadable image: invalid device function, no kernel image,
+# invalid or unsupported PTX, ...), any other failure is said once and asked again at the next call.
 files = ["csrc/src/kernels/kernels.cpp"]
 fork_files = [
     "fork/native/include/surogate_fork/fp8_unit_scale_mma.cuh",
@@ -3345,7 +3416,7 @@ conflict_history = []
 id = "T112"
 title = "frozen routed experts: forward on one unit-scale FP8 grouped GEMM"
 commits = ["8f00c90f"]
-switch = "SUROGATE_FORK_MOE_EXPERT_GEMM=bf16|fp8_bs (default bf16, also unset or empty: upstream's BF16 grouped GEMM; any other value warns once and keeps BF16); needs upstream's SUROGATE_FP8_MOE_WEIGHT_CACHE=1 and a SUROGATE_FP8_MOE_CACHE_BUDGET_MB that holds the expert images (default 1024); SUROGATE_FORK_MOE_EXPERT_GEMM_TRACE=1 prints what ran and why not; results differ from BF16 (E4M3 operands), hence off"
+switch = "SUROGATE_FORK_MOE_EXPERT_GEMM=bf16|fp8_bs (default bf16, also unset or empty: upstream's BF16 grouped GEMM; any other value warns once and keeps BF16); needs upstream's SUROGATE_FP8_MOE_WEIGHT_CACHE=1 and a SUROGATE_FP8_MOE_CACHE_BUDGET_MB that holds the expert images (default 1024); SUROGATE_FORK_MOE_EXPERT_GEMM_TRACE=1 prints what ran and why not; the image answer is printed once per device without TRACE and only a definite one is kept (T110's review fix); results differ from BF16 (E4M3 operands), hence off"
 # train-native #14. The gate_up/down forwards build a MoeMatmulContext without inp_quant, so every recipe runs the
 # BF16 grouped GEMM (FP8HybridRecipe::forward_moe_matmul's path 2 needs inp_quant; the BF16 and NVFP4 recipes have no
 # FP8 path). One hook in each op's recipe branch, after attach_moe_fp8_cache: surogate_fork::moe_fp8::try_forward
@@ -3459,6 +3530,9 @@ switch = "SUROGATE_FORK_CPU_STEP_PIPELINE=1 (default unset or 0: upstream's seri
 # test_cpu_step_overlap.py against a copy of upstream's loop (pinned statement by statement) for both codecs, BF16/FP32
 # masters, tied/untied heads, 1-4 threads, a reader checking each master right after its wait, a checkpoint read of the
 # moments, the three error cases and a busy destructor. GPU-unverified.
+# Switch values (review fix): parse_enabled is switch_value.h flag (same accepted values, the shared refusal text);
+# fork_init_streaming already read it before the first step (T137), and surogate/_fork/switch_values.py now refuses a
+# wrong value before the model is loaded.
 files = [
     "csrc/src/runtime/optimizers/adamw_8bit_optimizer.cpp",
     "csrc/src/runtime/dsl/dsl_weight_manager.cpp",
@@ -3477,6 +3551,9 @@ fork_files = [
     "fork/patches/tests/native/test_cpu_step_overlap.py",
     "fork/patches/tests/native/test_cpu_adamw_checkpoint.py",
     "fork/native/bench/cpu-step-overlap/model.py",
+    "fork/native/include/surogate_fork/switch_value.h",
+    "surogate/_fork/switch_values.py",
+    "fork/patches/tests/native/test_switch_values.py",
 ]
 tests = ["fork/patches/tests/native/test_cpu_step_overlap.py", "fork/patches/tests/native/test_cpu_adamw_checkpoint.py"]
 conflict_history = []

@@ -21,10 +21,12 @@
 //     (T10), so the same bytes go down twice in each call.
 //
 // SUROGATE_FORK_CPU_NONBLOCK_REUSE (read once per process):
-//   unset or "1"  both parts below (the default: bit-identical by construction, and each part only removes copies)
+//   unset, "" or "1"  both parts below (the default: bit-identical by construction, and each part only removes copies)
 //   "0"           upstream: every gather converts again, every micro-step copies every non-block gradient
 //   "gather"      only the gather part;  "grads"  only the gradient part
-//   anything else is refused with std::invalid_argument at the first read, naming the variable.
+//   anything else is refused with std::invalid_argument naming the variable: at start-up by
+//   surogate/_fork/switch_values.py, and natively when the streaming buffers are allocated
+//   (DslGradStore::fork_init_streaming), before the first step.
 //
 // Gather part: StagingContents records, for each device work buffer a non-block gather wrote, which master it was
 // converted from (pointer, dtype, element count) and at which DslWeightManager version. gather_non_block skips the
@@ -54,6 +56,8 @@
 #include <string_view>
 #include <vector>
 
+#include "surogate_fork/switch_value.h"
+
 namespace surogate_fork::nonblock_reuse {
 
 inline constexpr const char* kEnv = "SUROGATE_FORK_CPU_NONBLOCK_REUSE";
@@ -65,14 +69,13 @@ struct Mode {
 
 /// Parses SUROGATE_FORK_CPU_NONBLOCK_REUSE (see the top of this file).
 inline Mode parse_mode(const char* value) {
-    if (value == nullptr) return {};
+    if (value == nullptr || value[0] == '\0') return {};
     const std::string_view v(value);
     if (v == "1") return {};
     if (v == "0") return {false, false};
     if (v == "gather") return {true, false};
     if (v == "grads") return {false, true};
-    throw std::invalid_argument(std::string(kEnv) + "=" + std::string(v) +
-                                " is not one of 1, 0, gather, grads (fork ledger T92)");
+    switch_value::refuse(kEnv, value, "1, 0, gather or grads (unset or empty is 1)");
 }
 
 inline const Mode& mode() {

@@ -163,9 +163,11 @@ void learn_dx_dtype(const void* logits, int dtype);
 void* gradient_buffer(const void* logits, std::size_t bytes, bool capturing);
 
 /// Frees the gradient buffer of this logits buffer and every buffer it outgrew, and forgets the entry (its learned
-/// dtype too). MultiGPUPyTrainer's destructor calls it after the device is synchronized, before the run state frees
-/// the logits, so a trainer built later (a T93/T100 probe, then the real run) neither inherits the old entry at a
-/// reused address nor finds the card short by the buffers of the trainers before it. No graph that addresses the
+/// dtype too). MultiGPUPyTrainer::main_loop calls it on every exit of a worker, before the run state frees the logits:
+/// the clean one (after the device is synchronized), a peer's crash, and the worker's own exception before it is
+/// rethrown (an out-of-memory error of a T93/T100 probe trainer), so a trainer built later (a T93/T100 probe, then
+/// the real run) neither inherits the old entry at a reused address nor finds the card short by the buffers of the
+/// trainers before it. It also forgets the row temporaries note_row_temporary recorded for these logits. No graph that addresses the
 /// buffers launches again by then. Unknown or null pointer: nothing to do.
 void release(const void* logits);
 
@@ -479,24 +481,44 @@ bool plan_graph_step_tensors(const void* run_state, const TensorVector& targets,
 void reset_plan(const void* run_state);
 
 /// Extra stack the warmup's one-time shrink must keep under graph_safe. The warmup ran the compacted head eagerly
-/// with this step's largest valid count; a later capture may run up to `rows` rows without another warmup, and per
-/// row the compacted backward holds the gathered hidden row (BF16), the compacted input gradient (FP32 at most) and
-/// three 4-byte values (6 x hidden + 16 bytes, an upper bound). 0 when `needed` is already `rows`.
-inline std::size_t stack_margin_for(long needed, long rows, long hidden) {
+/// with this step's largest valid count; a later capture may run up to `rows` rows without another warmup. Per row
+/// the compacted backward holds the gathered hidden row (BF16), the compacted input gradient (FP32 at most) and three
+/// 4-byte values (6 x hidden + 16 bytes) for all its rows at once, and per row of one chunk (at most `max_nano` rows,
+/// B*T / LMHeadChunks) the V-sized temporaries the warmup's backward reported (note_row_temporary:
+/// `chunk_row_bytes`, V x the logits' dtype for the softcap copy, V for the FP8 head's E5M2 dlogits). Only one chunk's
+/// temporaries are alive at a time, so they count min(rows, max_nano) - min(needed, max_nano) rows. An upper bound of
+/// the compacted backward's growth; 0 when `needed` is already `rows`.
+inline std::size_t stack_margin_for(long needed, long rows, long hidden, std::size_t chunk_row_bytes = 0,
+                                    long max_nano = 0) {
     if (needed >= rows || hidden <= 0) return 0;
-    return static_cast<std::size_t>(rows - needed) * (6u * static_cast<std::size_t>(hidden) + 16u);
+    std::size_t margin = static_cast<std::size_t>(rows - needed) * (6u * static_cast<std::size_t>(hidden) + 16u);
+    if (chunk_row_bytes > 0 && max_nano > 0) {
+        const long grown = std::min(rows, max_nano) - std::min(needed, max_nano);
+        if (grown > 0) margin += static_cast<std::size_t>(grown) * chunk_row_bytes;
+    }
+    return margin;
 }
+
+/// The V-sized per-row stack temporaries of the compacted backward (dispatch_fused_lm_head_loss_backward_compact).
+enum class RowTemporary : int { SoftcapLogits = 0, Fp8Dlogits = 1 };
+inline constexpr int kRowTemporaryKinds = 2;
+/// Called by the compacted backward when it takes such a temporary of `bytes_per_row` per chunk row (chunks of at
+/// most `max_nano` rows): recorded per logits buffer (the largest of each kind) under graph_safe only, for
+/// stack_margin_bytes. release() forgets it.
+void note_row_temporary(const void* logits, RowTemporary kind, std::size_t bytes_per_row, long max_nano);
+
 /// The margin for this step's host targets: 0 unless graph_safe is on and `compaction` (lmhead_drop_ignored_rows).
+/// `logits` (the run state's logits buffer) finds what the warmup's backward reported with note_row_temporary.
 std::size_t stack_margin_bytes(const std::int32_t* const* targets, int micro_steps, long rows, long hidden,
-                               bool compaction);
+                               bool compaction, const void* logits = nullptr);
 template <class TensorVector>
 std::size_t stack_margin_bytes_tensors(const TensorVector& targets, int micro_steps, long rows, long hidden,
-                                       bool compaction) {
+                                       bool compaction, const void* logits = nullptr) {
     if (!graph_safe_compaction() || !compaction) return 0;
     std::vector<const std::int32_t*> host(static_cast<std::size_t>(micro_steps > 0 ? micro_steps : 0));
     for (int j = 0; j < micro_steps; ++j)
         host[static_cast<std::size_t>(j)] = reinterpret_cast<const std::int32_t*>(targets[static_cast<std::size_t>(j)].Data);
-    return stack_margin_bytes(host.data(), micro_steps, rows, hidden, compaction);
+    return stack_margin_bytes(host.data(), micro_steps, rows, hidden, compaction, logits);
 }
 
 /// The dispatch under a capture: the rows to run (0 when the switch is off or nothing is capturing). Only a
