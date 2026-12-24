@@ -110,6 +110,7 @@ class Catalog:
     inputs: dict[str, dict]
     workloads: dict[str, dict]
     experiments: list[Experiment]
+    probes: dict[str, list[str]] = field(default_factory=dict)  # tool -> arguments a candidate must accept (exit 0)
 
     def experiment(self, eid: str) -> Experiment:
         for e in self.experiments:
@@ -227,6 +228,7 @@ def _experiment(raw: dict, catalog_defaults: dict, profile_dir: Path | None = No
         "repeats",
         "profiles",
         "excluded",
+        "host_mem_gib",
     }
     unknown = set(raw) - known
     if unknown:
@@ -331,6 +333,7 @@ def _validate_workload(name: str, w: dict) -> None:
         "env",
         "timeout_s",
         "ready_timeout_s",
+        "host_mem_gib",
     }
     unknown = set(w) - known
     if unknown:
@@ -376,12 +379,16 @@ def load(path: Path) -> Catalog:
     if data.get("schema") != SCHEMA:
         raise CatalogError(f"{path}: schema must be {SCHEMA}")
     defaults = data.get("defaults", {})
-    tools = {}
+    tools, probes = {}, {}
     for name, spec in data.get("tool", {}).items():
         cands = spec.get("candidates")
         if not cands or not all(isinstance(c, list) and c for c in cands):
             raise CatalogError(f"tool {name}: candidates must be a list of non-empty argv lists")
         tools[name] = cands
+        if "probe" in spec:
+            if not isinstance(spec["probe"], list) or not all(isinstance(x, str) for x in spec["probe"]):
+                raise CatalogError(f"tool {name}: probe must be a list of arguments")
+            probes[name] = spec["probe"]
     inputs = data.get("input", {})
     for iid, spec in inputs.items():
         if spec.get("kind") not in ("model", "config", "data", "prompt", "artifact"):
@@ -396,7 +403,13 @@ def load(path: Path) -> Catalog:
         for entry in expand_matrix(raw):
             experiments.append(_experiment(entry, defaults, Path(path).parent / "profiles"))
     cat = Catalog(
-        path=Path(path), defaults=defaults, tools=tools, inputs=inputs, workloads=workloads, experiments=experiments
+        path=Path(path),
+        defaults=defaults,
+        tools=tools,
+        inputs=inputs,
+        workloads=workloads,
+        experiments=experiments,
+        probes=probes,
     )
     _cross_check(cat)
     return cat

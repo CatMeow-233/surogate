@@ -21,6 +21,8 @@ STATUS_ZH = {
     "missing_input": "缺少模型或输入",
     "missing_tool": "缺少工具",
     "missing_build": "缺少构建",
+    "missing_memory": "主机内存不够",
+    "error": "判定出错",
     "pending": "未运行",
     "fail": "正确性未通过",
     "pass": "通过",
@@ -28,7 +30,7 @@ STATUS_ZH = {
     "pass_tolerance": "在容差内",
     "pass_within_baseline": "在基线自身差异之内",
 }
-NOT_RUN = ("manual", "missing_input", "missing_tool", "missing_build", "pending")
+NOT_RUN = ("manual", "missing_input", "missing_tool", "missing_build", "missing_memory", "pending")
 VERDICT_WORDS = {
     "speed": ("更快", "更慢"),
     "memory": ("更省", "更费"),
@@ -36,13 +38,45 @@ VERDICT_WORDS = {
     "quality": ("更好", "更差"),
     "info": ("更高", "更低"),
 }
-OUTCOME_ZH = {"confirmed": "证实", "refuted": "否定", "undecided": "未定"}
+OUTCOME_ZH = {
+    "confirmed": "证实",
+    "refuted": "否定",
+    "undecided": "未定",
+    "within_bound": "中位数在预期的界内（未经检验，不算证实）",
+    "refute_untested": "中位数越过否定的界（未经检验，不算否定）",
+}
 CLASS_ZH = {"identical": "逐位相同", "tolerance": "容差内", "different": "结果不同"}
-STATE_ZH = {"done": "完成", "interrupted": "被中断（可续跑）", "budget": "时间预算用完（可续跑）", "running": "进行中"}
+STATE_ZH = {
+    "done": "完成",
+    "interrupted": "被中断（可续跑）",
+    "budget": "时间预算用完（可续跑）",
+    "disk_full": "磁盘空间不够（腾出空间后可续跑）",
+    "running": "进行中",
+    "unfinished": "没有正常结束（进程被杀、崩溃或断电，可续跑）",
+    "crashed": "出错停止（错误信息在终端或日志里，可续跑）",
+    "unknown": "结束状态没有记录（旧版本的会话，可续跑）",
+}
 ALL_PREFIX = "ALL-"
 
 
 # -- small accessors -----------------------------------------------------------------------------
+
+
+def builds(res: dict) -> dict[str, dict]:
+    """Build id -> the build identity a session recorded (machine.build_identity), in session order."""
+    out: dict[str, dict] = {}
+    for sx in res.get("sessions") or []:
+        b = sx.get("build") or {}
+        if b.get("id"):
+            out.setdefault(b["id"], b)
+    return out
+
+
+def build_text(b: dict | None, bid: str | None = None) -> str:
+    if not b:
+        return f"构建 {bid}" if bid else "—"
+    dirty = f"，{b['git_dirty_files']} 个未提交的已跟踪文件" if b.get("git_dirty_files") else ""
+    return f"提交 {(b.get('git_head') or '?')[:12]}{dirty}（构建 {b.get('id')}）"
 
 
 def family(x: dict) -> str:
@@ -358,6 +392,8 @@ def _drawable(m: dict | None) -> bool:
 def _faster(x: dict) -> bool:
     """A single experiment whose primary metric is a speed judged better."""
     m = primary(x)
+    if count((x.get("speed") or {}).get("failed_runs")):
+        return False  # a series that stopped at a failed run is never a gain
     return comparable(m) and m.get("kind") == "speed" and verdict(m) == "better" and _drawable(m)
 
 
@@ -419,7 +455,9 @@ def family_figures(res: dict, hero_view: dict | None = None) -> list[dict]:
             "unconfirmed": "单项更快，合并运行未确认",
             "single": "单项最大收益，没有合并确认",
         }.get(hv["source"], "")
-        if hv["source"] == "combined":
+        if hv["source"] in ("combined", "unconfirmed"):
+            # A sibling's row is the union run on a workload none of its switches won on: a fresh test outside the
+            # family and not a single-switch result, so it never becomes the big number.
             cands = [r for r in cands if r["role"] == "winner"]
         if not cands:
             cands = [
@@ -597,7 +635,7 @@ def _headline(res: dict, hv: dict, c: dict) -> str:
     worse = f"，{c['worse']} 项更差" if c["worse"] else ""
     if not c["ab"]:
         return f"没有 A/B 比较，只有 {c['record']} 个只记录的测量；best.env 不导出任何开关。"
-    return f"没有开关超出噪声：测完的 {c['ab']} 个 A/B 里 0 个更好{worse}，其余都在噪声内或样本重叠。"
+    return f"没有开关超出噪声：测完的 {c['ab']} 个 A/B 里 0 个更好{worse}，其余在噪声底内，或超出噪声底但检验分不出（p > α）。"
 
 
 def _short_label(label: str) -> str:
@@ -1071,8 +1109,13 @@ def all_on(res: dict) -> dict:
         c = x.get("correctness") or {}
         st = c.get("status")
         m = primary(x)
-        drawable = bool(m) and comparable(m) and _drawable(m) and not unstarted(x)
-        if drawable:
+        crashed = count((x.get("speed") or {}).get("failed_runs")) if is_ab(x) else 0
+        drawable = bool(m) and comparable(m) and _drawable(m) and not unstarted(x) and not crashed
+        if crashed and st != "fail":
+            # a series that stopped at a failed run is never a result, whatever its finished runs say; it is not
+            # "worse" either (no slowdown was measured), so it has its own state
+            state, note = "crashed", f"速度运行失败 {crashed} 次"
+        elif drawable:
             state, note = verdict(m), ""
         elif st == "fail":
             state, note = "fail", c.get("why", "")
@@ -1082,7 +1125,7 @@ def all_on(res: dict) -> dict:
             state, note = "missing", reasons.get(x["id"]) or STATUS_ZH.get(st, st)
         elif is_ab(x) and count(x["speed"].get("runs")) - count(x["speed"].get("failed_runs")) < 2 * repeats:
             state, note = (
-                ("worse" if count(x["speed"].get("failed_runs")) else "pending"),
+                ("crashed" if count(x["speed"].get("failed_runs")) else "pending"),
                 (
                     f"速度运行失败 {count(x['speed']['failed_runs'])} 次"
                     if count(x["speed"].get("failed_runs"))
@@ -1136,7 +1179,7 @@ def all_on_headline(res: dict, ao: dict) -> str:
     lead = f"全部开关一起打开（{len(rows)} 个负载、共 {ao['switches']} 个开关，对默认设置）"
     done = [r for r in rows if r["drawable"]]
     better = sorted((r for r in done if r["state"] == "better"), key=lambda r: -(r["bar"]["gain"] or 0))
-    bad = [r for r in rows if r["state"] in ("fail", "worse", "undecided")]
+    bad = [r for r in rows if r["state"] in ("fail", "worse", "undecided", "crashed")]
     base = [r for r in rows if r["state"] == "baseline"]
     if not done and not bad and not base:
         return lead + "：还没有一行测完。"
@@ -1238,9 +1281,24 @@ def bisect_view(row: dict) -> dict | None:
     lines = []
     if b.get("state") != "done":
         lines.append("二分还没有做完（时间预算用完、被中断或还在进行）；用同样的命令续跑会接着做。")
+    row_bad = b.get("row_bad", True)
+    # bad only because a B speed run of the row failed: no slowdown was measured, nothing about speed is known
+    crashed = kind == "speed" and bool(b.get("row_crashed") or row.get("state") == "crashed")
+    if crashed:
+        n = b.get("failed_runs")
+        lines.append(f"这一行 B 侧的速度运行失败了{f' {n} 次' if n else ''}（不是判为更差：失败的一串不判定速度）。")
     if culprits:
-        what = {"correctness": "一起打开时不通过", "speed": "让这一行变差"}[kind]
-        lines.append(f"{what}的是 {_switch_names(row, culprits)}。")
+        if kind == "correctness":
+            lines.append(f"一起打开时不通过的是 {_switch_names(row, culprits)}。")
+        elif crashed:
+            lines.append(f"单独打开时也失败或测出变差的是 {_switch_names(row, culprits)}。")
+        elif row_bad:
+            lines.append(f"让这一行变差的是 {_switch_names(row, culprits)}。")
+        else:
+            lines.append(
+                f"可能让这一行变慢的是 {_switch_names(row, culprits)}：它所在的那一半单独测出变差，"
+                "这一行本身没有判为更差（其余开关的收益可能抵消了它）。"
+            )
         lines.append("下一步：先不打开它，用单项的条目（fork/dev card run --ids <topic>）查原因。")
     for pr in pairs:
         lines.append(
@@ -1257,11 +1315,29 @@ def bisect_view(row: dict) -> dict | None:
                 f"相互作用涉及两个以上的开关（{_switch_names(row, inv)} 一起打开时不通过）。"
                 "下一步：把这些开关两两、三三组合，对照默认设置查原因；单项的条目各自只开一个，查不出来。"
             )
+        elif crashed:
+            lines.append(
+                f"{_switch_names(row, s)} 的两半单独都没有失败，也没有判为更差：失败没有重现，"
+                "这一行的速度还不知道（不能说哪个开关拖慢了它）。下一步：续跑或重跑这一行，看失败是否再出现；"
+                "runs/ 下有失败那次运行的日志。"
+            )
+        elif row_bad:
+            lines.append(
+                f"这一行判为更差，但 {_switch_names(row, s)} 的两半单独都没有判为更差：变慢要两半的开关一起打开才出现，"
+                "或者每一半的运行次数不够判定（二分的检验更严，见“怎么判定”）。"
+                "下一步：用单项的条目或更多次数（--repeats）分别测这些开关。"
+            )
         else:
             lines.append(
-                f"{_switch_names(row, s)} 的两半都没有超出噪声地变差：不更快是因为这些开关在这个负载上的收益在噪声内，"
-                "不是某一个开关拖慢了它。"
+                f"{_switch_names(row, s)} 的两半单独都没有判为更差：没有找到拖慢这一行的单个开关；"
+                "这一行不更快可能是收益太小或次数不够判定，不能说某一个开关拖慢了它。"
             )
+    in_noise = b.get("in_noise") or []
+    if in_noise:
+        lines.append(
+            f"{_switch_names(row, in_noise)} 是这一行唯一的开关，它没有被测出变差：这一行不更快是因为收益在噪声内"
+            "（或没有达到判定标准），不是这个开关拖慢了它。"
+        )
     if dropped and kind == "correctness":
         lines.append(f"下一次可以一起打开的组合不含 {_switch_names(row, dropped)}（相互作用里后加上的那个）。")
     if final and (culprits or dropped):
@@ -1278,8 +1354,15 @@ def bisect_view(row: dict) -> dict | None:
     best = b.get("best")
     if best and set(best.get("vars") or []) != {v.get("name") for v in row["switches"]}:
         lines.append(f"测过的组合里最好的是 {_switch_names(row, best['vars'])}：{_metric_text(best.get('metric'))}。")
-    if b.get("state") == "done" and not culprits and not pairs and not unexplained:
+    if b.get("undecidable"):
+        lines.append(
+            f"{b['undecidable']}。下一步：用单项的条目（fork/dev card run --ids <topic>）分别测这些开关，"
+            "或者在一次完整会话里测（有 A/A 运行，精确检验的 p 能更小）。"
+        )
+    elif b.get("state") == "done" and not culprits and not pairs and not unexplained and not in_noise:
         lines.append("二分没有找到原因。")
+    if b.get("build") and (b.get("steps") or final):
+        lines.append(f"这一行与它的二分都只用构建 {b['build']} 的运行；别的构建的步骤不算。")
     steps, seen = [], {s.get("id") for s in b.get("steps") or []}
     for s in (b.get("steps") or []) + ([final] if final else []):
         c = s.get("correct") or {}

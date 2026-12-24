@@ -19,9 +19,21 @@ schema = 1
 
 [defaults]
 repeats = 3
+quick_repeats = 2
 noise_repeats = 2
 warmup_runs = 1
 min_noise = 0.01
+# Statistics (stats.py, fork/docs/card.md 怎么判定): up to `looks` judgements per series (repeats, +2, +4 per side),
+# and the chance of a false "better" or "worse" in a session without real effects at most family_alpha / 2 each.
+looks = 3
+family_alpha = 0.10
+# A quick session gives this share of family_alpha to the tests of its bisections (Session.bisect_alpha): the rows
+# keep the rest, and a wrong culprit counts in the family rate as well.
+bisect_share = 0.2
+# Host memory a full-parameter cpu_training run needs beyond 12 bytes a parameter (pinned staging, the OS).
+host_mem_slack_gib = 8
+# Free space the output directory needs before a step starts.
+min_free_gib = 2
 combined_rounds = 2
 port = 18080
 ready_timeout_s = 1200
@@ -68,8 +80,10 @@ candidates = [["fork/dev", "exp-train"]]
 # GNU time 打印子进程的主机内存峰值；没有它时用同样格式的 Python 包装（getrusage 的 ru_maxrss，最大的一个子进程）。
 [tool.hostmem]
 candidates = [["/usr/bin/time", "-v"], ["python3", "-I", "-c", "import resource, subprocess, sys; code = subprocess.call(sys.argv[1:]); print('\\tMaximum resident set size (kbytes): %d' % resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss, file=sys.stderr); sys.exit(code)"]]
+# probe: a candidate counts only when it can import pytest (the GPU host's .venv has no pytest unless it is installed).
 [tool.check_pytest]
 candidates = [[".venv/bin/python", "-m", "pytest", "-p", "no:cacheprovider"], ["python3", "-m", "pytest", "-p", "no:cacheprovider"]]
+probe = ["--version"]
 [tool.integration_tests]
 candidates = [["csrc/build/integration-tests"]]
 [tool.adam8_run]
@@ -96,10 +110,12 @@ hub = "Qwen/Qwen3-1.7B"
 kind = "model"
 desc = "Qwen3-4B（Hub）"
 hub = "Qwen/Qwen3-4B"
+params_b = 4.02
 [input.qwen3-8b]
 kind = "model"
 desc = "Qwen3-8B（Hub）"
 hub = "Qwen/Qwen3-8B"
+params_b = 8.19
 [input.lfm2-8b-a1b]
 kind = "model"
 desc = "LiquidAI/LFM2-8B-A1B（Hub，M10 一类的 MoE）"
@@ -114,15 +130,15 @@ desc = "examples/sft/glm/create_dummy.py 生成的 dummy GLM（本地目录）"
 local = true
 [input.s27b-nvfp4]
 kind = "artifact"
-desc = "Qwen3.6-27B nvfp4-all 的 .sinfer（BENCHMARKS.md 的 107.3 tok/s 一行）"
+desc = "Qwen3.8-27B nvfp4-all 的 .sinfer（surogate serve sakamakismile/Qwen3.8-27B-MTP-NVFP4 转换出的缓存文件，BENCHMARKS.md 的 107.3 tok/s 一行）"
 local = true
 [input.s27b-w8vocab]
 kind = "artifact"
-desc = "Qwen3.6-27B 的 W8 词表 profile（GROUPWISE_INT 或 NVFP4_UNIFORM）的 .sinfer"
+desc = "Qwen3.8-27B 的 W8 词表 profile（GROUPWISE_INT 或 NVFP4_UNIFORM）的 .sinfer"
 local = true
 [input.q8b-w8]
 kind = "artifact"
-desc = "Qwen3-8B 默认 W8 的 .sinfer"
+desc = "Qwen3-8B 默认 W8（groupwise-int）的 .sinfer（surogate serve Qwen/Qwen3-8B 转换出的缓存文件）"
 local = true
 [input.q8b-fp8]
 kind = "artifact"
@@ -158,7 +174,7 @@ desc = "Qwen3.5-4B 或 9B 的 W8 .sinfer（混合 GDN，按需派生平面）"
 local = true
 [input.q35-9b-q5km]
 kind = "artifact"
-desc = "models/Qwen_Qwen3.5-9B-Q5_K_M.gguf"
+desc = "Qwen_Qwen3.5-9B-Q5_K_M.gguf（Hub 上 bartowski/Qwen_Qwen3.5-9B-GGUF，7.1 GB）"
 local = true
 [input.q35-08b-q4km]
 kind = "artifact"
@@ -174,7 +190,7 @@ desc = "Llama-3-8B 或 Qwen3-8B 的 Q4_K_M GGUF"
 local = true
 [input.q38-27b-udq4km]
 kind = "artifact"
-desc = "unsloth/Qwen3.8-27B-GGUF UD-Q4_K_M（BENCHMARKS.md 83.3/76.9/69.9 tok/s 那一行的同一文件）"
+desc = "Qwen3.8-27B-UD-Q4_K_M.gguf（Hub 上 unsloth/Qwen3.8-27B-GGUF，16.6 GB；BENCHMARKS.md 83.3/76.9/69.9 tok/s 那一行的同一文件）"
 local = true
 [input.moe-host]
 kind = "artifact"
@@ -182,7 +198,7 @@ desc = "banked expert 或 host MoE 模型（--host-moe-layers auto）"
 local = true
 [input.tokenizer-27b]
 kind = "data"
-desc = "Qwen3.6-27B 的本地 tokenizer 目录（agentic_long_bench.py 用）"
+desc = "Qwen3.8-27B 的本地 tokenizer 目录（agentic_long_bench.py 用）"
 local = true
 [input.agentic-corpus]
 kind = "data"
@@ -210,11 +226,11 @@ desc = "W-MoE-GRPO 的 orch.yaml"
 local = true
 [input.grpo-06b-train]
 kind = "config"
-desc = "W-0.6B-GRPO 的 train.yaml（Qwen3-0.6B LoRA colocate，max_num_seqs 16，max_tokens 1536）"
+desc = "W-0.6B-GRPO 的 train.yaml（Qwen3-0.6B LoRA colocate，不写 max_num_seqs 时上游默认 16 个 lane，max_tokens 1536）"
 local = true
 [input.grpo-06b-infer]
 kind = "config"
-desc = "W-0.6B-GRPO 的 infer.yaml"
+desc = "W-0.6B-GRPO 的 infer.yaml（不写 max_num_seqs：写了时 T94 的 auto 不起作用）"
 local = true
 [input.grpo-06b-orch]
 kind = "config"
@@ -226,7 +242,7 @@ desc = "W-8B-GRPO 的 train.yaml"
 local = true
 [input.grpo-8b-infer]
 kind = "config"
-desc = "W-8B-GRPO 的 infer.yaml"
+desc = "W-8B-GRPO 的 infer.yaml（不写 max_num_seqs：写了时 T94 的 auto 不起作用）"
 local = true
 [input.grpo-8b-orch]
 kind = "config"
@@ -1143,7 +1159,8 @@ vars = { lanes = "64", max_len = "2304", users = "64", prompt = "2048", output =
 b = { args = ["--offload-embeddings"] }
 primary = "kv_tokens"
 reads = ["kv_tokens", "runtime_mib", "decode_tok_s", "ttft_p50_ms", "ttft_p99_ms", "peak_mib"]
-expect = [{ metric = "kv_tokens", min_ratio = 1.0 }, { metric = "decode_tok_s", min_ratio = 0.99 }]
+# KV 容量要经检验更大；decode tok/s 的 0.99 只是“不变差”的中位数界，不能单独证实。
+expect = [{ metric = "kv_tokens", verdict = "better" }, { metric = "decode_tok_s", min_ratio = 0.99 }]
 refute = [{ metric = "decode_tok_s", verdict = "worse" }, { metric = "ttft_p50_ms", verdict = "worse" }]
 pass = "KV 容量增加约 1.18 GiB（27B，约 38k FP8 token）或 1.16 GiB（8B）（计算）；greedy 输出逐字相同；decode tok/s 与 TTFT 不变差（估计代价 < 1%，未测）。"
 refute_text = "decode tok/s 或 TTFT 在噪声之外变差。"
@@ -3360,6 +3377,8 @@ id_format = "T94-{w}"
 vars = { train_cfg = "{input.grpo-{w}-train}", infer_cfg = "{input.grpo-{w}-infer}", orch_cfg = "{input.grpo-{w}-orch}" }
 b = { env = { SUROGATE_FORK_COLOCATE_CONCURRENCY = "auto" } }
 b_expect = ['\[colocate concurrency\]']
+# The same line is logged when infer.max_num_seqs is set; auto then changes nothing and A and B are one run.
+b_reject = ['is set and wins']
 primary = "cycle_s"
 reads = ["cycle_s", "pack_s", "publish_s", "peak_mib"]
 expect = [{ metric = "cycle_s", verdict = "better" }]
@@ -3790,7 +3809,7 @@ source = "fork/docs/performance.md#服务端-sm-120-的-nvfp4-tile-表ledger-t98
 workload = "serve-board"
 model = "q35-9b-nvfp4"
 class = "different"
-vars = { users = "1" }
+vars = { users = "1", greedy_conc = "1" }
 b = { env = { SUROGATE_SERVE_NVFP4_SM120_RULE = "table" } }
 b_expect = ['\[fork T98\] SUROGATE_SERVE_NVFP4_SM120_RULE=table: 2-63 token']
 primary = "decode_tok_s"
@@ -3799,7 +3818,7 @@ expect = [{ metric = "decode_tok_s", min_ratio = 0.98 }]
 refute = [{ metric = "decode_tok_s", verdict = "worse" }, { metric = "ttft_p50_ms", verdict = "worse" }]
 pass = "1 用户的生成 tok/s 与 A 相同（B/A ≥ 0.98）：一轮 1 个 token，不经过表（表从 2 个 token 起，推测解码默认关）；512 token prompt 的 TTFT 不变。显存峰值多出约 64 MiB（每个捕获线程的 stream-K 工作区）。"
 refute_text = "1 用户变慢：表外的代价（预热的工作区、日志或路由判断）进了每轮解码；看 nsys 里 1 token 轮是否出现 CUTLASS kernel。"
-reads_text = "greedy 输出预期与 A 相同（1 token 的解码轮不经过表）；若有分歧，查哪一轮的 token 数落在 2–63：人工。"
+reads_text = "greedy 输出可以与 A 不同：贪心比较的 prompt 都是短句（套上模板约 20–40 token），预填充那一轮落在表的 2–63 token 范围；1 token 的解码轮不经过表（greedy 一次一个请求），所以分歧从第一个生成的 token 起是预期的，不是缺陷。这一行只看 1 用户的速度：人工。"
 priority = 4
 est_s = 1800
 

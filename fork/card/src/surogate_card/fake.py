@@ -400,8 +400,11 @@ def train(args: list[str], experimental: bool = False) -> int:
     cfg = Path(args[0]).read_text(encoding="utf-8") if args and Path(args[0]).exists() else ""
 
     def key(k, d):
-        m = re.search(rf"^{k}:\s*(\S+)", cfg, re.MULTILINE)
-        return m.group(1) if m else d
+        m = re.search(rf'^{k}:[ \t]*("(?:[^"\\]|\\.)*"|[^\n#]*?)[ \t]*(?:#.*)?$', cfg, re.MULTILINE)
+        if not m:
+            return d
+        v = m.group(1)
+        return json.loads(v) if v.startswith('"') else v
 
     steps = int(key("max_steps", "10"))
     log = key("log_file", "train-log.json")

@@ -18,7 +18,7 @@ SOURCE_TEXT = {
     "combined": "合并运行：全部入选的开关一起打开，在每个受影响的负载上对基线重新测量（收益不能相加）。",
     "unconfirmed": "合并运行的最后一轮：没有在每个负载上再次确认，所以 best.env 不导出这些开关。",
     "single": "没有合并运行：这些是单项判为更好的开关，各自对自己的基线测量，没有一起确认过。",
-    "none": "没有开关超出噪声：这些是变化最大的几项，B 的范围与基线重叠或差异在噪声内。",
+    "none": "没有开关判为更好：这些是变化最大的几项，B 的变化在噪声底内，或超出噪声底但检验分不出（p > α）。",
 }
 
 
@@ -47,12 +47,13 @@ def field(res: dict, hv: dict) -> str:
     if ao["rows"]:
         n = {
             k: sum(1 for r in ao["rows"] if r["state"] == k)
-            for k in ("better", "undecided", "worse", "fail", "baseline")
+            for k in ("better", "undecided", "worse", "fail", "baseline", "crashed")
         }
         done = n["better"] + n["undecided"] + n["worse"]
         tally.append(
             f"全部开关一起：{len(ao['rows'])} 行，{done} 行测完（{n['better']} 更好 · {n['undecided']} 未定 · {n['worse']} 更差）"
             + (f"，{n['fail']} 行正确性未通过" if n["fail"] else "")
+            + (f"，{n['crashed']} 行速度运行失败" if n["crashed"] else "")
             + (f"，{n['baseline']} 行默认设置失败" if n["baseline"] else "")
         )
     if c["ab"]:
@@ -133,7 +134,8 @@ def all_on(res: dict) -> str:
         '<section class="sec" id="allon"><h2>全部开关一起打开</h2>',
         '<p class="lede">每个负载一行：A 是默认设置，B 一起打开这个负载适用的全部“逐位相同”开关（设置来自 '
         "<code>fork/card/profiles/*.env</code>，展开每行看是哪些、不含哪些、为什么）。先比较输出，只有逐位相同的行才测速度；"
-        f"每侧 {esc(res.get('repeats') or 2)} 次、按 A B B A 交替，噪声底取 A 侧自身的离散（快速会话不做 A/A）。"
+        f"每侧先 {esc(res.get('repeats') or 2)} 次、按 A B B A 交替（未定而超出噪声底的行最多加到 3 倍），"
+        "噪声底取 A 侧自身的离散（快速会话不做 A/A），更好与更差还要过 t 检验。"
         f"这是单行测量，不是合并运行，不进入 best.env。{esc(CONVENTION)}</p>",
     ]
     for blk in ao["blocks"]:
@@ -161,6 +163,7 @@ def all_on(res: dict) -> str:
             "missing": "没有测量",
             "worse": "更差",
             "undecided": "未定",
+            "crashed": "速度运行失败",
         }
         out.append('<ul class="ao-other">')
         for r in others:
@@ -213,6 +216,7 @@ def _all_on_switches(r: dict) -> str:
         "baseline": "默认设置失败",
         "pending": "还没有测完",
         "missing": "没有测量",
+        "crashed": "速度运行失败",
     }.get(r["state"], r["state"])
     out = [
         f'<details class="block"><summary><h3>{esc(r["id"])}</h3><span>{len(r["switches"])} 个开关 · {esc(state)}</span></summary>',
@@ -322,7 +326,7 @@ def effects(res: dict) -> str:
     out = [
         '<section class="sec" id="effects"><h2>每个开关的效果</h2>',
         '<p class="lede">每行一个实验的主指标：点是 B 相对 A 的中位数变化，向右是变好；横线是 B 各次运行的范围；'
-        "灰带是 A/A 噪声底。蓝点超出噪声且两侧样本不重叠；空心灰点是未定，不算收益；橙点是更差。"
+        "灰带是 A/A 噪声底。蓝点超出噪声且通过检验；空心灰点是未定，不算收益；橙点是更差。"
         "每个类别里速度与内存、容量分开画，各有自己的横轴。"
         f"{esc(CONVENTION)}</p>",
         CH.effect_chart(rows, skipped),
@@ -585,6 +589,8 @@ def _exp_body(x: dict, baseline_failed: bool = False) -> str:
     if c.get("detail"):
         same = {True: "输出相同", False: "输出不同"}.get(c.get("identical"), "")
         facts.append(("比较工具的输出", _join_text(same, str(c["detail"]).strip())))
+    if x.get("build_text"):
+        facts.append(("测量用的构建", x["build_text"]))
     if V.is_ab(x):
         facts.append(("规则结论", V.OUTCOME_ZH.get(sp.get("outcome"), sp.get("outcome") or "—")))
         facts.append(
@@ -609,7 +615,11 @@ def _exp_body(x: dict, baseline_failed: bool = False) -> str:
         out.append('<ul class="rules">')
         ms = sp.get("metrics") or {}
         for r in sp["rules"]:
-            holds = {True: "成立", False: "不成立"}.get(r.get("holds"), "缺数据")
+            holds = (
+                "中位数越过否定的界（未经检验，不算否定）"
+                if r.get("untested")
+                else {True: "成立", False: "不成立"}.get(r.get("holds"), "缺数据")
+            )
             kind = "证实规则" if r.get("kind") == "expect" else "否定规则"
             m = ms.get(r.get("metric")) or {}
             out.append(
@@ -637,7 +647,7 @@ def rule_text(r: dict, m: dict) -> str:
     parts = []
     if r.get("verdict"):
         if r["verdict"] == "undecided":
-            parts.append("判为未定（在噪声内或样本重叠）")
+            parts.append("判为未定（在噪声内或检验分不出）")
         else:
             parts.append("判为" + V.verdict_word({"kind": m.get("kind", "info"), "verdict": r["verdict"]}))
     for k, fmt_ in RULE_KEYS_ZH.items():
@@ -647,7 +657,7 @@ def rule_text(r: dict, m: dict) -> str:
 
 
 def raw_rule(r: dict) -> str:
-    return " ".join(f"{k}={v}" for k, v in r.items() if k not in ("kind", "holds", "text"))
+    return " ".join(f"{k}={v}" for k, v in r.items() if k not in ("kind", "holds", "text", "decided", "untested"))
 
 
 def _join_text(*parts: str) -> str:
@@ -816,6 +826,35 @@ def not_measured(res: dict) -> str:
     return "".join(out)
 
 
+def _alpha_text(res: dict | None) -> str:
+    """The level of one test as the session set it (stats.test_alpha), in words."""
+    r = res or {}
+    a, fam, rows, looks = r.get("alpha"), r.get("family_alpha"), r.get("rows_tested"), r.get("looks")
+    share = r.get("bisect_share") or 0.0
+    if not isinstance(a, (int, float)):
+        return "family_alpha / (行数 × 判定次数)"
+    if not (fam and rows and looks):
+        return f"{a:.2g}"
+    if share:
+        return f"{fam:g} × (1 − {share:g}) / ({rows} 行 × {looks} 次判定) = {a:.2g}"
+    return f"{fam:g} / ({rows} 行 × {looks} 次判定) = {a:.2g}"
+
+
+def _rate_text(res: dict | None) -> str:
+    """The false-verdict rates the levels promise (stats.py), in words."""
+    r = res or {}
+    fam = r.get("family_alpha") if isinstance(r.get("family_alpha"), (int, float)) else 0.10
+    share = r.get("bisect_share") or 0.0
+    rows = fam * (1 - share) / 2
+    text = f"一次没有任何真实效果的会话里，至少一行被误判为更好的概率不超过 {rows:.0%}，误判为更差的也不超过 {rows:.0%}"
+    if share:
+        text += (
+            f"；二分的每一次检验另用自己的 α（family_alpha 的 {share:g} 按可二分的行、开关数与判定次数分下去），"
+            f"点错原因（误判一半更差）的概率不超过 {fam * share / 2:.0%}，合计都不超过 {fam / 2:.0%}"
+        )
+    return text
+
+
 def rules(res: dict | None = None) -> str:
     if (res or {}).get("quick"):
         return quick_rules(res)
@@ -824,8 +863,11 @@ def rules(res: dict | None = None) -> str:
         "<p>每个开关的两侧交替运行（A B B A A B），每侧的值是几次运行的中位数，范围是最小到最大。</p>"
         "<p>噪声底来自同一基线测两遍（A/A）：基线按 A B B A 的顺序再测几次，分成两个假的一侧，看它们自己差多少。"
         "噪声底取最小噪声（通常 1%，确定性的计数如 KV 容量为 0）、两半中位数的相对差、两半各自相对范围的一半中最大的一个。</p>"
-        "<p>B 相对 A 的变化不超过噪声底时是“未定”。超过时，只有 B 的每一次都好于 A 的每一次才是“更好”，"
-        "每一次都差于才是“更差”；样本重叠仍是“未定”。少于规定次数的一串（中途失败或被中断）一律是“未定”。噪声内的差异从不算收益。</p>"
+        "<p>B 相对 A 的变化不超过噪声底时是“未定”。</p>"
+        "<p>超过时还要过检验：两侧取对数的 Welch t 统计量，按自由度 min(A 次数, B 次数) − 1 查 t 分布（两侧离散不同时也不放宽），双侧 p ≤ α（页面的每个指标写出 p 与 α）才是“更好”（“更差”），否则仍是“未定”。"
+        f"α = {esc(_alpha_text(res))}：{esc(_rate_text(res))}"
+        "（fork/docs/card.md 的“怎么判定”有模拟的误判率）。未定而变化超出噪声底的行再加 A B B A 再判，最多三次；"
+        "变化在噪声底以内的行不加测。少于规定次数的一串（中途失败或被中断）一律是“未定”。噪声内的、检验分不出的差异都不算收益。</p>"
         "<p>正确性先于速度：输出比较没有通过的开关不测速度。“逐位相同”的开关才可能进入 best.env；"
         "还要求只改环境变量、对照组是默认设置、主指标是速度且更快，并且同一开关的其他实验没有反对（失败、没测完、输出不同、某个指标变差）。"
         "最后所有入选的开关一起打开，在每个受影响的负载上对基线再测一次，因为收益不能相加；没有确认时去掉单项收益最小的开关再测。</p>"
@@ -842,8 +884,11 @@ def quick_rules(res: dict) -> str:
         "每侧的值是这几次的中位数，范围是最小到最大。</p>"
         "<p>快速会话不做 A/A：噪声底取 A 侧自身的离散，即最小噪声（通常 1%，确定性的计数如 KV 容量为 0）"
         "与 A 侧相对范围的一半中较大的一个。次数少，所以噪声底比完整会话粗。</p>"
-        "<p>B 相对 A 的变化不超过噪声底时是“未定”。超过时，只有 B 的每一次都好于 A 的每一次才是“更好”，"
-        "每一次都差于才是“更差”；样本重叠仍是“未定”。少于规定次数的一串一律是“未定”。噪声内的差异从不算收益。</p>"
+        "<p>B 相对 A 的变化不超过噪声底时是“未定”。</p>"
+        "<p>超过时还要过检验：两侧取对数的 Welch t 统计量，按自由度 min(A 次数, B 次数) − 1 查 t 分布（两侧离散不同时也不放宽），双侧 p ≤ α（页面的每个指标写出 p 与 α）才是“更好”（“更差”），否则仍是“未定”。"
+        f"α = {esc(_alpha_text(res))}：{esc(_rate_text(res))}"
+        "（fork/docs/card.md 的“怎么判定”有模拟的误判率）。未定而变化超出噪声底的行再加 A B B A 再判，最多三次；"
+        "变化在噪声底以内的行不加测。少于规定次数的一串（中途失败或被中断）一律是“未定”。噪声内的、检验分不出的差异都不算收益。</p>"
         "<p>正确性先于速度：B 的输出与 A 不逐位相同的行不测速度。没有合并运行，best.env 不导出任何开关；"
         "要导出开关，跑一次完整会话（<code>fork/dev card run</code>）。</p>"
         "<p>二分：正确性不通过，或者主指标不是“更好”（未定、更差、否定规则成立、B 的速度运行失败）的行，"
@@ -887,8 +932,8 @@ def machine(res: dict) -> str:
         ("开始时卡上的其他进程", "；".join(map(str, m.get("other_processes") or [])) or "无"),
         ("nvcc", m.get("nvcc")),
         ("复制引擎数（deviceQuery）", m.get("device_query")),
-        ("提交", m.get("git_head")),
-        ("未提交的已跟踪文件", m.get("git_dirty_files")),
+        ("第一个会话的提交", m.get("git_head")),
+        ("第一个会话未提交的已跟踪文件", m.get("git_dirty_files")),
         (
             "主机",
             "，".join(
@@ -911,7 +956,9 @@ def machine(res: dict) -> str:
         (
             "会话",
             "；".join(
-                f"{s.get('started', '')}，{len(s.get('ids') or [])} 个实验" + ("，dry-run" if s.get("dry_run") else "")
+                f"{s.get('started', '')}，{len(s.get('ids') or [])} 个实验"
+                + ("，dry-run" if s.get("dry_run") else "")
+                + (f"，{V.build_text(s['build'])}" if s.get("build") else "")
                 for s in res.get("sessions") or []
             )
             or "—",

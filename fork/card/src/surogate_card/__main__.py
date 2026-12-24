@@ -12,17 +12,24 @@
     fork/dev card report --out DIR                            rebuild results.json, index.html, best.env
     fork/dev card check                                       validate the catalog
 
-Running `run` again with the same --out resumes: finished steps are kept, the rest runs.
-Exit codes: 0 finished; 3 stopped by the time budget or --max-new-steps (resume to continue);
-130 interrupted by Ctrl-C (resume to continue); 2 usage or catalog error; 4 another card in the journal.
+Running `run` again with the same --out resumes: finished steps are kept, the rest runs. `report` judges
+from the journal: the inputs, tools, catalog snapshot (<out>/catalog/) and prerequisites a session used.
+Exit codes: 0 finished; 3 stopped by the time budget, --max-new-steps or a full disk (resume to continue);
+130 interrupted by Ctrl-C, SIGTERM or SIGHUP (resume to continue; a signal ignored at the start, as nohup
+ignores SIGHUP, stays ignored); 2 usage or catalog error; 4 another card in
+the journal, mixed modes, another session holding the output directory, or a state.json that cannot be read (nor
+its backup state.json.bak).
 """
 
 from __future__ import annotations
 
 import argparse
+import fcntl
 import os
 import re
 import shlex
+import shutil
+import signal
 import subprocess
 import sys
 import tomllib
@@ -54,12 +61,24 @@ def env_name(iid: str) -> str:
 
 
 def resolve_inputs(
-    cat: C.Catalog, root: Path, inputs_file: Path | None, dry_run: bool, out: Path, fake: dict
+    cat: C.Catalog,
+    root: Path,
+    inputs_file: Path | None,
+    dry_run: bool,
+    out: Path,
+    fake: dict,
+    problems: dict[str, str] | None = None,
 ) -> dict[str, str]:
+    """Input id -> path or hub id. problems (when given) collects what was given but cannot be used: a path
+    that does not exist, or a key of the inputs file that names no input."""
+    problems = {} if problems is None else problems
     given: dict[str, str] = {}
     if inputs_file:
         data = tomllib.loads(inputs_file.read_text(encoding="utf-8"))
         given.update({k: str(v) for k, v in data.get("inputs", data).items() if not isinstance(v, dict)})
+        for k in given:
+            if k not in cat.inputs:
+                problems[k] = f"{inputs_file} 中的 {k} 不是目录表里的输入 id"
     resolved = {}
     for iid, spec in cat.inputs.items():
         val = os.environ.get(env_name(iid)) or given.get(iid)
@@ -93,6 +112,8 @@ def resolve_inputs(
             if not p.is_absolute():
                 p = (inputs_file.parent if inputs_file else Path.cwd()) / p
             if not p.exists():
+                src = env_name(iid) if os.environ.get(env_name(iid)) else str(inputs_file or "")
+                problems[iid] = f"给出的路径不存在：{p}（{src}）"
                 continue
             val = str(p)
         resolved[iid] = val
@@ -117,22 +138,52 @@ def current_uuid(runner: X.Runner, env: dict) -> str | None:
         return None
 
 
-def build(args) -> tuple[C.Catalog, X.Context, J.Journal, dict]:
+def out_dir(args) -> Path:
     root = Path(args.root).resolve()
-    cat = C.load(Path(args.catalog))
     leaf = (
         ("quick-dry-run" if args.dry_run else "quick")
         if getattr(args, "quick", False)
         else ("dry-run" if args.dry_run else "run")
     )
-    out = Path(args.out or (root / "build" / "card" / leaf)).resolve()
+    return Path(args.out or (root / "build" / "card" / leaf)).resolve()
+
+
+SNAPSHOT = "catalog"  # <out>/catalog/: the catalog and its profiles as the last session ran them
+
+
+def snapshot_catalog(cat: C.Catalog, out: Path) -> None:
+    """Copy the catalog and its profiles into <out>/catalog/, so that `report` judges with what ran."""
+    dest = out / SNAPSHOT
+    tmp = out / (SNAPSHOT + ".tmp")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(parents=True)
+    shutil.copyfile(cat.path, tmp / "catalog.toml")
+    prof = Path(cat.path).parent / "profiles"
+    if prof.is_dir():
+        shutil.copytree(prof, tmp / "profiles")
+    if dest.exists():
+        shutil.rmtree(dest)
+    os.replace(tmp, dest)
+
+
+def build(args) -> tuple[C.Catalog, X.Context, J.Journal, dict]:
+    root = Path(args.root).resolve()
+    out = out_dir(args)
+    catalog = args.catalog
+    if catalog is None and args.cmd == "report" and (out / SNAPSHOT / "catalog.toml").exists():
+        catalog = out / SNAPSHOT / "catalog.toml"
+    cat = C.load(Path(catalog or DEFAULT_CATALOG))
     out.mkdir(parents=True, exist_ok=True)
     fake = {}
     fake_path = None
     if args.dry_run:
         fake_path = Path(args.fake_profile or DEFAULT_FAKE).resolve()
         fake = tomllib.loads(fake_path.read_text(encoding="utf-8"))
-    inputs = resolve_inputs(cat, root, Path(args.inputs).resolve() if args.inputs else None, args.dry_run, out, fake)
+    problems: dict[str, str] = {}
+    inputs = resolve_inputs(
+        cat, root, Path(args.inputs).resolve() if args.inputs else None, args.dry_run, out, fake, problems
+    )
     overrides = {}
     for t in args.tool or []:
         name, _, cmd = t.partition("=")
@@ -148,12 +199,73 @@ def build(args) -> tuple[C.Catalog, X.Context, J.Journal, dict]:
         port=int(args.port or cat.defaults.get("port", 18080)),
         tool_override=overrides,
         counters=getattr(args, "counters", None) or "full",
+        input_problems=problems,
     )
     return cat, ctx, J.Journal(out), fake
 
 
+def lock_out(out: Path):
+    """An exclusive flock on <out>/state.json.lock for the life of this process (the kernel drops it when the
+    process ends, also after a crash or SIGKILL). None, with the holder's line, when another session holds it."""
+    out.mkdir(parents=True, exist_ok=True)
+    fh = open(out / "state.json.lock", "a+", encoding="utf-8")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fh.seek(0)
+        who = fh.read().strip()
+        fh.close()
+        return None, who
+    fh.seek(0)
+    fh.truncate()
+    fh.write(f"pid {os.getpid()} {J.now()}\n")
+    fh.flush()
+    return fh, ""
+
+
+def locked_message(out: Path, who: str) -> str:
+    return (
+        f"fork/dev card: 另一个会话正在使用 {out}（{who or '持有锁'}）；等它结束（或停掉它）再续跑，或者换一个 --out。"
+    )
+
+
+def _save(journal: J.Journal) -> bool:
+    try:
+        journal.save()
+        return True
+    except OSError as err:
+        print(
+            f"fork/dev card: 磁盘空间不够，写 state.json 失败（{err}）；腾出空间后用同样的命令续跑。", file=sys.stderr
+        )
+        return False
+
+
+def _interrupt(signum, frame):
+    raise KeyboardInterrupt(signal.Signals(signum).name)
+
+
 def cmd_run(args) -> int:
     cat, ctx, journal, fake = build(args)
+    lock, who = lock_out(ctx.out)
+    if lock is None:
+        print(locked_message(ctx.out, who), file=sys.stderr)
+        return 4
+    try:
+        return _run_locked(args, cat, ctx, journal, fake)
+    finally:
+        lock.close()
+
+
+def _run_locked(args, cat, ctx, journal, fake) -> int:
+    journal = J.Journal(ctx.out)  # read again under the lock: another session may have written it meanwhile
+    X.PIDFILE = ctx.out / "children.json"
+    left = X.leftovers(X.PIDFILE)
+    if left:
+        print(
+            f"fork/dev card: 上一个会话留下 {len(left)} 个进程还在运行，已停掉："
+            + "、".join(f"{r['pid']}（{r.get('cmd', '')}）" for r in left),
+            file=sys.stderr,
+        )
     if (
         journal.data.get("dry_run") is not None
         and journal.data["steps"]
@@ -166,6 +278,23 @@ def cmd_run(args) -> int:
             file=sys.stderr,
         )
         return 4
+    legacy = J.legacy_steps(journal.data)
+    if legacy:
+        # Written by a card that did not record what a step ran: they cannot be told apart from steps of a changed
+        # catalog, so they are measured again. The records stay in state.json under legacy_steps.
+        eids = sorted({str(r.get("experiment") or k.split(":")[1]) for k, r in legacy.items()})
+        print(
+            f"fork/dev card: {len(legacy)} 个步骤由旧版本的 card 写成（没有记下运行的内容），不再使用，重测："
+            + "、".join(eids[:8])
+            + ("等" if len(eids) > 8 else "")
+            + "；原始记录留在 state.json 的 legacy_steps。",
+            file=sys.stderr,
+        )
+        journal.data.setdefault("legacy_steps", {}).update(legacy)
+        for k in legacy:
+            del journal.data["steps"][k]
+        if not _save(journal):
+            return 3
     sess = S.Session(
         cat,
         ctx,
@@ -178,7 +307,7 @@ def cmd_run(args) -> int:
         retry_failed=args.retry_failed,
         fake_profile_data=fake,
         quick=args.quick,
-        on_progress=(lambda sx: R.write(ctx.out, R.build(sx, "running"))) if args.quick else None,
+        on_progress=(lambda sx: _write_family(sx, ctx.out, "running")) if args.quick else None,
         profile=args.profile,
     )
     if args.quick and journal.data.get("sessions") and not journal.data["sessions"][-1].get("quick"):
@@ -208,7 +337,8 @@ def cmd_run(args) -> int:
             )
             journal.data["steps"] = {}
             journal.data["machine"] = None
-            journal.save()
+            if not _save(journal):
+                return 3
             sess.card = None
     if not sess.selected:
         print("fork/dev card: --ids 没有选中任何实验", file=sys.stderr)
@@ -218,29 +348,64 @@ def cmd_run(args) -> int:
         + ("（dry-run，合成数据）" if ctx.dry_run else ""),
         file=sys.stderr,
     )
+    try:
+        snapshot_catalog(cat, ctx.out)
+    except OSError as err:
+        print(f"fork/dev card: 不能把目录表复制到 {ctx.out / SNAPSHOT}：{err}", file=sys.stderr)
+        return 3
     state = "done"
     code = 0
+    # A signal that the caller ignores (nohup ignores SIGHUP) stays ignored: an unattended session started under
+    # nohup must survive the ssh logout it was started for.
+    old = {
+        sig: signal.signal(sig, _interrupt)
+        for sig in (signal.SIGTERM, signal.SIGHUP)
+        if signal.getsignal(sig) is not signal.SIG_IGN
+    }
     try:
+        state = "crashed"  # until run() returns: an error that escapes it must not leave a page that says done
         state = sess.run()
         code = 0 if state == "done" else 3
-    except KeyboardInterrupt:
+    except KeyboardInterrupt as err:
+        for sig in old:
+            signal.signal(sig, signal.SIG_IGN)  # a second signal must not cut the cleanup short
         X.kill_all()
         state = "interrupted"
         code = 130
-        print("\nfork/dev card: 已中断；用同样的命令再运行一次即可续跑。", file=sys.stderr)
+        how = f"（{err}）" if str(err) else ""
+        print(f"\nfork/dev card: 已中断{how}；用同样的命令再运行一次即可续跑。", file=sys.stderr)
     finally:
+        for sig in old:
+            signal.signal(sig, signal.SIG_IGN)
         X.kill_all()
-        res = R.build(sess, state)
-        R.write(ctx.out, res)
-        print(
-            f"fork/dev card: {ctx.out / 'index.html'}  {ctx.out / 'results.json'}  {ctx.out / 'best.env'}",
-            file=sys.stderr,
-        )
+        try:
+            sess.finish(state)
+            _write_family(sess, ctx.out, state)
+            print(
+                f"fork/dev card: {ctx.out / 'index.html'}  {ctx.out / 'results.json'}  {ctx.out / 'best.env'}",
+                file=sys.stderr,
+            )
+        except OSError as err:
+            print(
+                f"fork/dev card: 写结果失败（{err}）；state.json 里已完成的步骤还在，腾出空间后用 report 或续跑重写。",
+                file=sys.stderr,
+            )
+            code = code or 3
+        for sig, h in old.items():
+            signal.signal(sig, h)
     return code
+
+
+def _write_family(sess, out: Path, state: str) -> None:
+    """The page, results.json and best.env of every session of the directory (as report writes them)."""
+    with sess.family_view():
+        R.write(out, R.build(sess, state))
 
 
 def cmd_list(args) -> int:
     cat, ctx, journal, fake = build(args)
+    for iid, why in sorted(ctx.input_problems.items()):
+        print(f"输入 {iid}：{why}")
     sess = S.Session(
         cat,
         ctx,
@@ -277,8 +442,70 @@ def cmd_list(args) -> int:
     return 0
 
 
+def result_dirs(root: Path) -> list[Path]:
+    """The directories under build/card that hold at least one session."""
+    found = []
+    base = root / "build" / "card"
+    for st in sorted(base.glob("*/" + J.STATE)) if base.is_dir() else []:
+        try:
+            if J.Journal(st.parent).data.get("sessions"):
+                found.append(st.parent)
+        except (OSError, ValueError):
+            continue
+    return found
+
+
 def cmd_report(args) -> int:
+    """Rebuild results.json, the page and best.env from the journal, with what the sessions used: their inputs,
+    tools, catalog snapshot, prerequisites, dry-run flag and fake profile, and the last session's end state."""
+    out = out_dir(args)
+    journal = J.Journal(out) if (out / J.STATE).exists() else None
+    sessions = (journal.data.get("sessions") or []) if journal else []
+    if not sessions:
+        # Nothing to judge: writing a page of live prerequisites here would look like a result.
+        print(f"fork/dev card: {out} 里没有任何会话的结果，没有写页面。", file=sys.stderr)
+        dirs = [d for d in result_dirs(Path(args.root).resolve()) if d != out]
+        if dirs:
+            print("有结果的目录：" + "  ".join(str(d) for d in dirs) + "（用 --out 指定）", file=sys.stderr)
+        return 2
+    legacy = J.legacy_steps(journal.data)
+    if legacy:
+        eids = sorted({str(r.get("experiment") or k.split(":")[1]) for k, r in legacy.items()})
+        print(
+            f"fork/dev card: {out} 里有 {len(legacy)} 个步骤由旧版本的 card 写成（没有记下运行的内容），"
+            f"这个版本不能判定它们（{'、'.join(eids[:6])}{'等' if len(eids) > 6 else ''}）；没有改写页面与 best.env。"
+            "用同样的 run 命令续跑会重测这些步骤，之后再 report。",
+            file=sys.stderr,
+        )
+        return 4
+    if journal.data.get("dry_run") and not args.dry_run:
+        # The journal read from `out` is a dry run: judge it there (the default directory of a dry run is another
+        # one, which may have no session at all).
+        args.out = str(out)
+        args.dry_run = True
+        recorded = next((sx.get("fake_profile") for sx in reversed(sessions) if sx.get("fake_profile")), None)
+        if args.fake_profile is None and recorded and Path(recorded).exists():
+            args.fake_profile = recorded
+    lock, who = lock_out(out)
+    if lock is None:
+        print(locked_message(out, who), file=sys.stderr)
+        return 4
+    try:
+        return _report_locked(args)
+    finally:
+        lock.close()
+
+
+def _report_locked(args) -> int:
     cat, ctx, journal, fake = build(args)
+    sessions = journal.data.get("sessions") or []
+    recorded_inputs: dict = {}
+    recorded_tools: dict = {}
+    for sx in sessions:
+        recorded_inputs.update(sx.get("inputs") or {})
+        recorded_tools.update(sx.get("tools") or {})
+    if recorded_inputs and not args.inputs:
+        ctx.inputs = recorded_inputs
     sess = S.Session(
         cat,
         ctx,
@@ -292,13 +519,32 @@ def cmd_report(args) -> int:
     if journal.data.get("sessions") and not args.ids:
         seen = {i for sx in journal.data["sessions"] for i in sx["ids"]}
         sess.selected = [e for e in cat.experiments if e.id in seen]
-    res = R.build(sess, "done" if not sess.skipped else "budget")
-    R.write(ctx.out, res)
+        sess.set_family()
+    for name, tool in recorded_tools.items():
+        sess.runner.tools[name] = tool
+    if not args.inputs:
+        sess.recorded_prereq = journal.data.get("prereq") or None
+    last = sessions[-1] if sessions else {}
+    sess.skipped = dict(last.get("skipped") or {})
+    # A session ends through finish(), which records its state and end time. Without them it was killed (kill -9,
+    # OOM, a crash, a power cut): it cannot still be running, because report holds the lock that run holds.
+    # A session of a card older than that rule (no "catalog" either) recorded no end state at all.
+    if last.get("ended"):
+        state = last.get("state") or "done"
+    else:
+        state = "unfinished" if "catalog" in last else "unknown"
+    try:
+        res = R.build(sess, state)
+        R.write(ctx.out, res)
+    except OSError as err:
+        print(f"fork/dev card: 写结果失败：{err}", file=sys.stderr)
+        return 3
     print(ctx.out / "index.html")
     return 0
 
 
 def cmd_check(args) -> int:
+    args.catalog = args.catalog or str(DEFAULT_CATALOG)
     cat = C.load(Path(args.catalog))
     print(f"{args.catalog}: {len(cat.experiments)} 个实验，{len(cat.workloads)} 个负载，{len(cat.inputs)} 个输入")
     return 0
@@ -309,7 +555,9 @@ def main(argv=None) -> int:
         prog="fork/dev card", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     p.add_argument("--root", default=str(CARD.parents[1]))
-    p.add_argument("--catalog", default=str(DEFAULT_CATALOG))
+    p.add_argument(
+        "--catalog", default=None, help="the catalog (default fork/card/experiments.toml; report: <out>/catalog/)"
+    )
     sub = p.add_subparsers(dest="cmd")
     for name in ("run", "list", "report", "check"):
         s = sub.add_parser(name)
@@ -364,6 +612,9 @@ def main(argv=None) -> int:
     except C.CatalogError as err:
         print(f"fork/dev card: 目录表错误：{err}", file=sys.stderr)
         return 2
+    except J.JournalError as err:
+        print(f"fork/dev card: {err}", file=sys.stderr)
+        return 4
 
 
 if __name__ == "__main__":

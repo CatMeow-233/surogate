@@ -26,9 +26,24 @@ from . import readers
 from . import utilization as U
 
 SCRUB_PREFIXES = ("SUROGATE_", "SINFER_", "JEV_", "CARD_")
+# Settings with those prefixes that are not switches: where the engine binaries, the converted-artifact cache and
+# the download cache are, and whether downloads are allowed. They pass the scrub, so that a run measures the build
+# the owner pointed at and does not convert a model again into the home cache. None of them changes what a switch
+# does; fork/docs/card.md lists them.
+KEEP_ENV = (
+    "SUROGATE_SERVE_BIN",
+    "SUROGATE_ENGINE_CLI_BIN",
+    "SUROGATE_SERVE_CACHE",
+    "SUROGATE_CACHE_DIR",
+    "SUROGATE_NO_DOWNLOAD",
+    "SUROGATE_LLAMA_CPP",
+)
 UNSET = "@unset"
 REAL_IN_DRY_RUN = ("git",)  # read-only: the page of a dry run still names the checked-out commit
 _LIVE: set[subprocess.Popen] = set()
+# <out>/children.json while a session runs: every live child (pid, start time, program), so that the next session
+# of the same --out finds what a killed one left running (leftovers()).
+PIDFILE: Path | None = None
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 # Tools the command itself uses beside the catalog's (the profile step); the catalog may override them.
 BUILTIN_TOOLS = {"nsys": [["nsys"], ["/usr/local/cuda/bin/nsys"], ["/opt/nvidia/nsight-systems/bin/nsys"]]}
@@ -37,6 +52,54 @@ BUILTIN_TOOLS = {"nsys": [["nsys"], ["/usr/local/cuda/bin/nsys"], ["/opt/nvidia/
 def kill_all() -> None:
     for p in list(_LIVE):
         _kill(p)
+
+
+def _start_ticks(pid: int) -> str | None:
+    """The start time of a process (field 22 of /proc/<pid>/stat), None when it is gone."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return None
+    return stat.rsplit(")", 1)[-1].split()[19] if ")" in stat else None
+
+
+def _save_pids() -> None:
+    if PIDFILE is None:
+        return
+    rows = [{"pid": p.pid, "start": _start_ticks(p.pid), "cmd": str(p.args[0] if p.args else "")} for p in _LIVE]
+    try:
+        tmp = PIDFILE.with_name(PIDFILE.name + ".tmp")
+        tmp.write_text(json.dumps(rows), encoding="utf-8")
+        os.replace(tmp, PIDFILE)
+    except OSError:
+        pass
+
+
+def leftovers(pidfile: Path, kill: bool = True) -> list[dict]:
+    """Children a previous session of this output directory left running (it was killed with SIGKILL, or the
+    machine lost the card process): every recorded pid that still runs with the recorded start time. With
+    kill=True their process groups are stopped (TERM, then KILL after 20 s)."""
+    try:
+        rows = json.loads(pidfile.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    alive = [r for r in rows if isinstance(r, dict) and r.get("start") and _start_ticks(int(r["pid"])) == r["start"]]
+    if kill:
+        for r in alive:
+            try:
+                os.killpg(int(r["pid"]), signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                continue
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline and any(_start_ticks(int(r["pid"])) == r["start"] for r in alive):
+            time.sleep(0.2)
+        for r in alive:
+            if _start_ticks(int(r["pid"])) == r["start"]:
+                try:
+                    os.killpg(int(r["pid"]), signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+    return alive
 
 
 def _kill(p: subprocess.Popen, grace: float = 20.0) -> None:
@@ -54,6 +117,7 @@ def _kill(p: subprocess.Popen, grace: float = 20.0) -> None:
                 pass
             p.wait()
     _LIVE.discard(p)
+    _save_pids()
 
 
 @dataclass
@@ -69,13 +133,14 @@ class Context:
     tool_override: dict[str, list[str]] = field(default_factory=dict)
     counters: str = "full"  # full: probed extra nvidia-smi fields and dmon; base: the four fields of before, no dmon
     scrubbed: list[str] = field(default_factory=list)
+    input_problems: dict[str, str] = field(default_factory=dict)  # input id -> why the given value is not used
     card_src: Path = Path(__file__).resolve().parents[1]
 
     def base_env(self) -> dict[str, str]:
         env = dict(os.environ)
         if not self.keep_env:
             for k in list(env):
-                if k.startswith(SCRUB_PREFIXES):
+                if k.startswith(SCRUB_PREFIXES) and k not in KEEP_ENV:
                     if k not in self.scrubbed:
                         self.scrubbed.append(k)
                     del env[k]
@@ -91,37 +156,66 @@ class Context:
 
 
 def resolve_tool(ctx: Context, cat: C.Catalog, name: str) -> list[str] | None:
-    """The first candidate whose program exists; None when the tool is missing on this machine."""
+    """The first candidate whose program exists (and whose probe, when the catalog gives one, exits 0, for
+    example a python that can import pytest); None when the tool is missing on this machine."""
     if ctx.dry_run and name not in REAL_IN_DRY_RUN:
         return [sys.executable, "-m", "surogate_card.fake", name]
     if name in ctx.tool_override:
         return ctx.tool_override[name]
+    probe = getattr(cat, "probes", {}).get(name)
     for cand in cat.tools.get(name, BUILTIN_TOOLS.get(name, [])):
         cand = [c.replace("{root}", str(ctx.root)) for c in cand]
         prog = cand[0]
         if "/" in prog:
             p = Path(prog) if Path(prog).is_absolute() else ctx.root / prog
-            if p.exists():
-                return [str(p)] + cand[1:]
-        elif shutil.which(prog):
-            return cand
+            if not p.exists():
+                continue
+            cand = [str(p)] + cand[1:]
+        elif not shutil.which(prog):
+            continue
+        if probe and not _probe(cand + list(probe), ctx.root):
+            continue
+        return cand
     return None
 
 
+def _probe(cmd: list[str], cwd: Path) -> bool:
+    try:
+        r = subprocess.run(cmd, cwd=str(cwd), capture_output=True, timeout=120, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return r.returncode == 0
+
+
+# Placeholders whose values are paths or other data from outside the catalog (--out, --root, input paths, the
+# experiment id): substitute() fills them in once at the end and never scans them again, so that braces in such a
+# path are kept as typed.
+DATA_KEYS = ("root", "work", "out", "port", "gpu", "label", "python", "model")
+
+
+def is_data_key(k: str) -> bool:
+    return k in DATA_KEYS or k.startswith("input.")
+
+
 def substitute(s: str, mapping: dict[str, str]) -> str:
+    held: list[str] = []
+
     def rep(m):
         k = m.group(1)
         if k not in mapping:
             raise KeyError(f"no value for {{{k}}}")
+        if is_data_key(k):
+            held.append(mapping[k])
+            return f"\0{len(held) - 1}\0"
         return mapping[k]
 
-    # Two passes so that a variable may refer to another variable or to {root}.
+    # Up to three passes so that a catalog variable may refer to another variable or to {root}.
     for _ in range(3):
         new = C.PLACEHOLDER.sub(rep, s)
         if new == s:
             break
         s = new
-    return s
+    return re.sub("\0(\\d+)\0", lambda m: held[int(m.group(1))], s)
 
 
 def argv(
@@ -148,9 +242,23 @@ class MissingTool(RuntimeError):
     pass
 
 
+YAML_BARE = re.compile(
+    r"-?\d+(\.\d*)?([eE][-+]?\d+)?|true|false|True|False|TRUE|FALSE|null|Null|NULL|~|yes|no|on|off|\[.*\]|\{.*\}"
+)
+
+
+def yaml_scalar(value: str) -> str:
+    """A value as YAML: numbers, booleans, null and flow collections as written, every other string as a
+    double-quoted scalar (JSON's escapes are valid YAML), so that a path with ' #', ': ' or a leading quote
+    keeps its meaning."""
+    if YAML_BARE.fullmatch(value):
+        return value
+    return json.dumps(value, ensure_ascii=False)
+
+
 def yaml_set(text: str, key: str, value: str) -> str:
     """Set a top-level scalar key of a flat YAML config, as benchmarks/benchmark_sft.sh does with sed."""
-    line = f"{key}: {value}"
+    line = f"{key}: {yaml_scalar(value)}"
     pat = re.compile(rf"^{re.escape(key)}:.*$", re.MULTILINE)
     if pat.search(text):
         return pat.sub(lambda _: line, text, count=1)
@@ -210,6 +318,7 @@ class Sampler:
             start_new_session=True,
         )
         _LIVE.add(self.proc)
+        _save_pids()
         if extras is not None:  # probed: this nvidia-smi answers; dmon is tried, an unsupported one writes nothing
             self.dfh = open(path.parent / U.PCIE_FILE, "w", encoding="utf-8")
             self.dmon = subprocess.Popen(
@@ -220,6 +329,7 @@ class Sampler:
                 start_new_session=True,
             )
             _LIVE.add(self.dmon)
+            _save_pids()
 
     def stop(self) -> None:
         if self.proc is not None:
@@ -280,6 +390,7 @@ def _spawn(cmd: list[str], env: dict, cwd: Path, stdout, stderr) -> subprocess.P
         cmd, env=env, cwd=str(cwd), stdout=stdout, stderr=stderr, stdin=subprocess.DEVNULL, start_new_session=True
     )
     _LIVE.add(p)
+    _save_pids()
     return p
 
 

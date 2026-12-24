@@ -9,7 +9,7 @@ The search halves the row's switches (in the order of the profile files):
     compared with the row's A capture, or with A and A2 for training series), then, when the row was not
     better, its speed series (A B B A, the row's repeats);
   - a node is bad when its correctness fails, or when (speed) a run fails, its primary metric is worse or a
-    refute rule holds;
+    refute rule holds on a metric whose verdict passed the test (worse or better, see stats.py);
   - both halves of a bad set are evaluated and every bad half is halved again, down to single switches: the
     culprits. When neither half is bad:
       correctness: the switches fail only together, and a pair search follows (see pair()): the first half
@@ -18,8 +18,16 @@ The search halves the row's switches (in the order of the profile files):
       fails alone is recorded in `pairs`; otherwise the set stays in `unexplained` (more than two switches act
       together) with the switches found in `involved`. Either way x is dropped from the set to try next;
       speed: no half is measurably slower, so no single switch explains it; the set is recorded as unexplained;
+    a row of a single switch is that switch's own measurement: the switch is the cause only when the row is bad
+    (correctness, a failed B run, worse, a decided refute rule); a row that is only not better records it in
+    `in_noise`;
   - last, the row's switches without the culprits and the dropped switches are measured once more
     (correctness and speed): the set to try next.
+
+The tests of a node are judged at the node's own level (Session.bisect_alpha: the bisection's share of the
+session's family rate, weighted by the node's share of the row's switches), never at a row's: a culprit is a
+verdict of the family as well. A culprit of a row that was itself only not better (row_bad false) is a switch
+that may slow the row; the page says so.
 
 Every node's steps are ordinary journal steps (capture:bisect-..., compare:..., speed:...), so a bisection
 resumes, and the report recomputes it from the journal (run=False) without running anything. A step that
@@ -64,17 +72,18 @@ def trigger(sess, row: C.Experiment) -> tuple[str | None, str]:
     if row.mode != "ab" or not row.profile_vars:
         return None, ""
     c = sess.correct(row)
-    a = sess.j.done(f"capture:{row.id}:A")
+    a = sess.capture(row, "A")
     if c["status"] == "fail":
-        if a is not None and not a.get("ok"):
+        if (a is not None and not a.get("ok")) or c.get("baseline"):
             return "baseline", c.get("why", "")
         return "correctness", c.get("why", "")
     if not c["gate"]:
         return ("waiting", "") if c["status"] == "pending" else (None, "")
     an = sess.analyse(row)
     if an["failed_runs"]:
+        spec_a = sess.spec(row, row.a)
         a_failed = any(
-            r.get("side") == "A" and not r.get("ok")
+            r.get("side") == "A" and not r.get("ok") and r.get("spec") == spec_a
             for k, r in sess.j.steps.items()
             if k.startswith(f"speed:{row.id}:")
         )
@@ -92,15 +101,23 @@ def trigger(sess, row: C.Experiment) -> tuple[str | None, str]:
     return None, ""
 
 
+def same_build(r: dict, a: dict) -> bool:
+    """Whether a node's step ran on the build of the row's A capture (steps without a build: an older card)."""
+    return r.get("build") is None or a.get("build") is None or r.get("build") == a.get("build")
+
+
 def _correct(sess, row: C.Experiment, n: C.Experiment, run: bool) -> dict:
     """The node's correctness against the row's A capture (and A2 for series)."""
-    a = sess.j.done(f"capture:{row.id}:A")
+    a = sess.capture(row, "A")
     if a is None or not a.get("ok"):
         return {"gate": False, "status": "pending", "why": "A 侧的对照运行没有完成"}
     key = f"capture:{n.id}:B"
+    spec_b = sess.spec(n, n.b)
     if run:
-        sess.step(key, lambda: sess.runner.run(key, n, n.b, "B", "capture", None), sess.estimate(row), n)
-    b = sess.j.done(key)
+        sess.step(key, lambda: sess.runner.run(key, n, n.b, "B", "capture", None), sess.estimate(row), n, spec_b)
+    b = sess.done(key, spec_b)
+    if b is not None and not same_build(b, a):
+        b = None  # measured on another build than the row's A: not compared with it
     if b is None:
         return {"gate": False, "status": "pending", "why": "对照运行未完成"}
     if not b.get("ok"):
@@ -110,6 +127,7 @@ def _correct(sess, row: C.Experiment, n: C.Experiment, run: bool) -> dict:
         return {"gate": True, "status": "unproven", "identical": None, "why": "没有输出比较"}
     if cmp.get("kind") == "command":
         k2 = f"compare:{n.id}"
+        spec_c = sess.compare_spec_hash(n)
         if run:
             sess.step(
                 k2,
@@ -118,13 +136,18 @@ def _correct(sess, row: C.Experiment, n: C.Experiment, run: bool) -> dict:
                 ),
                 300,
                 n,
+                spec_c,
             )
-        r = sess.j.done(k2)
+        r = sess.done(k2, spec_c)
+        if r is not None and not same_build(r, a):
+            r = None
         if r is None:
             return {"gate": False, "status": "pending", "why": "输出比较未运行"}
         identical, detail = bool(r.get("ok")), (r.get("output_tail") or "")[-400:]
     else:
-        identical, detail, _ = sess.series_compare(row, cmp, a, b)
+        identical, detail, st = sess.series_compare(row, cmp, a, b)
+        if st in ("nonfinite", "nonfinite_a"):
+            return {"gate": False, "status": "fail", "why": f"输出比较不通过：{detail}", "detail": detail}
     if identical is False and row.cls != "different":
         return {"gate": False, "status": "fail", "why": "输出与默认不同", "detail": detail}
     return {"gate": True, "status": "pass", "identical": identical, "why": "", "detail": detail}
@@ -132,6 +155,9 @@ def _correct(sess, row: C.Experiment, n: C.Experiment, run: bool) -> dict:
 
 def _evaluate(sess, row: C.Experiment, subset: list, speed: bool, run: bool, role: str) -> dict:
     n = node(row, subset)
+    sess.parent[n.id] = row.id  # the node is part of the row: the row's build, the row's re-measurement
+    a = sess.bisect_alpha(row, len(subset), role)
+    sess.node_alpha[n.id] = min(a, sess.node_alpha.get(n.id, a))  # a set measured twice keeps the stricter level
     out = {
         "id": n.id,
         "role": role,
@@ -162,9 +188,25 @@ def _evaluate(sess, row: C.Experiment, subset: list, speed: bool, run: bool, rol
         out.update(bad=True, reason="failed_runs")
     elif an["runs"] < 2 * sess.repeats:
         out["state"] = "pending"
-    elif an["outcome"] == "refuted" or (pm or {}).get("verdict") == "worse":
+    elif refuted_and_decided(an) or (pm or {}).get("verdict") == "worse":
         out.update(bad=True, reason="worse")
     return out
+
+
+def refuted_and_decided(an: dict) -> bool:
+    """A refute rule that holds on a metric whose verdict passed the test (stats.verdict): noise in the medians
+    alone never makes a set bad."""
+    return any(r["kind"] == "refute" and r["holds"] is True and r.get("decided") for r in an.get("rules", []))
+
+
+def row_is_bad(sess, row: C.Experiment, kind: str) -> bool:
+    """Whether the row itself was measured bad: its correctness failed, a B speed run failed, its primary metric
+    is worse, or a decided refute rule holds. A row that is only not better (undecided) is not bad."""
+    if kind == "correctness":
+        return True
+    an = sess.analyse(row)
+    pm = an["metrics"].get(row.primary) or {}
+    return bool(an["failed_runs"]) or pm.get("verdict") == "worse" or refuted_and_decided(an)
 
 
 def pair(sess, row: C.Experiment, s: list, halves: list, run: bool, steps: list) -> dict | None:
@@ -222,21 +264,59 @@ def bisect(sess, row: C.Experiment, run: bool) -> dict:
         "pairs": [],
         "involved": [],
         "dropped": [],
+        "in_noise": [],
         "final": None,
         "best": None,
         "switches": len(row.profile_vars),
+        "row_bad": False,  # the row itself was measured bad (row_is_bad), not only not better
+        "row_crashed": False,  # row_bad only because a B speed run failed: no slowdown was measured
+        "alpha_half": None,  # the level of a test of one half of the row (Session.bisect_alpha)
     }
     if kind not in ("correctness", "speed"):
         return out
     speed = kind == "speed"
     names = {v.name: v for v in row.profile_vars}
+    out["build"] = sess.row_build(row)
+    if speed and len(row.profile_vars) >= 2:
+        # A deterministic count (the KV capacity) is judged by the exact test, whose smallest p at the last look of the
+        # plan may be above the level of every node: such a bisection could never find anything, so it runs nothing.
+        an = sess.analyse(row)
+        reach = sess.exact_reach(row)
+        k = len(row.profile_vars)
+        level = sess.bisect_alpha(row, k - k // 2, "half")  # the largest half has the loosest level of the tree
+        if reach is not None and reach > level and not an["failed_runs"] and an["outcome"] != "refuted":
+            out.update(
+                state="done",
+                undecidable=(
+                    f"主指标是确定性的计数，用精确检验判定；每侧测满 {sess.plan()[-1]} 次时 p 最小是 {reach:.2g}，"
+                    f"二分里最宽的一层也要 ≤ {level:.2g}：哪一半都判不出，所以不二分，也不花运行次数"
+                ),
+                alpha_half=level,
+            )
+            out["culprit_topics"], out["pair_topics"] = [], []
+            return out
     try:
         frontier = [list(row.profile_vars)]
         complete = True
+        row_bad = row_is_bad(sess, row, kind)
+        out["row_bad"] = row_bad
+        if speed and row_bad:
+            # bad only because a B speed run failed (no verdict worse, no decided refute rule): the page must not
+            # describe it as a measured slowdown
+            an = sess.analyse(row)
+            pm = an["metrics"].get(row.primary) or {}
+            out["row_crashed"] = pm.get("verdict") != "worse" and not refuted_and_decided(an)
+            out["failed_runs"] = an["failed_runs"]
+        out["alpha_half"] = sess.bisect_alpha(row, len(row.profile_vars) // 2 or 1, "half")
         while frontier:
             s = frontier.pop(0)
             if len(s) == 1:
-                out["culprits"].append(s[0].name)
+                # A single switch is the cause only when a measurement found it bad: every set put on the
+                # frontier after a split was; the row itself only when it is bad, not merely not better.
+                if len(row.profile_vars) == 1 and not row_bad:
+                    out["in_noise"].append(s[0].name)
+                else:
+                    out["culprits"].append(s[0].name)
                 continue
             halves = [s[: len(s) // 2], s[len(s) // 2 :]]
             results = []

@@ -636,6 +636,8 @@ def test_memory_cells_decide_on_the_fake_tools(tmp_path):
     assert code == 0
     res = results(out)
     outcomes = {i: exp(res, i)["speed"]["outcome"] for i in ids.split(",")}
+    # T66-s27b-nvfp4 is a control ("resolved= unchanged"): a median bound holds, which never confirms by itself
+    assert outcomes.pop("T66-s27b-nvfp4") == "within_bound"
     assert set(outcomes.values()) == {"confirmed"}, outcomes
 
 

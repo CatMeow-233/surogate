@@ -252,9 +252,9 @@ def test_a_refused_start_is_not_a_memory_regression(pages):
     assert all(r["id"] != "P0-1-l128" for r in mv["gib"]["rows"] + mv["tokens"]["rows"])
     assert mv["unstarted"] == ["P0-1-l128"]
     row = next(r for r in V.effect_rows(res) if r["id"] == "P0-1-l128")
-    assert row["kind"] == "start" and row["verdict"] == "better" and "A 0/3" in row["note"]
+    assert row["kind"] == "start" and row["verdict"] == "better" and "A 0/6" in row["note"]
     table = S.metrics_table(x)
-    assert "不可比" in table and "inf" not in table and "4918" not in table and "A 0/3 次启动 → B 3/3 次启动" in table
+    assert "不可比" in table and "inf" not in table and "4918" not in table and "A 0/6 次启动 → B 6/6 次启动" in table
     assert "inf%" not in page and "−4918" not in page
 
 

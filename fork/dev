@@ -147,6 +147,11 @@ build() {
 exp_venv() {
     [ -x "$EXP_PY" ] || run uv --no-config venv --python 3.12 "$EXP_VENV"
     if [ "${FORK_TORCH_INDEX:-}" = pypi ]; then
+        # An installed 2.11.0+cpu satisfies ==2.11.0 under PEP 440, so uv would keep the CPU build: replace it.
+        if "$EXP_PY" -c 'import importlib.metadata as m, sys; sys.exit(0 if "+cpu" in m.version("torch") else 1)' \
+            2>/dev/null; then
+            run uv --no-config pip install --python "$EXP_PY" --reinstall-package torch torch==2.11.0
+        fi
         run uv --no-config pip install --python "$EXP_PY" torch==2.11.0
     else
         run uv --no-config pip install --python "$EXP_PY" torch==2.11.0+cpu \
@@ -223,7 +228,11 @@ release() {
 # typed; standard library only (python3 >= 3.11 for tomllib).
 card() {
     cd "$CALLER"
-    run env PYTHONPATH="$ROOT/fork/card/src" PYTHONDONTWRITEBYTECODE=1 python3 -P -m surogate_card --root "$ROOT" "$@"
+    # exec: the pid a caller holds (nohup ... & then kill $!) is the session itself, so SIGTERM
+    # and SIGHUP reach its handlers instead of killing only this wrapper.
+    local cmd=(env PYTHONPATH="$ROOT/fork/card/src" PYTHONDONTWRITEBYTECODE=1 python3 -P -m surogate_card --root "$ROOT" "$@")
+    echo "+ ${cmd[*]}" >&2
+    exec "${cmd[@]}"
 }
 
 exp_train() {
