@@ -1433,12 +1433,18 @@ def bisect_view(row: dict, inputs_file: str | None = None) -> dict | None:
                 f"{_switch_names(row, s)} 打开时 B 侧运行失败了一次，再测一次通过：失败没有重现，不说是哪个开关，"
                 "也不去掉哪个（runs/ 下有失败那次运行的日志）。"
             )
+    # the final step's capture passed and a B speed run failed again on its retry: the run failure recurred there
+    final_crash = bool(final and (final.get("correct") or {}).get("gate") and final.get("reason") == "crash")
     for s in b.get("recurred") or []:
         if set(s) <= set(culprits):
             continue  # a row of one switch: named above as the cause
+        again = (
+            "最后复测的速度运行又失败、再跑也失败"
+            if final_crash
+            else f"最后复测的对照又不通过（{(final or {}).get('correct', {}).get('why') or ''}）"
+        )
         lines.append(
-            f"{_switch_names(row, s)} 打开时 B 侧第一次不通过，整组再对照一次通过，最后复测的对照又不通过"
-            f"（{(final or {}).get('correct', {}).get('why') or ''}）：三次里失败两次，"
+            f"{_switch_names(row, s)} 打开时 B 侧第一次不通过，整组再对照一次通过，{again}："
             "失败重现了，这一行不算通过。下一步：用单项的条目分别对照几次，看是哪个开关；runs/ 下有失败那几次运行的日志。"
         )
     flaky = [s for s in b.get("steps") or [] if s.get("not_reproduced") and s.get("role") != "repeat"]
@@ -1479,6 +1485,8 @@ def bisect_view(row: dict, inputs_file: str | None = None) -> dict | None:
                 f"{head}仍不通过（{fc.get('why', '')}）"
                 + ("。" if b.get("recurred") and not cut else "：还有别的原因或相互作用。")
             )
+        elif final_crash:
+            lines.append(f"{head}：对照通过，B 侧的速度运行失败、再跑也失败：没有测到速度。")
         else:
             lines.append(f"{head}：正确性通过，{_metric_text(final.get('metric'))}。")
     elif culprits and len(set(culprits) | set(dropped)) == len(row["switches"]):

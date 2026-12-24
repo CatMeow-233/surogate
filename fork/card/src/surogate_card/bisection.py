@@ -614,11 +614,16 @@ def bisect(sess, row: C.Experiment, run: bool) -> dict:
                 r = _evaluate(sess, row, rest, True, run, "final", again=None if twice else ":final-repeat")
                 out["final"] = r
                 complete = r["state"] == "done"
-                if complete and not r["correct"]["gate"] and twice and kind == "correctness":
-                    # The final capture failed: the failure recurred, the sets are no longer "did not recur"; a row
-                    # of one switch names it. A final step that passed its capture and is only slower (or whose
-                    # speed run crashed) is a speed result, never a second correctness failure: row_result reports
-                    # the row from it.
+                if complete and twice and kind == "correctness" and r["correct"]["gate"] and r["reason"] == "crash":
+                    # The final capture passed but a B speed run failed again on its retry: B with these switches
+                    # failed twice more, so a first failure that was a failed run (not an output difference) did
+                    # recur. A final step that is only slower (or refuted) is a speed result, never a recurrence.
+                    twice = [x for x in twice if x not in out["unstable"]]
+                elif not (complete and not r["correct"]["gate"] and kind == "correctness"):
+                    twice = []
+                if twice:
+                    # The final step failed again: the failure recurred, the sets are no longer "did not recur"; a
+                    # row of one switch names it. Otherwise row_result reports the row from the final step.
                     out["not_reproduced"] = [x for x in out["not_reproduced"] if x not in twice]
                     out["unstable"] = [x for x in out["unstable"] if x not in twice]
                     out["recurred"] = twice

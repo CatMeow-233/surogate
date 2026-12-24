@@ -760,6 +760,37 @@ def test_a_failure_of_the_final_capture_is_the_second_failure_of_the_set(tmp_pat
     assert "单独打开时运行失败的是 T102" in text
 
 
+def test_a_final_speed_run_that_fails_twice_is_a_recurrence_of_a_one_off_run_failure(tmp_path):
+    """ALL-qwen35-packed: the row's B capture fails once, the repeat and the final step's own capture pass, but a B
+    speed run of the final step fails and so does its retry. B with the switch failed twice more: the run failure
+    recurred, the row is not cleared as pass_rerun, no speed is claimed and nothing says the failure did not recur."""
+    row = "ALL-qwen35-packed"
+    nid = "bisect-ALL-qwen35-packed-66a75719"  # the node of all switches
+    fake = planted(
+        tmp_path,
+        f'[[effect]]\nmatch = {{ CARD_RUN_KEY = "capture:{row}:B" }}\nonce = true\nfail = "run"\n'
+        'message = "fake transient: address already in use"\n'
+        f'[[effect]]\nmatch = {{ CARD_RUN_KEY = "speed:{nid}:1:B" }}\nfail = "run"\nmessage = "fake crash: final"\n'
+        f'[[effect]]\nmatch = {{ CARD_RUN_KEY = "retry:{nid}:1:B" }}\nfail = "run"\nmessage = "fake crash: retry"\n',
+    )
+    out = tmp_path / "o"
+    assert quick(out, "--ids", f"{row},ALL-gguf-9b-mtp1", "--fake-profile", str(fake)) == 0
+    res = results(out)
+    b = next(x for x in res["bisections"] if x["row"] == row)
+    assert b["state"] == "done" and b["final"]["correct"]["gate"] and b["final"]["reason"] == "crash", b["final"]
+    assert not b["not_reproduced"] and b["recurred"] == [["SUROGATE_GDN_VARLEN"]] and b["best"] is None, b
+    assert b["culprit_reasons"] == {"SUROGATE_GDN_VARLEN": "crash"}, b
+    x = next(x for x in res["experiments"] if x["id"] == row)
+    assert not x["correctness"]["gate"] and x["correctness"]["status"] != "pass_rerun", x["correctness"]
+    assert x["speed"] is None
+    page = re.sub(r"<[^>]+>", "", (out / "index.html").read_text(encoding="utf-8"))
+    assert "速度来自二分里全部开关的复测" not in page and "B 侧失败一次、再测通过" not in page
+    text = re.sub(r"<[^>]+>", "", (out / "index.html").read_text(encoding="utf-8").split('id="bisect"', 1)[1])
+    text = text.split(f"{row}：二分", 1)[1].split("步骤打开的开关", 1)[0]
+    assert "失败没有重现" not in text and "再测通过" not in text, text
+    assert "单独打开时运行失败的是 T102" in text and "没有测到速度" in text, text
+
+
 @pytest.mark.parametrize("row", ["ALL-qwen35-packed", "ALL-gguf-9b-mtp1"])
 def test_a_slower_final_step_is_no_second_failure_of_a_one_off_capture_failure(tmp_path, row):
     """The row's B capture fails once (a transient start), the repeat and the final step's own capture pass, and a
