@@ -4400,7 +4400,7 @@ conflict_history = []
 [[topic]]
 id = "T141"
 title = "serve: stream-K for the sm_12x block-scaled FP8 GEMM's 128-token tile on prompt rounds"
-commits = []
+commits = ["bb700065"]
 switch = "SUROGATE_FORK_SERVE_FP8BS_STREAMK=1|force (default unset, empty or 0: upstream's persistent kernel; any other value throws std::invalid_argument naming the variable at the first sm_12x block-scaled FP8 GEMM, whatever its tile; read once per process; one stderr line `fp8 block stream-K (ledger T141): on (heuristic|force), ...` when on). On, a call that upstream's choose_tile sends to the 128x128 Wide tile on block-scaled (not per-row) weights, with at least 512 tokens, k and n multiples of 128, not under a graph capture, and a shape CUTLASS v4.6.1's stream-K decomposition splits (1: its heuristic, stream-K only when the last wave is less than half full; force: DecompositionMode::StreamK, every partial last wave) runs the same kernel with StreamKScheduler and deterministic reduction; otherwise, and when the twin declines (workspace, can_implement), upstream's kernel. Not bit-identical where it splits (a split tile's FP32 k-sum is formed in pieces and added in a fixed order; the host model flips about 1e-4 of a split tile's BF16 outputs by one ulp), deterministic run to run; eager and graph-captured calls of one shape can differ in those bits. Memory: one 32 MiB workspace a (device, stream), at most 8 streams; CUTLASS asks 5-21 MB for the Qwen3 8B and 4B prompt shapes on 170 SMs. Off until measured"
 # Package P11 of the 5090 limit study, idea S3i-G2 with the reviewers' corrections (net 4-5 % of 8B GEMM time at chunk
 # 4096, about double at the default chunk 2048, estimates). The package's other idea, S3i-E1 (SwiGLU and the
