@@ -3782,7 +3782,7 @@ conflict_history = []
 [[topic]]
 id = "T148"
 title = "serve: the sampler's full-vocabulary sort keys booked for a tile of columns, the wide rows sorted tile by tile"
-commits = []
+commits = ["75f55bc8"]
 switch = "SUROGATE_FORK_SERVE_SORT_TILE=16|32|64 (default unset: upstream, the two I64 sort-key arrays booked for every column of a sampling call, 2 x V x 8 B a column, 484.5 MiB at V = 248,077 and 128 columns; set to T, they are booked for min(T, columns) columns and a call wider than T runs upstream's sampling_sort_launch and sampling_wide_kernel once per tile of T columns with the logits, configs, positions and output advanced to the tile; tokens, supports and token_counts bit-identical (the same kernels on the same inputs, columns independent); any other value throws at plan time; read once per process and printed once; costs ceil(B / T) - 1 more sort, merge and wide launches in every call with B > T columns, wide rows or not (time unmeasured); T >= 16 so the speculative acceptance layouts (at most 16 columns) are unchanged)"
 # make_sampling_workspace_layout (csrc/src/serve/ops/common/sampling_workspace.h) books sort_keys_a and sort_keys_b as
 # I64 [V x columns]; the ordinary round books b columns for every b up to the batch capacity and a prompt chunk books
