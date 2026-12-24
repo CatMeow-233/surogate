@@ -271,6 +271,13 @@ def test_docs_ledger_and_card():
     experiments = [e for e in catalog["experiment"] if e["id"].startswith("T142-")]
     assert experiments
     for experiment in experiments:
+        if experiment.get("mode") == "record":
+            # the bench turns the split off and on in one process: no A/B to judge. Its ctest check counts the split
+            # launches, and the row reads both times of each shape.
+            assert any("sinfer_prompt_kv_split_test" in arg for check in experiment["checks"] for arg in check["cmd"])
+            assert {"off_8b_us", "on_8b_us", "off_9b_us", "on_9b_us"} <= set(experiment["reads"])
+            assert "refute" not in experiment
+            continue
         assert experiment.get("b_expect") and experiment.get("refute"), experiment["id"]
         # the card counts a run only when a split grid was enqueued, not when the switch merely parsed on
         assert any("first split grid" in pattern for pattern in experiment["b_expect"]), experiment["id"]
