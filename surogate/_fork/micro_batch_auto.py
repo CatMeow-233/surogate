@@ -176,9 +176,11 @@ def blockers(config, env: dict | None = None) -> list[str]:
                        "attention slots down to its margin where the probes' forward would keep none or the same)")
     # Fork ledger T130: before the first training forward, the probes' warmup included, its slots take free memory
     # down to its own margin (T100's default); only where the run conditions let it keep slots (keep_gemm.applies:
-    # LoRA, recompute on, a BF16 forward, no weight manager from offload_master or shard_weights).
+    # LoRA, recompute on, a BF16 forward -- or fp8_hybrid with T152's SUROGATE_FORK_KEEP_GEMM_FP8 -- no weight manager
+    # from offload_master or shard_weights).
     if keep_gemm.applies(config, env):
-        reasons.append("SUROGATE_FORK_KEEP_GEMM with LoRA, a BF16 forward and recompute on (T130 keeps projection "
+        reasons.append("SUROGATE_FORK_KEEP_GEMM with LoRA, a BF16 forward (or fp8_hybrid with SUROGATE_FORK_KEEP_GEMM_FP8, T152) "
+                       "and recompute on (T130 keeps projection "
                        "outputs down to its margin before the first forward, so every probe would measure that margin)")
     # A packed micro-step of a k-fold micro-batch carries about k times the documents; the probes' rows carry none,
     # so they cannot see train_step_graphed refuse an explicit document cap ("outer capture doc cap exceeded", not an

@@ -6,6 +6,10 @@
 // an op and skips the op when it returns true, and fork_keep_gemm_owns in its persist pass. The plan, the route and
 // the slot bookkeeping are the headers' pure functions (keep_gemm.h, and T117's Book in keep_attention.h); this file
 // gathers the executor's inputs and moves the bytes.
+// Fork ledger T152 (surogate_fork/keep_gemm_fp8.h): SUROGATE_FORK_KEEP_GEMM_FP8 lets this run under the fp8-hybrid
+// recipe (RunFacts::fp8_hybrid_lifted); a restore then consumes the FP8 pre-quantized-input flag as T31's skipped
+// matmul does, and fork_keep_gemm_fp8_primes tells GraphExecutor to prime the backward's FP8 W^T images before the
+// plan is made.
 
 #include "runtime/executor/compiled_ops.h"
 #include "runtime/executor/compiled_ops_helpers.h"
@@ -23,11 +27,13 @@
 #include "kernels/kernels.h"
 #include "runtime/core/forward_hooks.h"
 #include "runtime/executor/execution_request.h"
+#include "runtime/executor/graph_executor_helpers.h"
 #include "runtime/executor/graph_executor_utils.h"
 #include "runtime/training/runtime_options.h"
 #include "surogate_fork/gdn_keep.h"
 #include "surogate_fork/keep_attention.h"
 #include "surogate_fork/keep_gemm.h"
+#include "surogate_fork/keep_gemm_fp8.h"
 #include "utilities/dtype.h"
 #include "utilities/utils.h"
 
@@ -62,6 +68,7 @@ namespace dsl {
 namespace gk = surogate_fork::gdn_keep;
 namespace ka = surogate_fork::keep_attention;
 namespace kg = surogate_fork::keep_gemm;
+namespace kf = surogate_fork::keep_gemm_fp8;
 
 namespace {
 
@@ -135,7 +142,20 @@ static kg::RunFacts fork_keep_gemm_run_facts(const recipes::Recipe* recipe,
     r.weight_manager = weight_manager != nullptr;
     r.tiled_mlp = graph != nullptr && !graph->mlp_tile_groups.empty();
     r.full_finetune = !lora_configured;
+    r.fp8_hybrid_lifted = kf::lifts(kf::enabled(), recipe != nullptr && recipe->is_fp8_hybrid(),
+                                    recipe != nullptr && recipe->uses_fp4_forward());
     return r;
+}
+
+// Ledger T152: parse SUROGATE_FORK_KEEP_GEMM_FP8 (a wrong value throws here, at the first forward, also with T130
+// off) and print one line per process when it is on but cannot act in this run.
+static void note_keep_gemm_fp8(const recipes::Recipe* recipe, bool recompute) {
+    static bool said = false;
+    const char* why = kf::idle_reason(kf::enabled(), kg::enabled(), recipe != nullptr && recipe->is_fp8_hybrid(),
+                                      recipe != nullptr && recipe->uses_fp4_forward(), recompute);
+    if (said || why == nullptr) return;
+    said = true;
+    std::fprintf(stderr, "[fork T152] keep GEMM FP8: on but cannot act: %s\n", why);
 }
 
 // One line per process for a LoRA run the run conditions keep T130 off in (the no-LoRA case has its own line).
@@ -270,6 +290,19 @@ static void fork_keep_gemm_make_plan(kg::Store& store, const CompiledGraph& grap
                  reserved >> 20, reserved_gdn >> 20, row_len);
 }
 
+// Ledger T152: the one line when the switch acts, printed with the plan of an fp8-hybrid run; a plan that keeps
+// nothing gets the "on but cannot act" line instead.
+static void note_keep_gemm_fp8_acts(const kg::Store& store) {
+    if (const char* why = kf::plan_idle_reason(store.plan.count())) {
+        std::fprintf(stderr, "[fork T152] keep GEMM FP8: on but cannot act: %s\n", why);
+        return;
+    }
+    std::fprintf(stderr,
+                 "[fork T152] keep GEMM FP8: T130 keeps %d projection outputs (%zu MiB) under the fp8-hybrid recipe; "
+                 "their replay skips the FP8 GEMM, its input quantization and the LoRA forward\n",
+                 store.plan.count(), store.plan.bytes() >> 20);
+}
+
 // A slot block of `want` bytes for (layer, kind), or nullptr when it would leave less than the margin free (the
 // output then stays recomputed) or cudaMalloc refuses. Never called inside a capture (the Book only allocates
 // outside one).
@@ -301,6 +334,7 @@ static void* fork_keep_gemm_alloc(kg::Store& store, int layer, int kind, std::si
 // capture (the captured split-attention segments of a document-masked packed row, or the full-step capture) and
 // still record: the Book only refuses to allocate inside a capture, a fitting block is written there and pinned.
 void CompiledExecutor::fork_keep_gemm_prepare(const CompiledGraph& graph, long T) {
+    if (!mInReplay) note_keep_gemm_fp8(mRecipe, mRecomputeEnabled);  // ledger T152
     if (!kg::enabled() || mInReplay || capturing(mRunState.MainStream)) return;
     // Only a training forward plans or keeps. Decided from the request before the LoRA check: a scoring pass of the
     // base model in a LoRA run (compute_logprobs with use_lora=false) detaches the LoRA state for that one forward.
@@ -331,6 +365,9 @@ void CompiledExecutor::fork_keep_gemm_prepare(const CompiledGraph& graph, long T
     if (!store.plan.planned()) {
         fork_keep_gemm_make_plan(store, graph, T, mRecomputeEnabled,
                                  gdn_plan_docs(mLoRAConfig != nullptr, mCuSeqlensGpu != nullptr, mNumDocs));
+        if (fork_keep_gemm_run_facts(mRecipe, mRunState, mWeightManager, &graph, true).fp8_hybrid_lifted) {
+            note_keep_gemm_fp8_acts(store);
+        }
     }
     // The graph cache this forward's matmuls replay from, if they replay (set_split_attention_graphs ran for it).
     // A dispatch-PP sub-range runs part of the graph only: nothing is rearmed there.
@@ -528,11 +565,20 @@ bool CompiledExecutor::fork_keep_gemm_restore(const CompiledOp& op) {
     Tensor kept = ensure_output_tensor(kept_ref);
     const ka::Slot* s = mForkKeepGemm->book.slot_for_restore(idx, kept.bytes(), 0, capturing(mRunState.MainStream));
     if (s == nullptr) return false;
+    // Ledger T152: the skipped matmul consumes the FP8 pre-quantized-input flag dispatch_matmul would have consumed
+    // (T31's rule), so no later matmul reads that buffer as ready (only JIT scaling sets flags; fp8-hybrid has none).
+    if (kf::restore_consumes_ready_flag(mRecipe != nullptr && mRecipe->uses_fp8_forward(), f.gate_weight) &&
+        op.attrs.matmul_op.has_value()) {
+        const DslRunState::FP8BufferReady flag = fp8_ready_flag_for_matmul_op(*op.attrs.matmul_op);
+        if (flag != DslRunState::FP8Ready_None) mRunState.consume_fp8_buffer_ready(flag);
+    }
     // Zero-copy: the op's output is the slot's block, for the replay's later ops and (through mSaved) the backward.
     kept.Data = static_cast<std::byte*>(s->att);
     store_tensor(kept_ref, kept);
     if (f.fused_swiglu) {
-        // dispatch_matmul_swiglu's activation, same call and shapes (its FP8 pre-quantization is not reached: BF16 only)
+        // dispatch_matmul_swiglu's activation, same call and shapes. Its FP8 pre-quantization for the down matmul is
+        // not repeated (ledger T152): under delayed scaling it never runs, and under JIT scaling the down matmul,
+        // dropped by T31 or run, quantizes the same bytes with the same abs_max + quantize_with_abs_max kernels.
         Tensor& out = ensure_output_tensor(op.outputs[0]);
         const long N = kept.Sizes[kept.Rank - 1];
         const long D = N / 2;
@@ -556,6 +602,20 @@ bool CompiledExecutor::fork_keep_gemm_restore(const CompiledOp& op) {
         }
     }
     return true;
+}
+
+// Ledger T152: whether GraphExecutor::execute_forward must prime the backward's FP8 W^T images before this forward,
+// because T130 is about to plan its slots under the fp8-hybrid recipe (only until the plan exists: the images then
+// exist too).
+bool CompiledExecutor::fork_keep_gemm_fp8_primes(const CompiledGraph& graph, long T) {
+    if (!kg::enabled() || !kf::enabled() || mInReplay || capturing(mRunState.MainStream) || mLoRAConfig == nullptr) {
+        return false;
+    }
+    if (mForkKeepGemm && mForkKeepGemm->plan.planned()) return false;
+    if (!fork_keep_gemm_run_facts(mRecipe, mRunState, mWeightManager, &graph, true).fp8_hybrid_lifted) return false;
+    return fork_keep_gemm_route(mOptions, mExecutionRequest, mRecipe, mRunState, mWeightManager, &graph,
+                                mLoRAConfig != nullptr, mLoRARunState != nullptr, mRecomputeEnabled, mInReplay,
+                                sequence_chunk_active(), T) == ka::Route::Record;
 }
 
 bool CompiledExecutor::fork_keep_gemm_owns(const std::byte* ptr) const {

@@ -30,6 +30,8 @@ from __future__ import annotations
 import os
 
 ENV = "SUROGATE_FORK_KEEP_GEMM"
+# Ledger T152 (keep_gemm_fp8.h): lets T130 keep under the fp8_hybrid recipe; needs ENV, never NVFP4.
+ENV_FP8 = "SUROGATE_FORK_KEEP_GEMM_FP8"
 
 
 def enabled(value: str | None) -> bool:
@@ -40,9 +42,10 @@ def enabled(value: str | None) -> bool:
 def applies(config, env=None) -> bool:
     """The switch is on and the run conditions the configuration shows let T130 keep slots (keep_gemm.h RunFacts).
 
-    LoRA (no full fine-tune), recompute on, a BF16 forward recipe (not fp8_hybrid or nvfp4; FP8 delayed scaling only
-    comes with fp8_hybrid), and no weight manager from offload_master or shard_weights (dsl_model.cpp builds one for
-    either unless the weights are quantized). A weight manager built for a master dtype other than the model's is not
+    LoRA (no full fine-tune), recompute on, a BF16 forward recipe (not nvfp4; FP8 delayed scaling only comes with
+    fp8_hybrid), or fp8_hybrid with SUROGATE_FORK_KEEP_GEMM_FP8 on (ledger T152, keep_gemm_fp8.h lifts), and no weight
+    manager from offload_master or shard_weights (dsl_model.cpp builds one for either unless the weights are
+    quantized). A weight manager built for a master dtype other than the model's is not
     visible here, so such a run still counts as one T130 applies to.
     """
     env = os.environ if env is None else env
@@ -50,7 +53,8 @@ def applies(config, env=None) -> bool:
         return False
     if not getattr(config, "lora", False) or getattr(config, "recompute", True) is False:
         return False
-    if (getattr(config, "recipe", None) or "bf16") != "bf16":
+    recipe = (getattr(config, "recipe", None) or "bf16").replace("-", "_")
+    if recipe != "bf16" and not (recipe == "fp8_hybrid" and enabled(env.get(ENV_FP8))):
         return False
     quantized = any(getattr(config, k, False) for k in ("qlora_fp4", "qlora_fp8", "qlora_bnb"))
     if not quantized and (getattr(config, "offload_master", False) or getattr(config, "shard_weights", False)):
