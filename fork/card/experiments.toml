@@ -6037,3 +6037,95 @@ refute_text = "loss 或梯度范数不逐位相同：同 T133-0.8b；步时间�
 reads_text = "日志的 [fork T133] keep GDN: layer N kept 行里每层的 MiB 与 chunk 槽数；nsys 的 gdr_vl_fwd_h 次数与时间：人工。"
 priority = 3
 est_s = 1500
+
+[[experiment]]
+id = "T147-bf16-06b"
+topic = "T147"
+title = "反向的 wgrad 放到第二条流，与 dgrad 并行（Qwen3-0.6B 全参 BF16，GA=4，对照串行）"
+source = "fork/docs/performance.md#反向的-wgrad-放到第二条流t147"
+workload = "sft"
+model = "qwen3-0_6b"
+class = "identical"
+vars = { base_yaml = "examples/training/full-finetune.yaml", steps = "50" }
+checks = [{ name = "integration-wgrad-lane", cmd = ["{tool.integration_tests}", "[wgrad_lane]"], reject = "No test cases matched" }]
+a = { env = {} }
+b = { env = { SUROGATE_FORK_BWD_WGRAD_STREAM = "1" } }
+b_expect = ["\\[fork T147\\] SUROGATE_FORK_BWD_WGRAD_STREAM=1: weight gradients of the BF16 and FP8-hybrid matmul backward on a second stream beside dgrad"]
+primary = "step_ms"
+reads = ["step_ms", "tok_s", "peak_mib"]
+expect = [{ metric = "step_ms", verdict = "better" }]
+refute = [{ metric = "step_ms", verdict = "worse" }]
+pass = "integration-tests '[wgrad_lane]' 通过（BF16 与 FP8 的反向在有无第二条流、即时与图重放下逐位相同，含 dW 累加）；先确认两次 A 逐位相同；B 每步 loss 与梯度范数与 A 逐位相同；日志有 [fork T147] 一行；步时间短于 A（估计：每 4096 token 的 micro-step 约 −1.5 到 −3 ms，约 1–2%，未测量）；显存峰值多出一个 cuBLASLt 工作区（sm_120 上 128 MiB），不更多。"
+refute_text = "两次 A 逐位相同而 B 有一位不同（设 SUROGATE_DEBUG_MATMUL_HEURISTICS=1 比较两侧 wgrad 的算法与 split-K 数）；步时间不变短或变长：两个 GEMM 共处时互相抢 L2 与显存带宽，抵掉了尾波的收益，或 cuBLASLt 已经用 split-K 填满了波，否定这里的估计。"
+reads_text = "nsys profile --cuda-graph-trace=node：每层 wgrad 的 GEMM 与同一层 dgrad 的 GEMM 在时间上重叠，且 dgrad 的单个时长没有变长超过重叠的部分：人工。"
+priority = 3
+est_s = 1200
+
+[[experiment]]
+id = "T147-bf16-17b"
+topic = "T147"
+title = "反向的 wgrad 放到第二条流，与 dgrad 并行（Qwen3-1.7B 全参 BF16，GA=4，adamw_8bit，对照串行）"
+source = "fork/docs/performance.md#反向的-wgrad-放到第二条流t147"
+workload = "sft"
+model = "qwen3-1_7b"
+class = "identical"
+vars = { base_yaml = "examples/training/full-finetune.yaml", steps = "50" }
+set = { optimizer = "adamw_8bit" }
+a = { env = {} }
+b = { env = { SUROGATE_FORK_BWD_WGRAD_STREAM = "1" } }
+b_expect = ["\\[fork T147\\] SUROGATE_FORK_BWD_WGRAD_STREAM=1: weight gradients of the BF16 and FP8-hybrid matmul backward on a second stream beside dgrad"]
+primary = "step_ms"
+reads = ["step_ms", "tok_s", "peak_mib"]
+expect = [{ metric = "step_ms", verdict = "better" }]
+refute = [{ metric = "step_ms", verdict = "worse" }]
+pass = "先确认两次 A 逐位相同；B 每步 loss 与梯度范数与 A 逐位相同；日志有 [fork T147] 一行；步时间短于 A（估计：每 4096 token 的 micro-step 约 −5 到 −10 ms，约 2–3%，未测量）；显存峰值多出约 128 MiB（第二个 cuBLASLt 工作区），不更多。"
+refute_text = "两次 A 逐位相同而 B 有一位不同；步时间不变短或变长：否定这里的估计（共处的 GEMM 互相减速，或 cuBLASLt 的 split-K 已经填满了尾波）。"
+reads_text = "nsys profile --cuda-graph-trace=node：同一层 dgrad 与 wgrad 的 GEMM 重叠多少：人工。"
+priority = 3
+est_s = 1500
+
+[[experiment]]
+id = "T147-fp8-06b"
+topic = "T147"
+title = "反向的 wgrad（连同它的量化转置）放到第二条流：fp8-hybrid 全参（Qwen3-0.6B，GA=4，gradient_dtype bf16，对照串行）"
+source = "fork/docs/performance.md#反向的-wgrad-放到第二条流t147"
+workload = "sft"
+model = "qwen3-0_6b"
+class = "identical"
+vars = { base_yaml = "examples/training/full-finetune.yaml", steps = "50" }
+set = { recipe = "fp8-hybrid", gradient_dtype = "bf16" }
+a = { env = {} }
+b = { env = { SUROGATE_FORK_BWD_WGRAD_STREAM = "1" } }
+b_expect = ["\\[fork T147\\] SUROGATE_FORK_BWD_WGRAD_STREAM=1: weight gradients of the BF16 and FP8-hybrid matmul backward on a second stream beside dgrad"]
+primary = "step_ms"
+reads = ["step_ms", "tok_s", "peak_mib"]
+expect = [{ metric = "step_ms", verdict = "better" }]
+refute = [{ metric = "step_ms", verdict = "worse" }]
+pass = "先确认两次 A 逐位相同；B 每步 loss 与梯度范数与 A 逐位相同；日志有 [fork T147] 一行；步时间短于 A（估计：每 4096 token 的 micro-step 约 −2 到 −5 ms，未测量；wgrad 的激活量化转置、E5M2 转置与 dgrad 的权重量化和 GEMM 并行）；显存峰值多出 128 MiB 的工作区，加上栈上 wgrad 与 dgrad 的临时张量同时存在（每次调用最多约 2·N·K 字节，0.6B 约 6 MiB），不更多。"
+refute_text = "两次 A 逐位相同而 B 有一位不同；B 栈不够（DeviceMemoryStack 报错）而 A 不会：栈的大小没有在开着开关的预热里量到；步时间不变短或变长：否定这里的估计。"
+reads_text = "nsys profile --cuda-graph-trace=node：quantize_and_transpose 与 wgrad 的 GEMM 在第二条流上，与 dgrad 重叠：人工。"
+priority = 3
+est_s = 1200
+
+[[experiment]]
+id = "T147-fp8-17b"
+topic = "T147"
+title = "反向的 wgrad（连同它的量化转置）放到第二条流：fp8-hybrid 全参（Qwen3-1.7B，GA=4，gradient_dtype bf16，adamw_8bit，对照串行）"
+source = "fork/docs/performance.md#反向的-wgrad-放到第二条流t147"
+workload = "sft"
+model = "qwen3-1_7b"
+class = "identical"
+vars = { base_yaml = "examples/training/full-finetune.yaml", steps = "50" }
+set = { recipe = "fp8-hybrid", gradient_dtype = "bf16", optimizer = "adamw_8bit" }
+a = { env = {} }
+b = { env = { SUROGATE_FORK_BWD_WGRAD_STREAM = "1" } }
+b_expect = ["\\[fork T147\\] SUROGATE_FORK_BWD_WGRAD_STREAM=1: weight gradients of the BF16 and FP8-hybrid matmul backward on a second stream beside dgrad"]
+primary = "step_ms"
+reads = ["step_ms", "tok_s", "peak_mib"]
+expect = [{ metric = "step_ms", verdict = "better" }]
+refute = [{ metric = "step_ms", verdict = "worse" }]
+pass = "先确认两次 A 逐位相同；B 每步 loss 与梯度范数与 A 逐位相同；日志有 [fork T147] 一行；步时间短于 A（估计：每 4096 token 的 micro-step 约 −6 到 −14 ms，未测量）；显存峰值多出 128 MiB 的工作区加上栈上同时存在的临时张量（每次调用最多约 2·N·K 字节，1.7B 的 gate_up 约 48 MiB），不更多。"
+refute_text = "两次 A 逐位相同而 B 有一位不同；B 栈不够而 A 不会；步时间不变短或变长：否定这里的估计。"
+reads_text = "nsys profile --cuda-graph-trace=node：第二条流上的量化转置与 wgrad GEMM 与 dgrad 重叠多少：人工。"
+priority = 3
+est_s = 1500

@@ -4238,6 +4238,52 @@ tests = ["fork/patches/tests/native/test_fp8_trainable_images.py"]
 conflict_history = []
 
 [[topic]]
+id = "T147"
+title = "train: the weight-gradient GEMM of each BF16/FP8-hybrid matmul backward on a second stream beside dgrad"
+commits = []
+switch = "SUROGATE_FORK_BWD_WGRAD_STREAM=1 (default unset, empty or 0: upstream, dgrad then wgrad on the caller's stream; any other value throws std::invalid_argument naming the variable when the first IRunState is constructed; read once per process; one stderr line per process when on). Each IRunState then owns a lane keyed by its MainStream: a non-blocking stream, a fork and a join event, and a cuBLASLt workspace of CuBlasWorkspace's size (128 MiB on sm_120) from the run state's allocator. Recipe::backward_matmul, FP8HybridRecipe::backward_matmul and its BF16 fallback run the wgrad half (in fp8-hybrid also the activation quantize-and-transpose, the E5M2 transpose and scale copy, and the bias reduction) on the lane from a fork after dY (after the E5M2 quantization of dY), with the lane's workspace, and join before returning; the dgrad half's stack temporaries are held to the join. Bit-identical by construction (same kernels, inputs, algorithm and beta; one writer per dW per call in upstream's order); not confirmed on a GPU; off until measured, because two co-resident GEMMs contend for L2 and DRAM and cuBLASLt may already fill the waves with split-K"
+# Package P17 of the 5090 limit study (idea N1i-1; the reviewers' corrections applied: the gain is the pair level,
+# not the whole-layer decoupling, and needs a second workspace and stream-aware temporaries). Built: pair-level
+# concurrency inside each backward_matmul call (fork after dY, join before the call returns), so every later op, the
+# backward hooks, the per-layer reductions and the optimizer see upstream's state; the LIFO stack stays safe because
+# the dgrad temporaries that upstream frees before wgrad allocates are held to the join (BasicPair::hold). Not
+# built: the whole-layer decoupling (join once before the optimizer) and moving the rmsnorm/qk-norm dweight
+# reductions to the lane; both need a buffer-lifetime analysis of dY and the saved activations across layers
+# (activation-gradient buffers are reused per layer, recompute rewrites activations) and a stream-aware stack, and
+# would otherwise be silent races. Estimate (not measured; per 4096-token micro-step; CTA list-scheduling model with
+# the reviewers' 200 TF in-wave correction): 0.6B BF16 -1.5 to -3 ms, 1.7B BF16 -5 to -10 ms, 0.6B fp8 -2 to -5 ms,
+# 1.7B fp8 -6 to -14 ms (wgrad quantize-transpose overlapped too). Memory: one more cuBLASLt workspace per run state;
+# fp8-hybrid stack peak up to 2 N K bytes higher per call (1.7B gate_up about 48 MiB). Bits rest on cuBLASLt choosing
+# the algorithm from the problem and the max-workspace preference only (the fork's autotune key carries the workspace
+# MiB; it never tunes on a capturing stream and keeps only bit-identical candidates). Under a CUDA graph capture the
+# events become graph edges (the lane joins the capture at the fork and leaves it at the join).
+# Hooks: recipe.cpp and fp8_hybrid_recipe.cpp (include; Pair; wgrad stream and workspace; hold; join), model.cpp
+# (include; attach after the event priming in the IRunState constructor, detach before the main stream is
+# destroyed). Switch off: backward_matmul adds one atomic load (no lane) and issues upstream's work. Host proof:
+# test_wgrad_lane.py builds tests/host/wgrad_lane_check.cpp with the real header and the real backward_matmul bodies
+# on a vector-clock stream model with byte ranges and upstream's LIFO stack, in real call orders (two layers of four
+# linears, two micro-steps, shared E5M2 buffers, the dispatcher's temporaries): no races; wgrad beside dgrad in every
+# call; every read has upstream's producer; with no lane the trace is upstream's exactly; four mutations (no join
+# wait, no fork wait, a shared workspace, a dgrad temporary freed before the join) each report a race. GPU test
+# integration-tests '[wgrad_lane]' (bits with and without the lane, eager and graph-replayed, with accumulation).
+files = [
+    "csrc/src/recipes/recipe.cpp",
+    "csrc/src/recipes/fp8_hybrid/fp8_hybrid_recipe.cpp",   # shared with T4, T36, T37, T113
+    "csrc/src/runtime/training/model.cpp",
+]
+fork_files = [
+    "fork/native/include/surogate_fork/wgrad_lane.h",
+    "fork/native/include/surogate_fork/wgrad_lane_runtime.h",
+    "fork/native/src/wgrad_lane.cpp",
+    "fork/native/tests/host/wgrad_lane_check.cpp",
+    "fork/native/tests/test-fork-wgrad-lane.cpp",
+    "fork/native/cmake/fork_native.cmake",                      # wgrad_lane.cpp in surogate-common, the GPU test
+    "fork/patches/tests/native/test_wgrad_lane.py",
+]
+tests = ["fork/patches/tests/native/test_wgrad_lane.py"]
+conflict_history = []
+
+[[topic]]
 id = "T148"
 title = "serve: the sampler's full-vocabulary sort keys booked for a tile of columns, the wide rows sorted tile by tile"
 commits = ["75f55bc8", "6f174d40"]

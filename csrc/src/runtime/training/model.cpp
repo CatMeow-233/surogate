@@ -12,6 +12,7 @@
 
 #include "utilities/allocator.h"
 #include "kernels/kernels.h"
+#include "surogate_fork/wgrad_lane_runtime.h"  // fork ledger T147
 
 cudnnHandle_t create_cudnn_handle();
 cublasLtHandle_t create_cublaslt_handle();
@@ -191,6 +192,7 @@ IRunState::IRunState(std::unique_ptr<PretrainedConfig> config,
     CUDA_CHECK(cudaEventRecord(NormDone, MainStream));
     CUDA_CHECK(cudaEventRecord(OptimizerDone, MainStream));
     CUDA_CHECK(cudaStreamSynchronize(MainStream));
+    surogate_fork::wgrad_lane::attach(*this);  // fork ledger T147: the wgrad lane, when switched on
 
     Tensor host_buffer = Allocator->allocate(ETensorDType::FP32, "host_buffer", EAllocationType::PINNED, {4});
     NormHost = host_buffer.get<float>();
@@ -253,6 +255,7 @@ IRunState::~IRunState() {
         CudnnHandle = nullptr;
     }
 
+    surogate_fork::wgrad_lane::detach(MainStream);  // fork ledger T147
     destroy_stream(MainStream);
 }
 
