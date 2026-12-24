@@ -45,6 +45,7 @@
 | [不截断采样行拆到多个 CTA](#不截断采样行拆到多个-ctaledger-t128) | T128 |
 | [prompt 注意力的 tile 从最长的开始](#prompt-注意力的-tile-从最长的开始ledger-t129) | T129 |
 | [回放直接用前向保留的 qkv、注意力输出投影与 gate/up](#回放直接用前向保留的-qkv注意力输出投影与-gateupledger-t130) | T130 |
+| [不开重计算时 MoE 层在反向重建 X 与 A](#不开重计算时-moe-层在反向重建-x-与-aledger-t132) | T132 |
 
 尚未实现的改进项、要先在 5090 上跑的零代码实验和研究中发现的缺陷见[性能路线图](perf-roadmap/README.md)（2026 年 10 月无 GPU 的效率研究，按收益排序，标出各项在本分支的状态）。
 
@@ -3351,3 +3352,54 @@ SUROGATE_FORK_KEEP_ATTENTION=auto SUROGATE_FORK_KEEP_GEMM=1 surogate sft config.
 ```
 
 确认：30 步的 loss 与梯度范数逐位相同；日志有 `[fork T130] keep GEMM: plan keeps` 一行（在第一个 split-attention 分段被捕获之前打印），没有 `ran inside a CUDA graph capture` 一行、`off in this run` 一行与 `captured by a forward that does not record` 一行（卡上实验用 `b_reject` 自动检查；`captured again by this forward` 一行可以出现，表示评估捕获的 graph 被训练重新捕获了一次）；步时间在噪声之外短于只开 T117（估计 2–4%）；显存峰值多出计划的 MiB 而不 OOM。否定：loss 不逐位相同（回放没有重现前向的 GEMM，或这一配方不该开）；或步时间不变短、变长（复制的代价超过省下的 GEMM）。日志有捕获那一行时开关在这次运行里没有起作用，结论无效而不是否定。
+
+## 不开重计算时 MoE 层在反向重建 X 与 A（ledger T132）
+
+ledger T132，开关 `SUROGATE_FORK_MOE_LEAN_SAVES=1`，默认不设（空或 `0` 同样是关，上游的路径；每个进程读一次）。别的取值在 GraphExecutor 推导反向图时抛出 `std::invalid_argument`（被 GraphExecutor 包进它的 `autodiff failed` 异常），消息里写出变量名，发生在第一次前向之前。来源：性能分析的工作包 P03（想法 N5i-1）。
+
+### 做什么，为什么
+
+`recompute: false` 时，每个路由专家层的保存列表里有 X（`permuted_input`，`moe_permute` 按专家排好的输入，[B·T·K, C]）和 A（`expert_act`，SwiGLU 的输出，[B·T·K, M]），因为 gate/up 与 down 两个分组 GEMM 的反向规则读 `saved_ref(inp)`（`moe_grouped_gemm_gate_up.cpp`、`moe_grouped_gemm_down.cpp`）。`save_moe_layer_tensors` 还会在每层结束时把这一层所有 MoE 名字的张量 D2D 复制进保存缓存，不看保存列表。反向里只有专家 LoRA（全量微调时还有专家权重梯度）读 X 和 A；冻结专家的输入梯度不读。LFM2-8B-A1B（C=2048，M=1792，top-4）在 B·T=4096 时，X 是 67.1 MB，A 是 58.7 MB，22 个 MoE 层一共 2.77 GB。
+
+这两个张量从反向本来就保存的东西就能重建：X 是路由器 matmul 的输入 x（路由器的反向本来就保存它）按这一层的 gather 下标取行（`dispatch_moe_permute` 把下标存进保存缓存，`moe_permute_backward` 也读它）；A = swiglu(H)（H 本来就为 SwiGLU 的反向保存）。
+
+开关打开、并且不开重计算时，GraphExecutor 在推导出反向图之后改写一次（`fork/native/include/surogate_fork/moe_lean_saves.h` 的 `find_chains` 与 `rewrite_backward`，调用在 `fork/native/src/moe_lean_saves_dispatch.cpp`）：前向恰好是 permute → gate_up → swiglu → down、并且 X、H、A 各自只被下一个 op 读、SwiGLU 没有 `limit` 的层，在 down 的反向之前插入一个 `fork_moe_remat(saved.x, saved.scatter, saved.H) -> (X′, A′)`，down 的反向改读 A′，gate/up 的反向改读 X′；然后按改写后的图重算保存列表，于是 X 和 A 离开保存列表（另有别的反向 op 读它们时，这一层不改）。`save_moe_layer_tensors` 对被改写过、不在保存列表里、又只在本层被读的 X 或 A（`remat_candidates`，用 T30 的 `layer_local_owners` 判断有没有被本层以外读到，包括经过 view；“被改写过”按名字记在进程内，所以模块自带反向图、没有改写的运行照旧复制）不再复制。
+
+`fork_moe_remat` 是一个新的 op 类型（`CompiledOpType::ForkMoERemat`，放在 `Unknown` 之后，上游的枚举值都不变），在 fork 文件里注册反向 dispatch 和栈上界（X′ 与 A′ 两块），并像周围的 MoE op 一样标成不能捕获（即时执行）。之所以要新类型：前向 op 不能直接放进反向图，`swiglu` 没有反向 dispatch（`op_registrations.cpp`）。
+
+不起作用（日志写出原因）：开着重计算（回放本来就重算 X 和 A，T30 在那里跳过复制）、专家并行（gate/up 的输入来自 `ep_dispatch`）、glm5_next（它的路由 FFN tile group 会把反向 GEMM 的输入切成行块）、模块自带反向图。
+
+### 结果是否相同
+
+按读代码的结论逐位相同（待 RTX 5090 实测）：X′ 用前向自己的 `moe_permute_tokens`、同一组 gather 下标、同样的参数，是逐元素复制；A′ 用 `dispatch_swiglu` 二维路径同样的调用 `swiglu_forward(out, H, nullptr, 1, rows, M)`，没有 amax 指针时 kernel 是逐元素的，没有原子操作，启动形状不影响结果。反向读到的字节与上游读保存副本时相同。注意不能重新跑整个 `moe_permute`：它用 atomicAdd 安排专家内的顺序，重跑可能得到另一种顺序，和保存的 H 对不上（测试里的 oracle 展示了这一点）。
+
+### 显存与时间（估计，未在 RTX 5090 上测量）
+
+显存：LFM2-8B-A1B LoRA，B=2、sequence_len 2048（B·T=4096），每个 micro-step 少保存 2.77 GB（22 层 × 125.8 MB）。反向时多出当层的 X′ 与 A′（125.8 MB，在栈上，层结束时释放，已计入栈上界）。路由器的反向本来就保存 x，所以没有新增的保存（若某个模型的路由器反向不保存 x，x 会加入保存列表，每层 B·T × C × 2 字节）。
+
+时间：前向少了 X 和 A 的 D2D 复制（每个 micro-step 读写共 5.54 GB），反向多了 gather（读 x 16.8 MB 与下标，写 X 67.1 MB）和 SwiGLU（读 H 117.4 MB，写 A 58.7 MB），共 5.72 GB；按 1.5–1.7 TB/s 两者都是 3.3–3.8 ms，所以本来就能 `recompute: false` 的运行速度基本不变、显存少 2.77 GB。收益在放不下的情况：分析估计这个配置下完整保存集约 29.8–32.2 GB，正好压在 T93 的界上（32 GB 的卡减去 max(2 GiB, 6%)），`recompute: auto` 多半选 true，要多跑整个回放（分析估计每个 micro-step 80–110 ms）。少 2.77 GB 之后，T93 的探测可能选 false，每个 micro-step 约少 75–105 ms（255–385 ms 变成约 175–290 ms）。这些都是估计；T93 的选择要看探测量到的空闲显存。T93 不需要改：它的探测 trainer 在同一个进程里，开关同样生效，量到的就是精简后的显存。
+
+### 没有做的部分
+
+- 想法 N5i-2（开着重计算时保留 H、在回放中绑定）没有做。
+- 只保留 H、连 Y 也不存（路线图 #20 的 d_w = <dA′, A> 写进 SwiGLU 反向）会改变路由梯度的求和顺序（容差类），没有做；这里 Y（`expert_down`）照旧保存。
+- 让 gate/up 直接把 H 写进按层的槽、省掉 H 的 D2D 复制，没有做。
+
+### 本机检查
+
+- `fork/patches/tests/native/test_moe_lean_saves.py`（`fork/dev test patches -k moe_lean_saves`，不需要 GPU）：用主机编译器编译 `moe_lean_saves.h`，在 DSL 当场生成的 LFM2-MoE 前向 IR（6 层，前 2 层稠密）和按上游反向规则的输入顺序搭出的反向图上运行：4 个 MoE 层都被改写，保存列表恰好少了每层的 `permuted_input` 与 `expert_act`、没有新增；remat op 在 down 反向的正前方，down 与 gate/up 反向读 X′、A′；SwiGLU 有 `limit`、X 被别的 op 读、专家并行、别的反向 op 读保存的 X 时那一层不改；按编译图布局的复制跳过候选恰好是每层的 X 与 A（不是 H、Y、路由张量和被下一层读的 `moe_out`）；开关取值、运行条件与字节数。torch 的 oracle 按 kernel 的公式逐位比较重建与前向（BF16 位相同，LoRA 梯度的 float64 结果相同），并显示重跑排列会得到不同的 X。其余是对上游代码的 pin（反向规则的输入顺序、前向调用的参数、kernel 中没有原子操作、hunk 的位置）。没有这些改动时测试失败。
+- 用 `compile_commands.json` 的真实命令编译了 `moe_lean_saves_dispatch.cpp`（借用 `compiled_ops_save.cpp` 的命令）、`compiled_ops_save.cpp`、`graph_executor.cpp`、`graph_compiler.cpp`，都通过。没有链接整个库，也没有在 GPU 上运行。
+
+### RTX 5090 上的检查
+
+```bash
+fork/dev card run --ids T132-lfm2,T132-auto --inputs card-inputs.toml
+# 手动：examples/sft/lfm2/lfm25-lora-bf16.yaml 改 model: LiquidAI/LFM2-8B-A1B、sequence_len: 2048、
+# per_device_train_batch_size: 2、gradient_accumulation_steps: 4、recompute: false、max_steps: 20，同一构建跑两次：
+surogate sft config.yaml
+SUROGATE_FORK_MOE_LEAN_SAVES=1 surogate sft config.yaml
+```
+
+确认：第二次的日志有 `[fork T132] MoE lean saves: on, 22 of 22 routed-expert layers ...` 一行；20 步的 loss 与梯度范数逐位相同；显存峰值少 2 GB 以上（估计 2.77 GB）；步时间在 ±2% 内。再用 `recompute: auto` 对比（T132-auto）：开关打开时 `[recompute: auto]` 一行选 false，步时间比不开时（选 true）短。
+
+否定：loss 或梯度范数不逐位相同（重建没有写出前向的字节：gather 下标被覆盖、或这个配方的 SwiGLU 不走二维路径）；显存峰值不降（保存列表之外还有别处保留 X 和 A，例如 SaveForBwd 的区域没有跟着缩小）；步时间变长超过 2%（重建比省下的复制贵）；auto 仍选 true（省下的 2.77 GB 不够，记录探测写出的空闲显存）；日志写 `0 of 22`（真实的反向图与测试里的模型不同，需要重新看反向规则）。

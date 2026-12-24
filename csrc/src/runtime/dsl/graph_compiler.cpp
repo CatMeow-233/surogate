@@ -163,6 +163,7 @@ inline bool is_capture_unsafe_op_type(CompiledOpType type) {
         case CompiledOpType::MoEGroupedGemmDownBackward:
         case CompiledOpType::MoEUnpermuteBackward:
         case CompiledOpType::MoEExpertBiasAddBackward:
+        case CompiledOpType::ForkMoERemat:  // fork ledger T132: eager, like the MoE ops around it
         // EP ops perform per-step host-side split/reorder bookkeeping.
         case CompiledOpType::EpDispatch:
         case CompiledOpType::EpCombine:
@@ -512,6 +513,7 @@ CompiledOpType op_type_from_string(const std::string& op_type) {
         {"mamba_ssm_scan_backward", CompiledOpType::MambaSsmScanBackward},
         {"mamba_gated_rmsnorm_backward", CompiledOpType::MambaGatedRMSNormBackward},
         {"mamba_out_proj_backward", CompiledOpType::MambaOutProjBackward},
+        {"fork_moe_remat", CompiledOpType::ForkMoERemat},  // fork ledger T132
     };
 
     auto it = type_map.find(op_type);

@@ -205,7 +205,8 @@ enum class CompiledOpType : std::uint8_t {
     GlmDsaAttention,
     GlmDsaAttentionBackward,
     // Sentinel
-    Unknown
+    Unknown,
+    ForkMoERemat  // fork ledger T132: after the sentinel, so no upstream value moves (surogate_fork/moe_lean_saves.h)
 };
 
 // ============================================================================

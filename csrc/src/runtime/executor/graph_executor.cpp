@@ -706,6 +706,7 @@ void GraphExecutor::init(const GraphExecutorOptions& options) {
 
         try {
             mDerivedBackward = derive_backward_graph(*mForward, derive_opts);
+            fork_moe_lean_rewrite(*mForward, *mDerivedBackward, mOptions, mConfig.ModelTypeName);  // fork ledger T132
             mBackward = &mDerivedBackward.value();
 
             // Merge auto-computed saves with forward.save, but filter out graph outputs

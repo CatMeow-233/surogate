@@ -3828,3 +3828,40 @@ fork_files = [
 ]
 tests = ["fork/patches/tests/native/test_replay_dce_fp8_delayed.py", "fork/patches/tests/native/test_replay_live_mask.py"]
 conflict_history = []
+
+[[topic]]
+id = "T132"
+title = "MoE without recompute: the backward rematerializes the permuted expert input and the expert activation instead of saving them"
+commits = []
+switch = "SUROGATE_FORK_MOE_LEAN_SAVES=1 (default unset, empty or 0: upstream; read once per process; any other value throws std::invalid_argument naming the variable when GraphExecutor derives the backward (wrapped in its 'autodiff failed' runtime_error), before the first forward). Acts only with recompute off, a derived backward, EPSize 1 and not glm5_next (routed-FFN tiling); one stderr line [fork T132] MoE lean saves: on, <n> of <m> ... or off for this run (<reason>). Expected bit-identical (loss, gradients): the rebuild calls the forward's moe_permute_tokens over the forward's persisted gather indices and the forward's 2-D swiglu_forward on the saved H; frees X and A of every routed-expert layer (LFM2-8B-A1B at B*T 4096: 125.8 MB a layer, 2.77 GB) and their forward D2D copies, adds a gather and a SwiGLU per layer in the backward; off by default until measured"
+# Package P03 (idea N5i-1). With recompute off the save list holds X = moe_permute(x)[0] and A = swiglu(H) of every
+# routed-expert layer because the gate/up and down backward rules read saved_ref(inp); save_moe_layer_tensors copies
+# every MoE-named tensor of a finished layer whatever the save list says. GraphExecutor::init now hands the derived
+# backward to fork_moe_lean_rewrite (fork/native/src/moe_lean_saves_dispatch.cpp): for each layer whose forward is
+# exactly permute -> gate_up -> swiglu (no limit) -> down with X, H and A single-use (find_chains), one
+# fork_moe_remat(saved.x, saved.scatter, saved.H) -> (X', A') op goes before the down backward, the two backward ops read
+# X' and A', and the save list is recomputed (compute_required_saves). The op is a new CompiledOpType after the Unknown
+# sentinel (no upstream value moves), registered with a backward dispatch and a stack bound in the fork file and marked
+# capture-unsafe like the MoE ops around it (a forward op cannot run in the backward graph: swiglu has no backward_fn).
+# save_moe_layer_tensors skips the copy of a layer-local X or A that is no longer in the save list (remat_candidates
+# with T30's layer_local_owners). Under recompute the switch does nothing (the replay regenerates them; T30 skips the
+# copies there). recompute: auto (T93) needs no change: its probe trainer measures the run with the switch. Estimate,
+# not measured: LFM2-8B-A1B LoRA at B=2 x 2048 saves 2.77 GB without recompute; the rebuild traffic (5.72 GB a
+# micro-step) is about the forward copies it removes (5.54 GB), so a run that already fits recompute off keeps its speed;
+# where the 2.77 GB lets T93 pick false, the replay (80-110 ms a micro-step by the analysis) goes away. The keep-H slot
+# under recompute (N5i-2) is not done.
+files = [
+    "csrc/src/runtime/executor/graph_executor.cpp",   # the rewrite call after derive_backward_graph (shared with T1, T17, T18, T35, T113, T117, T130, T131)
+    "csrc/src/runtime/executor/compiled_ops_save.cpp", # the include, fork_moe_lean_skips and its call in save_moe_layer_tensors (shared with T30)
+    "csrc/src/runtime/executor/compiled_ops.h",        # the rewrite's declaration and the dispatch member (shared with T34, T36, T37, T102, T117, T130)
+    "csrc/src/runtime/dsl/graph_compiler.h",           # CompiledOpType::ForkMoERemat after the Unknown sentinel
+    "csrc/src/runtime/dsl/graph_compiler.cpp",         # the op name and the capture-unsafe case
+]
+fork_files = [
+    "fork/native/cmake/fork_native.cmake",
+    "fork/native/include/surogate_fork/moe_lean_saves.h",
+    "fork/native/src/moe_lean_saves_dispatch.cpp",
+    "fork/patches/tests/native/test_moe_lean_saves.py",
+]
+tests = ["fork/patches/tests/native/test_moe_lean_saves.py", "fork/patches/tests/native/test_moe_replay_saves.py"]
+conflict_history = []

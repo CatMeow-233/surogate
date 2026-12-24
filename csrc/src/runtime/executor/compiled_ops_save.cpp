@@ -46,6 +46,7 @@
 #include "utilities/dtype.h"
 
 #include "surogate_fork/moe_replay_saves.h"
+#include "surogate_fork/moe_lean_saves.h"  // fork ledger T132
 
 namespace dsl {
 
@@ -70,6 +71,36 @@ bool fork_moe_replay_regenerates(const CompiledGraph* graph,
         }
     });
     return static_cast<std::size_t>(tid) < owners.size() && owners[static_cast<std::size_t>(tid)] >= 0;
+}
+
+// fork T132: X or A of a routed-expert layer whose backward rematerializes it (no longer in the save list) and that
+// nothing outside its layer reads keeps no persistent copy (surogate_fork/moe_lean_saves.h).
+bool fork_moe_lean_skips(const CompiledGraph* graph, int tid, const std::string& name, bool in_save_list) {
+    namespace mls = surogate_fork::moe_lean_saves;
+    if (!graph || in_save_list) return false;
+    thread_local mls::Cache cache;
+    const auto& candidates = cache.get(
+        *graph,
+        [](const CompiledOp& op) {
+            switch (op.type) {
+                case CompiledOpType::MoEPermute: return mls::Role::Permute;
+                case CompiledOpType::MoEGroupedGemmGateUp: return mls::Role::GateUp;
+                case CompiledOpType::SwiGLU: return mls::Role::SwiGLU;
+                case CompiledOpType::MoEGroupedGemmDown: return mls::Role::Down;
+                default: return mls::Role::Other;
+            }
+        },
+        [](const CompiledOp& op) {
+            switch (op.type) {
+                case CompiledOpType::View:
+                case CompiledOpType::Narrow:
+                case CompiledOpType::Split:
+                case CompiledOpType::Transpose:
+                case CompiledOpType::Concat: return true;
+                default: return false;
+            }
+        });
+    return mls::skip_copy(true, in_save_list, candidates, tid, name);
 }
 
 // Per-block MoE slots (router_logits, routing_weights, permuted_input,
@@ -216,6 +247,9 @@ void CompiledExecutor::save_moe_layer_tensors(int layer_idx) {
 
         if (!is_moe_tensor) continue;
         if (fork_moe_replay_regenerates(mCurrentGraph, tid, fork_t30)) continue;
+        if (surogate_fork::moe_lean_saves::enabled() &&  // fork ledger T132
+            fork_moe_lean_skips(mCurrentGraph, tid, name, mSaveSet.count(name) > 0))
+            continue;
         if (tid < 0 || static_cast<std::size_t>(tid) >= mTensors.size()) continue;
         auto& tensor = mTensors[static_cast<std::size_t>(tid)];
         if (!tensor.Data) continue;

@@ -677,6 +677,13 @@ git log --oneline HEAD..MERGE_HEAD -- <文件>                # 上游改了什�
 - 解决：以上游为准，再放回这几处（先放 T31）。逐位相同的论证依赖这些上游事实，`test_replay_dce_fp8_delayed.py` 把它们 pin 住：记录是对 float 位的无符号 `atomicMax`（`handle_absmax_reduction`）；`begin_step` 只在 micro step 0 清零记录；只有优化器步里的 `delayed_scaling_update` 读记录；delayed scaling 下 SwiGLU、融合 gate/up 与融合残差 norm 不预量化；down 投影记录 `FWD_SWIGLU`。上游让记录变成覆盖写或求和、在前向与回放之间更新 scale、按调用计数、让反向读 FP8 前向缓冲，或改了 `fp8_quantizer_index` 的映射时，T131 不再成立，先关掉再重新判断；上游自己在回放中跳过这些 op 时删去 T131。
 - 测试：`fork/patches/tests/native/test_replay_dce_fp8_delayed.py`；GPU 检查见 [performance.md](performance.md#fp8-delayed-scaling-下的回放掩码t131)。
 
+### T132 不开重计算时 MoE 层在反向重建 X 与 A（`SUROGATE_FORK_MOE_LEAN_SAVES=1`，默认关闭）
+
+- 文件：`csrc/src/runtime/executor/graph_executor.cpp`，`GraphExecutor::init` 中 `derive_backward_graph` 之后、合并保存列表之前一行 `fork_moe_lean_rewrite(...)`；`csrc/src/runtime/executor/compiled_ops_save.cpp`，一行 include、匿名命名空间里的 `fork_moe_lean_skips`，以及 `save_moe_layer_tensors` 中紧跟 T30 跳过之后的一个跳过；`csrc/src/runtime/executor/compiled_ops.h`，`fork_moe_lean_rewrite` 的声明与成员 `fork_dispatch_moe_remat`；`csrc/src/runtime/dsl/graph_compiler.h`，`Unknown` 之后的 `ForkMoERemat`；`csrc/src/runtime/dsl/graph_compiler.cpp`，`op_type_from_string` 的一项与 `is_capture_unsafe_op_type` 的一个 case。原因与 5090 检查见 [performance.md](performance.md#不开重计算时-moe-层在反向重建-x-与-aledger-t132)。
+- 反向回放：还没有做；照“测量依据”的方法补上，记进 T132 的 `conflict_history`。
+- 解决：以上游为准，再放回这几处。改写依赖这些上游事实，`test_moe_lean_saves.py` 把它们 pin 住：gate/up 与 down 的反向规则把激活放在输入 1 并读 `saved_ref(inp)`；路由器 matmul 的反向保存它的输入 x；`dispatch_moe_permute` 用 `moe_saved_key(layer, "moe_gather_indices")` 持久化 gather 下标并用 `moe_permute_tokens` 取行；`dispatch_swiglu` 的二维路径调用 `swiglu_forward(out, inp, nullptr, 1, N, D, ...)`；gather 与 SwiGLU kernel 没有原子操作；`save_moe_layer_tensors` 复制每个 MoE 名字的张量、不看保存列表；`swiglu` 没有反向 dispatch。上游改了这些调用或参数时，`fork_dispatch_moe_remat` 要跟着用同样的调用，否则不再逐位相同；上游让 `moe_permute` 的下标不再持久化、或改由别的 op 产生 gate/up 的输入时，改写会找不到链（日志写 `0 of N`）或 remat 抛出异常，先关掉再重新判断。上游给 `CompiledOpType` 加了新值时，`ForkMoERemat` 仍放在 `Unknown` 之后。上游自己不保存 X、A 或做了同样的重建时删去 T132。
+- 测试：`fork/patches/tests/native/test_moe_lean_saves.py` 与 `test_moe_replay_saves.py`（`fork/dev test patches`，不需要 GPU）；GPU 检查见 [performance.md](performance.md#不开重计算时-moe-层在反向重建-x-与-aledger-t132)。
+
 ### 移动过的上游笔记与删除的文件
 
 - 上游修改已移动的笔记：没有冲突，修改合入 `docs/upstream-notes/` 中的文件。

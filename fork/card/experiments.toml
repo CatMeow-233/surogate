@@ -5430,3 +5430,48 @@ pass = "贪心输出逐字相同；TTFT p50 低于开关 0（估计 prefill −0
 refute_text = "TTFT 不变或变差：尾部不是 prefill 的瓶颈，开关保持关闭。"
 priority = 4
 est_s = 420
+
+[[experiment]]
+id = "T132-lfm2"
+topic = "T132"
+title = "不开重计算时 MoE 层在反向重建 X 与 A（LFM2-8B-A1B LoRA，recompute false）"
+source = "fork/docs/performance.md#不开重计算时-moe-层在反向重建-x-与-aledger-t132"
+workload = "sft"
+model = "lfm2-8b-a1b"
+class = "identical"
+vars = { base_yaml = "examples/sft/lfm2/lfm25-lora-bf16.yaml", steps = "20" }
+set = { sequence_len = "2048", per_device_train_batch_size = "2", gradient_accumulation_steps = "4", recompute = "false", debug_memory_breakdown = "true" }
+b = { env = { SUROGATE_FORK_MOE_LEAN_SAVES = "1" } }
+b_expect = ['\[fork T132\] MoE lean saves: on, ([1-9]\d*) of \1 routed-expert layers']
+primary = "peak_mib"
+reads = ["peak_mib", "step_ms", "tok_s"]
+expect = [{ metric = "peak_mib", max_delta = -2048.0 }, { metric = "step_ms", max_ratio = 1.02 }]
+refute = [{ metric = "peak_mib", verdict = "worse" }, { metric = "step_ms", verdict = "worse" }]
+pass = "B 打印 [fork T132] 一行，改写的层数等于 MoE 层数（22 of 22）；20 步 loss 与梯度范数逐位相同；显存峰值少 2 GB 以上（估计 2.77 GB，未测量）；步时间在 +2% 以内（重建的流量约等于省下的复制，估计）。A 若显存不足：记录下来，B 能跑完就是这个开关要解决的情况。"
+refute_text = "loss 或梯度范数不逐位相同：重建没有写出前向的字节（gather 下标被覆盖，或 SwiGLU 不走二维路径），开关保持关闭；显存峰值不降：X、A 在保存列表之外还被保留（例如 SaveForBwd 区域没有缩小），否定显存的估计；步时间变长超过 2%：重建比省下的 D2D 复制贵，否定时间的估计；日志写 0 of 22：真实反向图的形状与测试中的模型不同，结论无效而不是否定。"
+reads_text = "nsys 中每个 micro-step 少 44 次 Device-to-Device 复制（每层 X 与 A）、多 22 次 moe_permute_tokens_kernel 与 22 次 swiglu 前向 kernel：人工。"
+priority = 2
+est_s = 600
+
+[[experiment]]
+id = "T132-auto"
+topic = "T132"
+title = "recompute: auto 加 T132：省下 X 与 A 之后探测能否选 false（LFM2-8B-A1B LoRA）"
+source = "fork/docs/performance.md#不开重计算时-moe-层在反向重建-x-与-aledger-t132"
+workload = "sft"
+model = "lfm2-8b-a1b"
+class = "tolerance"
+vars = { base_yaml = "examples/sft/lfm2/lfm25-lora-bf16.yaml", steps = "20" }
+set = { sequence_len = "2048", per_device_train_batch_size = "2", gradient_accumulation_steps = "4", recompute = "auto" }
+b = { env = { SUROGATE_FORK_MOE_LEAN_SAVES = "1" } }
+b_expect = ['\[recompute: auto\] recompute=false']
+compare = { kind = "series", series = ["loss"], rtol = 1e-3 }
+primary = "step_ms"
+reads = ["step_ms", "tok_s", "peak_mib", "wall_s"]
+expect = [{ metric = "step_ms", max_delta = -200.0 }]
+refute = [{ metric = "step_ms", verdict = "worse" }]
+pass = "B 的 [recompute: auto] 一行选 false（A 选 true 时这是收益所在）；步时间每步至少 −200 ms（GA=4，每个 micro-step 约 −75 到 −105 ms 的估计，未测量）；20 步内不 OOM。loss 序列在 1e-3 内（T93 的容差类：A 选 true、B 选 false 时按上游 recompute 的约定应当相同，未验证；逐位相同的检查在 T132-lfm2）。"
+refute_text = "B 仍选 true：省下的 2.77 GB 不够让探测留出余量，记录 [recompute: auto] 一行写出的最小空闲显存，否定“放得下”的估计；A 已经选 false：这个配置本来就放得下，收益只有显存（看 T132-lfm2）；B 选 false 后中途 OOM：T93 的余量问题，不是 T132 的；步时间不变短：否定回放时间的估计。"
+reads_text = "[recompute: auto] 一行里的最小空闲、余量与探测耗时；墙钟包含探测：人工。"
+priority = 2
+est_s = 900
