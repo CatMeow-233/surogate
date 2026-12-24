@@ -3345,7 +3345,7 @@ ledger T148，开关 `SUROGATE_FORK_SERVE_SORT_TILE=16|32|64`，默认不设（�
 
 每一列的排序只读自己的 logits 与 config、只写自己的键，`sampling_wide_kernel` 的第 b 个 block 只读第 b 列。开关打开后，两份键只按 T 列预留（`sort_columns()`）；一次调用超过 T 列时，按 T 列一个 tile（最后一个可能更短）依次运行上游的 `sampling_sort_launch` 与 `sampling_wide_kernel`，logits、config、位置与输出的指针移到 tile 的第一列，键的缓冲区由下一个 tile 复用（`fork/native/include/surogate_fork/sampler_sort_tile.cuh`）。tile 的个数只取决于批大小，所以每个批大小的 graph 节点集合固定，照常捕获。T127 打开时 tile 读的是它的 `wide_configs`（被接受的行不排序），T42 的 `select()` 照常选宽 kernel。
 
-T 至少是 16：推测验证（`speculative_round.cu`）按每个 batch 行复制 draft_count + 1 列的同一个布局，大小由同一个 `sampling_workspace_capacity_bytes` 计算；所有已登记目标的草稿上限是 15（DFlash）、5（MTP）、8（T78 的查找草稿），即最多 16 列，T ≥ 16 时这些布局逐字节与上游相同（主机测试检查，并 pin 住各目标的上限）。
+推测验证（`speculative_round.cu` 的 `speculative_accept_greedy_drafts_launch`）按每个 batch 行绑定不分 tile 的 `make_sampling_workspace_layout(V, draft_count + 1)`，每一列都排序，以它的字节数作行跨度；它的容量（`ops/wrapper/speculative_round.cpp` 的 `speculative_accept_greedy_drafts_workspace_capacity_bytes`）却取自同一个 `sampling_workspace_capacity_bytes`。所以这个函数在调用前开一个 `surogate_fork::sort_tile::UntiledScope`：在它里面 `sort_columns(c) == c`，预留的行跨度对任何草稿数都是上游的。没有它时，开关为 16、草稿数 ≥ 16 的直接调用会少预留（V = 248,077、k = 16 时每行少约 3.8 MiB），排序写出工作区之外（审查用真实的布局代码在主机上复现过）。已登记目标的草稿上限是 15（DFlash）、5（MTP）、8（T78 的查找草稿），即最多 16 列，本来就不会被 tile 缩小；修正针对的是公开的 op。T ≥ 16 仍保留，也仍 pin 住各目标的上限。
 
 ### 结果是否相同
 
@@ -3359,18 +3359,24 @@ T 至少是 16：推测验证（`speculative_round.cu`）按每个 batch 行复�
 
 ### 时间（估计）
 
-排序与归并的总字节不变，只是分成 ceil(B / T) 次。代价是启动：每个 tile 一次排序、log2(V / 1024) 次归并（V = 248,077 时 8 次）、一次宽 kernel（V = 128,256 的 Llama-3 是 7 次归并，一个 tile 9 次启动），B = 128、T = 16 时每次采样调用 80 次启动，上游 10 次，多 70 次。这些启动在 graph 里，每个 B > T 的轮都要付，与这一轮有没有宽行无关（分析包里“只在超过 T 个宽行的轮”的说法不对）：没有宽行的 tile，排序与归并的常驻网格读完 config 就返回，上游的注释估计这样的启动是一个 wave；宽 kernel 的 block 立即返回。按每次 2–5 µs 估计每轮多 0.15–0.35 ms：27B 128 lane 一轮约 40–50 ms（已发表的 2,345 tok/s），约 0.4–0.8%；35B 一轮更短，比例更大。T = 32、64 时多 30、10 次。每个 b > T 的 graph 多 70 个节点，executable 稍大，仍由每 lane 的图预留计入；启动时的显存检查超出时会拒绝。都没有在卡上量过，所以默认关闭。
+排序与归并的总字节不变，只是分成 ceil(B / T) 次。代价有两部分。
+
+一是启动：每个 tile 一次排序、log2(V / 1024) 次归并（V = 248,077 时 8 次）、一次宽 kernel（V = 128,256 的 Llama-3 是 7 次归并，一个 tile 9 次启动），B = 128、T = 16 时每次采样调用 80 次启动，上游 10 次，多 70 次。这些启动在 graph 里，每个 B > T 的轮都要付，与这一轮有没有宽行无关（分析包里“只在超过 T 个宽行的轮”的说法不对）：没有宽行的 tile，排序与归并的常驻网格读完 config 就返回，上游的注释估计这样的启动是一个 wave；宽 kernel 的 block 立即返回。按每次 2–5 µs 估计每轮多 0.15–0.35 ms：27B 128 lane 一轮约 40–55 ms（已发表的 2,345 tok/s），约 0.4–0.8%。T = 32、64 时多 30、10 次。每个 b > T 的 graph 多 70 个节点，executable 稍大，仍由每 lane 的图预留计入；启动时的显存检查超出时会拒绝。贪心的轮与只有小 support 宽行的轮（例如 `top_k` 64）只付这一部分。
+
+二是宽 kernel 不再一次跑完所有列（之前的版本漏写了这一部分）。`sampling_wide_kernel` 每列一个 256 线程的 block（`sampling_sorted.cuh`）。上游启动一次，B = 128 个 block 在 170 个 SM 上一个 wave 同时跑；开关打开后按 tile 在同一个 stream 上一个接一个启动，每次只有 T 个 block，所以每个 tile 都要付一次它最慢那一行的延迟，一次调用最多是上游的 ceil(B / T) 倍。宽行的 support 大时这是主要代价：`top_p` < 1 而 `top_k` 不设（Llama 的默认，`serve_sampled_diff.py` 的第 3、4、8 种设置），`sampling_sorted` 对整个 support（即全部 V）做双精度的概率质量累加；T42 一节的估计是 V = 128,256、T42 关时每行约 0.67 ms。B = 128、T = 16 时一轮约 8 × 0.67 ≈ 5.4 ms，上游约 0.67 ms，多约 4.7 ms；V = 248,077 时约加倍（约 9 ms）。相对 27B 128 lane 一轮约 55 ms，这类负载约慢 9–17%，而不是 0.4–0.8%。B = 32、T = 16 时多一次行延迟（约 0.67 ms）。能减小这部分的办法（都是估计）：T = 64（128 列只分 2 个 tile，多一次行延迟）；T42（宽 kernel 改用 FP32，行延迟变短）；T127（被证书接受的行不排序，一个 tile 的宽行全部被接受时那个 tile 的宽 kernel 立即返回，没有全部接受时仍要付）。
+
+都没有在卡上量过，所以默认关闭。在 `T148-sampled-llama-nucleus-u{32,64}`（`top_p` 0.95、`top_k` 不设、温度 1.0、开着 CUDA graph）量过之前，不要在只设 `top_p` 的负载上打开这个开关。
 
 ### 与已有开关的组合
 
-T127：`prepare` 在 tile 之前、`commit` 在所有 tile 之后，位置不变；T127 在“内存的四个方面”里写的“释放排序工作区”没有做，T148 用另一种办法做到了（不按槽位重映射行，而是按列分 tile，没被接受的行仍整行排序）。T128 与候选路线、贪心路线不经过排序，不受影响。T42：tile 里的宽 kernel 同样经过 `select()`。T67（采样表列池）与 T136（graph LRU）：前者只改计数的列，后者只改 executable 的个数，与 T148 相加；T136 打开时每个条目的 executable 也多 70 个节点。推测验证（T78、MTP、DFlash）不走这条路线，布局不变。
+T127：`prepare` 在 tile 之前、`commit` 在所有 tile 之后，位置不变（也能减小上面第二部分的代价，见“时间”）；T127 在“内存的四个方面”里写的“释放排序工作区”没有做，T148 用另一种办法做到了（不按槽位重映射行，而是按列分 tile，没被接受的行仍整行排序）。T128 与候选路线、贪心路线不经过排序，不受影响。T42：tile 里的宽 kernel 同样经过 `select()`。T67（采样表列池）与 T136（graph LRU）：前者只改计数的列，后者只改 executable 的个数，与 T148 相加；T136 打开时每个条目的 executable 也多 70 个节点。推测验证（T78、MTP、DFlash）不走这条路线，它的容量在 `UntiledScope` 里计算，布局与行跨度不变。
 
 ### 本机检查
 
 2026-12-24，4 vCPU 虚拟机（与其他会话共用），无 GPU，GCC 13.3、nvcc 13.5。
 
-- `fork/patches/tests/native/test_sampler_sort_tile.py`：`sampler_sort_tile_layout_check.cpp` 用真实的 `sampling_workspace.h`、`core/layout.cpp`、`tensor.cpp`、`dtype.cpp`，对 12 个词表大小、33 个列数、3 个 tile 建 1188 个布局：排序键是 V × min(列数, T) × 8 B，其余区域与上游相同，每个区域 256 B 对齐，总字节（推测验证复制的行跨度）是 256 的倍数并等于独立公式的值；不超过 16 列的布局与上游逐字节相同；开关只接受 16、32、64。`sampler_sort_tile_device_check.cpp` 把上游的 `sampling_stage_rows`、`sampling_for_each_unit`、`sampling_sort_tiles_kernel`、`sampling_merge_keys_kernel`、`sampling_sort_launch`、`sampling_wide_kernel` 与 fork 的 tile 循环从源码截出，把每个 `<<<...>>>` 改写成主机上的启动（256 个主机线程一个 block，常驻网格 3 个 CTA，网格跨步的循环照常走），与上游的两个启动（整批排序进 B 列的键，再 B 个 block 的宽 kernel）比较；参照本身先与主机上的 oracle 比较（每个宽列按排序 tile 的写法求键，再用 `std::sort` 排序），每个宽列都必须抽出 token，比较不会落在没写过的输出上：4,099 到 248,077 个 token、17 到 128 列、T = 16/32/64，Gemma 与 Llama 的默认、`min_p` 加 `top_k` 300、惩罚、并列、非有限值、贪心、`top_k` 20、不截断的列，以及一个全是贪心列的 tile。token 与 `token_counts` 逐位相同；每个 tile 抽取时读到的键与整批排序的键逐列相同（每个宽列都比较）；启动序列是按列的顺序 ceil(B / T) 组（排序、归并、宽 kernel）；键的缓冲区在 T 列之后放了哨兵字，没有一个被改写。开关为 16 时经过 `launch()` 的路径同样逐位相同，16 列以内与 1024 个 token 以内留给上游。tile 循环的六个变体（位置、输出、排序的 config、排序读的 logits 不随 tile 移动，排序宽度取剩下的整批，最后一个 tile 被丢掉）各自让检查失败。pin：`sampling.cu` 的 hook 包住的正是上游的两个启动、在 `prepare` 之后 `commit` 之前；各目标的草稿上限加 1 不超过 16。
-- 用真实编译参数为 sm_120a 编译 `ops/launcher/sampling.cu`：通过；`cuobjdump` 比较开关的改动前后，各 kernel 的资源占用与 SASS 不变（tile 循环只在主机代码里）。`fork/native/tests/test-fork-sampler-bounded.cu`（卡上的测试，见下）编译通过，没有链接、没有运行。
+- `fork/patches/tests/native/test_sampler_sort_tile.py`：`sampler_sort_tile_layout_check.cpp` 用真实的 `sampling_workspace.h`、`core/layout.cpp`、`tensor.cpp`、`dtype.cpp`，对 12 个词表大小、33 个列数、3 个 tile 建 1188 个布局：排序键是 V × min(列数, T) × 8 B，其余区域与上游相同，每个区域 256 B 对齐，总字节（推测验证复制的行跨度）是 256 的倍数并等于独立公式的值；不超过 16 列的布局与上游逐字节相同；开关只接受 16、32、64。`sampler_sort_tile_device_check.cpp` 把上游的 `sampling_stage_rows`、`sampling_for_each_unit`、`sampling_sort_tiles_kernel`、`sampling_merge_keys_kernel`、`sampling_sort_launch`、`sampling_wide_kernel` 与 fork 的 tile 循环从源码截出，把每个 `<<<...>>>` 改写成主机上的启动（256 个主机线程一个 block，常驻网格 3 个 CTA，网格跨步的循环照常走），与上游的两个启动（整批排序进 B 列的键，再 B 个 block 的宽 kernel）比较；参照本身先与主机上的 oracle 比较（每个宽列按排序 tile 的写法求键，再用 `std::sort` 排序），每个宽列都必须抽出 token，比较不会落在没写过的输出上：4,099 到 248,077 个 token、17 到 128 列、T = 16/32/64，Gemma 与 Llama 的默认、`min_p` 加 `top_k` 300、惩罚、并列、非有限值、贪心、`top_k` 20、不截断的列，以及一个全是贪心列的 tile。token 与 `token_counts` 逐位相同；每个 tile 抽取时读到的键与整批排序的键逐列相同（每个宽列都比较）；启动序列是按列的顺序 ceil(B / T) 组（排序、归并、宽 kernel）；键的缓冲区在 T 列之后放了哨兵字，没有一个被改写。开关为 16 时经过 `launch()` 的路径同样逐位相同，16 列以内与 1024 个 token 以内留给上游。tile 循环的六个变体（位置、输出、排序的 config、排序读的 logits 不随 tile 移动，排序宽度取剩下的整批，最后一个 tile 被丢掉）各自让检查失败。`sampler_sort_tile_speculative_check.cpp` 把 `sampling_workspace_exact_bytes`（`sampling.cu`）、`sampling_workspace_capacity_bytes`（`wrapper/sampling.cpp`）与 `speculative_accept_greedy_drafts_workspace_capacity_bytes`（`wrapper/speculative_round.cpp`）从源码截出，开关不设、16、32、64 各跑一次：8 个词表（1,500 到 262,144）、草稿数 0–63，推测的行跨度等于上游的（不分 tile 的布局加 T127、T128 的区域），不小于启动器绑定的布局，batch 8 时是 8 倍；`sample()` 的容量仍按 tile 计算，在推测的调用之前与之后相同。去掉 wrapper 里的 `UntiledScope` 后，开关为 16 时检查在 V = 1,500、k = 16 失败（测试里的变体）。pin：`sampling.cu` 的 hook 包住的正是上游的两个启动、在 `prepare` 之后 `commit` 之前；`speculative_round.cpp` 的 scope 在容量计算之前；各目标的草稿上限加 1 不超过 16。
+- 用真实编译参数编译 `ops/wrapper/speculative_round.cpp`（g++）：通过。用真实编译参数为 sm_120a 编译 `ops/launcher/sampling.cu`：通过；`cuobjdump` 比较开关的改动前后，各 kernel 的资源占用与 SASS 不变（tile 循环只在主机代码里）。`fork/native/tests/test-fork-sampler-bounded.cu`（卡上的测试，见下）编译通过，没有链接、没有运行。
 
 ### RTX 5090 上的测量（未验证）
 
@@ -3389,6 +3395,11 @@ python3 -I fork/patches/bench/serve_greedy_diff.py run --url http://127.0.0.1:80
 SUROGATE_FORK_SERVE_SORT_TILE=<不设|16> surogate serve <Llama-3-8B> --served-model-name bench --no-prefix-reuse --max-num-seqs 32
 python fork/patches/bench/serve_sampling_http.py --url http://127.0.0.1:8080 --model bench --concurrency 32 \
   --temperature 1.0 --top-p 0.95 --top-k 64 --max-tokens 256 --seconds 60
+# 大 support 的宽行（上面“时间”的第二部分）：top_p 0.95、top_k 不设，32 与 64 个 lane 各一次，开着 CUDA graph。
+SUROGATE_FORK_SERVE_SORT_TILE=<不设|16> surogate serve <Llama-3-8B> --served-model-name bench --no-prefix-reuse \
+  --max-num-seqs <32|64> --max-model-len 2048
+python fork/patches/bench/serve_sampling_http.py --url http://127.0.0.1:8080 --model bench --concurrency <32|64> \
+  --temperature 1.0 --top-p 0.95 --top-k 0 --max-tokens 256 --seconds 60
 python3 -I fork/patches/bench/serve_sampled_diff.py run --url http://127.0.0.1:8080 --model bench --out <0|16>.jsonl
 # 上面的 diff 一次一个请求，每次采样只有 1 列，不经过 tile。tile 的端到端输出：BF16 模型加 --batch-invariant，并发 32。
 SUROGATE_FORK_SERVE_SORT_TILE=<不设|16> surogate serve <Qwen3-8B BF16> --served-model-name bench --no-prefix-reuse \
@@ -3398,4 +3409,4 @@ python3 -I fork/patches/bench/serve_sampled_diff.py run --url http://127.0.0.1:8
 python3 -I fork/patches/bench/serve_sampled_diff.py diff bi-0.jsonl bi-16.jsonl
 ```
 
-确认：ctest 通过，两种 diff 都为 0；分块 2048 时 `runtime=` 下降、`resolved=` 增加（估计 0.06–0.22 GiB，FP8 KV 约 +2k–7k token），分块 4096 时变化接近 0（预期）；100 个用户的生成 tok/s 下降不超过 1%，带温度的采样 tok/s 在 2% 以内。卡片实验 `T148-s27b-c2048`、`T148-s27b-c4096`、`T148-sampled-llama-u32`、`T148-sampled-q8b-bi`。Llama 的 sampled diff 在 B = 1 下跑，不能否定 tile；tile 的正确性由 ctest 与 `--batch-invariant` 并发 32 的 diff（一轮 17–32 列，估计，没有按轮列数的日志）检查。否定：分块 2048 时 `runtime=` 不变（工作区的最大值不是采样器定的，这个模型上开关没有用）、tok/s 下降超过 1%（空启动比估计贵，改用 T = 32 或 64，或不用）、任何 diff 或 ctest 不同（缺陷）。35B 没有卡片输入；有这个模型时用同样的命令，那里预计省得最多。
+确认：ctest 通过，两种 diff 都为 0；分块 2048 时 `runtime=` 下降、`resolved=` 增加（估计 0.06–0.22 GiB，FP8 KV 约 +2k–7k token），分块 4096 时变化接近 0（预期，那里只检查不变差）；100 个用户的生成 tok/s 下降不超过 1%，`top_k` 64 的采样 tok/s 在 2% 以内；`top_k` 不设的采样按上面的估计预计 32 lane 慢几个百分点、64 lane 更多，下降超过 1% 就说明这类负载不该开。卡片实验 `T148-s27b-c2048`、`T148-s27b-c4096`、`T148-sampled-llama-u32`、`T148-sampled-llama-nucleus-u32`、`T148-sampled-llama-nucleus-u64`、`T148-sampled-q8b-bi`。Llama 的 sampled diff 在 B = 1 下跑，不能否定 tile；tile 的正确性由 ctest 与 `--batch-invariant` 并发 32 的 diff（一轮 17–32 列，估计，没有按轮列数的日志）检查。否定：分块 2048 时 `runtime=` 不变（工作区的最大值不是采样器定的，这个模型上开关没有用）、分块 4096 时 `resolved=` 变少（缺陷）、贪心负载 tok/s 下降超过 1%（空启动比估计贵，改用 T = 32 或 64，或不用）、`top_k` 不设的采样 tok/s 下降超过 1%（宽 kernel 的串行代价，这类负载不开，或先试 T = 64、T42、T127）、任何 diff 或 ctest 不同（缺陷）。35B 没有卡片输入；有这个模型时用同样的命令，那里预计省得最多。

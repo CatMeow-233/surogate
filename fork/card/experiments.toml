@@ -5444,7 +5444,7 @@ source = "fork/docs/performance.md#采样排序键只按一个列-tile-预留led
 workload = "serve-board"
 model = "s27b-nvfp4"
 class = "identical"
-matrix = { c = [2048, 4096] }
+matrix = { c = [2048] }
 id_format = "T148-s27b-c{c}"
 # 与 T136-k32-s27b 相同：27B 128 lane 在默认设置下预计拒绝启动，两侧都把对话 checkpoint 降到 1 个。
 vars = { lanes = "128", max_len = "2304", users = "100", output = "512" }
@@ -5457,10 +5457,34 @@ primary = "kv_tokens"
 reads = ["kv_tokens", "runtime_mib", "decode_tok_s", "ttft_p99_ms", "latency_p50_ms", "peak_mib"]
 expect = [{ metric = "kv_tokens", verdict = "better" }]
 refute = [{ metric = "decode_tok_s", max_ratio = 0.99 }]
-pass = "ctest 条目通过（ops::sample() 分两个 tile 与整批排序逐位相同）；greedy 对照逐字相同；runtime= 下降、resolved= 增加（估计，按代码算：排序键 484.5 MiB → 60.6 MiB，工作区只降掉采样器高出 prompt 分块层峰值的部分：分块 2048 约 0.06–0.22 GiB，FP8 KV 每 token 32 KiB 约 +2k–7k token；分块 4096 约 0）；生成 tok/s 不低于 A 侧 1% 以上（估计每轮多 70 次空启动，约 0.15–0.35 ms）。"
-refute_text = "分块 2048 时 runtime= 不变：工作区的最大值不是采样器定的（prompt 分块的层峰值或 MTP/别的阶段更大），开关对这个模型没有用；分块 4096 时不变是预期的。tok/s 下降超过 1%：额外的空启动比估计贵，tile 调大（32、64）或不用。ctest 或 greedy 不同是缺陷。"
+pass = "ctest 条目通过（ops::sample() 分两个 tile 与整批排序逐位相同）；greedy 对照逐字相同；runtime= 下降、resolved= 增加（估计，按代码算：排序键 484.5 MiB → 60.6 MiB，工作区只降掉采样器高出 prompt 分块层峰值的部分：分块 2048 约 0.06–0.22 GiB，FP8 KV 每 token 32 KiB 约 +2k–7k token）；生成 tok/s 不低于 A 侧 1% 以上（贪心，没有宽行：估计每轮多 70 次空启动，约 0.15–0.35 ms）。"
+refute_text = "分块 2048 时 runtime= 不变：工作区的最大值不是采样器定的（prompt 分块的层峰值或 MTP/别的阶段更大），开关对这个模型没有用。tok/s 下降超过 1%：额外的空启动比估计贵，tile 调大（32、64）或不用。ctest 或 greedy 不同是缺陷。"
 reads_text = "工作区的阶段（text_prefill、ordinary_round）没有单独的日志；只看 runtime= 与 resolved= 的差。"
 priority = 3
+est_s = 1200
+
+[[experiment]]
+id = "T148-s27b-c4096"
+topic = "T148"
+title = "采样排序键只按 16 列预留（27B nvfp4-all，128 lane，100 个用户，prompt 分块 4096）：容量不变差、速度不变"
+source = "fork/docs/performance.md#采样排序键只按一个列-tile-预留ledger-t148"
+workload = "serve-board"
+model = "s27b-nvfp4"
+class = "identical"
+# 与 T148-s27b-c2048 相同的设置；分块 4096 时 prompt 分块的层峰值高于采样器，预计 KV 不变。
+vars = { lanes = "128", max_len = "2304", users = "100", output = "512" }
+args = ["--kv-cache-dtype", "fp8", "--max-num-batched-tokens", "4096"]
+a = { env = { SUROGATE_SERVE_CONVERSATION_CHECKPOINTS = "1" } }
+b = { env = { SUROGATE_SERVE_CONVERSATION_CHECKPOINTS = "1", SUROGATE_FORK_SERVE_SORT_TILE = "16" } }
+b_expect = ['\[fork T148\] SUROGATE_FORK_SERVE_SORT_TILE=16: sampler sort keys booked for 16 columns']
+primary = "decode_tok_s"
+reads = ["kv_tokens", "runtime_mib", "decode_tok_s", "ttft_p99_ms", "latency_p50_ms", "peak_mib"]
+expect = [{ metric = "kv_tokens", min_ratio = 1.0 }, { metric = "decode_tok_s", min_ratio = 0.99 }]
+refute = [{ metric = "kv_tokens", verdict = "worse" }, { metric = "decode_tok_s", max_ratio = 0.99 }]
+pass = "greedy 对照逐字相同；resolved= 不少于 A 侧（估计不变：分块 4096 时工作区的最大值是 prompt 分块的层峰值，不是采样器）；生成 tok/s 不低于 A 侧 1% 以上（贪心，估计每轮多 70 次空启动，约 0.15–0.35 ms）。"
+refute_text = "resolved= 变少：tile 让别的阶段变大（缺陷）。tok/s 下降超过 1%：额外的空启动比估计贵，tile 调大（32、64）或不用。greedy 不同是缺陷。"
+reads_text = "这里的 KV 预计不变，是否省下显存看 T148-s27b-c2048。"
+priority = 4
 est_s = 1200
 
 [[experiment]]
@@ -5480,10 +5504,34 @@ primary = "output_tok_s"
 reads = ["output_tok_s", "tpot_p50_ms", "tpot_p99_ms", "requests_failed", "peak_mib"]
 expect = [{ metric = "output_tok_s", min_ratio = 0.98 }]
 refute = [{ metric = "output_tok_s", max_ratio = 0.98 }, { metric = "requests_failed", verdict = "worse" }]
-pass = "测速：32 个用户时一轮有 17–32 列，每个宽行仍整行排序，只是分两个 tile：同样的排序字节，多一组启动（V = 128,256 时 1 次排序 + 7 次归并 + 1 次宽 kernel，估计 +9 次，约 20–50 µs 一轮），tok/s 在 2% 以内不变。这里的 serve_sampled_diff 一次一个请求（diff_conc = 1），每次采样只有 1 列，不经过 tile，只说明单列路径不变；tile 的输出由 ctest 与 T148-sampled-q8b-bi 检查。"
+pass = "测速：32 个用户时一轮有 17–32 列，每个宽行仍整行排序，只是分两个 tile：同样的排序字节，多一组启动（V = 128,256 时 1 次排序 + 7 次归并 + 1 次宽 kernel，估计 +9 次，约 20–50 µs 一轮），tok/s 在 2% 以内不变。top_k 64 把 support 限在 64 个 token，宽 kernel 很快，所以这里看不到 tile 让宽 kernel 串行的代价，那部分由 T148-sampled-llama-nucleus-u{32,64} 检查。这里的 serve_sampled_diff 一次一个请求（diff_conc = 1），每次采样只有 1 列，不经过 tile，只说明单列路径不变；tile 的输出由 ctest 与 T148-sampled-q8b-bi 检查。"
 refute_text = "输出不同：缺陷。tok/s 下降超过 2%：每个 tile 的排序与归并在 L2 里的局部性变差或启动比估计贵，宽行多的负载不要开。"
 priority = 4
 est_s = 600
+
+[[experiment]]
+id = "T148-sampled-llama-nucleus-u{u}"
+topic = "T148"
+title = "采样排序键只按 16 列预留：top_p 0.95、top_k 不设（大 support 的宽行），宽 kernel 按 tile 串行的代价"
+source = "fork/docs/performance.md#采样排序键只按一个列-tile-预留ledger-t148"
+workload = "serve-sampled"
+model = "llama3-8b-fp8"
+class = "identical"
+matrix = { u = [32, 64] }
+id_format = "T148-sampled-llama-nucleus-u{u}"
+# 开着 CUDA graph（不加 --batch-invariant），lane 与用户数相同，一轮有 17–{u} 列，分 2–4 个 tile。
+vars = { lanes = "{u}", users = "{u}", max_len = "2048", temperature = "1.0", top_p = "0.95", top_k = "0" }
+b = { env = { SUROGATE_FORK_SERVE_SORT_TILE = "16" } }
+b_expect = ['\[fork T148\] SUROGATE_FORK_SERVE_SORT_TILE=16: sampler sort keys booked for 16 columns']
+primary = "output_tok_s"
+reads = ["output_tok_s", "tpot_p50_ms", "tpot_p99_ms", "requests_failed", "peak_mib"]
+expect = [{ metric = "output_tok_s", min_ratio = 0.99 }]
+refute = [{ metric = "output_tok_s", max_ratio = 0.99 }, { metric = "requests_failed", verdict = "worse" }]
+pass = "tok/s 不低于 A 侧 1% 以上。按代码的估计这一项多半通不过：每个宽行的 support 是全部 V = 128,256，sampling_wide_kernel 每列一个 block，上游一次启动所有列，开关打开后每个 tile 依次启动，每个 tile 付一次最慢那一行的延迟（T42 关时估计每行约 0.67 ms），32 lane 多约 0.67 ms 一轮、64 lane 多约 2 ms，外加每个 tile 9 次启动。serve_sampled_diff 一次一个请求（diff_conc = 1），只说明单列路径不变。"
+refute_text = "tok/s 下降超过 1%：tile 让宽 kernel 串行，只设 top_p 的负载不要开这个开关（或先试 T = 64、T42、T127，各自再量）。输出不同或请求失败是缺陷。"
+reads_text = "没有按轮列数与 kernel 时间的日志；要分开启动与宽 kernel 的代价，用 nsys 看 sampling_wide_kernel 每个 tile 的时间。"
+priority = 3
+est_s = 1200
 
 [[experiment]]
 id = "T148-sampled-q8b-bi"

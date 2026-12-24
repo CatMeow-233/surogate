@@ -1,5 +1,6 @@
 #include "api/ops/speculative_round.h"
 #include "ops/launcher/speculative_round.h"
+#include "surogate_fork/sampler_sort_tile.h" // fork ledger T148
 
 #include <algorithm>
 #include <limits>
@@ -60,6 +61,8 @@ std::size_t speculative_accept_greedy_drafts_workspace_capacity_bytes(std::int32
         max_batch < min_batch || max_drafts == std::numeric_limits<std::int32_t>::max()) {
         throw std::invalid_argument("speculative accept workspace: invalid draft interval");
     }
+    // fork ledger T148: the launcher binds the untiled layout per batch row, so the stride is booked untiled.
+    const surogate_fork::sort_tile::UntiledScope untiled;
     const std::size_t row_bytes =
         sampling_workspace_capacity_bytes(token_domain, min_drafts + 1, max_drafts + 1);
     if (row_bytes != 0 &&

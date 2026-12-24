@@ -16,13 +16,20 @@
 // same inputs, only into a buffer that is reused by the next tile. The number of tiles depends on the batch size
 // alone, so a captured graph keeps one node set per batch size.
 //
-// T is at least 16 so that the speculative acceptance path (speculative_round.cu, which replicates the layout of
-// draft_count + 1 <= 16 columns per batch row, sized by the same sampling_workspace_capacity_bytes) never sees a
-// tiled layout: sort_columns(c) == c for every c <= 16.
+// Speculative acceptance (speculative_accept_greedy_drafts_launch, ops/launcher/speculative_round.cu) binds the
+// untiled make_sampling_workspace_layout(V, draft_count + 1) per batch row and sorts every column of it, but its
+// capacity (speculative_accept_greedy_drafts_workspace_capacity_bytes, ops/wrapper/speculative_round.cpp) takes the
+// row stride from sampling_workspace_capacity_bytes. That wrapper therefore opens an UntiledScope around the call:
+// inside it sort_columns(c) == c, so the stride it books is upstream's for every draft count (with a tile of 16 and
+// 16 or more drafts, the tiled stride would be smaller than the stride the launcher binds and the sort would write
+// past the workspace). Every registered target verifies at most 16 columns, which no tile shrinks anyway.
 //
-// Cost: ceil(B / T) - 1 more sort, merge and wide launches in every call with B > T columns. Each runs a resident
-// grid that returns after staging the configs when no row of its tile is wide (upstream's sampling_for_each_unit), so
-// a round without wide rows pays a wave per extra launch. Not measured on any GPU.
+// Cost: ceil(B / T) - 1 more sort, merge and wide launches in every call with B > T columns, and the wide kernel
+// (one 256-thread block a column) no longer runs every column of the call in one wave: the tiles run one after the
+// other on the stream, so a call pays up to ceil(B / T) times the latency of its slowest wide row instead of once.
+// With wide rows of a large support (top_p < 1 and top_k unset: the double-precision mass pass covers all of V) that
+// is the dominant cost; without wide rows each extra launch is a resident grid that returns after staging the
+// configs (upstream's sampling_for_each_unit), about a wave. Not measured on any GPU.
 #pragma once
 
 #include <cstdint>
@@ -72,8 +79,25 @@ inline std::int32_t sort_columns_for(std::int32_t tile_columns, std::int32_t col
     return tile_columns > 0 && tile_columns < columns ? tile_columns : columns;
 }
 
+/// Depth of the UntiledScopes open on this thread.
+inline int& untiled_depth() {
+    thread_local int depth = 0;
+    return depth;
+}
+
+/// While one is alive on this thread, sort_columns() books every column (the switch is still read and checked).
+/// Opened by the speculative acceptance capacity, whose launcher binds the untiled layout.
+class UntiledScope {
+public:
+    UntiledScope() { ++untiled_depth(); }
+    ~UntiledScope() { --untiled_depth(); }
+    UntiledScope(const UntiledScope&)            = delete;
+    UntiledScope& operator=(const UntiledScope&) = delete;
+};
+
 inline std::int32_t sort_columns(std::int32_t columns) {
-    return sort_columns_for(tile(), columns);
+    const std::int32_t tile_columns = tile();
+    return untiled_depth() > 0 ? columns : sort_columns_for(tile_columns, columns);
 }
 
 } // namespace surogate_fork::sort_tile

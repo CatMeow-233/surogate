@@ -18,9 +18,14 @@ What runs here:
    `<<<...>>>` launch rewritten to a host launcher over 256 host threads. Against upstream's launches over all
    columns: same tokens and token_counts, same keys at every tile's draw, the tiles' launches in column order, no
    write past the booked tile. Mutants of the loop's offsets, its width and its end must make it fail.
-3. Pins: the launcher hooks in sampling.cu (the fallback is upstream's two launches, unchanged), the layout hunk, and
-   that no registered target verifies more than 16 columns in a speculative round (the tile never shrinks the layout
-   speculative_round.cu replicates).
+3. fork/native/tests/host/sampler_sort_tile_speculative_check.cpp: sampling_workspace_exact_bytes (sampling.cu),
+   sampling_workspace_capacity_bytes (wrapper/sampling.cpp) and speculative_accept_greedy_drafts_workspace_capacity_bytes
+   (wrapper/speculative_round.cpp) cut out of the sources, run with the switch unset, 16, 32 and 64: the speculative
+   row stride is upstream's and covers the untiled layout speculative_round.cu binds for every draft count 0..63 (a
+   direct caller of the public op may verify 16 or more columns), while sample()'s capacity stays tiled. Without the
+   wrapper's UntiledScope the check fails at 16 or more drafts (a mutant).
+4. Pins: the launcher hooks in sampling.cu (the fallback is upstream's two launches, unchanged), the layout hunk, the
+   speculative wrapper's scope, and that no registered target verifies more than 16 columns in a speculative round.
 
 GPU behaviour (time of the extra launches, the workspace and KV capacity on a real model) is unverified:
 fork/docs/performance.md and fork/card/experiments.toml give the RTX 5090 measurement.
@@ -229,6 +234,79 @@ def test_the_layout_books_the_tile(tmp_path):
     assert "MEASURED layout V=248077 columns=128 T=16 upstream=518425856 tiled=73872128 saved_mib=424.0" in result.stdout
 
 
+# ============================================================================================ speculative stride
+SAMPLING_CU = LAUNCHER / "sampling.cu"
+SAMPLING_CPP = SERVE / "ops/wrapper/sampling.cpp"
+SPECULATIVE_CPP = SERVE / "ops/wrapper/speculative_round.cpp"
+SPECULATIVE_CHECK = HOST / "sampler_sort_tile_speculative_check.cpp"
+SCOPE_LINE = "    const surogate_fork::sort_tile::UntiledScope untiled;\n"
+
+
+def speculative_extract(speculative_cpp: str | None = None) -> str:
+    """The three capacity definitions, verbatim from the sources (the speculative one optionally replaced)."""
+    cu = SAMPLING_CU.read_text(encoding="utf-8")
+    cpp = SAMPLING_CPP.read_text(encoding="utf-8")
+    spec = speculative_cpp if speculative_cpp is not None else SPECULATIVE_CPP.read_text(encoding="utf-8")
+    d = t42.raw_definition
+    return "\n\n".join([
+        "namespace sinfer::ops::detail {",
+        d(cu, SAMPLING_CU, r"std::size_t sampling_workspace_exact_bytes\("),
+        "}  // namespace sinfer::ops::detail",
+        "namespace sinfer::ops {",
+        d(cpp, SAMPLING_CPP, r"std::size_t sampling_workspace_capacity_bytes\("),
+        d(spec, SPECULATIVE_CPP, r"std::size_t speculative_accept_greedy_drafts_workspace_capacity_bytes\("),
+        "}  // namespace sinfer::ops",
+    ]) + "\n"
+
+
+def build_speculative_check(build: Path, speculative_cpp: str | None = None) -> Path:
+    include = cuda_include()
+    if include is None:
+        pytest.skip("the T148 speculative check needs cuda_runtime.h (set CUDA_HOME)")
+    (build / "sampler_sort_tile_speculative_extract.inc").write_text(speculative_extract(speculative_cpp), "utf-8")
+    binary = build / "sampler_sort_tile_speculative_check"
+    core = SERVE / "core"
+    cmd = [compiler(), "-std=c++20", "-O1", f"-I{build}", f"-I{SERVE}", f"-I{INCLUDE}", "-isystem", str(include),
+           str(SPECULATIVE_CHECK), str(core / "layout.cpp"), str(core / "tensor.cpp"), str(core / "dtype.cpp"),
+           "-o", str(binary)]
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    assert result.returncode == 0, f"compiling the speculative check failed:\n{result.stderr[-4000:]}"
+    return binary
+
+
+def run_speculative_check(binary: Path, tile: str | None) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("SUROGATE_FORK_SERVE_SORT_TILE", "SUROGATE_SERVE_SAMPLER_BOUNDED", "SUROGATE_SERVE_SAMPLER_SPLIT_ROW")}
+    if tile is not None:
+        env["SUROGATE_FORK_SERVE_SORT_TILE"] = tile
+    result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=300, env=env)
+    assert f"TILE {tile or 0}" in result.stdout, result.stdout + result.stderr
+    return parse(result.stdout)
+
+
+@pytest.fixture(scope="module")
+def speculative_binary(tmp_path_factory) -> Path:
+    return build_speculative_check(tmp_path_factory.mktemp("t148-speculative"))
+
+
+@pytest.mark.parametrize("tile", [None, "16", "32", "64"])
+def test_the_speculative_stride_is_upstreams(speculative_binary, tile):
+    outcomes = run_speculative_check(speculative_binary, tile)
+    assert list(outcomes) == ["speculative_stride_covers_the_bound_layout", "sample_path_stays_tiled",
+                              "no_scope_left_open"]
+    assert all(v == "" for v in outcomes.values()), outcomes
+
+
+def test_the_speculative_check_catches_a_tiled_stride(tmp_path):
+    spec = SPECULATIVE_CPP.read_text(encoding="utf-8")
+    assert spec.count(SCOPE_LINE) == 1
+    binary = build_speculative_check(tmp_path, spec.replace(SCOPE_LINE, ""))
+    assert run_speculative_check(binary, None)["speculative_stride_covers_the_bound_layout"] == ""
+    failure = run_speculative_check(binary, "16")["speculative_stride_covers_the_bound_layout"]
+    # The first failing case is the first vocabulary with sort keys at 16 drafts (17 columns).
+    assert failure.startswith("V=1500 k=16 "), failure
+
+
 # ============================================================================================ pins
 def test_the_launcher_hooks():
     raw = (LAUNCHER / "sampling.cu").read_text(encoding="utf-8")
@@ -269,6 +347,11 @@ def test_the_layout_hunk():
     # Speculative acceptance builds its replicated layout with every column sorted.
     spec = t42.collapse((LAUNCHER / "speculative_round.cu").read_text(encoding="utf-8"))
     assert "make_sampling_workspace_layout(token_domain, cols);" in spec
+    # ... and its capacity books that stride untiled (the speculative check above runs this definition).
+    wrapper = SPECULATIVE_CPP.read_text(encoding="utf-8")
+    assert '#include "surogate_fork/sampler_sort_tile.h" // fork ledger T148' in wrapper
+    scope = wrapper.index(SCOPE_LINE)
+    assert wrapper.index("sampling_workspace_capacity_bytes(token_domain, min_drafts + 1", scope) > scope
 
 
 def test_no_speculative_round_verifies_more_than_the_minimum_tile():

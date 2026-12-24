@@ -3783,7 +3783,7 @@ conflict_history = []
 id = "T148"
 title = "serve: the sampler's full-vocabulary sort keys booked for a tile of columns, the wide rows sorted tile by tile"
 commits = ["75f55bc8"]
-switch = "SUROGATE_FORK_SERVE_SORT_TILE=16|32|64 (default unset: upstream, the two I64 sort-key arrays booked for every column of a sampling call, 2 x V x 8 B a column, 484.5 MiB at V = 248,077 and 128 columns; set to T, they are booked for min(T, columns) columns and a call wider than T runs upstream's sampling_sort_launch and sampling_wide_kernel once per tile of T columns with the logits, configs, positions and output advanced to the tile; tokens, supports and token_counts bit-identical (the same kernels on the same inputs, columns independent); any other value throws at plan time; read once per process and printed once; costs ceil(B / T) - 1 more sort, merge and wide launches in every call with B > T columns, wide rows or not (time unmeasured); T >= 16 so the speculative acceptance layouts (at most 16 columns) are unchanged)"
+switch = "SUROGATE_FORK_SERVE_SORT_TILE=16|32|64 (default unset: upstream, the two I64 sort-key arrays booked for every column of a sampling call, 2 x V x 8 B a column, 484.5 MiB at V = 248,077 and 128 columns; set to T, they are booked for min(T, columns) columns and a call wider than T runs upstream's sampling_sort_launch and sampling_wide_kernel once per tile of T columns with the logits, configs, positions and output advanced to the tile; tokens, supports and token_counts bit-identical (the same kernels on the same inputs, columns independent); any other value throws at plan time; read once per process and printed once; costs ceil(B / T) - 1 more sort, merge and wide launches in every call with B > T columns, wide rows or not, and the wide kernel's per-row latency once per tile instead of once per call, since the tiles' wide launches of T blocks run one after the other (with large-support wide rows, top_p < 1 and top_k unset, estimated +4.7 ms a round at V = 128,256 and B = 128, about 9-17% of a 27B round; do not enable for top_p-only workloads before the nucleus card experiment; time unmeasured); the speculative acceptance capacity books upstream's untiled row stride (UntiledScope), for any draft count)"
 # make_sampling_workspace_layout (csrc/src/serve/ops/common/sampling_workspace.h) books sort_keys_a and sort_keys_b as
 # I64 [V x columns]; the ordinary round books b columns for every b up to the batch capacity and a prompt chunk books
 # mixed_sample_rows (>= batch capacity), inside a scope, so the workspace (the maximum over phases) carries the sampler's
@@ -3798,15 +3798,21 @@ switch = "SUROGATE_FORK_SERVE_SORT_TILE=16|32|64 (default unset: upstream, the t
 # at T = 16 (424.0 MiB); V = 151,669: 316,968,192 B -> 45,177,600 B (259.2 MiB). Workspace and KV gain on a model:
 # estimate only (27B chunk 2048 0.06-0.22 GiB, chunk 4096 about 0; 35B 0.16-0.37 GiB), not measured. Assumes two
 # columns of one call never share a token_counts column (one per lane, or T67's pooled column per penalty request).
+# ops/wrapper/speculative_round.cpp: one include and a surogate_fork::sort_tile::UntiledScope before
+# speculative_accept_greedy_drafts_workspace_capacity_bytes sizes its row stride with sampling_workspace_capacity_bytes,
+# because speculative_round.cu binds the untiled layout per batch row (without it, 16 or more drafts with the switch on
+# booked a smaller stride than the sort writes: out-of-bounds writes; registered targets verify at most 16 columns).
 files = [
     "csrc/src/serve/ops/common/sampling_workspace.h",
     "csrc/src/serve/ops/launcher/sampling.cu",   # shared with T42, T127, T128
+    "csrc/src/serve/ops/wrapper/speculative_round.cpp",
 ]
 fork_files = [
     "fork/native/include/surogate_fork/sampler_sort_tile.h",
     "fork/native/include/surogate_fork/sampler_sort_tile.cuh",
     "fork/native/tests/host/sampler_sort_tile_device_check.cpp",
     "fork/native/tests/host/sampler_sort_tile_layout_check.cpp",
+    "fork/native/tests/host/sampler_sort_tile_speculative_check.cpp",
     "fork/native/tests/host/sampler_block_probe.h",            # shared with T127, T128: the tile-sort stand-in
     "fork/native/tests/test-fork-sampler-bounded.cu",           # shared with T127, T128: case 3, the tiled sample()
     "fork/native/cmake/fork_native.cmake",                      # ctest sinfer_sampler_sort_tile_test
