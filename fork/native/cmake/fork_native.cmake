@@ -189,6 +189,14 @@ function(_surogate_fork_attach_serve)
         # calls under SUROGATE_FORK_SERVE_GDN_FUSED_STRIPS=2 (an undefined reference at link without it).
         target_sources(sinfer_ops PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/serve/gdn_fused_strips.cu")
     endif()
+    # T141: the stream-K twin of the sm_12x block-scaled FP8 GEMM's 128-token tile, which fp8_block_sm120_gemm.cu
+    # calls under SUROGATE_FORK_SERVE_FP8BS_STREAMK (an undefined reference at link without it), and the fork
+    # include root for the header that unit includes. Without sm_12x targets the archive is upstream's stub, which
+    # includes neither.
+    if(TARGET sinfer_fp8_block_sm120 AND SUROGATE_SERVE_FP4_ARCHS)
+        target_include_directories(sinfer_fp8_block_sm120 PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/include")
+        target_sources(sinfer_fp8_block_sm120 PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/serve/fp8bs_streamk_wide.cu")
+    endif()
     # sinfer_engine compiles the serve files that include fork headers: registry.cpp, the family
     # runtime headers the variant TUs instantiate and decoder_state.cpp (T66-T68; program.h also
     # includes T43's header-only constraint_stage.h), and residual_policy.h and
@@ -321,6 +329,35 @@ function(_surogate_fork_attach_serve)
             SKIP_RETURN_CODE 77 TIMEOUT 600)
         set_tests_properties(sinfer_gated_delta_net_fused_strips_on_test PROPERTIES
             ENVIRONMENT "SUROGATE_SERVE_GDN_PREFILL=fused;SUROGATE_FORK_SERVE_GDN_FUSED_STRIPS=2")
+    endif()
+    # T141's GPU cases (serve tests only): tests/test-fork-fp8bs-streamk.cpp runs block-scaled FP8 linears of Qwen3-8B
+    # prompt shapes eagerly (the stream-K twin where the switch takes the shape) and as a replayed graph (upstream's
+    # kernel: the hook declines under capture) and compares them; it copies sinfer_linear_fp8_block_test's include
+    # directories, options and libraries and lands beside it. ctest runs it with the switch at 0, 1 and force.
+    # Upstream's sinfer_linear_fp8_block_test is not run with the switch: it requires eager and captured runs of the
+    # same call to give the same bits, which split tiles do not (fork/docs/performance.md, T141).
+    if(TARGET sinfer_linear_fp8_block_test)
+        add_executable(sinfer_fp8bs_streamk_test EXCLUDE_FROM_ALL
+            "${SUROGATE_FORK_NATIVE_DIR}/tests/test-fork-fp8bs-streamk.cpp")
+        foreach(property INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS LINK_LIBRARIES)
+            get_target_property(value sinfer_linear_fp8_block_test ${property})
+            if(value)
+                set_property(TARGET sinfer_fp8bs_streamk_test PROPERTY ${property} "${value}")
+            endif()
+        endforeach()
+        target_include_directories(sinfer_fp8bs_streamk_test PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/include")
+        get_target_property(test_dir sinfer_linear_fp8_block_test BINARY_DIR)
+        set_target_properties(sinfer_fp8bs_streamk_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${test_dir}")
+        if(TARGET serve-tests)
+            add_dependencies(serve-tests sinfer_fp8bs_streamk_test)
+        endif()
+        foreach(_setting "0;0" "1;1" "force;force")
+            list(GET _setting 0 _name)
+            list(GET _setting 1 _value)
+            add_test(NAME sinfer_fp8bs_streamk_${_name}_test COMMAND sinfer_fp8bs_streamk_test)
+            set_tests_properties(sinfer_fp8bs_streamk_${_name}_test PROPERTIES
+                SKIP_RETURN_CODE 77 TIMEOUT 900 ENVIRONMENT "SUROGATE_FORK_SERVE_FP8BS_STREAMK=${_value}")
+        endforeach()
     endif()
     # T95, T96 GPU cases (serve tests only): upstream's GQA tests (precision against a reference,
     # query and packed-prompt batch invariance, contexts past 256K) with the fine and long partition

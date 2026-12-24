@@ -45,6 +45,7 @@
 | [不截断采样行拆到多个 CTA](#不截断采样行拆到多个-ctaledger-t128) | T128 |
 | [prompt 注意力的 tile 从最长的开始](#prompt-注意力的-tile-从最长的开始ledger-t129) | T129 |
 | [GDN 融合 prefill 按 value 行分成两条](#gdn-融合-prefill-按-value-行分成两条ledger-t144) | T144 |
+| [FP8 块缩放 GEMM 的 stream-K](#fp8-块缩放-gemm-的-stream-kledger-t141) | T141 |
 | [可训练 LM 头的权重梯度也在前向里算](#可训练-lm-头的权重梯度也在前向里算t134) | T134 |
 | [decode 图的 executable 只留 K 个批大小](#decode-图的-executable-只留-k-个批大小ledger-t136) | T136 |
 | [回放直接用前向保留的 qkv、注意力输出投影与 gate/up](#回放直接用前向保留的-qkv注意力输出投影与-gateupledger-t130) | T130 |
@@ -3605,6 +3606,68 @@ done; done
 ```
 
 确认：两个 ctest 条目通过；h32 在 4,096 个 token 时 B 至少快 15%，h16 与 h48 不变慢；9B 的 TTFT 下降。否定：快不到 5%，或任何一个头数变慢超出噪声（每个 sub-partition 一个 warp 藏不住延迟），开关保持关闭；ctest 的逐字比较不通过时孪生 kernel 有缺陷。卡上实验见 `fork/card/experiments.toml` 的 `T144-bench-h*` 与 `T144-ttft-p*`。
+
+## FP8 块缩放 GEMM 的 stream-K（ledger T141）
+
+ledger T141，开关 `SUROGATE_FORK_SERVE_FP8BS_STREAMK`：不设、空或 `0` 是上游；`1` 用 CUTLASS 自己的启发式分解；`force` 强制 stream-K 分解；其他值在第一次 sm_12x 块缩放 FP8 GEMM 时抛出 `std::invalid_argument`，消息里有变量名（不管那次走哪个 tile；每个进程读一次）。打开时 stderr 打印一行 `fp8 block stream-K (ledger T141): on (heuristic|force), ...`。5090 极限研究的工作包 P11，想法 S3i-G2，按审查者的修正。
+
+### 做什么，为什么
+
+服务端块缩放 FP8 权重（Qwen3-8B-FP8 这类 128 × 128 块缩放的 checkpoint）在 SM 12.x 上走 CUTLASS 的 sm_120 blockwise 协作 kernel（`csrc/src/serve/ops/linear/fp8_block/fp8_block_sm120_gemm*.cu`）。prompt 轮多半选 128 token × 128 行 × 128 k 的 Wide tile：168 个寄存器 × 384 个线程，一个 SM 一个 CTA，用 CUTLASS 的持久数据并行调度器。170 个 SM 上，8B 的输出 tile 数常常让最后一波几乎是空的：
+
+| chunk | qkv（6144 × 4096） | o（4096 × 4096） | gate_up（24576 × 4096） | down（4096 × 12288） |
+|---|---|---|---|---|
+| 4096 | 1536 个 tile，90.4% | 1024 个，6.02 波跑成 7 波，86.1% | 6144 个，97.7% | 1024 个，86.1% |
+| 2048（默认） | 768 个，90.4% | 512 个，3.01 波跑成 4 波，75.3% | 3072 个，95.1% | 512 个，75.3% |
+
+（百分比是 tile 数 ÷（波数 × 170），即 SM 时间里有活的比例。）
+
+开关打开时，上游 `choose_tile` 选了 Wide、权重是块缩放（不是每行一个 scale）、本轮至少 512 个 token、k 与 n 是 128 的倍数、不在 graph capture 里、而且 CUTLASS 的 stream-K 分解确实会切开 k 的调用，改用同一个 kernel 配 `StreamKScheduler`（确定性归约）：最后一到两波的 tile 把 k-block 分给全部 SM，一个单元把前面单元的 FP32 部分和加起来再做 epilogue。其他调用、以及孪生 kernel 拒绝时（工作区不够、`can_implement` 不通过）都走上游的 kernel。`1` 与 `force` 的差别只在最后一波超过半满的形状：`1` 照 CUTLASS 的启发式不切（例如 chunk 2048 的 qkv、1K prompt 的 o 与 down），`force` 也切。
+
+### 结果是否相同
+
+不逐位相同。被切开的 tile，k 方向的 FP32 和分几段算、再按固定顺序相加，与上游从头到尾顺序累加的舍入不同，BF16 输出可能差最后一位；同一次启动里不切的 tile 算的正是上游的和。确定性：同一个形状每次运行位都相同。主机上的模型（每个 k-block 一次 FP32 FMA `accum += tmp × scale`，按 CUTLASS 单元的切分点分段，`test_fp8bs_streamk.py`）：8B 被切的 tile 里，BF16 输出约有 5×10⁻⁵ 到 1.3×10⁻⁴ 差一位，从不超过一位，对 float64 的误差与上游相同。这是模型，不是卡上的测量。
+
+注意：在 graph capture 里不用 stream-K（工作区只在 capture 之外分配；一次调用用哪个 kernel 不能取决于之前有没有 eager 调用分配过）。所以开关打开时，同一个形状 eager 调用和被捕获的调用可能差这些位。服务端只有 decode 图会捕获（`core/decode_graph.cpp`），prompt 轮是 eager 的；512 个 token 的下限把 decode 与混合轮排除在外。上游的 `sinfer_linear_fp8_block_test` 要求 eager 与 graph 的结果逐位相同，所以不带开关跑它。
+
+### 内存
+
+每个（设备，stream）一块 32 MiB 的工作区（partial 与 flag），第一次用到时在 capture 之外分配，最多 8 个 stream；需要更多的调用走上游的 kernel。CUTLASS 对 170 个 SM 上 Qwen3 8B 与 4B 的 prompt 形状要 5–21 MB（probe 打印的数）。每次被切的调用多一次 flag 的 memset。
+
+### 时间（估计，未在 RTX 5090 上测量）
+
+按 k-block 计时的模型（每个 k-block 同样的时间，fixup 1–3 个 k-block；`surogate_fork/fp8bs_streamk.h` 的 `estimate`，probe 每行打印）：8B 四个 GEMM 合计，chunk 4096 少 7.0–7.4%，chunk 2048 少 11.3–12.9%，1K prompt 少 7.3%（`1`）或 15.9%（`force`）。审查者扣掉 fixup 与 memset 之后的净值：chunk 4096 约为 8B GEMM 时间的 4–5%，8K 冷 prompt 少 8–13 ms，32K 少 30–55 ms；默认的 chunk 2048 大约翻倍。都是估计，待 RTX 5090 实测。9B（NVFP4）不走这条路线（它的 CUTLASS 路线已有上游的 stream-K tile）。
+
+### 没有做的部分
+
+同一个工作包的另一个想法 S3i-E1（把 SwiGLU 与 down 投影的 1×128 FP8 量化并进 gate_up 的 epilogue，原定 T140）核查后没有做：1×128 的组要一个 token 的 128 个 gate 列与 128 个 up 列在同一个 CTA 里，也就是 128 × 256 的 tile；CUTLASS 的 sm_120 blockwise collective 加上默认 epilogue 的共享内存预留只剩一个 stage，编译时 `Stages >= 2` 的 static_assert 失败（nvcc 13.5，sm_120a，实际编译过）；两份 FP32 累加器在 128 × 256 时每线程要 256 个寄存器；gate 第 j 行与 up 第 I + j 行配进同一个 tile，在 GemmUniversal 的平坦权重步长里表达不出来，只能自写 mainloop 或在 bind 时交错存储的行，而 decode GEMV、窄与中 tile、q/k/v 分段和 LoRA 都按原来的行序读。没有找到安全的做法，树里没有它的任何部分。
+
+### 做法
+
+- `surogate_fork/fp8bs_streamk.h`（纯主机）：开关、512 token 下限、CUTLASS v4.6.1 `get_num_sk_tiles`/`get_num_sk_units` 的分解模型和估计。
+- `surogate_fork/fp8bs_streamk_kernel.cuh`：`WideStreamK` 是上游 `Wide<WithResidual, false>` 的定义，只把 `StreamKScheduler` 填进 `BlockwiseGemm` 新加的调度器参数；`static_assert` 确认 mainloop 与 epilogue 的类型与上游的 Wide 相同。`fork_run` 设分解方式与确定性归约，然后照上游的顺序 `can_implement`、工作区、`initialize`、`run`。
+- `fork/native/serve/fp8bs_streamk_wide.cu`：开关的读取、每个 stream 的工作区、`launch_wide_streamk`；由 `fork_native.cmake` 加进 `sinfer_fp8_block_sm120`（只在有 sm_12x 目标时；否则那里是上游的 stub）。
+- 上游的挂接点：`fp8_block_sm120_gemm.cuh` 里 `BlockwiseGemm` 多一个默认 `void` 的 `TileScheduler` 参数（`void` 就是上游的类型）、`launch_blockwise` 在参数建好之后把它交给 `Def::fork_run`（只有孪生的 Def 有 `ForkStreamK`，其他实例化里这个分支被丢弃）、孪生的声明；`fp8_block_sm120_gemm.cu` 在上游的 `choose_tile` 之后先 `mode()`，再试孪生。开关关闭时，`fp8_block_sm120_gemm.cu` 与 `fp8_block_sm120_gemm_wide.cu` 的设备代码（sm_120a，真实编译命令，`cuobjdump -sass`）与改动前的构建完全相同。
+
+### 本机检查
+
+- `fork/patches/tests/native/test_fp8bs_streamk.py`：主机编译 `fp8bs_streamk_check.cpp`（开关取值、下限、与 T98 同一启发式的模型一致、对 CUTLASS 的已知答案、估计）；有 nvcc 与 CUTLASS 时编译 probe（上游的 `launch_blockwise` 对孪生的类型，读 CUTLASS 自己的调度参数：80 个形状，0 处不一致，归约确定，工作区不超过 32 MiB）；挂接点、运行顺序、构建与 GPU 条目、ledger、文档与卡上条目；float64 模型。
+- sm_120a 编译（nvcc 13.5，`fp8_block_sm120_gemm_wide.cu` 的真实编译命令换成孪生的源文件）：孪生 kernel 168 个寄存器，STACK 0，LOCAL 0，与上游的 Wide 相同。这是编译结果，不是在卡上运行的结果。
+
+### RTX 5090 上的检查
+
+```bash
+make serve-test-build
+# eager（开关打开时走孪生）对 graph（上游的 kernel）与 float64 参考；0 时必须逐位相同。
+cd csrc/build-serve && ctest -R '^sinfer_fp8bs_streamk_(0|1|force)_test$' --output-on-failure && cd -
+# kernel 时间：同一个二进制，开关 0 对 1（再对 force），比较每个形状的 eager_us。
+for s in 0 1 force; do
+  SUROGATE_FORK_SERVE_FP8BS_STREAMK=$s csrc/build-serve/serve_tests/sinfer_fp8bs_streamk_test --bench | grep '^BENCH' > fp8bs_$s.txt
+done
+# 端到端：Qwen3-8B-FP8 8K 与 32K 冷 prompt 的 TTFT（card T141-ttft-p*），贪心输出允许个别 token 不同。
+```
+
+确认：三个 ctest 条目通过；`split=1` 的形状 eager_us 在 B 侧至少少 4%（o 与 down 在 chunk 2048 时估计少 20% 以上），`split=0` 的形状不变；8B 的 TTFT 下降。否定：`split=1` 的形状没有变快或变慢（fixup 与 memset 吃掉了收益），或 TTFT 不降，开关保持关闭；ctest 不通过（超过两位的差、不确定、误差变大）则孪生有缺陷，不能用。卡上实验见 `fork/card/experiments.toml` 的 `T141-*`。
 
 ## decode 图的 executable 只留 K 个批大小（ledger T136）
 

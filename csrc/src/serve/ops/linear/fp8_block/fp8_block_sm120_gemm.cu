@@ -6,6 +6,7 @@
 #include "ops/linear/fp8_block/fp8_block_sm120_gemm.cuh"
 
 #include "core/device.h"
+#include "surogate_fork/fp8bs_streamk_launch.h" // fork ledger T141
 
 #include <algorithm>
 #include <cstdlib>
@@ -99,6 +100,15 @@ bool sm120_gemm(const std::uint8_t* act_codes, const float* act_scales, const st
     }
     const sm120::Operands o{act_codes, act_scales, w_codes, w_scales, out_bf16, tokens, n, k, stream};
     const sm120::TileChoice tile = sm120::choose_tile(tokens, n, std::max(1, sm90::hardware().sm_count));
+    // fork ledger T141: the 128-token tile's stream-K twin where SUROGATE_FORK_SERVE_FP8BS_STREAMK takes the shape
+    // (mode() refuses a wrong value at the first call, whatever the tile).
+    namespace streamk = surogate_fork::fp8bs_streamk;
+    const streamk::Mode streamk_mode = streamk::mode();
+    if (streamk_mode != streamk::Mode::Off && tile.family == sm120::Family::Wide && !per_row &&
+        streamk::takes(tokens, n, k, sm90::hardware().sm_count, stream) &&
+        sm120::launch_wide_streamk(o, residual, streamk_mode == streamk::Mode::Force)) {
+        return true;
+    }
     if (sm120::run_tile(tile, o, residual, per_row)) { return true; }
     // A tile CUTLASS declines (can_implement) launches nothing; vLLM's own may still take it.
     return tile.family != sm120::Family::Wide && sm120::run_tile({sm120::Family::Wide, 128}, o, residual, per_row);

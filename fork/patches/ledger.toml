@@ -4396,3 +4396,58 @@ tests = [
     "fork/patches/tests/grpo/test_keep_attention_colocate.py",
 ]
 conflict_history = []
+
+[[topic]]
+id = "T141"
+title = "serve: stream-K for the sm_12x block-scaled FP8 GEMM's 128-token tile on prompt rounds"
+commits = []
+switch = "SUROGATE_FORK_SERVE_FP8BS_STREAMK=1|force (default unset, empty or 0: upstream's persistent kernel; any other value throws std::invalid_argument naming the variable at the first sm_12x block-scaled FP8 GEMM, whatever its tile; read once per process; one stderr line `fp8 block stream-K (ledger T141): on (heuristic|force), ...` when on). On, a call that upstream's choose_tile sends to the 128x128 Wide tile on block-scaled (not per-row) weights, with at least 512 tokens, k and n multiples of 128, not under a graph capture, and a shape CUTLASS v4.6.1's stream-K decomposition splits (1: its heuristic, stream-K only when the last wave is less than half full; force: DecompositionMode::StreamK, every partial last wave) runs the same kernel with StreamKScheduler and deterministic reduction; otherwise, and when the twin declines (workspace, can_implement), upstream's kernel. Not bit-identical where it splits (a split tile's FP32 k-sum is formed in pieces and added in a fixed order; the host model flips about 1e-4 of a split tile's BF16 outputs by one ulp), deterministic run to run; eager and graph-captured calls of one shape can differ in those bits. Memory: one 32 MiB workspace a (device, stream), at most 8 streams; CUTLASS asks 5-21 MB for the Qwen3 8B and 4B prompt shapes on 170 SMs. Off until measured"
+# Package P11 of the 5090 limit study, idea S3i-G2 with the reviewers' corrections (net 4-5 % of 8B GEMM time at chunk
+# 4096, about double at the default chunk 2048, estimates). The package's other idea, S3i-E1 (SwiGLU and the
+# down projection's 1x128 FP8 quantisation fused into the gate_up epilogue, planned as T140), was checked and not
+# built: the 1x128 group needs 128 gate and 128 up columns of a token in one CTA, i.e. a 128 x 256 tile; CUTLASS's
+# sm_120 blockwise collective with the default epilogue carve-out then has one stage and fails its
+# `Stages >= 2` static_assert (compiled: nvcc 13.5, sm_120a), its two FP32 accumulator fragments would be 256
+# registers a thread at 128 x 256, and pairing gate rows j and up rows I + j in one tile is not expressible in
+# GemmUniversal's flat weight stride without either a custom mainloop or interleaving the stored rows, which the
+# decode GEMV, the narrow/mid tiles, the q/k/v staging and LoRA all read. No safe form was found; nothing of it is
+# in the tree.
+# Upstream's Wide tile (vLLM's sm_120 tile: 128 tokens x 128 rows x 128 of k, cooperative, 168 registers x 384
+# threads, one CTA a SM) runs CUTLASS's persistent data-parallel scheduler (GemmUniversal without a scheduler
+# argument). On 170 SMs the 8B's o and down at 4096 tokens have 1024 tiles (6.02 waves run as 7, 86 % busy), qkv 1536
+# (90 %), gate_up 6144 (97.7 %); at 2048 tokens o and down 512 (3.01 waves as 4, 75 %). The twin's decomposition for
+# every Qwen3-8B and 4B prompt GEMM at 512-8192 tokens is the one surogate_fork/fp8bs_streamk.h models
+# (fork/native/bench/fp8bs-streamk/probe.cu runs upstream's launch_blockwise for the twin's types and reads
+# CUTLASS's own scheduler parameters: 80 shapes, 0 mismatches, deterministic reduction, workspace at most 20,974,080 B).
+# Estimate (k-block model of the 8B's four GEMMs, 1-3 k-blocks of fixup; not measured): chunk 4096 7.0-7.4 % of GEMM
+# time, chunk 2048 11.3-12.9 %, a 1K prompt 7.3 % (1) or 15.9 % (force); the reviewers' net (fixup and memset cost)
+# 4-5 % at chunk 4096: 8-13 ms of an 8K cold prompt, 30-55 ms at 32K, about double at chunk 2048. The initialize()
+# memset of the flags is one extra node a split call.
+# Hooks: fp8_block_sm120_gemm.cuh gains BlockwiseGemm's defaulted TileScheduler parameter (void: upstream's types),
+# the hand-off `if constexpr (requires { typename Def::ForkStreamK; }) return Def::fork_run(args, o.stream);` in
+# launch_blockwise after the arguments are built, and the twin's declaration; fp8_block_sm120_gemm.cu includes the
+# launch header and, after upstream's choose_tile, reads mode() and tries the twin. Switch off: the device code of
+# fp8_block_sm120_gemm.cu and fp8_block_sm120_gemm_wide.cu (cuobjdump -sass, sm_120a, the real compile commands) is
+# identical to the build before; the twin (fork/native/serve/fp8bs_streamk_wide.cu, joined to sinfer_fp8_block_sm120
+# by fork_native.cmake) compiles to 168 registers, STACK 0, LOCAL 0, like upstream's Wide.
+# GPU test fork/native/tests/test-fork-fp8bs-streamk.cpp (ctest sinfer_fp8bs_streamk_{0,1,force}_test): eager against
+# graph-captured (upstream) bits and a float64 reference; `--bench` times the eager calls. Upstream's
+# sinfer_linear_fp8_block_test is not run with the switch: it requires eager and captured calls to match bit for bit.
+files = [
+    "csrc/src/serve/ops/linear/fp8_block/fp8_block_sm120_gemm.cuh",
+    "csrc/src/serve/ops/linear/fp8_block/fp8_block_sm120_gemm.cu",
+]
+fork_files = [
+    "fork/native/include/surogate_fork/fp8bs_streamk.h",
+    "fork/native/include/surogate_fork/fp8bs_streamk_launch.h",
+    "fork/native/include/surogate_fork/fp8bs_streamk_kernel.cuh",
+    "fork/native/serve/fp8bs_streamk_wide.cu",
+    "fork/native/tests/host/fp8bs_streamk_check.cpp",
+    "fork/native/tests/test-fork-fp8bs-streamk.cpp",
+    "fork/native/bench/fp8bs-streamk/probe.cu",
+    "fork/native/bench/fp8bs-streamk/run.sh",
+    "fork/native/cmake/fork_native.cmake",   # _surogate_fork_attach_serve: the sinfer_fp8_block_sm120 source and include root, the GPU test and three ctest entries (shared with T144 and the topics listed at T16)
+    "fork/patches/tests/native/test_fp8bs_streamk.py",
+]
+tests = ["fork/patches/tests/native/test_fp8bs_streamk.py"]
+conflict_history = []
