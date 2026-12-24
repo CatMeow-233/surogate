@@ -3800,7 +3800,7 @@ conflict_history = []
 [[topic]]
 id = "T131"
 title = "T31's replay mask under FP8 delayed scaling: skip a dead matmul whose amax record the forward already wrote"
-commits = []
+commits = ["69211f6d"]
 switch = "SUROGATE_FORK_REPLAY_DCE_FP8_DELAYED=1 (default unset, empty or 0: upstream; needs SUROGATE_FORK_REPLAY_DCE=1; read once per process, any other value, or 1 without T31, throws std::invalid_argument at the first replay, before the first optimizer step; one stderr line the first time the delayed-scaling path is used). Expected bit-identical (loss, gradients, amax histories, scales) where the replay quantizes the forward's bits, the recompute contract T31 and T130 rely on; no memory, only less work; off by default until measured"
 # Package P10 (idea N2i-2). fp8-hybrid always builds the FP8 scaling state (dsl_run_state.cpp), so T31 skipped
 # nothing in any fp8-hybrid run: under delayed scaling FP8HybridRecipe::forward_matmul folds each matmul input's
