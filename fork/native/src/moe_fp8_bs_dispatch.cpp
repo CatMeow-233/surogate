@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <mutex>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
@@ -72,7 +73,7 @@ void fill_image(modules::MoeMatmulContext& ctx, IRunState& rs) {
 
 }  // namespace
 
-bool try_forward(modules::MoeMatmulContext& ctx) {
+static bool forward_impl(modules::MoeMatmulContext& ctx) {
     if (selected() != ExpertGemm::Fp8Bs) {
         return false;
     }
@@ -96,7 +97,8 @@ bool try_forward(modules::MoeMatmulContext& ctx) {
         trace("BF16 kept: the op descriptor does not allow FP8 grouped experts, or a weight-only image is set");
         return false;
     }
-    if (!ctx.run_state || !ctx.inp || !ctx.out || !ctx.weights || !ctx.expert_offsets || ctx.total_tokens <= 0) {
+    // ctx.weights is read only to fill the image: a weight released by T151 has none and an image built at import.
+    if (!ctx.run_state || !ctx.inp || !ctx.out || !ctx.expert_offsets || ctx.total_tokens <= 0) {
         trace("BF16 kept: no rows or no run state");
         return false;
     }
@@ -108,6 +110,10 @@ bool try_forward(modules::MoeMatmulContext& ctx) {
     }
     IRunState& rs = *ctx.run_state;
     if (!*ctx.cached_moe_weights_initialized) {
+        if (!ctx.weights) {
+            trace("BF16 kept: no BF16 weight to fill the image from");
+            return false;
+        }
         fill_image(ctx, rs);
     }
 
@@ -142,6 +148,20 @@ bool try_forward(modules::MoeMatmulContext& ctx) {
                     " k=" + std::to_string(ctx.K)
               : std::string("BF16 kept: the grouped kernel declined (device or CUTLASS arguments)"));
     return ran;
+}
+
+bool try_forward(modules::MoeMatmulContext& ctx) {
+    if (forward_impl(ctx)) {
+        return true;
+    }
+    // Fork ledger T151: an expert weight whose BF16 copy the frozen base storage released (no storage, so no pointer)
+    // has no other forward; the recipe's BF16 grouped GEMM would read a null pointer.
+    if (ctx.weights == nullptr && ctx.num_experts > 0 && ctx.total_tokens > 0) {
+        throw std::runtime_error(
+            "SUROGATE_FORK_MOE_FP8_DGRAD=release released a BF16 expert weight, and T112's FP8 forward declined it "
+            "(SUROGATE_FORK_MOE_EXPERT_GEMM_TRACE=1 says why)");
+    }
+    return false;
 }
 
 }  // namespace surogate_fork::moe_fp8

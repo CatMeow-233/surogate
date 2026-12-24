@@ -71,6 +71,7 @@
 | [采样排序键只按一个列 tile 预留](#采样排序键只按一个列-tile-预留ledger-t148) | T148 |
 | [不开重计算时 MoE 层在反向重建 X 与 A](#不开重计算时-moe-层在反向重建-x-与-aledger-t132) | T132 |
 | [Qwen3.5 GDN 训练保留前向的 o、H 与 VNew](#qwen35-gdn-训练保留前向的-oh-与-vnewledger-t133) | T133 |
+| [冻结专家的输入梯度走 FP8](#冻结专家的输入梯度走-fp8t151) | T151 |
 
 尚未实现的改进项、要先在 5090 上跑的零代码实验和研究中发现的缺陷见[性能路线图](perf-roadmap/README.md)（2026 年 10 月无 GPU 的效率研究，按收益排序，标出各项在本分支的状态）。
 
@@ -2745,7 +2746,7 @@ R26 的设想：rollout 期间训练器不需要它的激活、重计算、工�
 - T100（自动最大 micro-batch）：每个候选都是一个新构造的探测训练器，`init_weights` 之后跑几步再读空闲显存；构造时就不给合格权重存储、编译在构造之内，所以读数已经是开关下的状态，不需要另外加上释放量。
 - T94 与 GRPO 的共享 base：T113 拒绝。T20 与 `SUROGATE_DSL_GRAPH_SKIP_WARMUP`：释放在第一次编译时、图像在导入时，都不在捕获里；第一次前向的 hook 已经无事可做，被捕获也不拒绝。
 - 同一进程里的第二个训练器（T93/T100 的探测之后的真正训练器、DPO 的两个模型）：每个 store 与执行器各自走一遍；导出用的来源按 store 的地址记录，每次写入覆盖；新 store 构造时（`defer_storage`）先删掉同一地址上已销毁的 store 留下的记录，所以导入之前导出会抛出，不会读到别的训练器导入的文件。
-- tied head、MoE：tied 的 lm_head 是 embedding 的存储，不是候选；routed experts 是 rank 3，不是候选；有专家的模型的 QKV 是候选但不合格，编译时拿到存储。
+- tied head、MoE：tied 的 lm_head 是 embedding 的存储，不是候选；routed experts 是 rank 3，不是候选（T151 的 `SUROGATE_FORK_MOE_FP8_DGRAD=release` 例外，见[那一节](#冻结专家的输入梯度走-fp8t151)）；有专家的模型的 QKV 是候选但不合格，编译时拿到存储。
 - 多卡 DDP：每张卡各自转换。`cpu_training` 与 offload：有 weight manager，拒绝（那里已有 `stream_fp8`/`stream_fp4` 与 `SUROGATE_RESIDENT_LAYERS`）。
 
 ### 为什么默认关闭
@@ -3104,7 +3105,7 @@ fork/dev test patches -k "flash_intgrid or docmask_row_bound or keep_attention"
 
 ### 没有做
 
-路线图 #21（BF16 分组 GEMM 的第二个 tile，128×64×32 四级或 128×128×32 三级，48 KiB 共享内存，每 SM 两个 CTA）：按代码核对前提仍成立（`moe_grouped_gemm_cutlass.cu` 是 128×128×32、4 级、64 KiB，每 SM 一个 CTA）。路线图自己的上限是每个专家约 64 行时 15–20%、W-A 上 ≤10%（Gemma-4 gate_up 在 8k 行读 1.01 GB 权重，约 0.6 ms 的带宽下限对 0.77 ms 的实测）。打开 T112 后冻结专家的前向离开 BF16 kernel，#21 只剩输入梯度和可训练专家的部分；它要改上游的 `moe_grouped_gemm_cutlass.cu`，需要一个新的 ledger topic，这个包的 T110–T112 已用完，所以没有做。MoE 的 FP8 输入梯度（要一份 K 连续的 W^T 图像，再加一倍显存）也没有做。
+路线图 #21（BF16 分组 GEMM 的第二个 tile，128×64×32 四级或 128×128×32 三级，48 KiB 共享内存，每 SM 两个 CTA）：按代码核对前提仍成立（`moe_grouped_gemm_cutlass.cu` 是 128×128×32、4 级、64 KiB，每 SM 一个 CTA）。路线图自己的上限是每个专家约 64 行时 15–20%、W-A 上 ≤10%（Gemma-4 gate_up 在 8k 行读 1.01 GB 权重，约 0.6 ms 的带宽下限对 0.77 ms 的实测）。打开 T112 后冻结专家的前向离开 BF16 kernel，#21 只剩输入梯度和可训练专家的部分；它要改上游的 `moe_grouped_gemm_cutlass.cu`，需要一个新的 ledger topic，这个包的 T110–T112 已用完，所以没有做。MoE 的 FP8 输入梯度后来由 T151 做了（[冻结专家的输入梯度走 FP8](#冻结专家的输入梯度走-fp8t151)）。
 
 ### RTX 5090 上的测量
 
@@ -3924,3 +3925,77 @@ nsys profile -t cuda --stats=true ...   # 两侧各一次：gdr_vl_* 的次数�
 ```
 
 确认：两个 pytest 文件全部通过、没有跳过（含 GPU 上的 kept 一项）；loss 与梯度范数逐位相同；日志有 `[fork T133] keep GDN: layer N kept` 的行，数目等于 GDN 层数（18；文档数超过上限后槽变大时写的是 `slot grown`，不算在内），没有 `ran inside a CUDA graph capture`、`not kept` 与 `off in this run` 的行；nsys 中每个 micro-step 的 `gdr_vl_fwd_h` 从每层 3 次变成 1 次、`gdr_vl_fwd_o` 从 2 次变成 1 次；步时间在噪声之外变短（打包的 32k 一行估计 −0.07 到 −0.13 s，GA = 4 每步 −0.27 到 −0.50 s；只有一个长文档的 32k 行 −0.10 到 −0.20 s；例子配置约为打包 32k 一行的四分之一）；显存峰值多出上表的量而不 OOM。否定：loss 或梯度范数不逐位相同（回放没有重现 GDN 的输入，或前向与反向的 fwd_h 在卡上不确定：先看 `test_gpu_bits_qwen35_shapes` 的 kept 一项）；步时间不变短或变长（复制与额外显存压力抵掉了省下的 kernel，否定这里的估计）；nsys 里 fwd_h 的次数没有变（槽没有被用上，看日志里的 `not kept` 与捕获那一行）。日志有捕获那一行时结论无效而不是否定（第一次训练前向就被捕获了）。
+
+## 冻结专家的输入梯度走 FP8（T151）
+
+包 P23 的 N5i-4。T112 让冻结的路由专家前向走 E4M3（激活按张量、权重按专家各一个 scale），但输入梯度 dX = dH·W_e 仍是上游的 BF16 分组 GEMM（`moe_grouped_gemm_{gate_up,down}_backward`），所以 BF16 专家一直留在卡上，旁边再放一份 FP8 前向图像。LFM2-8B-A1B（22 个 MoE 层 × 32 专家，gate_up 3584×2048、down 2048×1792，7.75e9 参数）：BF16 15.50 GB，T112 之后 23.25 GB。
+
+### 做法
+
+`SUROGATE_FORK_MOE_FP8_DGRAD`（每个进程读一次；不设、空或 `0` 是上游；其他值在建配置时由 `surogate/_fork/switch_values.py` 拒绝，原生端再抛出 `std::invalid_argument` 并写出变量名）：
+
+| 值 | 做法 | 每个冻结专家权重（E×N×K）常驻 |
+|---|---|---|
+| `0` | 上游：BF16 dgrad | BF16 2ENK（T112 打开时再加前向图像，3ENK） |
+| `1` | gate_up 与 down 的反向先问 `CompiledExecutor::fork_moe_fp8_dgrad`：在执行器的 MoE FP8 缓存里再挂一份 W^T 图像（E×K×N，键为 `<权重名>#fork_T151_wT`），第一次用时把每个专家的前向图像逐字节转置（上游的 `transpose` kernel；E4M3 的舍入与转置可交换，码与每专家的 scale 都不变）；dH 按整个张量一个 scale 量化成 E4M3（上游的 `abs_max` + `quantize_with_abs_max`，与 T112 量化前向的行相同）；再调用 T112 的 `grouped_forward`，形状对调（输出宽度是前向的 K，收缩维是前向的 N）：D_e = s_w[e]·s_dh·dH_e·(W^T_e)^T，舍入一次到 BF16，覆盖 d_input（BF16 路径的 beta 也是 0） | BF16 + 两份图像，4ENK |
+| `release` | 同 `1`，另外在常驻量化冻结 base（T113/T114）之下不留冻结专家的 BF16：store 构造时不给存储，第一次编译时判定，导入时从一个临时 BF16 缓冲建好两份图像再释放缓冲 | 两份图像，2ENK（与上游只有 BF16 时一样大，比 T112 少 1ENK） |
+
+没有新 kernel：用的就是 T112 编译出的那一个 CUTLASS 实例（`moe_fp8_bs_gemm.cu` 没有改），布局检查用对调后的形状核对它的步长。上游文件里只有三处：`compiled_ops.h` 的成员声明，两个反向 op 在 QLoRA 刷新、权重梯度和 skip/compact 置零分支之后、BF16 dgrad 之前的一个分支。其余在 `fork/native/include/surogate_fork/moe_fp8_dgrad.h`（全部决定，纯 C++）、`moe_fp8_dgrad_dispatch.h`、`fork/native/src/moe_fp8_dgrad_dispatch.cpp`，以及 `frozen_base_storage.cpp` 的专家分支和 `moe_fp8_bs_dispatch.cpp`（T112）的两处。
+
+留给 BF16 dgrad 的情况（每个原因打印一次 `[fork T151] BF16 dgrad kept: …`）：T112 没开、不是 BF16、专家被压缩、EP 或 LLEP、有 QLoRA provider（它的刷新会重写前向图像，W^T 就过期了）、没有图像条目或预算放不下 W^T、N 或 K 不是 16 的倍数、没有行、设备没有 sm_120 的 kernel 映像。跑过的每个形状打印一次 `[fork T151] fp8 dgrad ran: experts=… n=… k=…`。
+
+`release` 的要求：`SUROGATE_FORK_FROZEN_BASE_STORAGE=quantized_resident` 或 `quantized_resident_lean`（因此要 LoRA，以及 fp8-hybrid 或 CUTLASS 的 nvfp4 配方）、`SUROGATE_FORK_MOE_EXPERT_GEMM=fp8_bs`、`SUROGATE_FP8_MOE_WEIGHT_CACHE=1`，没有 EP、没有 rollout parity，设备映像里有真正的 sm_120 分组 kernel。合格的权重：冻结、BF16、rank 3、每个专家一个槽位、两个维度都是 16 的倍数，编译后的图里只作为 gate_up/down 分组 GEMM 的权重操作数被读（前向的输入 1 要有 FP8 grouped 能力，反向的输入 2）。第一次编译时打印一行：`[fork T151] release: N stacked expert weights without BF16 (… MiB), FP8 forward and W^T images … MiB; kept BF16: …`，或 `[fork T151] release cannot act: <原因>; the BF16 experts stay`。不合格的专家在 arena 分配之前拿到存储，与 T113 的不合格权重一样。
+
+读 BF16 专家的地方，`release` 之下逐处：前向的配方分支（T112 的 `try_forward` 在图像已建好时不再需要 `ctx.weights`；它拒绝一个已释放的权重时抛出，不回退）；反向 dgrad（`fork_moe_fp8_dgrad` 拒绝时抛出）；GLM/MoE rollout parity 的分组 kernel、EP 与 LLEP 的切片（转换时拒绝 release）；QLoRA 的选择性反量化（T113 拒绝 QLoRA）；可训练专家的权重梯度（冻结的不算）；导出（按 `import_weights` 的步骤从文件重读：逐专家合并 adapter、gate-first 的两半换回运行时的顺序，导出代码再换回去）；GRPO 的共享 base（T113 一律拒绝）。
+
+### 结果不同：误差
+
+不是逐位相同：dH 与 W 都换成 3 位尾数的 E4M3。`moe_fp8_dgrad.h` 写出一个最坏情况的界：每个元素的舍入误差 ≤ 2^-4|x|（缩放后 ≥ 2^-6 时）或 ≤ 2^-10·s（次正规），按 |h|·|w| 累加，再加累加器 (N+1)·2^-21·Σ|h||w| 与一次 BF16 输出舍入 2^-8。主机上的 float64 oracle（`test_moe_fp8_dgrad.py`，按 GPU 路径的顺序：整张量的 dH scale、每专家的 W scale、转置后的码、不均匀路由加一个空专家、epilogue (s_w·s_dh)·acc 舍入到 BF16；E4M3 的舍入与 `cuda_fp8.h` 的主机转换逐值比较过）：
+
+| 形状（LFM2-8B-A1B，8 专家、384 行） | dH | FP8 相对误差（Frobenius） | BF16 路径 | 最大误差 / 界 |
+|---|---|---|---|---|
+| gate_up（N 3584，K 2048） | 高斯 | 3.75% | 0.166% | 0.039 |
+| gate_up | 行范数跨约 1e6、1% 的元素 30 倍尖峰 | 3.55% | 0.166% | 0.093 |
+| down（N 2048，K 1792） | 高斯 | 3.75% | 0.166% | 0.047 |
+| down | 同上的重尾 | 3.64% | 0.164% | 0.122 |
+
+命令：`PYTHONPATH=. $FORK_PY -m pytest -q -s -p no:cacheprovider fork/patches/tests/native/test_moe_fp8_dgrad.py -k "bound or carried"`。每个元素都在界内；但这个界对随机符号的数据很松（界的中位数是 |y| 的 5.6–7.4 倍，因为 |y| 有抵消而界是绝对值之和），所以它不能单独发现布局错误：测试用相对误差（错的专家图像约 1.4，对的 0.04）。误差经过 SwiGLU 反向带进 gate_up 的 LoRA B 梯度，相对大小不变（线性，< 6%）。
+
+按张量一个 scale 的代价：token 行范数的跨度到约 1e4 时每行的量化误差仍约 2.7%（99 分位 < 3%）；跨度超过约 1e5（σ = 2.5 的对数正态）时小的行落进次正规或变成 0（512 行里有 20 行误差超过 50%）。dH 在 22 层里真实的跨度没有量过：卡上的 loss 对齐实验才是判据。按块（1×32 UE8M0）或按行的 scale 要新的分组 kernel 或一次按行缩放 dX 的额外 pass，没有做。
+
+### 显存（按代码计算，未测量）
+
+主机检查 `moe_fp8_dgrad_check` 的 `info` 行（LFM2-8B-A1B 的全部专家权重）：上游 15.50 GB；T112 23.25 GB；`1` 31.00 GB；`release` 15.50 GB（只多每专家 16 字节的 scale），比 T112 少 7.75 GB。`1` 在 32 GB 卡上放不下这个模型（只用于专家小得多的模型或检查 dgrad 本身），`release` 才是这个模型的用法。`1` 的 W^T 在第一次反向时分配并计入 `SUROGATE_FP8_MOE_CACHE_BUDGET_MB`（两份图像都要放得下：LFM2 约 14800 MiB），与 T112 的前向图像一样要求第一步不在捕获之中（T20 的预热是 eager 的）；`release` 的两份图像在导入时建好，不经过预算检查。每次调用另从运行状态的栈借 rows × N 字节的 E4M3 dH、一个 stats 块与 T112 的参数数组和 tensor map workspace，发射之后归还。
+
+### 速度（估计，未测量）
+
+分析给出的数（包 P23 的账目，没有在卡上测过）：专家 dgrad 在 BF16 的 120–175 TF 下是 45–66 ms 每个 micro-step（4096 token、top-4、16k 行），FP8 若达到 T112 假设的 380–410 TF 是 19–21 ms。dH 的量化没有融合：读两次（abs_max 与 quantize）、写一次 E4M3，每个元素 5 字节，16k 行时 gate_up 0.29 GB、down 0.17 GB，22 层 10.1 GB，按 1.79 TB/s 约 5.7 ms。合计每个 micro-step −18 到 −41 ms；分组 FP8 的速率本身还没有测（T111 的 `moe … fp8_bs_speedup_cold` 先看）。`release` 不再有 BF16 副本，显存的 7.75 GB 可以给激活。
+
+### 与其他开关
+
+- T112：必需；回放走 T112 的同一前向。T113/T114：`release` 必需；稠密权重的分支不变，专家的图像在 MoE 缓存里，不在 `mFP8WeightCache`，T114 的 lean 规则不作用于专家（两份图像都留）。T35 的分层计划只排稠密权重。
+- T93（`recompute: auto`）与 T100（自动 micro-batch）：探测训练器同样构造、编译、`init_weights`，所以 `release` 下读到的空闲显存已是释放后的状态；`1` 的 W^T 在第一次反向时分配，探测训练器跑过几步，也已计入。
+- T117、T130、T133（按余量分配的保留槽位）：`release` 的图像在导入时就有，槽位计划看得到；`1` 的 W^T 在第一次反向才分配，而这些计划在第一次前向之前按空闲显存定，可能因此 OOM（T112 的前向图像也是第一次前向时才分配，问题相同）。与它们一起时用 `release`。
+- T132（不重算时反向重建 X 与 A）：重建在 down 反向之前，钩子在它之后、只读 dH 与权重，互不影响；T30/T31 的回放只涉及前向。
+- T107、T108、T109、T134（LM 头）、T131、T135（可训练稠密权重）、T136（解码图）：不接触专家。T121、T122、T137（cpu_training）：有 weight manager，T113 拒绝，所以 `release` 不能用；`1` 与 T112 一样在每次调用时读当时的权重。
+- T26：可训练的专家没有图像，dgrad 留在 BF16。T25（GPT-OSS 预量化）：skip 分支在钩子之前，权重也不是 BF16。T3：只给可训练专家，与此无关。
+- co-located GRPO：T113 拒绝共享 base，所以 `release` 不行；`1` 时服务读的 BF16 仍在。
+- 卡片的组合行（`ALL-*`）都不是 MoE 模型，没有一行涉及 T151。
+
+### 没有做的：N5i-3
+
+把专家 LoRA 的增量折进 swiglu、combine 与 permute 反向（同一个包的 N5i-3，估计 −8 到 −10 ms 每个 micro-step）没有做：它要把通用的 elementwise swiglu 改写成按专家行分块的 kernel，是另一项大工作，与这里的 dgrad 不共用代码，T151 之后收益不变，留给单独的 topic。
+
+### 在 RTX 5090 上检查
+
+都未做。`fork/card/experiments.toml` 的 `T151-lfm2-release`（速度与显存）和 `T151-lfm2-quality`（500 步 loss 对齐）。手动：
+
+```bash
+# A：fp8-hybrid + T112 + T113；B：再加 T151 release。B=2、GA=4，examples/sft/lfm2/lfm25-lora-fp8.yaml
+export SUROGATE_FORK_MOE_EXPERT_GEMM=fp8_bs SUROGATE_FP8_MOE_WEIGHT_CACHE=1 SUROGATE_FP8_MOE_CACHE_BUDGET_MB=16384
+export SUROGATE_FORK_FROZEN_BASE_STORAGE=quantized_resident
+surogate sft examples/sft/lfm2/lfm25-lora-fp8.yaml                                   # A
+SUROGATE_FORK_MOE_FP8_DGRAD=release surogate sft examples/sft/lfm2/lfm25-lora-fp8.yaml  # B
+```
+
+证实：B 的日志有 `[fork T151] release: 44 stacked expert weights without BF16` 与两行 `fp8 dgrad ran`（gate_up 与 down 各一个形状），没有 `BF16 dgrad kept` 与 `release cannot act`；显存峰值比 A 低约 7 GiB（7.75 GB 的 BF16 专家）；步时间更短；500 步的 loss 与 A 的曲线在 A 两次运行的波动之内。否定：峰值不降（专家没有被释放：看那一行的原因）；步时间不变或更长（看 T111 的 `moe` 行：分组 FP8 kernel 本身是否比 BF16 快，以及 nsys 里每层反向的 GemmGrouped 是否换成了 FP8）；loss 明显高于 A（per-tensor 的 dH scale 不够，dH 的行范数跨度超出约 1e4，需要按块或按行的 scale）。

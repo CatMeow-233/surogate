@@ -1059,6 +1059,10 @@ void CompiledExecutor::dispatch_moe_grouped_gemm_gate_up_backward(const Compiled
 
     if (skip_base_backward || (weight_is_compact && compact.active_experts.empty())) {
         zero_d_input();
+    } else if (fork_moe_fp8_dgrad(op, d_gate_up, *d_input_ptr, weights, expert_offsets_ptr->get<int>(),
+                                  num_experts, 2 * intermediate_size, hidden_size, weight_is_compact,
+                                  llep_weight_ptrs != nullptr)) {
+        // fork ledger T151: d_input computed on FP8 (opt-in)
     } else if (d_gate_up.DType == ETensorDType::BF16) {
         moe_grouped_gemm_gate_up_backward(d_input_ptr->get<nv_bfloat16>(),
                                           d_gate_up.get<nv_bfloat16>(),

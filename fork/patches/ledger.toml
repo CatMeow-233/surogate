@@ -4400,3 +4400,64 @@ tests = [
     "fork/patches/tests/grpo/test_keep_attention_colocate.py",
 ]
 conflict_history = []
+
+[[topic]]
+id = "T151"
+title = "frozen routed experts: the input gradient on T112's FP8 grouped kernel, and the BF16 expert copy released"
+commits = []
+switch = "SUROGATE_FORK_MOE_FP8_DGRAD=0|1|release (default unset, empty or 0: upstream's BF16 dgrad; read once per process, any other value throws std::invalid_argument naming the variable, and surogate/_fork/switch_values.py refuses it when the configuration is built). 1: the gate_up/down backward compute d_input on T112's grouped kernel (needs SUROGATE_FORK_MOE_EXPERT_GEMM=fp8_bs, SUROGATE_FP8_MOE_WEIGHT_CACHE=1 and a SUROGATE_FP8_MOE_CACHE_BUDGET_MB that holds both images); release: also no BF16 copy of the frozen stacked experts (needs SUROGATE_FORK_FROZEN_BASE_STORAGE=quantized_resident or quantized_resident_lean, so the fp8-hybrid or CUTLASS nvfp4 recipe and LoRA). One stderr line when on, one per reason when a call keeps the BF16 dgrad, one per shape that ran, and at the first compile one line saying what the release did or why it cannot act. Results differ from BF16 (E4M3 operands), hence off"
+# Package P23 (idea N5i-4, with the skeptics' correction that block-scaled dH needs a new kernel: this is the
+# per-tensor form on T112's existing kernel). T112 runs the frozen-expert forward on E4M3 but the dgrad stays the BF16
+# grouped GEMM (moe_grouped_gemm_{gate_up,down}_backward), so the BF16 experts (LFM2-8B-A1B: 15.50 GB) stay resident
+# beside the forward image (7.75 GB). The backward now asks CompiledExecutor::fork_moe_fp8_dgrad first (one branch in
+# each op, after the QLoRA refresh, the weight gradient and the skip/compact zero branch, before the BF16 dgrad): it
+# attaches the forward image (filled from BF16 if T112 has not yet) and a second cache entry under
+# transposed_key(name) holding W^T (E x K x N), built once by transposing each expert's forward image byte for byte
+# (upstream's transpose kernel; the codes and the per-expert scale are the same), quantizes dH to E4M3 with one
+# per-tensor scale (abs_max + quantize_with_abs_max, as T112 does the forward rows) and calls T112's grouped_forward
+# with the shapes swapped (output width the forward K, contraction the forward N): D_e = s_w[e] s_dh dH_e (W^T_e)^T
+# into d_input, overwritten as the BF16 path's beta = 0 does. No new kernel: the same CUTLASS instance
+# (moe_fp8_bs_gemm.cu is unchanged), the layout check evaluates its strides with the swapped shapes. Declines (BF16
+# dgrad): T112 off, not BF16, compacted experts, EP or LLEP, a QLoRA provider (its refresh rewrites the forward image),
+# no image entry or no room for W^T within the budget, N or K not a multiple of 16, no rows, no sm_120 kernel image.
+# With release, frozen_base_storage.cpp gives the stacked gate_up/down experts the dense weights' treatment: deferred
+# at the store's construction (moe_fp8_dgrad.h deferred_at_construction), judged at the first compile (release_refusal:
+# T112, the MoE cache env, EP, rollout parity, the device's kernel image; expert_ineligible_reason: frozen BF16 rank 3,
+# one slot per expert, 16-aligned, read only as the weight operand of the gate_up/down ops, forwards with the FP8 grouped
+# capability), both images built at import from the one transient buffer (fork_frozen_base_fill's expert branch, into
+# the executor's MoE FP8 cache, which the ops attach without a budget check), export reloads a released expert with
+# import_weights' per-expert adapter merge and gate-first swap. T112's try_forward no longer needs ctx.weights when the
+# image is built, and throws instead of falling back when a released weight's FP8 forward declines; the backward hook
+# throws likewise. Memory per frozen expert weight (E x N x K): BF16 2ENK, T112 3ENK, 1: 4ENK, release: 2ENK (the
+# BF16 figure; 7.75 GB less than T112 on LFM2-8B-A1B). Error (host float64 oracle, not the card): about 3.7% relative
+# Frobenius error of d_input against 0.17% for the BF16 path, inside a worst-case bound (moe_fp8_dgrad.h); the
+# per-tensor scale keeps token rows whose norms spread up to about 1e4, beyond about 1e5 small rows fall to the
+# subnormals or zero. Speed estimate (the analysis, not measured): expert dgrad 45-66 ms at BF16 rates to 19-21 ms if
+# the grouped FP8 kernel reaches 380-410 TF, plus the unfused dH quantization (reads dH twice, writes E4M3: 5 bytes an
+# element, 0.46 GB a layer at 16k rows, 10.1 GB, about 5.7 ms a micro-step): -18 to -41 ms per micro-step. Not done:
+# block or per-row dH scales (a new grouped kernel or a row-rescale pass), N5i-3 (the fused expert LoRA). GPU-unverified.
+files = [
+    "csrc/src/runtime/executor/compiled_ops.h",           # the member declaration (shared with T34, T36, T37, T102, T117, T130, T132, T133)
+    "csrc/src/runtime/ops/moe_grouped_gemm_down.cpp",     # the branch before the BF16 dgrad (shared with T112)
+    "csrc/src/runtime/ops/moe_grouped_gemm_gate_up.cpp",  # the branch before the BF16 dgrad (shared with T112)
+]
+fork_files = [
+    "fork/native/cmake/fork_native.cmake",
+    "fork/native/include/surogate_fork/moe_fp8_dgrad.h",
+    "fork/native/include/surogate_fork/moe_fp8_dgrad_dispatch.h",
+    "fork/native/src/moe_fp8_dgrad_dispatch.cpp",
+    "fork/native/src/moe_fp8_bs_dispatch.cpp",       # a released weight's forward, and no fallback for it (shared with T112)
+    "fork/native/src/frozen_base_storage.cpp",       # the stacked experts' branch (shared with T113, T114)
+    "fork/native/tests/host/moe_fp8_dgrad_check.cpp",
+    "fork/native/tests/host/moe_fp8_dgrad_layout_check.cu",
+    "fork/patches/tests/native/test_moe_fp8_dgrad.py",
+    "fork/patches/tests/native/test_gpt_oss_prequant_dgrad.py",  # the skip branch pin allows this branch (shared with T25)
+    "surogate/_fork/switch_values.py",               # the start-up refusal (shared with T34-T37, T70, T92, T117, T122)
+]
+tests = [
+    "fork/patches/tests/native/test_moe_fp8_dgrad.py",
+    "fork/patches/tests/native/test_gpt_oss_prequant_dgrad.py",
+    "fork/patches/tests/native/test_frozen_base_storage.py",
+    "fork/patches/tests/native/test_fp8_matrix_rate.py",
+]
+conflict_history = []

@@ -734,6 +734,13 @@ git log --oneline HEAD..MERGE_HEAD -- <文件>                # 上游改了什�
 - 解决：以上游为准，再放回这几处。restore 必须在输出分配（`out_val`、`state_val`、`out_ptr`、`final_state_ptr`）之后、L2 norm 与 decode/parity 分支之前；反向那一行必须紧挨在 T102 的调用之前（`test_gdn_keep.py` pin 住）。上游改了 GDN 前向 kernel 的序言或逐文档循环时先按 T102 的条目处理，再跑 `test_gdn_varlen.py` 的 kept 比较：上游让 fwd_h 的 H/VNew 依赖最终状态的写入、加入原子操作或让前向与反向用不同的 tile 时，保留的字节不再等于反向重算的字节，先关掉再重新判断。上游改了 GDN op 的共享策略（让回放不再运行这个 op，或保存了核心的 o）时，回放一半的收益已经由上游拿到，只剩反向的 fwd_h；上游自己保留 H/VNew 时删去 T133。上游改了 `init_compiled_execution` 的开头时，检查仍在建执行器时、任何前向之前运行。`graph_executor.cpp` 里 T117 在前向之前建 W^T 图像的两行同时问 `gdn_keep::may_keep`：上游改了 FP8 缓存的建立时机（例如在第一次前向之前全部建好）时，两处一起删掉。T93 的 `blockers`（`surogate/_fork/recompute_auto.py`）与 T100 的一样有一项 T133 的条件，开关改名时一起改。
 - 测试：`fork/patches/tests/native/test_gdn_keep.py` 与 `test_gdn_varlen.py`（`fork/dev test patches`，不需要 GPU；后者需要 Triton 与 CPU 的 torch，有 GPU 时多一项 GPU 上的逐位检查）；`test_micro_batch_auto.py`、`fork/patches/tests/grpo/test_keep_attention_colocate.py`。
 
+### T151 冻结专家的输入梯度走 FP8（`SUROGATE_FORK_MOE_FP8_DGRAD=1|release`，默认关闭，需要 T112；`release` 还需要 T113/T114）
+
+- 文件：`csrc/src/runtime/ops/moe_grouped_gemm_down.cpp` 与 `moe_grouped_gemm_gate_up.cpp` 各一处：反向里 `zero_d_input();` 那个分支之后、BF16 的 `moe_grouped_gemm_*_backward` 之前加一个 `else if (fork_moe_fp8_dgrad(...))` 空分支（注释 `fork ledger T151`）；`csrc/src/runtime/executor/compiled_ops.h` 一处成员声明（T133 的成员之后）。与 T112 共用这两个 op 文件，hook 不相邻。代码在 `fork/native/src/moe_fp8_dgrad_dispatch.cpp`、`fork/native/include/surogate_fork/moe_fp8_dgrad.h`，`frozen_base_storage.cpp` 的专家分支（T113/T114 的文件）与 `moe_fp8_bs_dispatch.cpp`（T112 的文件）。原因与 5090 检查见 [performance.md](performance.md#冻结专家的输入梯度走-fp8t151)。
+- 反向回放：还没有做；照“测量依据”的方法补上，记进 T151 的 `conflict_history`。
+- 解决：以上游为准，再把分支放回 `zero_d_input()` 分支之后、BF16 dgrad 之前，并保持在 QLoRA 刷新（`refresh_moe_experts_if_needed`）与 `backward_moe_base_weights` 之后（`test_moe_fp8_dgrad.py` pin 住顺序）。down 反向传 `expert_offsets_ptr`（`const int*`），gate_up 反向传 `expert_offsets_ptr->get<int>()`：上游改了这两个变量的类型时跟着改。上游的 BF16 dgrad 是 beta = 0 的覆盖写；上游改成累加进 d_input（例如与 LoRA 的输入梯度合并）时，FP8 路径也要改成累加，否则结果错。上游改了 `transpose(dst, src, rows, cols)` 的约定、`MoEFP8WeightCacheEntry` 或 `attach_moe_fp8_cache` 的预算规则时，W^T 图像的建法与键一起改。上游自己给专家加了 FP8 dgrad 或释放 BF16 专家的路径时，比较两种做法，再决定是否删去 T151。
+- 测试：`fork/patches/tests/native/test_moe_fp8_dgrad.py`（`fork/dev test patches`，不需要 GPU；nvcc 与 CUTLASS 在时多一项布局检查，CUDA 头文件在时多一项 E4M3 舍入的比较）。
+
 ### 移动过的上游笔记与删除的文件
 
 - 上游修改已移动的笔记：没有冲突，修改合入 `docs/upstream-notes/` 中的文件。

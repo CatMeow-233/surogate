@@ -45,6 +45,8 @@ function(surogate_fork_configure_common target)
     target_sources(${target} PRIVATE
         "${SUROGATE_FORK_NATIVE_DIR}/src/moe_fp8_bs_gemm.cu"
         "${SUROGATE_FORK_NATIVE_DIR}/src/moe_fp8_bs_dispatch.cpp")
+    # T151: frozen expert input gradients on the T112 kernel (the gate_up/down backward call it)
+    target_sources(${target} PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/src/moe_fp8_dgrad_dispatch.cpp")
     # T121-T123: resident block gradients, the pipelined CPU update and the norms taken during the last backward
     target_sources(${target} PRIVATE
         "${SUROGATE_FORK_NATIVE_DIR}/src/cpu_grad_resident.cu"

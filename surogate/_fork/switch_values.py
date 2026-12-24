@@ -1,4 +1,4 @@
-"""Start-up check of fork switch values that the native code reads late (ledger T34-T37, T70, T92, T117, T122).
+"""Start-up check of fork switch values that the native code reads late (ledger T34-T37, T70, T92, T117, T122, T151).
 
 The native readers of these variables run at the first forward, the first backward or the first optimizer step,
 after the model is loaded (for cpu_training after the whole host load; for T70's seed inside the full-step capture).
@@ -66,6 +66,8 @@ SWITCHES = {
     "SUROGATE_FORK_KEEP_ATTENTION_MARGIN_MIB": (_count(1 << 40), MIB),
     # T122 (cpu_step_pipeline.cpp parse_enabled)
     "SUROGATE_FORK_CPU_STEP_PIPELINE": (_flag, FLAG),
+    # T151 (moe_fp8_dgrad.h parse_mode)
+    "SUROGATE_FORK_MOE_FP8_DGRAD": (_choice("0", "1", "release"), "0, 1 or release (unset or empty is 0)"),
 }
 
 
