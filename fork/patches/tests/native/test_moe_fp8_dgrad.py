@@ -17,8 +17,11 @@ What runs here (no GPU):
    conversion when the CUDA headers are found.
 3. With nvcc and CUTLASS: fork/native/tests/host/moe_fp8_dgrad_layout_check.cu, the kernel's own strides with the
    swapped shapes against the backward buffers and the W^T image, and a product through those layouts.
-4. Source pins: the two backward hooks, the member declaration, the CMake unit, T112's guard for a released weight,
-   the frozen base storage's expert branch, the switch table, the ledger, the documentation and the card.
+4. Source pins: the dispatch's device sequence (run_dgrad, the W^T image's copies), the GPU case
+   fork/native/tests/test-fork-moe-fp8-dgrad.cpp (integration-tests '[t151]': that sequence through the real functions
+   against upstream's BF16 dgrad on LFM2 shapes; it runs on the card, not here), the two backward hooks, the member
+   declaration, the CMake unit, T112's guard for a released weight, the frozen base storage's expert branch and its
+   "cannot act" line without the storage, the switch table, the ledger, the documentation and the card.
 
 The GPU behaviour (speed, memory, loss) is unverified here: fork/card/experiments.toml T151-* asks the RTX 5090.
 """
@@ -462,21 +465,98 @@ def test_the_member_and_the_unit_are_wired():
 
 def test_the_dgrad_reuses_t112s_kernel_with_swapped_shapes():
     src = collapse(read("fork/native/src/moe_fp8_dgrad_dispatch.cpp"))
-    assert "const md::DgradShape s = md::dgrad_shape(n, k);" in src
-    assert "call.n = s.n; call.k = s.k;" in src
-    assert "ops.w_e4m3 = wt.cached_moe_weights_e4m3->Data; ops.w_scales = wt.cached_moe_weight_scales->get<float>();" in src
-    assert "surogate_fork::moe_fp8::grouped_forward(call, ops, scratch.Data, scratch_bytes, stream)" in src
+    run = src[src.index("bool run_dgrad("):src.index("namespace { /// Each distinct key once per process")]
+    assert "const DgradShape s = dgrad_shape(n, k);" in run
+    assert "call.n = s.n; call.k = s.k;" in run
+    assert "ops.w_e4m3 = wt_codes; ops.w_scales = wt_scales;" in run
+    assert "ops.inp_e4m3 = dh_codes; ops.inp_scale = dh_scale;" in run
+    assert "ops.out_bf16 = d_input; ops.expert_offsets = expert_offsets;" in run
+    assert "return surogate_fork::moe_fp8::grouped_forward(call, ops, scratch, scratch_bytes, stream);" in run
+    # dH quantized as T112 quantizes the forward rows
+    assert ("abs_max(dh_amax, d_output, elems, dp, stream); quantize_with_abs_max(static_cast<__nv_fp8_e4m3*>("
+            "dh_codes), dh_scale, d_output, dh_amax, elems, dp, stream);") in run
     # the off path returns before touching anything else
     body = src[src.index("bool CompiledExecutor::fork_moe_fp8_dgrad("):]
     assert body.index("if (md::mode() == md::Mode::Off && !released) return false;") < body.index("attach_moe_fp8_cache")
-    # dH quantized as T112 quantizes the forward rows; the W^T image from the forward image, never from BF16
-    assert ("abs_max(q.abs_max(), d_output.get<nv_bfloat16>(), elems, mRunState.DeviceProp, stream); "
-            "quantize_with_abs_max(q.get<__nv_fp8_e4m3>(), q.scale(), d_output.get<nv_bfloat16>(), q.abs_max(), "
-            "elems, mRunState.DeviceProp, stream);") in src
+    # the hook hands run_dgrad the W^T image (wt, not the forward image fwd) and dH's stats block
+    assert ("md::run_dgrad(d_output.get<nv_bfloat16>(), static_cast<int>(rows), num_experts, n, k, expert_offsets, "
+            "wt.cached_moe_weights_e4m3->Data, wt.cached_moe_weight_scales->get<float>(), q.Data, q.abs_max(), "
+            "q.scale(), scratch.Data, scratch_bytes, d_input.get<nv_bfloat16>(), mRunState.DeviceProp, stream);") in body
+    assert "q.Stats = stats.get<float>();" in body
+    # the W^T image from the forward image, never from BF16: codes transposed per expert, amax and the dequantizing
+    # scale copied (a scale taken from amax would be off by 448 per expert, which only the GPU test would see)
+    build = src[src.index("void build_transposed_image("):src.index("bool run_dgrad(")]
     assert ("transpose(dst + static_cast<long>(e) * per_expert, src + static_cast<long>(e) * per_expert, n, k, "
-            "stream);") in src
+            "stream);") in build
+    assert ("CUDA_CHECK(cudaMemcpyAsync(amax_t, amax, sizeof(float) * experts, cudaMemcpyDeviceToDevice, "
+            "stream));") in build
+    assert ("CUDA_CHECK(cudaMemcpyAsync(scales_t, scales, sizeof(float) * experts, cudaMemcpyDeviceToDevice, "
+            "stream));") in build
+    assert build.count("cudaMemcpyAsync(") == 2
     # upstream's transpose(dst, src, rows, cols): dst is (cols, rows)
     assert "@param[out] dst Destination array of shape (cols, rows)." in read("csrc/src/kernels/transpose.cu")
+
+
+GPU_TEST = "fork/native/tests/test-fork-moe-fp8-dgrad.cpp"
+
+
+def test_the_gpu_test_runs_the_hooks_device_sequence_against_upstreams_bf16_dgrad():
+    cmake = read("fork/native/cmake/fork_native.cmake")
+    block = cmake[cmake.index("if(TARGET integration-tests)"):cmake.index("if(TARGET dsl-run-state-tests)")]
+    assert '"${SUROGATE_FORK_NATIVE_DIR}/tests/test-fork-moe-fp8-dgrad.cpp"  # T151' in block
+    t = collapse(read(GPU_TEST))
+    seq = [
+        "md::fill_forward_image(d_w, experts, n, k, codes, amax, scales, dp, stream);",
+        "md::build_transposed_image(codes, amax, scales, experts, n, k, codes_t, amax_t, scales_t, stream);",
+        "md::run_dgrad(d_dh, rows, experts, n, k, d_offsets, codes_t, scales_t, dh_codes, dh_stats, "
+        "Tensor::aligned_scale(dh_stats), scratch, scratch_bytes, out_fp8, dp, stream);",
+        "moe_grouped_gemm_gate_up_backward(out_bf16, d_dh, d_w, d_offsets, experts, hidden, intermediate, cublas,",
+        "moe_grouped_gemm_down_backward(out_bf16, d_dh, d_w, d_offsets, experts, hidden, intermediate, cublas, stream,",
+    ]
+    pos = [t.index(x) for x in seq]
+    assert pos == sorted(pos)
+    # LFM2-8B-A1B's shapes, the executor's (n, k) per op, an empty expert, per-expert weight scales
+    assert 'Shape{"gate_up", true, 2 * 1792, 2048}, Shape{"down", false, 2048, 1792}' in t
+    assert "const int hidden = k, intermediate = n / 2;" in t and "const int hidden = n, intermediate = k;" in t
+    assert "const std::vector<int> counts = {75, 0, 33, 61, 7, 90, 46, 72};" in t
+    assert "const float s = 0.02f * static_cast<float>(1 + e);" in t
+    # the expectation: the FP8 path ran (> 0.5 %) and stays within the FP8 error (< 8 %), per expert too
+    assert "CHECK(err.total > 0.005);" in t and "CHECK(err.total < 0.08);" in t
+    assert "CHECK(err.per_expert[e] < 0.08);" in t
+    assert 'SKIP("no CUDA device with the sm_120 grouped FP8 kernel (T112)");' in t
+    # the executor passes these shapes: gate_up n = 2 * intermediate, k = hidden; down n = hidden, k = intermediate
+    gate_up = collapse(read("csrc/src/runtime/ops/moe_grouped_gemm_gate_up.cpp"))
+    assert "num_experts, 2 * intermediate_size, hidden_size, weight_is_compact," in gate_up
+    down = collapse(read("csrc/src/runtime/ops/moe_grouped_gemm_down.cpp"))
+    assert "num_experts, hidden_size, intermediate_size, weight_is_compact, llep_weight_ptrs != nullptr)" in down
+
+
+def test_the_start_up_line_does_not_claim_the_release():
+    src = collapse(read("fork/native/src/moe_fp8_dgrad_dispatch.cpp"))
+    assert "the frozen base storage releases the BF16 experts" not in src
+    assert ('"; the frozen base storage may release the BF16 experts (its first-compile line says " "whether it '
+            'did)"') in src
+
+
+def test_release_without_the_frozen_base_storage_prints_cannot_act():
+    src = collapse(read("fork/native/src/frozen_base_storage.cpp"))
+    conv = src[src.index("void GraphExecutor::fork_frozen_base_convert(bool in_capture) {"):]
+    bf16 = conv[conv.index("if (m == fb::Mode::Bf16) {"):]
+    bf16 = bf16[:bf16.index("return; }") + len("return; }")]
+    assert ("if (surogate_fork::moe_fp8_dgrad::mode() == surogate_fork::moe_fp8_dgrad::Mode::Release) {") in bf16
+    assert "surogate_fork::moe_fp8_dgrad::ReleaseRun expert_run = fb::expert_release_run();" in bf16
+    assert "const char* why = surogate_fork::moe_fp8_dgrad::release_refusal(expert_run);" in bf16
+    assert '"[fork T151] release cannot act: %s; the BF16 experts stay' in bf16
+    assert bf16.index("release cannot act") < bf16.index("mForkFrozenBaseDone = true; return; }")
+    # expert_release_run sets frozen_base_on from the storage mode, so the refusal names the storage switch
+    run = src[src.index("surogate_fork::moe_fp8_dgrad::ReleaseRun expert_release_run() {"):]
+    assert "r.frozen_base_on = mode() != Mode::Bf16;" in run[:run.index("return r;")]
+    header = collapse(read("fork/native/include/surogate_fork/moe_fp8_dgrad.h"))
+    refusal = header[header.index("inline const char* release_refusal(const ReleaseRun& r) {"):]
+    assert refusal.index('if (r.mode != Mode::Release)') < refusal.index("if (!r.frozen_base_on) {") < refusal.index(
+        "if (r.expert_parallel)")
+    assert ('return "release needs SUROGATE_FORK_FROZEN_BASE_STORAGE=quantized_resident or '
+            'quantized_resident_lean";') in refusal
 
 
 def test_the_forward_image_is_filled_as_t112_fills_it():
@@ -539,9 +619,11 @@ def test_ledger_docs_and_card():
         "csrc/src/runtime/ops/moe_grouped_gemm_gate_up.cpp",
     }
     for f in ("fork/native/include/surogate_fork/moe_fp8_dgrad.h", "fork/native/src/moe_fp8_dgrad_dispatch.cpp",
-              "fork/native/tests/host/moe_fp8_dgrad_check.cpp", "fork/native/tests/host/moe_fp8_dgrad_layout_check.cu"):
+              "fork/native/tests/host/moe_fp8_dgrad_check.cpp", "fork/native/tests/host/moe_fp8_dgrad_layout_check.cu",
+              GPU_TEST):
         assert f in topic["fork_files"], f
     assert "fork/patches/tests/native/test_moe_fp8_dgrad.py" in topic["tests"]
+    assert GPU_TEST in topic["tests"]
     doc = read("fork/docs/performance.md")
     assert "## 冻结专家的输入梯度走 FP8（T151）" in doc
     assert "| [冻结专家的输入梯度走 FP8](#冻结专家的输入梯度走-fp8t151) | T151 |" in doc
@@ -553,3 +635,6 @@ def test_ledger_docs_and_card():
         assert row["class"] == "different"
         assert any("fp8 dgrad ran" in p for p in row["b_expect"])
         assert row["refute"]
+        # the GPU case runs before the A/B runs (a scale or image error would otherwise hide in the loss tolerance)
+        assert {"name": "integration-moe-fp8-dgrad", "cmd": ["{tool.integration_tests}", "[t151]"],
+                "expect": "All tests passed", "reject": "No test cases matched"} in row["checks"]

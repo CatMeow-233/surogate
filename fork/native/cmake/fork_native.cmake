@@ -80,6 +80,7 @@ function(_surogate_fork_attach_tests)
             "${SUROGATE_FORK_NATIVE_DIR}/tests/test-fork-lmhead-passes.cu"
             "${SUROGATE_FORK_NATIVE_DIR}/tests/test-fork-flash-intgrid.cu"   # T115
             "${SUROGATE_FORK_NATIVE_DIR}/tests/test-fork-embed-split.cu"     # T137
+            "${SUROGATE_FORK_NATIVE_DIR}/tests/test-fork-moe-fp8-dgrad.cpp"  # T151
         )
     endif()
     if(TARGET dsl-run-state-tests)

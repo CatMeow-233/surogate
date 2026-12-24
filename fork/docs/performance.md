@@ -3944,7 +3944,7 @@ nsys profile -t cuda --stats=true ...   # 两侧各一次：gdr_vl_* 的次数�
 
 留给 BF16 dgrad 的情况（每个原因打印一次 `[fork T151] BF16 dgrad kept: …`）：T112 没开、不是 BF16、专家被压缩、EP 或 LLEP、有 QLoRA provider（它的刷新会重写前向图像，W^T 就过期了）、没有图像条目或预算放不下 W^T、N 或 K 不是 16 的倍数、没有行、设备没有 sm_120 的 kernel 映像。跑过的每个形状打印一次 `[fork T151] fp8 dgrad ran: experts=… n=… k=…`。
 
-`release` 的要求：`SUROGATE_FORK_FROZEN_BASE_STORAGE=quantized_resident` 或 `quantized_resident_lean`（因此要 LoRA，以及 fp8-hybrid 或 CUTLASS 的 nvfp4 配方）、`SUROGATE_FORK_MOE_EXPERT_GEMM=fp8_bs`、`SUROGATE_FP8_MOE_WEIGHT_CACHE=1`，没有 EP、没有 rollout parity，设备映像里有真正的 sm_120 分组 kernel。合格的权重：冻结、BF16、rank 3、每个专家一个槽位、两个维度都是 16 的倍数，编译后的图里只作为 gate_up/down 分组 GEMM 的权重操作数被读（前向的输入 1 要有 FP8 grouped 能力，反向的输入 2）。第一次编译时打印一行：`[fork T151] release: N stacked expert weights without BF16 (… MiB), FP8 forward and W^T images … MiB; kept BF16: …`，或 `[fork T151] release cannot act: <原因>; the BF16 experts stay`。不合格的专家在 arena 分配之前拿到存储，与 T113 的不合格权重一样。
+`release` 的要求：`SUROGATE_FORK_FROZEN_BASE_STORAGE=quantized_resident` 或 `quantized_resident_lean`（因此要 LoRA，以及 fp8-hybrid 或 CUTLASS 的 nvfp4 配方）、`SUROGATE_FORK_MOE_EXPERT_GEMM=fp8_bs`、`SUROGATE_FP8_MOE_WEIGHT_CACHE=1`，没有 EP、没有 rollout parity，设备映像里有真正的 sm_120 分组 kernel。合格的权重：冻结、BF16、rank 3、每个专家一个槽位、两个维度都是 16 的倍数，编译后的图里只作为 gate_up/down 分组 GEMM 的权重操作数被读（前向的输入 1 要有 FP8 grouped 能力，反向的输入 2）。第一次编译时打印一行：`[fork T151] release: N stacked expert weights without BF16 (… MiB), FP8 forward and W^T images … MiB; kept BF16: …`，或 `[fork T151] release cannot act: <原因>; the BF16 experts stay`；没有打开冻结 base 存储（不设或 `bf16`）时同样打印这一行，原因是 `release needs SUROGATE_FORK_FROZEN_BASE_STORAGE=quantized_resident or quantized_resident_lean`。开关的启动行只说存储“可能”释放 BF16 专家，是否释放看这一行。不合格的专家在 arena 分配之前拿到存储，与 T113 的不合格权重一样。
 
 读 BF16 专家的地方，`release` 之下逐处：前向的配方分支（T112 的 `try_forward` 在图像已建好时不再需要 `ctx.weights`；它拒绝一个已释放的权重时抛出，不回退）；反向 dgrad（`fork_moe_fp8_dgrad` 拒绝时抛出）；GLM/MoE rollout parity 的分组 kernel、EP 与 LLEP 的切片（转换时拒绝 release）；QLoRA 的选择性反量化（T113 拒绝 QLoRA）；可训练专家的权重梯度（冻结的不算）；导出（按 `import_weights` 的步骤从文件重读：逐专家合并 adapter、gate-first 的两半换回运行时的顺序，导出代码再换回去）；GRPO 的共享 base（T113 一律拒绝）。
 
@@ -3988,9 +3988,10 @@ nsys profile -t cuda --stats=true ...   # 两侧各一次：gdr_vl_* 的次数�
 
 ### 在 RTX 5090 上检查
 
-都未做。`fork/card/experiments.toml` 的 `T151-lfm2-release`（速度与显存）和 `T151-lfm2-quality`（500 步 loss 对齐）。手动：
+都未做。`fork/card/experiments.toml` 的 `T151-lfm2-release`（速度与显存）和 `T151-lfm2-quality`（500 步 loss 对齐），两行都先跑 GPU 用例 `integration-tests '[t151]'`（`fork/native/tests/test-fork-moe-fp8-dgrad.cpp`）：它用钩子里同样的函数按同样的顺序（`fill_forward_image`、`build_transposed_image`、`run_dgrad`）在 LFM2 的 gate_up 与 down 形状上算 dgrad（8 个专家、不均匀路由加一个空专家、每个专家的权重 scale 不同），与上游的 BF16 dgrad 比较：总的与每个专家的相对误差都要在 8% 以内（主机 oracle 是 3.5–3.8%），总的要大于 0.5%（FP8 路径真的跑了）。W^T 图像的 scale 错了（例如拿 amax 当 scale，差 448 倍）、专家的码对错了或没有转置，误差都超过 0.5，这一项就失败；这种错误在 loss 对齐的 2% 容差里可能看不出来。手动：
 
 ```bash
+csrc/build/integration-tests "[t151]"                                                # 先过这一项
 # A：fp8-hybrid + T112 + T113；B：再加 T151 release。B=2、GA=4，examples/sft/lfm2/lfm25-lora-fp8.yaml
 export SUROGATE_FORK_MOE_EXPERT_GEMM=fp8_bs SUROGATE_FP8_MOE_WEIGHT_CACHE=1 SUROGATE_FP8_MOE_CACHE_BUDGET_MB=16384
 export SUROGATE_FORK_FROZEN_BASE_STORAGE=quantized_resident

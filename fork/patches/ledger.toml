@@ -4450,11 +4450,13 @@ fork_files = [
     "fork/native/src/frozen_base_storage.cpp",       # the stacked experts' branch (shared with T113, T114)
     "fork/native/tests/host/moe_fp8_dgrad_check.cpp",
     "fork/native/tests/host/moe_fp8_dgrad_layout_check.cu",
+    "fork/native/tests/test-fork-moe-fp8-dgrad.cpp",  # the GPU case (integration-tests '[t151]')
     "fork/patches/tests/native/test_moe_fp8_dgrad.py",
     "fork/patches/tests/native/test_gpt_oss_prequant_dgrad.py",  # the skip branch pin allows this branch (shared with T25)
     "surogate/_fork/switch_values.py",               # the start-up refusal (shared with T34-T37, T70, T92, T117, T122)
 ]
 tests = [
+    "fork/native/tests/test-fork-moe-fp8-dgrad.cpp",
     "fork/patches/tests/native/test_moe_fp8_dgrad.py",
     "fork/patches/tests/native/test_gpt_oss_prequant_dgrad.py",
     "fork/patches/tests/native/test_frozen_base_storage.py",

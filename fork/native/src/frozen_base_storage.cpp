@@ -599,6 +599,17 @@ void GraphExecutor::fork_frozen_base_convert(bool in_capture) {
     }
     const fb::Mode m = fb::mode();
     if (m == fb::Mode::Bf16) {
+        // T151: without the frozen base storage the release cannot act; its line, since the one below is not reached
+        if (surogate_fork::moe_fp8_dgrad::mode() == surogate_fork::moe_fp8_dgrad::Mode::Release) {
+            surogate_fork::moe_fp8_dgrad::ReleaseRun expert_run = fb::expert_release_run();
+            expert_run.expert_parallel = mOptions.EPSize > 1;
+            expert_run.rollout_parity = mOptions.rollout_parity();
+            const char* why = surogate_fork::moe_fp8_dgrad::release_refusal(expert_run);
+            std::fprintf(stderr,
+                         "[fork T151] release cannot act: %s; the BF16 experts stay (the FP8 dgrad still runs where "
+                         "it can)\n",
+                         why ? why : "the frozen base storage is bf16");
+        }
         mForkFrozenBaseDone = true;
         return;
     }

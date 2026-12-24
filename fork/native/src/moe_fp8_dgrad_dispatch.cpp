@@ -36,7 +36,10 @@ Mode mode() {
                          "W^T image, per-tensor E4M3 gradient)%s\n",
                          kVar,
                          mode_name(parsed),
-                         parsed == Mode::Release ? "; the frozen base storage releases the BF16 experts" : "");
+                         parsed == Mode::Release
+                             ? "; the frozen base storage may release the BF16 experts (its first-compile line says "
+                               "whether it did)"
+                             : "");
         }
         return parsed;
     }();
@@ -80,6 +83,45 @@ void build_transposed_image(const void* codes,
     }
     CUDA_CHECK(cudaMemcpyAsync(amax_t, amax, sizeof(float) * experts, cudaMemcpyDeviceToDevice, stream));
     CUDA_CHECK(cudaMemcpyAsync(scales_t, scales, sizeof(float) * experts, cudaMemcpyDeviceToDevice, stream));
+}
+
+bool run_dgrad(const nv_bfloat16* d_output,
+               int rows,
+               int experts,
+               int n,
+               int k,
+               const int* expert_offsets,
+               const void* wt_codes,
+               const float* wt_scales,
+               void* dh_codes,
+               float* dh_amax,
+               float* dh_scale,
+               void* scratch,
+               std::size_t scratch_bytes,
+               nv_bfloat16* d_input,
+               const cudaDeviceProp& dp,
+               cudaStream_t stream) {
+    // dH to E4M3 with one per-tensor scale, as T112 quantizes the forward rows.
+    const long elems = static_cast<long>(rows) * n;
+    abs_max(dh_amax, d_output, elems, dp, stream);
+    quantize_with_abs_max(static_cast<__nv_fp8_e4m3*>(dh_codes), dh_scale, d_output, dh_amax, elems, dp, stream);
+
+    const DgradShape s = dgrad_shape(n, k);
+    surogate_fork::moe_fp8::Call call;
+    call.num_experts = experts;
+    call.n = s.n;
+    call.k = s.k;
+    call.total_tokens = rows;
+    call.weight_is_compact = false;
+    call.cache_attached = true;
+    surogate_fork::moe_fp8::Operands ops;
+    ops.inp_e4m3 = dh_codes;
+    ops.inp_scale = dh_scale;
+    ops.w_e4m3 = wt_codes;
+    ops.w_scales = wt_scales;
+    ops.out_bf16 = d_input;
+    ops.expert_offsets = expert_offsets;
+    return surogate_fork::moe_fp8::grouped_forward(call, ops, scratch, scratch_bytes, stream);
 }
 
 namespace {
@@ -202,39 +244,29 @@ bool CompiledExecutor::fork_moe_fp8_dgrad(const CompiledOp& op,
     }
     if (!md::entry_ready(fwd) || !md::entry_ready(wt)) return decline("an image entry is incomplete");
 
-    // dH to E4M3 with one per-tensor scale, as T112 quantizes the forward rows.
+    // dH's E4M3 codes and stats, and the grouped kernel's scratch (run_dgrad)
     const long rows = c.total_tokens;
-    const long elems = rows * n;
     Tensor q = mRunState.temp_alloc(ETensorDType::FP8_E4M3, {rows, static_cast<long>(n)}, "fork_moe_fp8_dgrad_dh");
     Tensor stats = mRunState.temp_alloc(ETensorDType::FP32, {Tensor::STATS_FLOATS}, "fork_moe_fp8_dgrad_dh_stats");
     q.Stats = stats.get<float>();
     Tensor scratch =
         mRunState.temp_alloc(ETensorDType::BYTE, {static_cast<long>(scratch_bytes)}, "fork_moe_fp8_dgrad_scratch");
-    abs_max(q.abs_max(), d_output.get<nv_bfloat16>(), elems, mRunState.DeviceProp, stream);
-    quantize_with_abs_max(q.get<__nv_fp8_e4m3>(),
-                          q.scale(),
-                          d_output.get<nv_bfloat16>(),
-                          q.abs_max(),
-                          elems,
-                          mRunState.DeviceProp,
-                          stream);
-
-    const md::DgradShape s = md::dgrad_shape(n, k);
-    surogate_fork::moe_fp8::Call call;
-    call.num_experts = num_experts;
-    call.n = s.n;
-    call.k = s.k;
-    call.total_tokens = static_cast<int>(rows);
-    call.weight_is_compact = false;
-    call.cache_attached = true;
-    surogate_fork::moe_fp8::Operands ops;
-    ops.inp_e4m3 = q.Data;
-    ops.inp_scale = q.scale();
-    ops.w_e4m3 = wt.cached_moe_weights_e4m3->Data;
-    ops.w_scales = wt.cached_moe_weight_scales->get<float>();
-    ops.out_bf16 = d_input.Data;
-    ops.expert_offsets = expert_offsets;
-    const bool ran = surogate_fork::moe_fp8::grouped_forward(call, ops, scratch.Data, scratch_bytes, stream);
+    const bool ran = md::run_dgrad(d_output.get<nv_bfloat16>(),
+                                   static_cast<int>(rows),
+                                   num_experts,
+                                   n,
+                                   k,
+                                   expert_offsets,
+                                   wt.cached_moe_weights_e4m3->Data,
+                                   wt.cached_moe_weight_scales->get<float>(),
+                                   q.Data,
+                                   q.abs_max(),
+                                   q.scale(),
+                                   scratch.Data,
+                                   scratch_bytes,
+                                   d_input.get<nv_bfloat16>(),
+                                   mRunState.DeviceProp,
+                                   stream);
 
     mRunState.temp_free(scratch);
     mRunState.temp_free(stats);
