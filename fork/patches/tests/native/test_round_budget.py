@@ -22,18 +22,22 @@ FORK_INCLUDE = REPO / "fork/native/include"
 VARS = ("SUROGATE_FORK_SERVE_ROUND_BUDGET", "SUROGATE_FORK_SERVE_ROUND_BUDGET_BASE",
         "SUROGATE_FORK_SERVE_ROUND_BUDGET_BACKLOG")
 
-WINDOWS = (1, 64, 2048, 3072, 4096, 8192)
-BASES = (0, 1, 512, 2048, 5000)
+WINDOWS = (1, 64, 256, 2048, 3072, 4096, 8192)
+BASES = (0, 1, 128, 512, 2048, 5000)
 THRESHOLDS = (0, 1, 1000, 4096, 100000)
 BACKLOGS = (0, 1, 511, 2047, 2048, 4095, 4096, 8191, 8192, 16384, 1 << 40)
+DECODES = (0, 1, 32, 127, 128, 1024, 8192)
 
 
-def oracle(on, window, base, threshold, backlog):
+def oracle(on, window, base, threshold, backlog, decode=0):
     if not on or window == 0:
         return window
     b = min(max(base if base else window // 2, 1), window)
     t = threshold if threshold else 2 * window
-    return window if backlog >= t else b
+    if backlog >= t:
+        return window
+    # With decode rows the round keeps at least 128 prompt tokens beside them (capped at the window).
+    return b if decode == 0 else min(window, max(b, decode + 128))
 
 
 @pytest.fixture(scope="module")
@@ -52,7 +56,7 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::strcmp(argv[1], "env") == 0) {
         const auto& p = rb::policy();
         std::printf("%d %u %u %u %u\n", int(p.backlog), p.base, p.backlog_tokens,
-                    rb::window_for(4096, 9000, false), rb::window_for(4096, 9000, true));
+                    rb::window_for(4096, 9000, 32, false), rb::window_for(4096, 9000, 32, true));
         return 0;
     }
     if (argc > 1 && std::strcmp(argv[1], "graph") == 0) {
@@ -64,7 +68,7 @@ int main(int argc, char** argv) {
         for (unsigned remaining : {1u, 127u, 1500u, 2016u, 2048u, 3000u, 4000u, 8191u, 9000u, 20000u}) {
             const std::vector<unsigned> lanes{7u};
             const std::uint64_t backlog = rb::staged_backlog(lanes, [&](unsigned) { return std::uint64_t{remaining}; });
-            const unsigned round_window = rb::window_for(p, window, backlog);
+            const unsigned round_window = rb::window_for(p, window, backlog, rows);
             const unsigned prompt_cap = round_window > rows ? round_window - rows : 1U;
             const unsigned nominal = std::min(prompt_cap, remaining);
             const unsigned graph = std::min(rb::graph_chunk_cap(round_window, rows), remaining);
@@ -81,16 +85,19 @@ int main(int argc, char** argv) {
     const unsigned bases[] = {BASES};
     const unsigned thresholds[] = {THRESHOLDS};
     const unsigned long long backlogs[] = {BACKLOGS};
+    const unsigned decodes[] = {DECODES};
     for (int on = 0; on < 2; ++on)
-    for (unsigned w : windows) for (unsigned b : bases) for (unsigned t : thresholds) for (unsigned long long g : backlogs) {
+    for (unsigned w : windows) for (unsigned b : bases) for (unsigned t : thresholds) for (unsigned long long g : backlogs)
+    for (unsigned d : decodes) {
         rb::Policy p; p.backlog = on; p.base = b; p.backlog_tokens = t;
-        std::printf("%d %u %u %u %llu %u\n", on, w, b, t, g, rb::window_for(p, w, g));
+        std::printf("%d %u %u %u %llu %u %u\n", on, w, b, t, g, d, rb::window_for(p, w, g, d));
     }
 }
 """
     source = (source.replace("WINDOWS", ",".join(map(str, WINDOWS))).replace("BASES", ",".join(map(str, BASES)))
               .replace("THRESHOLDS", ",".join(map(str, THRESHOLDS)))
-              .replace("BACKLOGS", ",".join(f"{b}ULL" for b in BACKLOGS)).replace("BASE_ARG", "2048"))
+              .replace("BACKLOGS", ",".join(f"{b}ULL" for b in BACKLOGS)).replace("BASE_ARG", "2048")
+              .replace("DECODES", ",".join(map(str, DECODES))))
     work = tmp_path_factory.mktemp("round_budget")
     (work / "probe.cpp").write_text(source, encoding="utf-8")
     build = subprocess.run([compiler, "-std=c++20", "-O1", "-Wall", "-Werror", f"-I{FORK_INCLUDE}",
@@ -109,13 +116,33 @@ int main(int argc, char** argv) {
 
 def test_window_matches_the_oracle(probe):
     rows = probe().splitlines()
-    assert len(rows) == 2 * len(WINDOWS) * len(BASES) * len(THRESHOLDS) * len(BACKLOGS)
+    assert len(rows) == 2 * len(WINDOWS) * len(BASES) * len(THRESHOLDS) * len(BACKLOGS) * len(DECODES)
     for row in rows:
-        on, w, b, t, g, got = map(int, row.split())
-        assert got == oracle(on, w, b, t, g), row
+        on, w, b, t, g, d, got = map(int, row.split())
+        assert got == oracle(on, w, b, t, g, d), row
         assert 1 <= got <= w
         if not on:
             assert got == w  # fixed: upstream's window, whatever the backlog
+        if d:
+            # Never less prompt room than upstream's when the window is that small, else at least 128 tokens.
+            assert got - d >= min(128, w - d) if w > d else got == w, row
+
+
+def test_base_at_or_below_the_decode_rows_keeps_a_prompt_share(probe):
+    # A BASE not above the decode rows used to give the prompts launch_mixed_round's one-token fallback cap:
+    # window 2048, BASE 128, 128 rows -> a 128-token prompt share (upstream 1920), not 1; window 256 (legal) with
+    # the default BASE 128 and 128 rows -> the whole window, upstream's 128-token share.
+    got = {}
+    for row in probe().splitlines():
+        on, w, b, t, g, d, value = map(int, row.split())
+        got[(on, w, b, t, g, d)] = value
+    assert got[(1, 2048, 128, 0, 2047, 128)] == 256    # prompt share 128, not 1
+    assert got[(1, 256, 0, 0, 2047, 128)] == 256       # the whole window: upstream's share
+    assert got[(0, 2048, 128, 0, 2047, 128)] == 2048   # rule off: upstream
+    assert got[(1, 2048, 512, 0, 2047, 1024)] == 1152  # 1024 rows + 128
+    assert got[(1, 2048, 2048, 0, 2047, 32)] == 2048
+    assert got[(1, 4096, 2048, 0, 2047, 32)] == 2048  # the documented 4096/2048 setup: unchanged
+    assert got[(1, 64, 1, 0, 0, 32)] == 64             # floor above a small window: the window
 
 
 @pytest.mark.parametrize("env,expected", [
@@ -175,7 +202,7 @@ def test_hook():
     launch = text[text.index("ProgramImplCore::launch_mixed_round("):]
     launch = launch[: launch.index("runtime::MixedRoundResult ProgramImplCore::consume_mixed_round(")]
     assert ("const std::uint32_t round_window = surogate_fork::round_budget::window_for( prefill_chunk, staged_backlog, "
-            "decode_columns == 0 || verify != nullptr || ops::batch_invariant() || pipeline_stage());") in launch
+            "decode_columns, decode_columns == 0 || verify != nullptr || ops::batch_invariant() || pipeline_stage());") in launch
     # Speculative verify rounds (MTP via launch_mtp_round, DFlash via launch_dflash_round: both come back with the
     # verify frame) keep the configured window. Their decode_columns are lanes x (draft + 1): with 128 lanes and 7
     # drafts that is 1024, BASE's default at a 2048 window, so the rule would leave the prompts a cap of one token.

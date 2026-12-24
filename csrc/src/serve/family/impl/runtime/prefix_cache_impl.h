@@ -457,19 +457,26 @@ void ProgramImplCore::drop_shared_prefixes() noexcept {
     // the whole prompt). The trace counts them, so a weak hold result can be told from a hold that failed.
     static const bool hold_trace = std::getenv("SUROGATE_SERVE_SHARED_PREFIX_TRACE") != nullptr;
     if (hold_trace && !prefix_hold_reservations.empty()) {
-        static std::uint64_t reserved_dropped = 0;
         const auto now = surogate_fork::prefix_hold::Reservations::Clock::now();
         const auto hold_ms = surogate_fork::prefix_hold::settings().hold_ms;
         std::uint32_t reserved = 0;
         for (const auto& [hash, entry] : shared_prefixes) {
             reserved += prefix_hold_reservations.protects(hash, entry->hits, now, hold_ms) ? 1U : 0U;
         }
-        reserved_dropped += reserved;
-        std::fprintf(stderr, "shared-prefix: dropped %zu entries, %u reserved by the hold (%llu reserved so far)\n",
-                     shared_prefixes.size(), reserved, static_cast<unsigned long long>(reserved_dropped));
+        prefix_hold_reserved_dropped += reserved; // per program: each engine's own worker thread
+        std::fprintf(stderr,
+                     "shared-prefix: dropped %zu entries, %u reserved by the hold (%llu reserved so far) on program %p\n",
+                     shared_prefixes.size(), reserved, static_cast<unsigned long long>(prefix_hold_reserved_dropped),
+                     static_cast<const void*>(this));
     }
     // Pages a running or retained fork still borrows stay with it until it lets them go.
     shared_prefixes.clear();
+    prefix_hold_reservations.entries_dropped([&](std::uint64_t h) { // ledger T124: landed ones end here
+        for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
+            if (const auto capture = hold_lane_capture(lane); capture && capture->hash == h) { return true; }
+        }
+        return false;
+    });
     shared_prefix_storage.reset(); // its memory goes back once no plan holds an entry
     ++shared_prefix_revision;
 }

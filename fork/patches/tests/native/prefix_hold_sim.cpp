@@ -197,6 +197,23 @@ static void cache_view_tests() {
         r.prune(t0 + std::chrono::milliseconds(150), 100, [](std::uint64_t h) { return h == 6; },
                 [](std::uint64_t) -> std::optional<std::uint32_t> { return std::nullopt; });
         CHECK(r.size() == 1);  // 6 in flight stays; 1 is not in the cache any more and not in flight
+        // A landed capture is not re-armed by a later capture of the same hash (upstream's, after the entry
+        // was dropped), and entries_dropped ends landed reservations but keeps those still in flight.
+        {
+            ph::Reservations e;
+            e.planned(20, 3, t0);
+            e.captured(20, t0);
+            e.captured(20, t0 + std::chrono::milliseconds(90));  // the upstream recapture
+            CHECK(!e.protects(20, 0, t0 + std::chrono::milliseconds(100), 100));
+            e.planned(21, 3, t0);  // in flight at the drop
+            e.entries_dropped([](std::uint64_t h) { return h == 21; });
+            CHECK(e.size() == 1 && !e.protects(20, 0, t0, 100) && e.protects(21, 0, t0, 100));
+            e.captured(20, t0 + std::chrono::milliseconds(50));  // recapture after the drop: upstream's
+            CHECK(!e.protects(20, 0, t0 + std::chrono::milliseconds(50), 100));
+            e.planned(20, 3, t0 + std::chrono::milliseconds(60));  // a new plan awaits a capture again
+            e.captured(20, t0 + std::chrono::milliseconds(70));
+            CHECK(e.protects(20, 0, t0 + std::chrono::milliseconds(169), 100));
+        }
         // protected_entries over (hash, hits) pairs.
         ph::Reservations q;
         q.planned(10, 2, t0);

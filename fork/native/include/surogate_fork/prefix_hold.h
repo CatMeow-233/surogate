@@ -237,16 +237,31 @@ Load in_flight_load(std::uint32_t lanes, std::uint32_t except, CaptureOf&& captu
 /// was cancelled, timed out or went elsewhere no longer needs it), or once the capture is neither
 /// in flight nor in the cache (refused, leader gone). A reserved entry counts against new leaders
 /// (leader_fits) and is the last eviction victim (evict_first). Entries the hold did not plan --
-/// upstream's own captures -- are never reserved: they keep upstream's treatment.
+/// upstream's own captures -- are never reserved: they keep upstream's treatment. That includes a
+/// later capture of a hash whose planned capture already landed (captured() re-arms only a capture
+/// still awaited), and drop_shared_prefixes ends every landed reservation with its entry
+/// (entries_dropped), so a recapture by upstream after KV pressure is not reserved.
 class Reservations {
 public:
     using Clock = std::chrono::steady_clock;
     void planned(std::uint64_t hash, std::uint32_t followers, Clock::time_point now) {
         reserved_[hash] = Reservation{.followers = std::max<std::uint32_t>(followers, 1), .planned = now, .captured = {}};
     }
-    /// capture_shared_prefix took the entry.
+    /// capture_shared_prefix took the entry. Only the capture a plan still awaits is the hold's: a second
+    /// capture of the same hash (upstream's, after the first entry was dropped or evicted) does not re-arm
+    /// it. A re-plan goes through planned(), which awaits a capture again.
     void captured(std::uint64_t hash, Clock::time_point now) {
-        if (const auto it = reserved_.find(hash); it != reserved_.end()) { it->second.captured = now; }
+        if (const auto it = reserved_.find(hash); it != reserved_.end() && !it->second.captured) {
+            it->second.captured = now;
+        }
+    }
+    /// The cache dropped every entry (drop_shared_prefixes): only plans whose capture is still in
+    /// flight keep their reservation. Erases only.
+    template <class InFlight>
+    void entries_dropped(InFlight&& in_flight) {
+        for (auto it = reserved_.begin(); it != reserved_.end();) {
+            if (in_flight(it->first)) { ++it; } else { it = reserved_.erase(it); }
+        }
     }
     /// Whether the entry `hash`, forked `hits` times so far, is still kept for its followers.
     [[nodiscard]] bool protects(std::uint64_t hash, std::uint32_t hits, Clock::time_point now,

@@ -8,8 +8,8 @@
 # the outputs it writes to GITHUB_OUTPUT. The synthetic upstream (vX.Y.Z tags) and fork (origin,
 # with main) live in a temporary directory, with their own git configuration; the script needs only
 # git and bash, no network, and changes nothing outside that directory. Section V runs the version
-# check of build-wheel.sh. The last section checks that native-release.yml still calls plan.sh and
-# fork/tools/release_guard.py where publishing depends on them.
+# check of build-wheel.sh, section X its cubin check. Section W checks that native-release.yml still
+# calls plan.sh and fork/tools/release_guard.py where publishing depends on them.
 set -uo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 PLAN=$HERE/plan.sh
@@ -273,6 +273,25 @@ for t in native-v1.5.12.post01 native-v1.5.12.post1+cu130 v1.5.12.post1 native-v
 done
 o=$(env PATH="$T/bin:$PATH" RELEASE_TAG=native-v1.5.12.post1 bash "$HERE/build-wheel.sh" 2>&1)
 check "V build-wheel.sh accepts native-v1.5.12.post1" 97 $? "$o" "^::group::System packages"
+
+# X. build-wheel.sh's cubin check (release_cubins_cover): a family target (120f) is found under the
+# plain name nvcc gives its cubin, and a name is matched whole (sm_120a does not stand for sm_120).
+(
+    # shellcheck source=../../tools/release_gate.sh
+    . "$GATE"
+    cub=$(printf '%s\n' sm_120a sm_120a sm_89 | sort | uniq -c)
+    fam=$(printf '%s\n' sm_120 sm_120 | sort | uniq -c)
+    r=''
+    release_cubins_cover "$cub" 120a && r="${r}a"
+    release_cubins_cover "$cub" 89 && r="${r}b"
+    release_cubins_cover "$cub" 120f || r="${r}c"
+    release_cubins_cover "$cub" 120 || r="${r}d"
+    release_cubins_cover "$fam" 120f && r="${r}e"
+    release_cubins_cover "$fam" 120a || r="${r}f"
+    release_cubins_cover "$fam" 12 || r="${r}g"
+    [ "$r" = abcdefg ]
+) && ok "X the cubin check maps 120f to sm_120 and matches whole names" ||
+    not_ok "X release_cubins_cover: 120f, 120a, 120 or 89 judged wrongly"
 
 # W. native-release.yml runs plan.sh before the build and again right before publishing; the release
 # job refuses an existing release (drafts included), uploads to a draft, never replaces a file, and

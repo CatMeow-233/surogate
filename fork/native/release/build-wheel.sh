@@ -24,7 +24,7 @@ ARCHS=${ARCHS:-120a}
 export CCACHE_DIR=${CCACHE_DIR:-/ccache}
 cd "$(dirname "$0")/../../.."
 # shellcheck source=../../tools/release_gate.sh
-. fork/tools/release_gate.sh # release_version_ok: the check plan.sh applies to VERSION
+. fork/tools/release_gate.sh # release_version_ok (the check plan.sh applies to VERSION), release_cubins_cover
 
 if [ -n "${RELEASE_TAG:-}" ]; then
     VERSION=${RELEASE_TAG#native-v}
@@ -120,7 +120,7 @@ for lib in libsinfer.so libsurogate-common.so; do
     cubins=$(cuobjdump -lelf "$check/surogate/$lib" | grep -oE 'sm_[0-9]+a?' | sort | uniq -c)
     echo "$lib:"; echo "$cubins"
     for arch in ${ARCHS//;/ }; do
-        grep -q "sm_${arch}" <<<"$cubins" || { echo "$lib has no sm_${arch} cubins" >&2; exit 1; }
+        release_cubins_cover "$cubins" "$arch" || { echo "$lib has no sm_${arch} cubins" >&2; exit 1; }
     done
 done
 rm -rf "$check"

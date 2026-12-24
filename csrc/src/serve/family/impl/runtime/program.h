@@ -852,6 +852,7 @@ public:
                                    std::uint32_t followers) noexcept;
     [[nodiscard]] std::optional<surogate_fork::prefix_hold::Capture> hold_lane_capture(std::uint32_t lane) const;
     surogate_fork::prefix_hold::Reservations prefix_hold_reservations;
+    std::uint64_t prefix_hold_reserved_dropped = 0; // the trace's per-program count (drop_shared_prefixes)
     // Fork (ledger T125): the zero-suffix step of several staged prompts at once
     // (surogate_fork/batched_finish_impl.h).
     [[nodiscard]] bool batched_finish_eligible(std::uint32_t lane) const noexcept;

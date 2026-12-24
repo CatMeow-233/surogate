@@ -13,7 +13,8 @@
 // SUROGATE_FORK_SERVE_ROUND_BUDGET=backlog: a round takes the configured window only while the
 // staged prompts still have at least BACKLOG tokens to prefill (SUROGATE_FORK_SERVE_ROUND_BUDGET_
 // BACKLOG, default twice the window), and at most BASE tokens otherwise (SUROGATE_FORK_SERVE_
-// ROUND_BUDGET_BASE, default half the window). Run it with a larger --max-num-batched-tokens
+// ROUND_BUDGET_BASE, default half the window), but never less than the round's decode rows plus
+// 128 (capped at the window), so a BASE at or below the decode rows still leaves the prompts a share. Run it with a larger --max-num-batched-tokens
 // than the one it replaces (4096 with BASE 2048 against a fixed 2048): the activation workspace
 // and the mixed-round graphs are planned for the configured window, so that is the memory cost,
 // and BASE keeps the rounds of a quiet engine where the fixed 2048 had them (the lone-prompt mixed
@@ -64,21 +65,33 @@ inline const Policy& policy() {
     return value;
 }
 
+/// The prompt share a round with decode rows keeps under the backlog rule: the graph ladder's step.
+inline constexpr std::uint32_t kPromptFloor = 128;
+
 /// The prompt-token window of a round: `window` (the configured --max-num-batched-tokens) under
 /// the fixed policy; under the backlog rule the whole window while the staged prompts have at
-/// least the threshold left to prefill, otherwise at most the base. Never above the window,
-/// never below one token.
-inline std::uint32_t window_for(const Policy& p, std::uint32_t window, std::uint64_t staged_backlog) noexcept {
+/// least the threshold left to prefill, otherwise at most the base -- but, in a round with
+/// `decode_columns` decode rows, never less than those rows plus kPromptFloor prompt tokens: a
+/// BASE at or below the decode rows would otherwise leave the prompts launch_mixed_round's
+/// one-token fallback cap (and no lone-prompt graph), a staged prompt advancing one token a round.
+/// So such a round holds max(BASE, decode rows + 128) tokens, capped at the window. Never above
+/// the window, never below one token.
+inline std::uint32_t window_for(const Policy& p, std::uint32_t window, std::uint64_t staged_backlog,
+                                std::uint32_t decode_columns = 0) noexcept {
     if (!p.backlog || window == 0) { return window; }
     const std::uint32_t base = std::clamp<std::uint32_t>(p.base != 0 ? p.base : window / 2, 1U, window);
     const std::uint64_t threshold =
         p.backlog_tokens != 0 ? p.backlog_tokens : 2ULL * static_cast<std::uint64_t>(window);
-    return staged_backlog >= threshold ? window : base;
+    if (staged_backlog >= threshold) { return window; }
+    if (decode_columns == 0) { return base; }
+    const std::uint64_t floor = std::uint64_t{decode_columns} + kPromptFloor;
+    return static_cast<std::uint32_t>(std::min<std::uint64_t>(window, std::max<std::uint64_t>(base, floor)));
 }
 
 /// The hook's call: upstream's window unless the rule is on and the program may vary its cuts.
-inline std::uint32_t window_for(std::uint32_t window, std::uint64_t staged_backlog, bool fixed_cuts) {
-    return fixed_cuts ? window : window_for(policy(), window, staged_backlog);
+inline std::uint32_t window_for(std::uint32_t window, std::uint64_t staged_backlog, std::uint32_t decode_columns,
+                                bool fixed_cuts) {
+    return fixed_cuts ? window : window_for(policy(), window, staged_backlog, decode_columns);
 }
 
 /// The prompt tokens the staged prompts still have to prefill: each one's prompt length less its

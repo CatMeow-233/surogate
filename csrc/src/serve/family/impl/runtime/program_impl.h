@@ -3914,7 +3914,7 @@ ProgramImplCore::launch_mixed_round(std::span<const std::uint32_t> prefill_lanes
                 return entry.prompt_tokens - entry.cursor;
             });
         const std::uint32_t round_window = surogate_fork::round_budget::window_for(
-            prefill_chunk, staged_backlog,
+            prefill_chunk, staged_backlog, decode_columns,
             decode_columns == 0 || verify != nullptr || ops::batch_invariant() || pipeline_stage());
         const std::uint32_t mixed_chunk_cap =
             round_window > decode_columns
