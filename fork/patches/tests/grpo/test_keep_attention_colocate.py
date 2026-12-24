@@ -79,9 +79,11 @@ def test_the_hook_runs_before_the_trainer_is_built():
 
 
 def test_without_env_it_edits_the_process_environment(monkeypatch, caplog):
-    """grpo_native_colocate passes no env: the switch is removed from os.environ itself, on both paths."""
+    """grpo_native_colocate passes no env: the switch is removed from os.environ itself."""
     import os
 
+    # the call edits os.environ itself: keep T133's switch of the caller's environment out of its reach
+    monkeypatch.delenv(kc.GDN_KEEP_ENV, raising=False)
     for execution in ("serve", "training"):
         monkeypatch.setenv(kc.ENV, "auto")
         with caplog.at_level(logging.WARNING, logger="t117-colocate"):

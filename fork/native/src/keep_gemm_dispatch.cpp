@@ -8,6 +8,7 @@
 // gathers the executor's inputs and moves the bytes.
 
 #include "runtime/executor/compiled_ops.h"
+#include "runtime/executor/compiled_ops_helpers.h"
 
 #include <cstdio>
 #include <memory>
@@ -24,6 +25,7 @@
 #include "runtime/executor/execution_request.h"
 #include "runtime/executor/graph_executor_utils.h"
 #include "runtime/training/runtime_options.h"
+#include "surogate_fork/gdn_keep.h"
 #include "surogate_fork/keep_attention.h"
 #include "surogate_fork/keep_gemm.h"
 #include "utilities/dtype.h"
@@ -57,6 +59,7 @@ public:
 }  // namespace surogate_fork::keep_gemm
 
 namespace dsl {
+namespace gk = surogate_fork::gdn_keep;
 namespace ka = surogate_fork::keep_attention;
 namespace kg = surogate_fork::keep_gemm;
 
@@ -189,16 +192,52 @@ static void note_poisoned_gemm(kg::Store* store, int poisoned_before, int layer_
                  layer_idx, kg::kind_name(kind));
 }
 
+// The document count T133 keeps this training forward's GDN layers for (gdn_keep::may_keep and T102's document
+// masking, as fork_gdn_keep_restore decides), or 0.
+static int gdn_plan_docs(bool lora, bool doc_masking, int num_docs) {
+    return gk::may_keep(true, lora) && doc_masking && num_docs > 0 ? num_docs : 0;
+}
+
+// The slot T133 keeps for a GDN forward op of the graph (gdn_keep::slot_bytes of its shape), or 0. `gdn_docs` is the
+// forward's document count when T133 can keep it (0 otherwise); an op with an initial state is never kept. The
+// layer comes from op_layer_idx, as the GDN op itself finds it: the graph compiler sets attrs.layer_idx only for
+// matmuls, so a ChunkGatedDeltaRule op keeps -1 there and its layer is in its input refs and their names.
+static std::size_t gdn_keep_reserve(const CompiledOp& op, int gdn_docs, bool recompute) {
+    if (gdn_docs <= 0 || op.type != CompiledOpType::ChunkGatedDeltaRule || op_layer_idx(op) < 0) return 0;
+    if (op.inputs.size() > 5 && !op.inputs[5].name.empty()) return 0;
+    // [B, T, H, V]: the output's pre-computed shape, else v's (the op's third input has the output's shape)
+    const std::vector<long>* o = nullptr;
+    if (!op.outputs.empty() && op.outputs[0].shape.size() == 4) {
+        o = &op.outputs[0].shape;
+    } else if (op.inputs.size() > 2 && op.inputs[2].shape.size() == 4) {
+        o = &op.inputs[2].shape;
+    }
+    if (o == nullptr) return 0;
+    long K = 0;
+    if (op.outputs.size() > 1 && op.outputs[1].shape.size() == 4) {
+        K = op.outputs[1].shape[2];
+    } else if (op.inputs.size() > 1 && !op.inputs[1].shape.empty()) {
+        K = op.inputs[1].shape.back();
+    }
+    return gk::slot_bytes((*o)[0], (*o)[1], (*o)[2], K, (*o)[3], gdn_docs, recompute);
+}
+
 // The plan, once per executor at its first eager training forward: every keepable matmul of the forward graph is a
-// candidate; T117's slots, when that switch can keep them, are reserved first (their attention forward is worth more
-// per byte than any GEMM).
-static void fork_keep_gemm_make_plan(kg::Store& store, const CompiledGraph& graph, long row_len, bool recompute) {
+// candidate; T117's slots and T133's (fork ledger T133), when those switches can keep them, are reserved first (an
+// attention forward or a GDN forward is worth more per byte than any GEMM, and both allocate during the forward,
+// after this plan's blocks).
+static void fork_keep_gemm_make_plan(kg::Store& store, const CompiledGraph& graph, long row_len, bool recompute,
+                                     int gdn_docs) {
     std::vector<kg::Candidate> cands;
-    std::size_t reserved = 0;
+    std::size_t reserved = 0, reserved_gdn = 0;
     const bool t117 = ka::may_keep(row_len, recompute);
     for (const CompiledOp& op : graph.ops) {
         if (t117 && op.type == CompiledOpType::FlashAttention && op.outputs.size() >= 2) {
             reserved += ref_bytes(op.outputs[0]) + ref_bytes(op.outputs[1]);
+            continue;
+        }
+        if (const std::size_t gdn = gdn_keep_reserve(op, gdn_docs, recompute); gdn > 0) {
+            reserved_gdn += gdn;
             continue;
         }
         const int idx = op_slot(store, &graph, op);
@@ -222,13 +261,13 @@ static void fork_keep_gemm_make_plan(kg::Store& store, const CompiledGraph& grap
         free_b = 0;
     }
     const std::size_t margin = kg::margin_bytes(total_b, std::getenv(kg::kMarginSwitch));
-    const std::size_t budget = kg::budget(free_b, margin, reserved);
+    const std::size_t budget = kg::budget(free_b, margin, reserved + reserved_gdn);
     store.plan.set(cands, kg::plan(cands, budget));
     std::fprintf(stderr,
                  "[fork T130] keep GEMM: plan keeps %d of %zu projection outputs, %zu MiB (free %zu MiB, margin %zu "
-                 "MiB, reserved for T117 %zu MiB, T=%ld)\n",
+                 "MiB, reserved for T117 %zu MiB, for T133 %zu MiB, T=%ld)\n",
                  store.plan.count(), cands.size(), store.plan.bytes() >> 20, free_b >> 20, margin >> 20,
-                 reserved >> 20, row_len);
+                 reserved >> 20, reserved_gdn >> 20, row_len);
 }
 
 // A slot block of `want` bytes for (layer, kind), or nullptr when it would leave less than the margin free (the
@@ -289,7 +328,10 @@ void CompiledExecutor::fork_keep_gemm_prepare(const CompiledGraph& graph, long T
     }
     if (!mForkKeepGemm) mForkKeepGemm = std::make_shared<kg::Store>();
     kg::Store& store = *mForkKeepGemm;
-    if (!store.plan.planned()) fork_keep_gemm_make_plan(store, graph, T, mRecomputeEnabled);
+    if (!store.plan.planned()) {
+        fork_keep_gemm_make_plan(store, graph, T, mRecomputeEnabled,
+                                 gdn_plan_docs(mLoRAConfig != nullptr, mCuSeqlensGpu != nullptr, mNumDocs));
+    }
     // The graph cache this forward's matmuls replay from, if they replay (set_split_attention_graphs ran for it).
     // A dispatch-PP sub-range runs part of the graph only: nothing is rearmed there.
     const int cache = mForceLinear ? -1 : (mSplitAttentionGraphs ? kg::kSegments : kg::kFullForward);
@@ -453,7 +495,8 @@ void CompiledExecutor::fork_keep_gemm_record(const CompiledOp& op, const Tensor&
             note_poisoned_gemm(&store, before, layer, kind);
             return;
         }
-        fork_keep_gemm_make_plan(store, *mCurrentGraph, static_cast<long>(mT), mRecomputeEnabled);
+        fork_keep_gemm_make_plan(store, *mCurrentGraph, static_cast<long>(mT), mRecomputeEnabled,
+                                 gdn_plan_docs(mLoRAConfig != nullptr, mCuSeqlensGpu != nullptr, mNumDocs));
     }
     if (!store.plan.keeps_slot(idx)) return;
     const int poisoned_before = store.book.poisoned_layers();

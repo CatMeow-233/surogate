@@ -133,21 +133,22 @@ inline bool fits(std::size_t free_bytes, std::size_t total_bytes, std::size_t wa
     return free_bytes >= want && free_bytes - want >= margin;
 }
 
-/// Documents a slot grows by past the graph cap: the eager split-attention forward passes the exact document count of
-/// each micro-step, so a count above the cap is rounded up to a multiple of this and a rising count regrows a layer's
-/// slot once per 64 documents, not at every new maximum (32 MiB of H per regrowth for H 16, K = V 128).
-inline constexpr long kDocGrowth = 64;
-
 /// Documents the kept H of a geometry with `n` documents is sized for: the graph cap while n stays at most the cap,
-/// otherwise n rounded up to a multiple of kDocGrowth.
+/// otherwise n rounded up to a power of two. That is the cap train_step_graphed raises itself to when
+/// SUROGATE_OUTER_CAPTURE_MAX_DOCS is unset (round_up_pow2_int of the step's largest count, py_train.cpp), so the
+/// slot its eager warmup allocates for the exact count already holds the capture's padded geometry: a capture cannot
+/// allocate, and a smaller slot would poison the layer. A rising count of the eager split-attention forward regrows
+/// a layer's slot once per doubling, not at every new maximum.
 inline long slot_documents(long n, long bound) {
     if (n <= bound) return bound;
-    return (n + kDocGrowth - 1) / kDocGrowth * kDocGrowth;
+    long docs = 1;
+    while (docs < n) docs <<= 1;
+    return docs;
 }
 
 /// Chunk slots of the kept H: T102's capacity for slot_documents(N, bound_documents()) documents, so that the slot of
-/// a layer keeps its size while a micro-step's document count stays at most the graph cap, and above it grows in
-/// steps of kDocGrowth documents.
+/// a layer keeps its size while a micro-step's document count stays at most the graph cap, and above it grows to
+/// the next power of two.
 inline int slot_chunk_cap(const gdn_varlen::Geometry& g) {
     const long docs = slot_documents(g.N, gdn_varlen::bound_documents());
     return static_cast<int>(
@@ -181,6 +182,16 @@ inline Layout layout(const gdn_varlen::Geometry& g, bool keep_o) {
     l.h = static_cast<std::size_t>(slot_chunk_cap(g)) * static_cast<std::size_t>(g.H * g.K * g.V) * 2;
     l.vnew = bytes(gv::Buf::VNew);
     return l;
+}
+
+/// Bytes of the slot a GDN forward of this shape keeps (layout().total() of its geometry), or 0 when T102 would refuse
+/// the geometry (then nothing is kept). T130's plan reserves this per GDN layer before it spends free memory on its
+/// own slots, as it does for T117's; with N at most the graph cap it is the slot's final size, above the cap a
+/// lower bound until the count settles.
+inline std::size_t slot_bytes(long B, long T, long H, long K, long V, int num_docs, bool keep_o) {
+    gdn_varlen::Geometry g;
+    if (num_docs <= 0 || !gdn_varlen::try_geometry(B, T, H, K, V, num_docs, 1, 1, 1, 32, g).empty()) return 0;
+    return layout(g, keep_o).total();
 }
 
 /// What a record was made for; a restore or a kept backward needs the same.

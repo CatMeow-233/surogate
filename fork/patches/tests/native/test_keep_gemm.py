@@ -820,7 +820,7 @@ def test_prepare_runs_before_the_forward_outside_capture():
     d = DISPATCH.read_text(encoding="utf-8")
     prep = d.split("void CompiledExecutor::fork_keep_gemm_prepare(", 1)[1].split("void CompiledExecutor::fork_keep_gemm_record(", 1)[0]
     assert "capturing(mRunState.MainStream)) return;" in prep
-    assert "!= ka::Route::Record" in prep and "fork_keep_gemm_make_plan(store, graph, T, mRecomputeEnabled)" in prep
+    assert "!= ka::Route::Record" in prep and "fork_keep_gemm_make_plan(store, graph, T, mRecomputeEnabled,\n" in prep
     assert "store.book.slot_for_record(idx, want, 0, false," in prep
     # a fitting block is skipped (the probe's later steps check why), and a full fine-tune is off with one log line
     assert "if (kg::prepare_needs_block(slot_of(), want)) {" in prep
@@ -845,6 +845,39 @@ def test_prepare_runs_before_the_forward_outside_capture():
     assert "op_slot(*mForkKeepGemm, mCurrentGraph, op)" in rec
     assert "slot_index(layer, kind)" not in d
     assert "kg::assign_slots(facts)" in d
+
+
+def test_the_plan_reserves_t133s_gdn_slots_as_it_does_t117s():
+    """T133's GDN slots allocate during the forward, after the plan's blocks: the plan leaves their bytes free (as
+    T117's), else with both switches on every GDN layer would find free memory at the margin and stay unkept."""
+    d = DISPATCH.read_text(encoding="utf-8")
+    plan = d[d.index("static void fork_keep_gemm_make_plan("):d.index("static void* fork_keep_gemm_alloc(")]
+    assert "if (const std::size_t gdn = gdn_keep_reserve(op, gdn_docs, recompute); gdn > 0) {" in plan
+    assert "kg::budget(free_b, margin, reserved + reserved_gdn)" in plan and "for T133 %zu MiB" in plan
+    reserve = d[d.index("static std::size_t gdn_keep_reserve("):d.index("static void fork_keep_gemm_make_plan(")]
+    assert "op.type != CompiledOpType::ChunkGatedDeltaRule" in reserve
+    # the compiler never sets attrs.layer_idx for a GDN op (only for matmuls): the layer is found as the GDN op finds
+    # it, from its input refs and their blocks.N.* names; gating on attrs.layer_idx would reserve nothing
+    assert "op_layer_idx(op) < 0" in reserve and "attrs.layer_idx" not in reserve
+    assert '#include "runtime/executor/compiled_ops_helpers.h"' in d
+    helpers = (REPO / "csrc/src/runtime/executor/compiled_ops_helpers.h").read_text(encoding="utf-8")
+    lidx = helpers[helpers.index("inline int op_layer_idx(const CompiledOp& op) {"):]
+    lidx = lidx[:lidx.index("\n}\n")]
+    assert "for (const auto& t : op.inputs) try_name(t.name);" in lidx and "parse_block_param(v, idx, field)" in lidx
+    comp = (REPO / "csrc/src/runtime/dsl/graph_compiler.cpp").read_text(encoding="utf-8")
+    gdn_attrs = comp[comp.index("if (type == CompiledOpType::ChunkGatedDeltaRule || type == CompiledOpType::ChunkGatedDeltaRuleBackward) {"):]
+    gdn_attrs = gdn_attrs[:gdn_attrs.index("// Pre-resolve tensor IDs")]
+    assert "layer_idx" not in gdn_attrs
+    op_gdn = (REPO / "csrc/src/runtime/ops/gated_delta_rule.cpp").read_text(encoding="utf-8")
+    assert "op_layer_idx(op)" in op_gdn
+    assert "gk::slot_bytes((*o)[0], (*o)[1], (*o)[2], K, (*o)[3], gdn_docs, recompute)" in reserve
+    # the documents as fork_gdn_keep_restore decides T133's route: the switch, LoRA, T102's document masking
+    docs = d[d.index("static int gdn_plan_docs("):d.index("static std::size_t gdn_keep_reserve(")]
+    assert "gk::may_keep(true, lora) && doc_masking && num_docs > 0 ? num_docs : 0" in docs
+    gdn = (REPO / "fork/native/src/gdn_keep_dispatch.cpp").read_text(encoding="utf-8")
+    assert "gv::enabled() && mCuSeqlensGpu != nullptr && mNumDocs > 0" in gdn
+    assert d.count("gdn_plan_docs(mLoRAConfig != nullptr, mCuSeqlensGpu != nullptr, mNumDocs)") == 2
+    assert d.count("fork_keep_gemm_make_plan(store,") == 2
 
 
 def test_t121_names_t130s_slots():
