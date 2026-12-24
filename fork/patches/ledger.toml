@@ -4506,6 +4506,14 @@ switch = "SUROGATE_FORK_SERVE_GQA_PROMPT_KV_SPLIT=1|2..8 (default unset, empty o
 # captured) and says the host enqueued a split grid, not that the device split: the serve engine enqueues split grids
 # at start-up (warm-up, precapture at history 0). The GPU test now also requires a history the device should split to
 # give bits other than upstream's. The ALL-* serve rows exclude T142 (not bit-identical where it splits).
+# Third review fix: every piece's columns start at 0, so every piece of a pad tile (a graph bucket's rows past the
+# valid tokens) and every partial piece of the tile holding the last valid row wrote the same zero rows (a 300-token
+# chunk in the 384 bucket on 7 pieces: its pad tile 7 times). zeroes_pad_rows<KvSplit>(z) lets piece 0 alone zero
+# them, live or not; constexpr true when KvSplit is false. The host check walks every CTA's path in the kernel's order
+# and counts the writes of each row (pad rows exactly once, as many zeroing CTAs as upstream's grid). sm_120a build of
+# gqa_attention_prefill.cu before and after (nvcc 13.5, its real compile command, cuobjdump -sass): 1220 of 1258
+# functions identical, every KvSplit=false instance among them; the 38 that differ are the split instances over the
+# batch metadata (the others have no pad rows), 8 or 56 instructions shorter; registers, stack and local unchanged.
 files = [
     "csrc/src/serve/ops/kernel/gqa_attention_prefill_bf16.cuh",   # shared with T129
     "csrc/src/serve/ops/launcher/gqa_attention_prefill.cu",   # shared with T16, T129

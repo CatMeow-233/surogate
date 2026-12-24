@@ -422,8 +422,11 @@ __launch_bounds__(kGqaPrefillThreads, QkFp8 ? 2 : 1) __global__
 
     if (q0 >= width) { return; }
     if (q0 >= tokens) {
-        gqa_prefill_zero_output_rows<Geometry, DOut>(out, q_head, q0, min(q0 + Br, width), tid,
-                                                     Threads, q_heads, d_out0);
+        // fork ledger T142: under KvSplit only piece 0 zeroes the pad tile (every piece has d_out0 0)
+        if (surogate_fork::prompt_kv_split::zeroes_pad_rows<KvSplit>(static_cast<int>(blockIdx.z))) {
+            gqa_prefill_zero_output_rows<Geometry, DOut>(out, q_head, q0, min(q0 + Br, width), tid,
+                                                         Threads, q_heads, d_out0);
+        }
         return;
     }
     const int base_pos              = positions[0];
@@ -1289,8 +1292,10 @@ __launch_bounds__(kGqaPrefillThreads, QkFp8 ? 2 : 1) __global__
             surogate_fork::prompt_kv_split::store_partial<PVNt>(
                 kv_split, static_cast<int>(blockIdx.z), width, q_heads, D, q_head, q0 + warp_row0 + gid,
                 q0 + warp_row0 + gid + 8, tokens, lid, acc, m0, m1, l0, l1);
-            gqa_prefill_zero_output_rows<Geometry, DOut>(out, q_head, tokens, min(q0 + Br, width), tid,
-                                                         Threads, q_heads, d_out0);
+            if (surogate_fork::prompt_kv_split::zeroes_pad_rows<KvSplit>(static_cast<int>(blockIdx.z))) {
+                gqa_prefill_zero_output_rows<Geometry, DOut>(out, q_head, tokens, min(q0 + Br, width), tid,
+                                                             Threads, q_heads, d_out0);
+            }
             return;
         }
     }

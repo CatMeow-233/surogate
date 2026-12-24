@@ -30,6 +30,8 @@
 //     every chunk up to about 1.7K tokens (8B: 5 pieces at 128..512 wide, 3 at 768..1024, 2 to 1664; 9B up to 1920),
 //     whatever its history, so a cold or short-history chunk pays (pieces - 1) x tiles CTAs that read positions[0]
 //     and return, and a combine of width x heads CTAs that do the same, per attention layer (cost unmeasured).
+//   The zero rows past the chunk's valid tokens (a graph bucket's pad) are written by piece 0 alone (zeroes_pad_rows),
+//   live or not: a pad tile's other pieces return at once, before reading positions[0].
 //
 // What is not split: QSA selections (Sparse), sliding windows, 512-wide heads (their z extent is the output split),
 // the int8 cache, the bf16 Q K^T path over an e4m3 cache and the bf16 cache (their kernels are not instantiated with
@@ -276,6 +278,19 @@ SUROGATE_FORK_KV_SPLIT_HD Piece piece_of(const Args& args, int split, int base_p
                            ? n_block_max
                            : n_block_min + static_cast<int>(static_cast<long long>(history) * (split + 1) / args.splits);
         return {lo, hi, true, false};
+    }
+}
+
+/// Whether a CTA writes the zero rows of the output past the chunk's valid tokens (the pad of a graph bucket): every
+/// CTA without the split (z is then the output split, each z its own columns), only piece 0 with it (every piece's
+/// columns start at 0, so the other pieces would write the same rows again: a 300-token chunk in the 384 bucket on 7
+/// pieces zeroed its pad tile 7 times). Piece 0 reaches the zeroing whether or not the history splits.
+template <bool Split>
+SUROGATE_FORK_KV_SPLIT_HD constexpr bool zeroes_pad_rows(int split) {
+    if constexpr (!Split) {
+        return true;
+    } else {
+        return split == 0;
     }
 }
 

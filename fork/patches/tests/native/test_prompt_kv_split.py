@@ -140,6 +140,37 @@ def test_the_kernel_hooks():
     assert tail.index("store_partial<PVNt>(") < tail.index("return; } }") < tail.index("pack_bf16x2(")
 
 
+def test_pad_rows_are_zeroed_once_by_piece_0(probe):
+    """A graph bucket rounds the width up to 128, so a chunk often has pad rows. Every piece of the split grid has
+    d_out0 0, so before the review fix every piece of a pad tile (and every partial piece of the tile holding the last
+    valid row) wrote the same zero rows: a 300-token chunk in the 384 bucket on 7 pieces zeroed its pad tile 7 times.
+    The host check walks the kernel's paths in its order; the counts are those of upstream's grid."""
+    out = run_probe(probe).stdout
+    pad = dict((m.group(1), int(m.group(2))) for m in re.finditer(r"^pad (\S+) (\d+)$", out, re.M))
+    assert pad == {"cold-300-in-384": 2, "warm-300-in-384": 2, "warm-500-in-512": 1, "upstream-300-in-384": 2}, out
+    header = collapse(HEADER.read_text(encoding="utf-8"))
+    assert (
+        "template <bool Split> SUROGATE_FORK_KV_SPLIT_HD constexpr bool zeroes_pad_rows(int split) { "
+        "if constexpr (!Split) { return true; } else { return split == 0; } }"
+    ) in header
+    text = collapse(KERNEL.read_text(encoding="utf-8"))
+    guard = "if (surogate_fork::prompt_kv_split::zeroes_pad_rows<KvSplit>(static_cast<int>(blockIdx.z))) { "
+    # the pad tile's early return, before the piece is read
+    assert (
+        "if (q0 >= tokens) { " + guard + "gqa_prefill_zero_output_rows<Geometry, DOut>(out, q_head, q0, "
+        "min(q0 + Br, width), tid, Threads, q_heads, d_out0); } return; }"
+    ) in text
+    # the partial store's zero tail
+    assert (
+        "tokens, lid, acc, m0, m1, l0, l1); " + guard + "gqa_prefill_zero_output_rows<Geometry, DOut>(out, q_head, "
+        "tokens, min(q0 + Br, width), tid, Threads, q_heads, d_out0); } return; } }"
+    ) in text
+    assert text.count("zeroes_pad_rows<KvSplit>") == 2
+    # the check models the same two guards and upstream's unguarded tail
+    check = collapse(CHECK.read_text(encoding="utf-8"))
+    assert check.count("if (ks::zeroes_pad_rows<Split>(z)) {") == 2
+
+
 def test_the_launcher_hands_only_dense_e4m3_qk_launches_to_the_split():
     raw = LAUNCHER.read_text(encoding="utf-8")
     text = collapse(raw)

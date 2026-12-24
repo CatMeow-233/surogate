@@ -9,6 +9,7 @@
 //   * piece_of: the pieces of every CTA cover the unsplit range exactly, in order, none empty, each starting with a
 //     block all of whose keys every query of the chunk sees; a history that does not split leaves piece 0 (the first CTAs the
 //     hardware dispatches) the whole range and idles the others;
+//   * the pad rows of a graph bucket: every CTA's path in the kernel's order, pad rows zeroed exactly once (piece 0);
 //   * the split arithmetic in the kernel's order: per piece an FP32 online softmax over 32-key blocks against the
 //     running maximum (exp2 of scaled scores, the rescale, l and acc), then merge_weights and the combine's sum, against
 //     attention in float64 over the same keys, with the causal diagonal tile, padding rows and a chunk at the end of a
@@ -200,6 +201,56 @@ void check_pieces() {
     }
 }
 
+// The kernel's paths in its order, per CTA (query tile, piece), counting the writes of each output row: a row past the
+// valid tokens (the pad of a graph bucket) is zeroed exactly once, by piece 0, live or not, and a valid row is written
+// once when the history does not split and never by the split kernel when it does (the combine writes it). Upstream's
+// grid (Split false) has one z here, as in its launch for head dim 128 and 256. Prints `pad <case> <zeroing CTAs>`.
+template <bool Split>
+void check_pad_rows(const char* name, int width, int tokens, int base, int splits) {
+    ks::Args args;
+    args.splits = Split ? splits : 1;
+    const int z_extent = Split ? splits : 1;
+    std::vector<int> pad_writes(width, 0);
+    std::vector<int> row_writes(width, 0);
+    int zeroing = 0;
+    for (int q_block = 0; q_block * kBr < width; ++q_block) {
+        const int q0 = q_block * kBr;
+        const int q_end = std::min(q0 + kBr, width);
+        for (int z = 0; z < z_extent; ++z) {
+            if (q0 >= tokens) {  // the pad tile's early return
+                if (ks::zeroes_pad_rows<Split>(z)) {
+                    ++zeroing;
+                    for (int r = q0; r < q_end; ++r) ++pad_writes[r];
+                }
+                continue;
+            }
+            const int n_max = (base + std::min(q_end, tokens) - 1) / kBc + 1;
+            const ks::Piece p = ks::piece_of<Split>(args, z, base, width, kBc, 0, n_max);
+            if (Split && p.idle) continue;
+            if (Split && p.partial) {  // store_partial, then the zero tail
+                if (ks::zeroes_pad_rows<Split>(z)) {
+                    if (tokens < q_end) ++zeroing;
+                    for (int r = tokens; r < q_end; ++r) ++pad_writes[r];
+                }
+                continue;
+            }
+            for (int r = q0; r < std::min(q_end, tokens); ++r) ++row_writes[r];
+            if (tokens < q_end) ++zeroing;
+            for (int r = tokens; r < q_end; ++r) ++pad_writes[r];  // upstream's unguarded zero tail
+        }
+    }
+    const bool live = Split && ks::live(base, width, splits, kBc);
+    bool pad_once = true;
+    bool rows_ok = true;
+    for (int r = 0; r < width; ++r) {
+        if (r >= tokens) pad_once = pad_once && pad_writes[r] == 1 && row_writes[r] == 0;
+        else rows_ok = rows_ok && pad_writes[r] == 0 && row_writes[r] == (live ? 0 : 1);
+    }
+    expect(pad_once, "every pad row is zeroed exactly once");
+    expect(rows_ok, "valid rows: written once unsplit, left to the combine when live");
+    std::printf("pad %s %d\n", name, zeroing);
+}
+
 // Attention of one chunk over `base` cached keys in float64, against the split and unsplit FP32 walks.
 void check_numerics(int base, int width, int splits, int dim, std::uint32_t seed, float score_span) {
     std::mt19937 rng(seed);
@@ -287,6 +338,11 @@ int main(int argc, char** argv) {
     check_rule();
     check_pieces();
     check_empty_pieces();
+    // a 300-token chunk in the 384 bucket on 7 pieces (the review's case), cold and warm, and upstream's grid
+    check_pad_rows<true>("cold-300-in-384", 384, 300, 0, 7);
+    check_pad_rows<true>("warm-300-in-384", 384, 300, 32768, 7);
+    check_pad_rows<true>("warm-500-in-512", 512, 500, 32768, 5);
+    check_pad_rows<false>("upstream-300-in-384", 384, 300, 0, 1);
     check_numerics(4096, 512, 5, 128, 1u, 4.0f);
     check_numerics(8192, 512, 8, 64, 2u, 12.0f);
     check_numerics(4096 + 64 * 7, 1024, 3, 32, 3u, 30.0f);
