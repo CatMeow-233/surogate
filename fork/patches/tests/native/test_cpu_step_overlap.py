@@ -81,6 +81,19 @@ HOST_CHECK_NAMES = [
     "an_error_on_the_reading_thread_leaves_the_update_complete",
     "wait_master_is_a_no_op_without_pending_jobs",
     "a_master_pending_in_two_pipelines_is_refused",
+    # T137
+    "embed_split_switch_parses_and_refuses_junk",
+    "an_on_demand_job_runs_only_when_waited_for",
+    "drains_but_deferred_leave_the_deferred_job_running",
+    "a_split_takes_ids_until_its_rows_run_then_only_covered_ones",
+    "split_embedding_equals_serial_bf16_master",
+    "split_embedding_equals_serial_fp32_master_bf16_grads",
+    "split_embedding_equals_serial_fp32_master_fp32_grads",
+    "split_embedding_equals_serial_with_1_to_4_threads",
+    "split_embedding_without_a_forward_waits_for_both_jobs",
+    "split_embedding_refuses_a_post_after_its_rest",
+    "split_embedding_with_a_failing_later_slot_updates_upstreams_prefix",
+    "only_declared_masters_are_split",
 ]
 
 #: Compiled as the production library compiles them (surogate-common: -O3 -fopenmp, default contraction).
@@ -98,6 +111,7 @@ SOURCES = [
     FORK_NATIVE / "src/cpu_step_pipeline.cpp",
     SLOT_SRC,
     FORK_NATIVE / "src/cpu_norm_partials.cpp",
+    FORK_NATIVE / "src/cpu_embed_split.cpp",
 ]
 #: With cpu_step_kernels.cmake's per-file options.
 KERNEL_SOURCES = [FORK_NATIVE / "src/cpu_step_kernels.cpp", FORK_NATIVE / "src/cpu_adamw8bit.cpp"]
@@ -320,7 +334,11 @@ def test_prepare_fp32_has_upstreams_branches_and_calls():
             OPTIMIZER.read_text(encoding="utf-8"), "for (const auto& slot : mImpl->cpu_checkpoint.slots()) {"
         ).split()
     )
-    fork = body(SLOT_SRC, r"std::function<void\(\)> prepare_fp32\(")
+    # the branches live in prepare_fp32_range (T137 runs them over row ranges); prepare_fp32 runs it over [0, n)
+    fork = body(SLOT_SRC, r"RangeFn prepare_fp32_range\(")
+    assert body(SLOT_SRC, r"std::function<void\(\)> prepare_fp32\(") == (
+        "return [range = prepare_fp32_range(name, master, grad, m, v, h), n] { range(0, n); };"
+    )
     conditions = [
         "master.DType == ETensorDType::FP32 && grad.DType == ETensorDType::FP32",
         "master.DType == ETensorDType::FP32 && grad.DType == ETensorDType::BF16",
@@ -447,8 +465,9 @@ def test_the_moments_and_the_host_gradients_wait():
     start = body(GS, r"void DslGradStore::start_micro_step\(")
     assert start.startswith(
         "// Fork ledger T122: the pipelined CPU update of the last step reads the host gradients "
-        "this micro-step overwrites. if (mStreamGrads && micro_step == 0) "
-        "surogate_fork::cpu_step_pipeline::drain_all();"
+        "this micro-step overwrites. // Fork ledger T137: micro-step 0 leaves a deferred embedding remainder running "
+        "(offload_non_block_grads waits). if (mStreamGrads) "
+        "surogate_fork::cpu_step_pipeline::drain_for_micro_step(micro_step);"
     )
 
 
@@ -598,6 +617,8 @@ def test_the_sources_are_built_into_the_library():
         "cpu_norm_partials.cpp",
         "cpu_grad_store_fork.cpp",
         "cpu_grad_resident.cu",
+        "cpu_embed_split.cpp",
+        "cpu_embed_split.cu",
     ):
         assert f'"${{SUROGATE_FORK_NATIVE_DIR}}/src/{src}"' in text, src
 
@@ -626,3 +647,85 @@ def test_the_model_counts_activation_offload_when_asked():
         for ra, rb in zip(a["rows"], b["rows"]):
             assert ra["policy"] == rb["policy"] and rb["step_s"] >= ra["step_s"] - 1e-9
     assert any(rb["step_s"] > ra["step_s"] + 1e-3 for a, b in zip(plain, act) for ra, rb in zip(a["rows"], b["rows"]))
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# T137: the split embedding update's hooks
+
+EXEC_FWD = REPO / "csrc/src/runtime/executor/compiled_ops_execute_forward.cpp"
+SPLIT_CU = FORK_NATIVE / "src/cpu_embed_split.cu"
+SPLIT_SRC = FORK_NATIVE / "src/cpu_embed_split.cpp"
+CONVERT = REPO / "csrc/src/kernels/convert.cu"
+
+
+def test_the_row_gather_hook_sits_before_t122s_wait():
+    gnb = body(WM, r"void DslWeightManager::gather_non_block\(")
+    hook = (
+        "if (!capturing && mConfig.cpu_training && !mConfig.resident_nonblock && !entry->master_sharded && "
+        "name == mEmbeddingName && !is_tied_alias(mLmHeadName) && "
+        "surogate_fork::cpu_embed_split::gather_rows(entry->master, entry->work, status.done_event, stream)) { "
+        "if (mForkStaging) mForkStaging->forget_work(entry->work.Data); status.fetch_pending = true; "
+        "status.is_ready = false; status.version = mVersion; return; }"
+    )
+    assert hook in gnb
+    wait = "capturing ? surogate_fork::cpu_step_pipeline::drain_all()"
+    # after T92's skip (which only hits a full gather of this version), before T122's wait and every conversion
+    assert gnb.index("return; }", gnb.index("mForkStaging->holding(")) < gnb.index(hook) < gnb.index(wait)
+
+
+def test_the_forward_names_its_token_ids_around_the_gathers():
+    fwd = body(EXEC_FWD, r"void CompiledExecutor::gather_forward_non_block_weights\(")
+    scope = "const surogate_fork::cpu_embed_split::ForwardIds fork_ids(mExecutionRequest->input_copies);"
+    assert scope in fwd
+    assert fwd.index("if (!needs_non_block_weight_transfer() || !mExecutionRequest) { return; }") < fwd.index(scope)
+    assert fwd.index(scope) < fwd.index("for (const auto& group : mExecutionRequest->gather_before_forward_weight_groups)")
+    # the forward's runtime copies are enqueued on MainStream before the forward runs, the gathers on MainStream too
+    ge = flat(REPO / "csrc/src/runtime/executor/graph_executor.cpp")
+    assert "copy_runtime_inputs(request, rs.MainStream);" in ge
+
+
+def test_the_host_gradient_writers_wait_for_a_deferred_remainder():
+    nb = body(GS, r"void DslGradStore::offload_non_block_grads\(")
+    assert nb.startswith(
+        "if (!mStreamGrads) return; surogate_fork::cpu_step_pipeline::drain_all(); // fork ledger T137"
+    )
+    wait = body(GS, r"void DslGradStore::wait_all_offloads\(")
+    assert wait.startswith(
+        "if (!mStreamGrads) return; surogate_fork::cpu_step_pipeline::drain_all(); // fork ledger T137"
+    )
+    assert wait.index("drain_all();") < wait.index("mHostOverwrites->zero_rest();")
+    # the embedding gradient's only host writers: this copy and T13's recorder (zero_rest, before_copy in the copy)
+    bwd = flat(REPO / "csrc/src/runtime/executor/compiled_ops_execute_backward.cpp")
+    assert "mGrads.offload_non_block_grads(mRunState.MainStream);" in bwd
+    pipe = body(FORK_NATIVE / "src/cpu_step_pipeline.cpp", r"void drain_for_micro_step\(int micro_step\)")
+    assert "if (micro_step == 0 && !host_grad_memset_enabled()) { drain_all_but_deferred(); } else { drain_all(); }" in pipe
+
+
+def test_gather_rows_posts_waits_and_converts_as_upstream():
+    g = body(SPLIT_CU, r"bool gather_rows\(")
+    order = [
+        "if (!enabled()) return false;",
+        "declare(master.Data);",
+        "if (!cpu_step_pipeline::is_pending(master.Data)) return false;",
+        "cudaHostGetDevicePointer(&mapped, master.Data, 0)",
+        "if (!post_ids(master.Data, ids->host, ids->n)) return false;",
+        "cpu_step_pipeline::wait_master_but_deferred(master.Data);",
+        "CUDA_CHECK(cudaStreamWaitEvent(stream, done, 0));",
+        "copy_rows_kernel<<<",
+        "CUDA_CHECK(cudaEventRecord(done, stream));",
+    ]
+    assert [g.index(o) for o in order] == sorted(g.index(o) for o in order)
+    # every return false comes before the post: a refused path leaves the split untouched
+    assert g.rindex("return false;") < g.index("if (!post_ids(") + len("if (!post_ids(master.Data, ids->host, ids->n)) return false;")
+    cu = flat(SPLIT_CU)
+    assert "dst[j] = static_cast<Dst>(src[j]);" in cu
+    assert "target[tid] = static_cast<Dst>(source[tid]);" in flat(CONVERT)
+
+
+def test_the_rest_job_counts_alone_and_unregisters():
+    rest = body(SPLIT_SRC, r"void Split::run_rest\(\)")
+    assert rest.startswith("run_rows();")
+    assert "const SerialGroupScope alone(nullptr); update_ranges(ranges);" in rest
+    assert rest.endswith("unregister_split(this);")
+    rows = body(SPLIT_SRC, r"void Split::run_rows\(\)")
+    assert "if (mRowsDone || mFixed) return;" in rows and rows.index("mFixed = true;") < rows.index("update_ranges(")

@@ -18,6 +18,7 @@
 #include <stdexcept>
 #include <unordered_map>
 
+#include "surogate_fork/host_grad_overwrites.h"
 #include "surogate_fork/omp_team.h"
 
 namespace surogate_fork::cpu_step_pipeline {
@@ -57,7 +58,7 @@ struct UpdatePipeline::State {
     std::condition_variable cv;
     std::vector<Job> jobs;
     std::vector<char> done;
-    std::vector<std::size_t> order;  // default order
+    std::vector<std::size_t> order;  // default order (on-demand jobs left out, T137)
     std::size_t next_default = 0;
     std::deque<std::size_t> demand;
     std::unordered_map<const void*, std::vector<std::size_t>> by_master;
@@ -98,30 +99,51 @@ void report(UpdatePipeline::State& st) {
     }
 }
 
+// T137: a deferred job waits in the default order until the on-demand jobs of its master ran (the rows job of a split
+// embedding before its rest), unless it is demanded itself. Called with st.mu held.
+bool held_back(const UpdatePipeline::State& st, std::size_t j) {
+    if (!st.jobs[j].deferred) return false;
+    auto it = st.by_master.find(st.jobs[j].master);
+    if (it == st.by_master.end()) return false;
+    for (std::size_t k : it->second)
+        if (k != j && st.jobs[k].on_demand && st.done[k] != 1) return true;
+    return false;
+}
+
+// The next job of the default order the worker may run now, or st.jobs.size(): done jobs are skipped for good,
+// held-back ones only for now (T137; on-demand jobs are not in the order). Called with st.mu held.
+std::size_t default_pick(UpdatePipeline::State& st) {
+    while (st.next_default < st.order.size() && st.done[st.order[st.next_default]]) ++st.next_default;
+    for (std::size_t i = st.next_default; i < st.order.size(); ++i) {
+        const std::size_t j = st.order[i];
+        if (!st.done[j] && !held_back(st, j)) return j;
+    }
+    return st.jobs.size();
+}
+
+// Pops demanded jobs that are already done; true when the worker has a job it may run now. Called with st.mu held.
+bool has_work(UpdatePipeline::State& st) {
+    while (!st.demand.empty() && st.done[st.demand.front()]) st.demand.pop_front();
+    return !st.demand.empty() || default_pick(st) != st.jobs.size();
+}
+
 void worker_loop(std::shared_ptr<UpdatePipeline::State> sp) {
     UpdatePipeline::State& st = *sp;
     set_omp_serial_group(st.serial_group);
     std::unique_lock<std::mutex> lk(st.mu);
     for (;;) {
-        st.cv.wait(lk, [&] { return st.stop || st.remaining > 0; });
-        if (st.remaining == 0) {
+        st.cv.wait(lk, [&] { return st.stop || (st.remaining > 0 && has_work(st)); });
+        if (st.remaining == 0 || !has_work(st)) {
             if (st.stop) return;
             continue;
         }
         std::size_t pick = st.jobs.size();
-        while (!st.demand.empty()) {
-            const std::size_t d = st.demand.front();
+        if (!st.demand.empty()) {
+            pick = st.demand.front();
             st.demand.pop_front();
-            if (!st.done[d]) {
-                pick = d;
-                ++st.stats.demanded;
-                break;
-            }
-        }
-        if (pick == st.jobs.size()) {
-            while (st.next_default < st.order.size() && st.done[st.order[st.next_default]])
-                ++st.next_default;
-            pick = st.order[st.next_default];
+            ++st.stats.demanded;
+        } else {
+            pick = default_pick(st);
         }
         st.done[pick] = 2;  // running: not picked again
         lk.unlock();
@@ -142,7 +164,8 @@ void worker_loop(std::shared_ptr<UpdatePipeline::State> sp) {
         } else {
             st.done[pick] = 1;
             --st.remaining;
-            // A master is released once all of its jobs ran (one per master in step_cpu_streaming).
+            // A master is released once all of its jobs ran (one per master in step_cpu_streaming, two for a split
+            // embedding, T137).
             bool all = true;
             for (std::size_t j : st.by_master[st.jobs[pick].master])
                 all = all && st.done[j] == 1;
@@ -157,24 +180,29 @@ void worker_loop(std::shared_ptr<UpdatePipeline::State> sp) {
     }
 }
 
-// Waits on `st` until the jobs writing `master` (or, with master == nullptr, all jobs) are done. st.mu not held.
-void wait_on(UpdatePipeline::State& st, const void* master) {
+// Waits on `st` until the jobs writing `master` (or, with master == nullptr, all jobs) are done; with
+// with_deferred == false the jobs marked deferred are not waited for (T137). On-demand jobs among them are demanded;
+// for a master, every job it waits for is. st.mu not held.
+void wait_on(UpdatePipeline::State& st, const void* master, bool with_deferred = true) {
     std::unique_lock<std::mutex> lk(st.mu);
     std::vector<std::size_t> want;
     if (master != nullptr) {
         auto it = st.by_master.find(master);
         if (it != st.by_master.end()) {
             for (std::size_t j : it->second)
-                if (st.done[j] != 1) want.push_back(j);
+                if (st.done[j] != 1 && (with_deferred || !st.jobs[j].deferred)) want.push_back(j);
         }
+    } else if (!with_deferred || st.remaining > 0) {
+        for (std::size_t j = 0; j < st.jobs.size(); ++j)
+            if (st.done[j] != 1 && (with_deferred || !st.jobs[j].deferred)) want.push_back(j);
     }
     const auto ready = [&] {
-        if (master == nullptr) return st.remaining == 0;
+        if (master == nullptr && with_deferred) return st.remaining == 0;
         return std::all_of(want.begin(), want.end(), [&](std::size_t j) { return st.done[j] == 1; });
     };
     if (!ready()) {
         for (std::size_t j : want)
-            st.demand.push_back(j);
+            if (master != nullptr || st.jobs[j].on_demand) st.demand.push_back(j);
         st.cv.notify_all();
         const auto t0 = std::chrono::steady_clock::now();
         st.cv.wait(lk, ready);
@@ -182,6 +210,25 @@ void wait_on(UpdatePipeline::State& st, const void* master) {
         st.stats.wait_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     }
     report(st);
+}
+
+std::vector<std::shared_ptr<UpdatePipeline::State>> pending_states() {
+    Registry& r = registry();
+    std::vector<std::shared_ptr<UpdatePipeline::State>> states;
+    if (r.count.load(std::memory_order_acquire) == 0) return states;
+    std::lock_guard<std::mutex> lk(r.mu);
+    for (const auto& [master, st] : r.pending) {
+        if (std::find(states.begin(), states.end(), st) == states.end()) states.push_back(st);
+    }
+    return states;
+}
+
+std::shared_ptr<UpdatePipeline::State> pending_state(const void* master) {
+    Registry& r = registry();
+    if (r.count.load(std::memory_order_acquire) == 0 || master == nullptr) return nullptr;
+    std::lock_guard<std::mutex> lk(r.mu);
+    auto it = r.pending.find(master);
+    return it == r.pending.end() ? nullptr : it->second;
 }
 
 }  // namespace
@@ -210,6 +257,8 @@ void UpdatePipeline::start(std::vector<Job> jobs) {
     st.done.assign(st.jobs.size(), 0);
     st.order.resize(st.jobs.size());
     std::iota(st.order.begin(), st.order.end(), std::size_t{0});
+    const auto on_demand = [&](std::size_t i) { return st.jobs[i].on_demand; };
+    st.order.erase(std::remove_if(st.order.begin(), st.order.end(), on_demand), st.order.end());
     std::stable_sort(st.order.begin(), st.order.end(), [&](std::size_t a, std::size_t b) {
         return st.jobs[a].rank < st.jobs[b].rank;
     });
@@ -260,30 +309,35 @@ UpdatePipeline::Stats UpdatePipeline::stats() const {
 }
 
 void wait_master(const void* master) {
-    Registry& r = registry();
-    if (r.count.load(std::memory_order_acquire) == 0 || master == nullptr) return;
-    std::shared_ptr<UpdatePipeline::State> st;
-    {
-        std::lock_guard<std::mutex> lk(r.mu);
-        auto it = r.pending.find(master);
-        if (it == r.pending.end()) return;
-        st = it->second;
-    }
-    wait_on(*st, master);
+    if (auto st = pending_state(master)) wait_on(*st, master);
+}
+
+void wait_master_but_deferred(const void* master) {
+    if (auto st = pending_state(master)) wait_on(*st, master, /*with_deferred=*/false);
+}
+
+bool is_pending(const void* master) {
+    return pending_state(master) != nullptr;
 }
 
 void drain_all() {
-    Registry& r = registry();
-    if (r.count.load(std::memory_order_acquire) == 0) return;
-    std::vector<std::shared_ptr<UpdatePipeline::State>> states;
-    {
-        std::lock_guard<std::mutex> lk(r.mu);
-        for (const auto& [master, st] : r.pending) {
-            if (std::find(states.begin(), states.end(), st) == states.end()) states.push_back(st);
-        }
-    }
-    for (const auto& st : states)
+    for (const auto& st : pending_states())
         wait_on(*st, nullptr);
+}
+
+void drain_all_but_deferred() {
+    for (const auto& st : pending_states())
+        wait_on(*st, nullptr, /*with_deferred=*/false);
+}
+
+void drain_for_micro_step(int micro_step) {
+    // T13's upstream memset (SUROGATE_FORK_HOST_GRAD_MEMSET=1) zeroes every host gradient right after this call, the
+    // one a deferred job still reads included.
+    if (micro_step == 0 && !host_grad_memset_enabled()) {
+        drain_all_but_deferred();
+    } else {
+        drain_all();
+    }
 }
 
 std::size_t pending_masters() {

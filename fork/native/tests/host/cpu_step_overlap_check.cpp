@@ -37,6 +37,7 @@
 
 #include "runtime/optimizers/cpu_adamw.h"
 #include "surogate_fork/cpu_adamw_checkpoint.h"
+#include "surogate_fork/cpu_embed_split.h"
 #include "surogate_fork/cpu_grad_resident.h"
 #include "surogate_fork/cpu_norm_partials.h"
 #include "surogate_fork/cpu_step_kernels.h"
@@ -49,6 +50,7 @@ namespace ck = surogate_fork::cpu_adamw_checkpoint;
 namespace pl = surogate_fork::cpu_step_pipeline;
 namespace np = surogate_fork::cpu_norm_partials;
 namespace rg = surogate_fork::cpu_grad_resident;
+namespace es = surogate_fork::cpu_embed_split;
 
 namespace {
 
@@ -376,6 +378,138 @@ std::string compare_pipelined(ETensorDType master_dtype,
     return {};
 }
 
+
+// ---------------------------------------------------------------------------------------------------------------
+// T137: the split embedding update against upstream's loop.
+
+// The ids a forward reads: duplicates, ids outside [0, rows) and, for a few steps, none.
+std::vector<std::int32_t> forward_ids(std::mt19937& rng, std::size_t n, int rows) {
+    std::uniform_int_distribution<int> pick(-3, rows + 2);
+    std::vector<std::int32_t> ids(n);
+    for (auto& id : ids)
+        id = pick(rng);
+    for (std::size_t i = 0; i + 7 < n; i += 7)
+        ids[i + 7] = ids[i];  // repeated tokens
+    return ids;
+}
+
+enum class SplitScenario {
+    kForward,       // the forward posts its ids, waits for the rows, then the backward starts and the copy waits
+    kNoForward,     // nothing posts (an eval or a checkpoint first): a full wait
+    kLatePost,      // the rest ran before the forward posted: the post is refused
+    kErrorInSlot,   // a later slot throws while it is prepared: the split slot is updated on the rank thread
+};
+
+// Steps serially (upstream's loop) and pipelined with the embedding declared, so that start_step splits it. After
+// each start, a reader on another thread plays the next forward: it posts ids, waits for the rows job only and
+// compares the rows of those ids with the serial bytes right away, then waits for the other masters in forward
+// order; then the backward starts (drain_for_micro_step(0)), the embedding gradient copy waits (drain_all), and
+// masters, moments and the norm inputs are compared bit for bit.
+std::string compare_split(ETensorDType master_dtype, ETensorDType grad_dtype, SplitScenario scenario, int steps) {
+    Model base(4, 64, master_dtype, grad_dtype, /*tied=*/false, 4321);
+    Run serial{base.clone(), {}, {}};
+    Run piped{base.clone(), {}, {}};
+    serial.checkpoint.initialize(serial.state, serial.model->params(), ck::Codec::kFp32);
+    piped.checkpoint.initialize(piped.state, piped.model->params(), ck::Codec::kFp32);
+    const Buffer* emb = piped.model->master.at("embedding").get();
+    const Buffer* emb_serial = serial.model->master.at("embedding").get();
+    const int rows = static_cast<int>(emb->tensor.Sizes[0]);
+    const std::size_t row_bytes = emb->bytes.size() / static_cast<std::size_t>(rows);
+    es::declare(emb->tensor.Data);
+    pl::UpdatePipeline pipeline(&piped);
+    std::mt19937 rng(99);
+    for (int s = 1; s <= steps; ++s) {
+        const pl::Hyper h = hyper_for(s);
+        reference_step(
+            serial.checkpoint,
+            serial.state,
+            [&](const std::string& n) -> Tensor& { return serial.model->master_of(n); },
+            [&](const std::string& n) -> const Tensor& { return serial.model->grad_of(n); },
+            h.learning_rate,
+            h.beta1,
+            h.beta2,
+            h.t,
+            h.epsilon,
+            h.weight_decay,
+            h.grad_scale);
+        if (scenario == SplitScenario::kErrorInSlot) {
+            // final_norm's gradient has the wrong size for its slot: upstream throws there after the slots before it
+            Buffer wrong(grad_dtype, {5});
+            bool thrown = false;
+            try {
+                pl::start_step(
+                    pipeline,
+                    piped.checkpoint,
+                    piped.state,
+                    [&](const std::string& n) -> Tensor& {
+                        return n == "final_norm" ? wrong.tensor : piped.model->master_of(n);
+                    },
+                    [&](const std::string& n) -> const Tensor& { return piped.model->grad_of(n); },
+                    h);
+            } catch (const std::logic_error&) {
+                thrown = true;
+            }
+            if (!thrown) return "step " + std::to_string(s) + ": no error";
+            // finish upstream's loop past the bad slot by hand on both sides, so the next step compares again
+            if (es::registered(emb->tensor.Data)) return "the split stays registered after the error";
+            if (std::memcmp(emb->bytes.data(), emb_serial->bytes.data(), emb->bytes.size()) != 0)
+                return "step " + std::to_string(s) + ": embedding after the error";
+            return {};
+        }
+        pl::start_step(
+            pipeline,
+            piped.checkpoint,
+            piped.state,
+            [&](const std::string& n) -> Tensor& { return piped.model->master_of(n); },
+            [&](const std::string& n) -> const Tensor& { return piped.model->grad_of(n); },
+            h);
+        if (!es::registered(emb->tensor.Data)) return "step " + std::to_string(s) + ": the embedding was not split";
+        const std::vector<std::int32_t> ids = forward_ids(rng, 120, rows);
+        std::string why;
+        std::thread rank([&] {
+            if (scenario == SplitScenario::kForward) {
+                if (!es::post_ids(emb->tensor.Data, ids.data(), ids.size())) {
+                    why = "the forward's post was refused";
+                    return;
+                }
+                pl::wait_master_but_deferred(emb->tensor.Data);
+                for (std::int32_t id : ids) {
+                    if (id < 0 || id >= rows) continue;
+                    const std::size_t off = static_cast<std::size_t>(id) * row_bytes;
+                    if (std::memcmp(emb->bytes.data() + off, emb_serial->bytes.data() + off, row_bytes) != 0) {
+                        why = "row " + std::to_string(id) + " differs right after the rows wait";
+                        return;
+                    }
+                }
+            } else if (scenario == SplitScenario::kNoForward) {
+                pl::wait_master(emb->tensor.Data);
+                if (std::memcmp(emb->bytes.data(), emb_serial->bytes.data(), emb->bytes.size()) != 0) {
+                    why = "the embedding differs after a full wait";
+                    return;
+                }
+            } else {
+                pl::drain_all();
+                if (es::post_ids(emb->tensor.Data, ids.data(), ids.size())) {
+                    why = "a post after the rest ran was accepted";
+                    return;
+                }
+            }
+            for (int l = 0; l < 4; ++l)
+                for (const char* p : {"attn_qkv_weight", "ln1_weight", "mlp_down_weight"})
+                    pl::wait_master(piped.model->master_of("blocks[" + std::to_string(l) + "]." + p).Data);
+            pl::drain_for_micro_step(0);  // the next backward starts: the remainder may still run
+            pl::drain_all();              // its embedding gradient copy (offload_non_block_grads)
+        });
+        rank.join();
+        if (!why.empty()) return "step " + std::to_string(s) + ": " + why;
+        if (moments(piped.checkpoint) != moments(serial.checkpoint)) return "step " + std::to_string(s) + ": moments";
+        if (piped.model->snapshot() != serial.model->snapshot()) return "step " + std::to_string(s) + ": masters";
+        if (pl::pending_masters() != 0) return "masters still pending after the copy";
+        if (es::registered(emb->tensor.Data)) return "the split stays registered after its rest ran";
+    }
+    return {};
+}
+
 }  // namespace
 
 int run_checks();
@@ -390,6 +524,8 @@ int main() {
 }
 
 int run_checks() {
+    // T137's switch is read once per process; only masters a test declares are split, and those tests run last.
+    setenv(es::kEnv, "1", 1);
     // ----------------------------------------------------------------------------------------------- T121
     check("resident_switch_parses_and_refuses_junk", [] {
         if (rg::parse_mode(nullptr).enabled || rg::parse_mode("").enabled || rg::parse_mode("0").enabled)
@@ -904,6 +1040,162 @@ int run_checks() {
         gate.store(true);
         a.drain();
         return refused ? std::string() : std::string("accepted");
+    });
+
+    // ----------------------------------------------------------------------------------------------- T137
+    check("embed_split_switch_parses_and_refuses_junk", [] {
+        if (es::parse_enabled(nullptr) || es::parse_enabled("") || es::parse_enabled("0"))
+            return std::string("unset, empty or 0 is on");
+        if (!es::parse_enabled("1")) return std::string("1 is off");
+        for (const char* bad : {"yes", "2", "1 ", "on", "true"}) {
+            try {
+                es::parse_enabled(bad);
+                return std::string("accepted ") + bad;
+            } catch (const std::invalid_argument& e) {
+                if (std::string(e.what()).find(es::kEnv) == std::string::npos) return std::string("no variable name");
+            }
+        }
+        return std::string();
+    });
+
+    check("an_on_demand_job_runs_only_when_waited_for", [] {
+        int a = 0, b = 0;
+        std::atomic<bool> ran_b{false};
+        pl::UpdatePipeline p(nullptr);
+        std::vector<pl::Job> jobs(2);
+        jobs[0] = {&a, 0, [] {}};
+        jobs[1] = {&b, -1, [&] { ran_b.store(true); }};  // first by rank, but on demand
+        jobs[1].on_demand = true;
+        p.start(std::move(jobs));
+        pl::wait_master(&a);
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        if (ran_b.load()) return std::string("ran without a wait");
+        if (!p.busy() || pl::pending_masters() != 1) return std::string("not pending");
+        pl::wait_master(&b);
+        if (!ran_b.load()) return std::string("did not run on its wait");
+        // a drain demands an on-demand job too
+        int c = 0;
+        std::atomic<bool> ran_c{false};
+        std::vector<pl::Job> more(1);
+        more[0] = {&c, 0, [&] { ran_c.store(true); }};
+        more[0].on_demand = true;
+        p.start(std::move(more));
+        pl::drain_all_but_deferred();
+        return ran_c.load() && pl::pending_masters() == 0 ? std::string() : std::string("a drain left it");
+    });
+
+    check("drains_but_deferred_leave_the_deferred_job_running", [] {
+        int a = 0, d = 0;
+        std::atomic<bool> gate{false}, started{false}, finished{false};
+        pl::UpdatePipeline p(nullptr);
+        std::vector<pl::Job> jobs(2);
+        jobs[0] = {&a, 0, [] {}};
+        jobs[1] = {&d, 1, [&] {
+                       started.store(true);
+                       while (!gate.load())
+                           std::this_thread::yield();
+                       finished.store(true);
+                   }};
+        jobs[1].deferred = true;
+        p.start(std::move(jobs));
+        pl::drain_all_but_deferred();
+        pl::drain_for_micro_step(0);
+        pl::wait_master_but_deferred(&d);
+        if (finished.load()) return std::string("the deferred job was waited for");
+        while (!started.load())
+            std::this_thread::yield();  // it is in the default order: the worker runs it without a wait
+        std::thread release([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            gate.store(true);
+        });
+        pl::drain_for_micro_step(1);  // later micro-steps wait for it
+        const bool ok = finished.load();
+        release.join();
+        return ok && pl::pending_masters() == 0 ? std::string() : std::string("drain_for_micro_step(1) returned early");
+    });
+
+    check("a_split_takes_ids_until_its_rows_run_then_only_covered_ones", [] {
+        std::vector<int> updates(10 * 3, 0);
+        auto split = std::make_shared<es::Split>(&updates, 10, 3, [&](std::size_t first, std::size_t n) {
+            for (std::size_t i = first; i < first + n; ++i)
+                ++updates[i];
+        });
+        const std::int32_t a[] = {4, 2, 2, -1, 10, 77};
+        const std::int32_t b[] = {5};
+        const std::int32_t covered[] = {2, 5, 4};
+        const std::int32_t outside[] = {3};
+        if (!split->post(a, 6) || !split->post(b, 1)) return std::string("refused before the rows ran");
+        split->run_rows();
+        if (!split->post(covered, 3)) return std::string("refused ids already in S");
+        if (split->post(outside, 1)) return std::string("accepted an id outside S after the rows ran");
+        for (int r = 0; r < 10; ++r) {
+            const int want = (r == 2 || r == 4 || r == 5) ? 1 : 0;
+            for (int j = 0; j < 3; ++j)
+                if (updates[r * 3 + j] != want) return "row " + std::to_string(r) + " after the rows job";
+        }
+        split->run_rows();  // the job again: nothing
+        split->run_rest();
+        for (int v : updates)
+            if (v != 1) return std::string("an element was not updated exactly once");
+        const auto st = split->stats();
+        if (st.rows_first != 3 || st.rows_rest != 7) return std::string("row counts");
+        // a rest that runs first takes the rows part with it, once
+        std::vector<int> u2(4 * 2, 0);
+        es::Split early(&u2, 4, 2, [&](std::size_t first, std::size_t n) {
+            for (std::size_t i = first; i < first + n; ++i)
+                ++u2[i];
+        });
+        early.run_rest();
+        early.run_rows();
+        for (int v : u2)
+            if (v != 1) return std::string("rest before rows");
+        return early.post(b, 0) && !early.post(covered, 1) ? std::string() : std::string("post after an early rest");
+    });
+
+    check("split_embedding_equals_serial_bf16_master", [] {
+        return compare_split(ETensorDType::BF16, ETensorDType::BF16, SplitScenario::kForward, 3);
+    });
+    check("split_embedding_equals_serial_fp32_master_bf16_grads", [] {
+        return compare_split(ETensorDType::FP32, ETensorDType::BF16, SplitScenario::kForward, 3);
+    });
+    check("split_embedding_equals_serial_fp32_master_fp32_grads", [] {
+        return compare_split(ETensorDType::FP32, ETensorDType::FP32, SplitScenario::kForward, 3);
+    });
+    check("split_embedding_equals_serial_with_1_to_4_threads", [] {
+        for (int threads : {1, 2, 3, 4}) {
+            omp_set_num_threads(threads);
+            const std::string why = compare_split(ETensorDType::BF16, ETensorDType::BF16, SplitScenario::kForward, 2);
+            if (!why.empty()) return "threads=" + std::to_string(threads) + ": " + why;
+        }
+        omp_set_num_threads(4);
+        return std::string();
+    });
+    check("split_embedding_without_a_forward_waits_for_both_jobs", [] {
+        return compare_split(ETensorDType::BF16, ETensorDType::BF16, SplitScenario::kNoForward, 2);
+    });
+    check("split_embedding_refuses_a_post_after_its_rest", [] {
+        return compare_split(ETensorDType::BF16, ETensorDType::BF16, SplitScenario::kLatePost, 2);
+    });
+    check("split_embedding_with_a_failing_later_slot_updates_upstreams_prefix", [] {
+        return compare_split(ETensorDType::BF16, ETensorDType::BF16, SplitScenario::kErrorInSlot, 1);
+    });
+    check("only_declared_masters_are_split", [] {
+        Model base(2, 64, ETensorDType::BF16, ETensorDType::BF16, false, 5);
+        Run r{base.clone(), {}, {}};
+        r.checkpoint.initialize(r.state, r.model->params(), ck::Codec::kFp32);
+        pl::UpdatePipeline p(&r);
+        pl::start_step(
+            p,
+            r.checkpoint,
+            r.state,
+            [&](const std::string& n) -> Tensor& { return r.model->master_of(n); },
+            [&](const std::string& n) -> const Tensor& { return r.model->grad_of(n); },
+            hyper_for(1));
+        const bool split = es::registered(r.model->master_of("embedding").Data) != nullptr;
+        const std::size_t jobs = p.stats().jobs;
+        p.drain();
+        if (split) return std::string("an undeclared embedding was split");
+        return jobs == r.checkpoint.slots().size() ? std::string() : std::string("job count");
     });
 
     return g_failures;

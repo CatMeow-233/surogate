@@ -32,7 +32,8 @@
 //      master itself (cpu_training's Gemma4 PLI embedding has no work copy: the embedding kernel reads the mapped
 //      pinned master, and the PLI table is never gathered). The CPU AdamW moments are only read by
 //      T21's checkpoint containers, which call drain_all() first; the host gradients are next written by micro-step 0
-//      of the next backward, whose start_micro_step() calls drain_all() first.
+//      of the next backward, whose start_micro_step() calls drain_all() first (with ledger T137, drain_for_micro_step:
+//      a deferred embedding remainder keeps running until offload_non_block_grads).
 //
 // Why the result is bit-identical to the serial order: each job is one upstream AdamW call over its own master, its
 // own moments (disjoint offsets of the layout, T21) and a gradient nobody writes until drain_all(); the loops compute
@@ -84,6 +85,11 @@ struct Job {
     const void* master = nullptr;  // the storage the job writes; readers wait on this pointer
     int rank = 0;                  // default order (lower first)
     std::function<void()> run;     // one slot's update, prepared on the rank thread
+    // Ledger T137 (surogate_fork/cpu_embed_split.h): a job outside the default order, run only once a reader or a
+    // drain waits for it; and a job that drain_all_but_deferred() and wait_master_but_deferred() do not wait for,
+    // which the default order holds back while an on-demand job of the same master is pending.
+    bool on_demand = false;
+    bool deferred = false;
 };
 
 class UpdatePipeline {
@@ -126,6 +132,19 @@ private:
 void wait_master(const void* master);
 // Waits for every pending job of every pipeline; rethrows a job's error once.
 void drain_all();
+
+// Ledger T137 (surogate_fork/cpu_embed_split.h). The same waits without the jobs marked deferred: the remainder of a
+// split embedding update, which may run during the next backward. wait_master_but_deferred(master) waits for the
+// master's other jobs (the rows the next forward reads).
+void wait_master_but_deferred(const void* master);
+void drain_all_but_deferred();
+// What DslGradStore::start_micro_step calls before it touches the host gradients: micro-step 0 waits for every job
+// but the deferred ones (upstream T122: drain_all at micro-step 0), unless T13's upstream memset
+// (SUROGATE_FORK_HOST_GRAD_MEMSET=1) zeroes every host gradient next; later micro-steps wait for all (there is no
+// pending job then unless a deferred one is still running).
+void drain_for_micro_step(int micro_step);
+// Whether a job writing `master` is pending.
+[[nodiscard]] bool is_pending(const void* master);
 // Masters with a pending job (tests and logs).
 [[nodiscard]] std::size_t pending_masters();
 

@@ -3729,3 +3729,56 @@ fork_files = [
 ]
 tests = ["fork/patches/tests/native/test_prompt_tile_order.py"]
 conflict_history = []
+
+[[topic]]
+id = "T137"
+title = "cpu_training: opt-in split of the untied embedding's pipelined CPU update, the next forward's rows first, the rest deferred into the next backward"
+commits = []
+switch = "SUROGATE_FORK_CPU_EMBED_SPLIT=1 (default unset or 0: T122 unchanged); needs SUROGATE_FORK_CPU_STEP_PIPELINE=1 (inert without it); any other value throws std::invalid_argument naming the variable; read once per process; one stderr line at the first split. Only the primary untied embedding under cpu_training (not sharded, not capturing), FP32 moments (not T38's 8-bit state), and a build whose baseline ISA has no fused multiply-add (cpu_adamw_simd_supported(); otherwise one stderr line and no split). Results are bit-identical to the serial step (masters, moments, norm, checkpoints); off by default because the deferred remainder shares host DRAM with the next backward's gradient copies and T123's norm pass, and the row copy is a kernel reading mapped host memory; unmeasured"
+# Package P09 of the 2026-12 hardware-limit study (idea N4i-4). T122 runs the embedding's update first and
+# DslGradStore::start_micro_step(0) waits for every job, so the whole 13.7 GB (Qwen3-8B, 22 B/param) stands in the
+# window although the next forward reads only its token ids' rows. Mechanism (surogate_fork/cpu_embed_split.h): the
+# weight manager declares the master at its first row gather; start_step (cpu_step_slot.cpp) then makes two jobs of
+# the slot's upstream call over row ranges (prepare_fp32_range; prepare_fp32 is it over [0, n)): an on-demand rows job
+# and a deferred rest job that the default order holds back until the rows job ran (UpdatePipeline: Job::on_demand,
+# Job::deferred, wait_master_but_deferred, drain_all_but_deferred, drain_for_micro_step, is_pending). The forward's
+# gather posts its host token ids (ForwardIds from the request's token_ids copy, set around
+# gather_forward_non_block_weights); accepted while the rows job has not started, or when every id is already in the
+# row set; then it waits for the rows job only and a kernel (cpu_embed_split.cu) copies the rows the device ids name
+# from the mapped pinned master into the shared work buffer (static_cast<Dst>(src), convert_dtype's expression;
+# F2FP.BF16.F32.PACK_AB as in convert.cu at sm_120a), drops T92's record (forget_work) and records the done event.
+# Everything else waits for both jobs as T122 does. The rest job leaves the worker's OpenMP serial group while it runs
+# (it may run beside T123's host functions). Host gradient writers wait for it: offload_non_block_grads and
+# wait_all_offloads start with drain_all; start_micro_step(0) keeps it running unless T13's upstream memset is on;
+# later micro-steps wait. Hooks: dsl_weight_manager.cpp (include; gather_non_block, before T122's wait),
+# dsl_grad_store.cpp (T122's start_micro_step line now calls drain_for_micro_step; drain_all at the top of
+# offload_non_block_grads and wait_all_offloads), compiled_ops_execute_forward.cpp (include; the ForwardIds scope).
+# Estimate (model.py, not measured): Qwen3-8B GA=1 16384 tokens FP32 moments -0.21 s a step (8.34 -> 8.13 s at 150 TF,
+# 7.47 -> 7.27 s at 180 TF; -0.18..-0.25 s for DRAM 75..55 GB/s; 2-11% of the rows read); the tied 4B and the 8-bit
+# state gain nothing. Memory: host one byte per embedding row; no second gradient buffer; no device memory. CPU proof:
+# test_cpu_step_overlap.py, 12 host checks against upstream's loop (BF16/FP32 masters, 1-4 threads, posts before and
+# after the rows ran, no forward, an error in a later slot, only declared masters) plus pins of the hooks. GPU test
+# test-fork-embed-split.cu ([embed-split]) compiled for sm_120a, not run. GPU-unverified. Not built from the same
+# package: T138 (GPU-resident optimizer state for the first blocks) and T139 (speculative unclipped update into a second
+# state set), see fork/docs/performance.md "cpu_training 的 embedding 更新拆成两半（T137）".
+files = [
+    "csrc/src/runtime/dsl/dsl_weight_manager.cpp",   # shared with T92, T122 and others
+    "csrc/src/runtime/dsl/dsl_grad_store.cpp",       # shared with T13, T92, T121-T123
+    "csrc/src/runtime/executor/compiled_ops_execute_forward.cpp",
+]
+fork_files = [
+    "fork/native/include/surogate_fork/cpu_embed_split.h",
+    "fork/native/src/cpu_embed_split.cpp",
+    "fork/native/src/cpu_embed_split.cu",
+    "fork/native/include/surogate_fork/cpu_step_pipeline.h",   # on-demand and deferred jobs (shared with T122)
+    "fork/native/src/cpu_step_pipeline.cpp",                   # shared with T122
+    "fork/native/include/surogate_fork/cpu_step_slot.h",       # prepare_fp32_range (shared with T122)
+    "fork/native/src/cpu_step_slot.cpp",                       # shared with T122
+    "fork/native/cmake/fork_native.cmake",
+    "fork/native/tests/host/cpu_step_overlap_check.cpp",       # shared with T121-T123
+    "fork/native/tests/test-fork-embed-split.cu",
+    "fork/patches/tests/native/test_cpu_step_overlap.py",      # shared with T121-T123
+    "fork/native/bench/cpu-step-overlap/model.py",             # shared with T121-T123
+]
+tests = ["fork/patches/tests/native/test_cpu_step_overlap.py"]
+conflict_history = []

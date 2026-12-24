@@ -99,6 +99,10 @@ class Policy:
     norm_in_backward: bool = False  # T123
     pipelined_update: bool = False  # T122
     adam_bytes: float = 22.0  # per parameter: BF16 master, FP32 moments (T15); 10.25 with T38's 8-bit state
+    # T137 (with T122, untied embedding, FP32 moments): the fraction of embedding rows the next forward reads; those
+    # are updated first and gathered row by row, the rest is updated after every other tensor and may run into the
+    # next backward (it must finish before that backward's non-block gradient D2H). 0: no split.
+    embed_split_rows: float = 0.0
 
 
 @dataclass
@@ -146,6 +150,8 @@ def build(model: Model, pol: Policy, rates: Rates, tokens: int, ga: int, steps: 
 
     upd_done: dict = {}  # name -> task id of the previous step's update of that tensor group
     serial_opt_done = None
+    split = pol.embed_split_rows > 0 and pol.pipelined_update and not model.tied and pol.adam_bytes == 22.0
+    rest_done = None  # T137: the deferred remainder of the previous step's embedding update
     for s in range(steps):
         last_gs = None
         last_gpu = None
@@ -156,9 +162,18 @@ def build(model: Model, pol: Policy, rates: Rates, tokens: int, ga: int, steps: 
             def upd(name, done=upd_done, first=first_after_step):
                 return done.get(name) if first and pol.pipelined_update else None
 
-            # forward: embedding (T92: tied -> once per step, untied -> once per micro-step)
+            # forward: embedding (T92: tied -> once per step, untied -> once per micro-step); T137 copies only the
+            # rows of the next forward after the step (a zero-copy kernel over the same bus)
             if m == 0 or not model.tied:
-                emb = p.add("h2d", [gate, upd("emb"), last_gpu], host_bytes=emb_bytes, pcie="h2d", cap=pc, tag="h2d")
+                rows_only = split and first_after_step
+                emb = p.add(
+                    "h2d",
+                    [gate, upd("emb"), last_gpu],
+                    host_bytes=emb_bytes * (pol.embed_split_rows if rows_only else 1.0),
+                    pcie="h2d",
+                    cap=pc,
+                    tag="h2d",
+                )
             else:
                 emb = None
             gathers = {}
@@ -222,9 +237,14 @@ def build(model: Model, pol: Policy, rates: Rates, tokens: int, ga: int, steps: 
                 if last and pol.norm_in_backward:
                     last_gs = p.add("gs", [last_gs], host_bytes=2.0 * Pl, cap=cpu, tag="norm")
             last_gpu = comp_b[0]
+            if rest_done is not None and m == 0 and not last:
+                # T137: offload_non_block_grads waits for the remainder at the end of every backward (drain_all)
+                last_gpu = p.add("gpu", [comp_b[0], rest_done], dur=0.0, tag="wait")
             if last:
                 # non-block gradients: D2H on MainStream at the last micro-step (T92)
-                last_gpu = p.add("gpu", [comp_b[0]], host_bytes=emb_bytes + head_bytes, pcie="d2h", cap=pc, tag="d2h")
+                last_gpu = p.add(
+                    "gpu", [comp_b[0], rest_done], host_bytes=emb_bytes + head_bytes, pcie="d2h", cap=pc, tag="d2h"
+                )
         # optimizer step
         nb_norm_bytes = 2.0 * (model.emb_params + model.head_params)
         all_norm_bytes = 2.0 * model.total_params
@@ -235,7 +255,8 @@ def build(model: Model, pol: Policy, rates: Rates, tokens: int, ga: int, steps: 
             cap=cpu,
             tag="norm",
         )
-        groups = [("emb", model.emb_params)] + [(f"L{l}", Pl) for l in range(L)]
+        emb_first = model.emb_params * (pol.embed_split_rows if split else 1.0)
+        groups = [("emb", emb_first)] + [(f"L{l}", Pl) for l in range(L)]
         if not model.tied:
             groups.append(("head", model.head_params))
         if pol.pipelined_update:
@@ -244,6 +265,10 @@ def build(model: Model, pol: Policy, rates: Rates, tokens: int, ga: int, steps: 
             for name, n in groups:
                 prev = p.add("upd", [prev], host_bytes=pol.adam_bytes * n, cap=cpu, tag="adam")
                 upd_done[name] = prev
+            if split:
+                rest_done = p.add(
+                    "upd", [prev], host_bytes=pol.adam_bytes * (model.emb_params - emb_first), cap=cpu, tag="adam"
+                )
             if model.tied:
                 upd_done["head"] = upd_done["emb"]
             # the rank thread returns at once; the next forward only waits per tensor
@@ -355,6 +380,7 @@ POLICIES = [
     Policy("T123 norm in last backward", norm_in_backward=True),
     Policy("T122 pipelined update", pipelined_update=True),
     Policy("T122+T123", norm_in_backward=True, pipelined_update=True),
+    Policy("T122+T123+T137 (5% rows)", norm_in_backward=True, pipelined_update=True, embed_split_rows=0.05),
     Policy("T121 resident (all layers)", resident_layers=10**6),
     Policy("T121+T122+T123", resident_layers=10**6, norm_in_backward=True, pipelined_update=True),
 ]
@@ -374,7 +400,14 @@ def run(rates: Rates, as_json: bool, sweep: bool):
             for pol in POLICIES:
                 if ga == 1 and pol.resident_layers:
                     continue  # T121 has nothing to accumulate at GA=1
-                pol2 = Policy(pol.name, pol.resident_layers, pol.norm_in_backward, pol.pipelined_update, adam_bytes)
+                pol2 = Policy(
+                    pol.name,
+                    pol.resident_layers,
+                    pol.norm_in_backward,
+                    pol.pipelined_update,
+                    adam_bytes,
+                    pol.embed_split_rows,
+                )
                 r = step_time(model, pol2, rates, tokens, ga)
                 rows.append((pol.name, r))
             # lower bound: the card alone (no host work, same transfers)

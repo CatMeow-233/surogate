@@ -4864,6 +4864,31 @@ priority = 3
 est_s = 900
 
 [[experiment]]
+id = "T137-ga1"
+topic = "T137"
+title = "cpu_training：不 tied 的 embedding 更新拆成两半（下一步前向的行先做，其余推迟进反向），GA=1、每个 micro-step 16384 token（Qwen3-8B）"
+source = "fork/docs/performance.md#cpu_training-的-embedding-更新拆成两半t137"
+workload = "sft"
+model = "qwen3-8b"
+class = "identical"
+vars = { base_yaml = "examples/training/cpu-offload.yaml", steps = "20" }
+set = { per_device_train_batch_size = "8", gradient_accumulation_steps = "1" }
+a = { env = { SUROGATE_FORK_CPU_STEP_PIPELINE = "1", SUROGATE_FORK_CPU_NORM_IN_BACKWARD = "1" } }
+b = { env = { SUROGATE_FORK_CPU_STEP_PIPELINE = "1", SUROGATE_FORK_CPU_NORM_IN_BACKWARD = "1", SUROGATE_FORK_CPU_EMBED_SPLIT = "1" } }
+checks = [{ name = "integration-embed-split", cmd = ["{tool.integration_tests}", "[embed-split]"], reject = "No test cases matched|skipped" }]
+b_expect = ['\[surogate fork T137\] embedding update split', '\[surogate fork T122\] CPU AdamW update pipelined']
+b_reject = ['\[surogate fork T137\] SUROGATE_FORK_CPU_EMBED_SPLIT=1 is ignored']
+primary = "step_ms"
+reads = ["step_ms", "tok_s", "peak_mib"]
+expect = [{ metric = "step_ms", verdict = "better" }]
+refute = [{ metric = "step_ms", verdict = "worse" }]
+pass = "integration-tests '[embed-split]' 通过；两侧每步 loss 与梯度范数逐位相同；B 的步时间短约 0.2 s（估计 7.47 → 7.27 s at 180 TF、8.34 → 8.13 s at 150 TF，FP32 矩，约 2.5%）。在噪声之内不变不算失败，但不进入 best.env。A 侧放不下时把 per_device_train_batch_size 降到 4，两侧同样。"
+refute_text = "逐位不同（loss、梯度范数或 checkpoint 中权重与矩的 sha256）就否定 T137。B 更慢：余下任务在反向中与梯度 D2H、T123 争主机 DRAM，或按行拷贝的 kernel 读映射内存很慢；用 nsys 看 embedding 拷贝 kernel 的时长与反向各层是否变长。"
+reads_text = "nsys：最后一个反向 kernel 到下一步第一个前向 kernel 的空隙应比 A 短约 0.2 s；embedding 的拷贝从一次约 1.24 GB 的 H2D 变成一个读映射内存的 kernel：人工。"
+priority = 3
+est_s = 900
+
+[[experiment]]
 id = "T123"
 topic = "T123"
 title = "cpu_training：各张量的梯度范数在最后一个反向中求"

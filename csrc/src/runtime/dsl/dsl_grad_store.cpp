@@ -294,7 +294,8 @@ void DslGradStore::destroy_layer_events() noexcept {
 
 void DslGradStore::start_micro_step(cudaStream_t stream, int micro_step, int total_steps) {
     // Fork ledger T122: the pipelined CPU update of the last step reads the host gradients this micro-step overwrites.
-    if (mStreamGrads && micro_step == 0) surogate_fork::cpu_step_pipeline::drain_all();
+    // Fork ledger T137: micro-step 0 leaves a deferred embedding remainder running (offload_non_block_grads waits).
+    if (mStreamGrads) surogate_fork::cpu_step_pipeline::drain_for_micro_step(micro_step);
     mMicroStep = micro_step;
     mIsLastMicroStep = (micro_step == total_steps - 1);
     mAccumulate = micro_step > 0;
@@ -1066,6 +1067,7 @@ void DslGradStore::offload_layer_grads(int layer_idx, cudaStream_t compute_strea
 
 void DslGradStore::offload_non_block_grads(cudaStream_t stream, bool fork_last) {
     if (!mStreamGrads) return;
+    surogate_fork::cpu_step_pipeline::drain_all();  // fork ledger T137: a deferred embedding update reads these
 
     // Fork ledger T92 (surogate_fork/nonblock_reuse.h): the device gradients accumulate over the micro-steps and
     // only the last copy reaches the optimizer. Earlier micro-steps only tell T13 that the copy will cover the
@@ -1147,6 +1149,7 @@ void DslGradStore::accumulate_staged_layer(void* tasks) {
 
 void DslGradStore::wait_all_offloads(cudaStream_t stream) {
     if (!mStreamGrads) return;
+    surogate_fork::cpu_step_pipeline::drain_all();  // fork ledger T137: before zero_rest writes host gradients
     // Fork ledger T92: the step ended without its last micro-step; copy the non-block gradients now.
     if (mForkNonBlockD2HPending) offload_non_block_grads(stream, /*fork_last=*/true);
 
