@@ -35,6 +35,7 @@ function(surogate_fork_configure_common target)
     target_sources(${target} PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/src/keep_attention_dispatch.cpp")   # T117: kept att/lse
     target_sources(${target} PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/src/keep_gemm_dispatch.cpp")   # T130: kept projection outputs
     target_sources(${target} PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/src/fp8_trainable_images.cpp")   # T135: trainable FP8 images
+    target_sources(${target} PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/src/wgrad_lane.cpp")   # T147: the wgrad lane
     target_sources(${target} PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/src/gdn_keep_dispatch.cpp")   # T133: kept GDN o, H, VNew
     target_sources(${target} PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/src/moe_lean_saves_dispatch.cpp")   # T132: MoE X/A rematerialized
     # T110: per-tensor FP8 GEMM on the unit-scale block-scaled instruction (kernels.cpp's dispatcher calls it)
@@ -78,6 +79,7 @@ function(_surogate_fork_attach_tests)
             "${SUROGATE_FORK_NATIVE_DIR}/tests/test-fork-lmhead-passes.cu"
             "${SUROGATE_FORK_NATIVE_DIR}/tests/test-fork-flash-intgrid.cu"   # T115
             "${SUROGATE_FORK_NATIVE_DIR}/tests/test-fork-embed-split.cu"     # T137
+            "${SUROGATE_FORK_NATIVE_DIR}/tests/test-fork-wgrad-lane.cpp"     # T147
         )
     endif()
     if(TARGET dsl-run-state-tests)

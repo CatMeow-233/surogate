@@ -12,6 +12,7 @@
 #include "runtime/core/fp8_scaling_state.h"   // FP8ScalingState (must be before runtime/training/model.h)
 #include "kernels/kernels.h"
 #include "runtime/training/model.h"
+#include "surogate_fork/wgrad_lane_runtime.h"  // fork ledger T147
 
 namespace recipes {
 namespace {
@@ -353,6 +354,8 @@ void FP8HybridRecipe::backward_matmul(modules::MatmulContext& ctx) const {
         const int T = ctx.T;
         const int C = ctx.C_in;    // Input channels
         const int OC = ctx.C_out;  // Output channels
+        // fork ledger T147: the wgrad GEMM (and dbias) on the lane beside dgrad
+        surogate_fork::wgrad_lane::Pair fork_wgrad(ctx.stream, !ctx.skip_weight_grad && ctx.dweight);
 
         // dinp = W^T @ dout (always needed for gradient flow)
         // Use Tensor-based matmul identical to backward_qmm
@@ -380,13 +383,13 @@ void FP8HybridRecipe::backward_matmul(modules::MatmulContext& ctx) const {
                    nullptr,
                    nullptr,
                    rs.CublasLtHandle,
-                   rs.CuBlasWorkspace,
+                   fork_wgrad.workspace(rs.CuBlasWorkspace),  // fork ledger T147
                    C,
                    OC,
                    B * T,
                    EMMTranspose::NT,
                    /*accumulate=*/ctx.accumulate,
-                   ctx.stream);
+                   fork_wgrad.stream());
 
             // Bias gradient if needed
             if (ctx.dbias && ctx.bias_buffer) {
@@ -399,9 +402,10 @@ void FP8HybridRecipe::backward_matmul(modules::MatmulContext& ctx) const {
                               T,
                               OC,
                               rs.DeviceProp,
-                              ctx.stream);
+                              fork_wgrad.stream());
             }
         }
+        fork_wgrad.join(rs);  // fork ledger T147
         return;
     }
 
@@ -441,6 +445,8 @@ void FP8HybridRecipe::backward_matmul(modules::MatmulContext& ctx) const {
                           static_cast<long>(M) * N,
                           rs.DeviceProp,
                           ctx.stream);
+    // fork ledger T147: step 4 (wgrad) runs on the lane beside steps 2-3, from here; their temps are held to the join
+    surogate_fork::wgrad_lane::Pair fork_wgrad(ctx.stream, !ctx.skip_weight_grad && ctx.dweight);
 
     // Step 2: Get E4M3 weight for backward
     Tensor weight_e4m3{};
@@ -531,10 +537,12 @@ void FP8HybridRecipe::backward_matmul(modules::MatmulContext& ctx) const {
                /*accumulate=*/false,
                ctx.stream);
 
-        rs.temp_free(weight_tp_stats);
-        rs.temp_free(weight_tp);
+        if (!fork_wgrad.hold(weight_tp_stats, weight_tp)) {  // fork ledger T147
+            rs.temp_free(weight_tp_stats);
+            rs.temp_free(weight_tp);
+        }
     }
-    if (weight_is_temp) {
+    if (weight_is_temp && !fork_wgrad.hold(weight_stats, weight_e4m3)) {  // fork ledger T147
         rs.temp_free(weight_stats);
         rs.temp_free(weight_e4m3);
     }
@@ -555,10 +563,10 @@ void FP8HybridRecipe::backward_matmul(modules::MatmulContext& ctx) const {
                                                 M,
                                                 K,
                                                 rs.DeviceProp,
-                                                ctx.stream);
+                                                fork_wgrad.stream());
         } else {
             // Compute abs_max and quantize
-            abs_max(activation_tp.abs_max(), *ctx.inp, static_cast<long>(M) * K, rs.DeviceProp, ctx.stream);
+            abs_max(activation_tp.abs_max(), *ctx.inp, static_cast<long>(M) * K, rs.DeviceProp, fork_wgrad.stream());
             quantize_and_transpose_with_abs_max(activation_tp,
                                                 activation_tp.scale(),
                                                 *ctx.inp,
@@ -566,15 +574,16 @@ void FP8HybridRecipe::backward_matmul(modules::MatmulContext& ctx) const {
                                                 M,
                                                 K,
                                                 rs.DeviceProp,
-                                                ctx.stream);
+                                                fork_wgrad.stream());
         }
 
         // Transpose gradient to E5M2: (M, N) -> (N, M)
         auto grad_tp = rs.temp_alloc(ETensorDType::FP8_E5M2, {N, M}, "grad_tp");
         Tensor grad_stats = rs.temp_alloc(ETensorDType::FP32, {Tensor::STATS_FLOATS}, "grad_stats");
         grad_tp.Stats = grad_stats.get<float>();
-        transpose(grad_tp, dout_e5m2, M, N, ctx.stream);
-        cudaMemcpyAsync(grad_tp.scale(), dout_e5m2.scale(), sizeof(float), cudaMemcpyDeviceToDevice, ctx.stream);
+        transpose(grad_tp, dout_e5m2, M, N, fork_wgrad.stream());
+        cudaMemcpyAsync(
+            grad_tp.scale(), dout_e5m2.scale(), sizeof(float), cudaMemcpyDeviceToDevice, fork_wgrad.stream());
 
         // dweight = inp^T @ dout: (K, M) × (M, N)^T = (K, N)^T -> (N, K)
         matmul(*ctx.dweight,
@@ -584,13 +593,13 @@ void FP8HybridRecipe::backward_matmul(modules::MatmulContext& ctx) const {
                activation_tp.scale(),
                grad_tp.scale(),
                rs.CublasLtHandle,
-               rs.CuBlasWorkspace,
+               fork_wgrad.workspace(rs.CuBlasWorkspace),  // fork ledger T147
                K,
                N,
                M,
                EMMTranspose::TN,
                /*accumulate=*/ctx.accumulate,
-               ctx.stream);
+               fork_wgrad.stream());
 
         // Optional: compute dbias
         if (ctx.dbias && ctx.bias_buffer) {
@@ -603,7 +612,7 @@ void FP8HybridRecipe::backward_matmul(modules::MatmulContext& ctx) const {
                           ctx.T,
                           N,
                           rs.DeviceProp,
-                          ctx.stream);
+                          fork_wgrad.stream());
         }
 
         rs.temp_free(grad_stats);
@@ -611,6 +620,7 @@ void FP8HybridRecipe::backward_matmul(modules::MatmulContext& ctx) const {
         rs.temp_free(act_stats);
         rs.temp_free(activation_tp);
     }
+    fork_wgrad.join(rs);  // fork ledger T147: the caller's stream after both halves, then the held temps
 }
 
 void FP8HybridRecipe::forward_moe_matmul(modules::MoeMatmulContext& ctx) const {

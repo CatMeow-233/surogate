@@ -10,6 +10,7 @@
 
 #include "kernels/kernels.h"
 #include "runtime/training/model.h"
+#include "surogate_fork/wgrad_lane_runtime.h"  // fork ledger T147
 
 namespace recipes {
 
@@ -78,6 +79,8 @@ void Recipe::backward_matmul(modules::MatmulContext& ctx) const {
     const int M = ctx.B * ctx.T;
     const int N = ctx.C_out;
     const int K = ctx.C_in;
+    // fork ledger T147: with SUROGATE_FORK_BWD_WGRAD_STREAM=1, the wgrad GEMM runs on the lane beside dgrad
+    surogate_fork::wgrad_lane::Pair fork_wgrad(ctx.stream, !ctx.skip_weight_grad && ctx.dweight);
 
     // dinp = W^T @ dout => (K, N) @ (M, N)^T = (K, M)^T = (M, K)
     // Using NN layout: dinp = weight @ dout where weight is (N, K) -> need (K, N)
@@ -105,13 +108,13 @@ void Recipe::backward_matmul(modules::MatmulContext& ctx) const {
                /*scale_a=*/nullptr,
                /*scale_b=*/nullptr,
                rs.CublasLtHandle,
-               rs.CuBlasWorkspace,
+               fork_wgrad.workspace(rs.CuBlasWorkspace),  // fork ledger T147
                K,
                N,
                M,
                EMMTranspose::NT,
                /*accumulate=*/ctx.accumulate,
-               ctx.stream);
+               fork_wgrad.stream());
 
         // Bias gradient if requested
         if (ctx.dbias && ctx.dbias->Data) {
@@ -119,6 +122,7 @@ void Recipe::backward_matmul(modules::MatmulContext& ctx) const {
             // For now, bias gradient is handled separately in the model code
         }
     }
+    fork_wgrad.join(rs);  // fork ledger T147
 }
 
 // =============================================================================
