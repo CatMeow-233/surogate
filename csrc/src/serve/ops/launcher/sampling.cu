@@ -10,6 +10,7 @@
 #include "surogate_fork/sampler_fp32.cuh" // ledger T42
 #include "surogate_fork/sampler_bounded.cuh" // ledger T127
 #include "surogate_fork/sampler_split_row.cuh" // ledger T128
+#include "surogate_fork/sampler_sort_tile.cuh" // fork ledger T148
 
 namespace sinfer::ops::detail {
 
@@ -23,7 +24,8 @@ void sampling_update_greedy_targets_launch(const Tensor& logits, Tensor& targets
 }
 
 std::size_t sampling_workspace_exact_bytes(std::int32_t token_domain, std::int32_t columns) {
-    return make_sampling_workspace_layout(token_domain, columns).bytes +
+    return make_sampling_workspace_layout(token_domain, columns,
+                                          surogate_fork::sort_tile::sort_columns(columns)).bytes + // fork ledger T148
            surogate_fork::bounded::workspace_bytes(token_domain, columns, sizeof(SamplingConfig)) + // ledger T127
            surogate_fork::split_row::workspace_bytes(token_domain, columns); // ledger T128
 }
@@ -34,19 +36,24 @@ void sample_batch_launch(const Tensor& logits, Tensor& out, std::int32_t token_d
     const std::int32_t physical_rows     = logits.ne[0];
     const std::int32_t batch             = logits.ne[1];
     const auto* positions                = static_cast<const std::int32_t*>(logical_positions.data);
-    const SamplingWorkspaceLayout layout = make_sampling_workspace_layout(token_domain, batch);
+    const SamplingWorkspaceLayout layout = make_sampling_workspace_layout(
+        token_domain, batch, surogate_fork::sort_tile::sort_columns(batch)); // fork ledger T148
     const SamplingWorkspace scratch = layout.bind(workspace);
     // ledger T127: rows the bounded top-128 route certifies leave the sort; wide_configs masks them.
     const std::size_t bounded_offset = layout.bytes;
     const SamplingConfig* wide_configs = surogate_fork::bounded::prepare(
         static_cast<const __nv_bfloat16*>(logits.data), physical_rows, token_domain, configs, positions, purpose,
         batch, workspace, bounded_offset, stream);
+    // fork ledger T148: SUROGATE_FORK_SERVE_SORT_TILE=T runs the sort and the wide draw per tile of T columns.
+    if (!surogate_fork::sort_tile::launch(logits, static_cast<int32_t*>(out.data), token_domain, wide_configs,
+                                          positions, purpose, batch, scratch, stream)) {
     const auto* sorted = sampling_sort_launch(logits, token_domain, wide_configs, nullptr, nullptr,
         1, batch, scratch, static_cast<size_t>(token_domain) * sizeof(unsigned long long), stream);
     surogate_fork::sampler::select(sampling_wide_kernel)<<<batch, kSamplerBlock, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(logits.data), sorted, static_cast<int32_t*>(out.data), wide_configs,
         positions, purpose, token_domain, physical_rows);
     CUDA_CHECK(cudaGetLastError());
+    }
     surogate_fork::bounded::commit(static_cast<std::int32_t*>(out.data), token_domain, configs, batch, workspace,
                                    bounded_offset, stream); // ledger T127
     // Rows that asked for no truncation are drawn from the whole vocabulary. Which

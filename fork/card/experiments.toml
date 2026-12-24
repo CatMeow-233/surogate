@@ -5434,3 +5434,53 @@ refute_text = "有行超过 30 ms，或条目未命中远多于模拟（几倍�
 reads_text = "graph-lru: miss 各行在服务端日志里，人工统计：条目未命中数、实例化次数、ms 的分布。"
 priority = 3
 est_s = 600
+
+# 采样排序键只按一个列 tile 预留（T148） ------------------------------------------------------------
+[[experiment]]
+id = "T148-s27b-c{c}"
+topic = "T148"
+title = "采样排序键只按 16 列预留（27B nvfp4-all，128 lane，100 个用户，prompt 分块 {c}）"
+source = "fork/docs/performance.md#采样排序键只按一个列-tile-预留ledger-t148"
+workload = "serve-board"
+model = "s27b-nvfp4"
+class = "identical"
+matrix = { c = [2048, 4096] }
+id_format = "T148-s27b-c{c}"
+# 与 T136-k32-s27b 相同：27B 128 lane 在默认设置下预计拒绝启动，两侧都把对话 checkpoint 降到 1 个。
+vars = { lanes = "128", max_len = "2304", users = "100", output = "512" }
+args = ["--kv-cache-dtype", "fp8", "--max-num-batched-tokens", "{c}"]
+checks = [{ name = "ctest-t148", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_sampler_sort_tile_test$", "--output-on-failure"], expect = 'OK T127/T128 cases', reject = 'No tests were found|\*\*\*Skipped|The following tests did not run' }]
+a = { env = { SUROGATE_SERVE_CONVERSATION_CHECKPOINTS = "1" } }
+b = { env = { SUROGATE_SERVE_CONVERSATION_CHECKPOINTS = "1", SUROGATE_FORK_SERVE_SORT_TILE = "16" } }
+b_expect = ["[fork T148] SUROGATE_FORK_SERVE_SORT_TILE=16: sampler sort keys booked for 16 columns"]
+primary = "kv_tokens"
+reads = ["kv_tokens", "runtime_mib", "decode_tok_s", "ttft_p99_ms", "latency_p50_ms", "peak_mib"]
+expect = [{ metric = "kv_tokens", verdict = "better" }]
+refute = [{ metric = "decode_tok_s", max_ratio = 0.99 }]
+pass = "ctest 条目通过（ops::sample() 分两个 tile 与整批排序逐位相同）；greedy 对照逐字相同；runtime= 下降、resolved= 增加（估计，按代码算：排序键 484.5 MiB → 60.6 MiB，工作区只降掉采样器高出 prompt 分块层峰值的部分：分块 2048 约 0.06–0.22 GiB，FP8 KV 每 token 32 KiB 约 +2k–7k token；分块 4096 约 0）；生成 tok/s 不低于 A 侧 1% 以上（估计每轮多 70 次空启动，约 0.15–0.35 ms）。"
+refute_text = "分块 2048 时 runtime= 不变：工作区的最大值不是采样器定的（prompt 分块的层峰值或 MTP/别的阶段更大），开关对这个模型没有用；分块 4096 时不变是预期的。tok/s 下降超过 1%：额外的空启动比估计贵，tile 调大（32、64）或不用。ctest 或 greedy 不同是缺陷。"
+reads_text = "工作区的阶段（text_prefill、ordinary_round）没有单独的日志；只看 runtime= 与 resolved= 的差。"
+priority = 3
+est_s = 1200
+
+[[experiment]]
+id = "T148-sampled-llama-u{u}"
+topic = "T148"
+title = "采样排序键只按 16 列预留：带温度的采样（宽行走排序）的输出与每轮时间"
+source = "fork/docs/performance.md#采样排序键只按一个列-tile-预留ledger-t148"
+workload = "serve-sampled"
+model = "llama3-8b-fp8"
+class = "identical"
+matrix = { u = [32] }
+id_format = "T148-sampled-llama-u{u}"
+vars = { users = "{u}" }
+b = { env = { SUROGATE_FORK_SERVE_SORT_TILE = "16" } }
+b_expect = ["[fork T148] SUROGATE_FORK_SERVE_SORT_TILE=16: sampler sort keys booked for 16 columns"]
+primary = "output_tok_s"
+reads = ["output_tok_s", "tpot_p50_ms", "tpot_p99_ms", "requests_failed", "peak_mib"]
+expect = [{ metric = "output_tok_s", min_ratio = 0.98 }]
+refute = [{ metric = "output_tok_s", max_ratio = 0.98 }, { metric = "requests_failed", verdict = "worse" }]
+pass = "serve_sampled_diff 的文本与 logprob 逐请求相同；32 个用户时一轮有 17–32 列，每个宽行仍整行排序，只是分两个 tile：同样的排序字节，多一组启动（估计 +10 次，约 20–50 µs 一轮），tok/s 在 2% 以内不变。"
+refute_text = "输出不同：缺陷。tok/s 下降超过 2%：每个 tile 的排序与归并在 L2 里的局部性变差或启动比估计贵，宽行多的负载不要开。"
+priority = 4
+est_s = 600

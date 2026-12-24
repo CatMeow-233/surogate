@@ -670,6 +670,13 @@ git log --oneline HEAD..MERGE_HEAD -- <文件>                # 上游改了什�
 - 解决：以上游为准，再放回这几处。`qualify()` 照抄 `instantiate_graph_family` 的检验调用，`test_decode_graph_lru.py` 把两者的调用序列逐条比较：上游改了检验步骤（多一次 launch、改用 instantiate 代替 update 等）时测试失败，照着改 `qualify()`。上游改了 `DecodeGraphProfile`/`DecodeGraphTopology`/`DecodeGraphFamily` 的字段、`topology_class` 的编码（测试的假引擎按 `class × limit + (b − 1)` 捕获）、`install_graph_profile` 的重建条件，或在别处使用普通 family 的 executable 时，看 `release()` 与 `ensure()` 是否仍对。上游改了 `launch_ordinary_round` 里 `DeviceContext::synchronize` 的含义或名字时，改两处 `ensure` 的同步参数（只有 trace 调用它）。上游改了普通图的每 lane 预留（qwen3_5 `variant.h`）或开始按需实例化、把 executable 在批大小之间共享时，重新评估 T136，可能删去。
 - 测试：`fork/patches/tests/native/test_decode_graph_lru.py` 与 `fork/patches/tests/grpo/test_colocate_concurrency.py`（`fork/dev test patches`，不需要 GPU）。
 
+### T148 采样排序键只按一个列 tile 预留（`SUROGATE_FORK_SERVE_SORT_TILE=16|32|64`，默认关闭）
+
+- 文件：`csrc/src/serve/ops/common/sampling_workspace.h`：`make_sampling_workspace_layout` 多一个默认为 0 的参数 `sort_columns`，两份排序键按 `sorted = min(sort_columns, columns)` 列预留（参数为 0 时就是 `columns`）；`csrc/src/serve/ops/launcher/sampling.cu`（与 T42、T127、T128 共用）：一行 include（`surogate_fork/sampler_sort_tile.cuh`），`sampling_workspace_exact_bytes` 与 `sample_batch_launch` 建布局时传 `surogate_fork::sort_tile::sort_columns(...)`，上游的排序与 `select(sampling_wide_kernel)` 两个启动包在 `if (!surogate_fork::sort_tile::launch(...)) { ... }` 里（在 T127 的 `prepare` 之后、`commit` 之前）。逻辑都在 `fork/native/include/surogate_fork/sampler_sort_tile.h` 与 `.cuh`。原因与 5090 检查见 [performance.md](performance.md#采样排序键只按一个列-tile-预留ledger-t148)。
+- 反向回放：还没有做；照“测量依据”的方法补上，记进 T148 的 `conflict_history`。
+- 解决：以上游为准，再放回这几处。tile 循环调用的是上游的 `sampling_sort_launch` 与 `sampling_wide_kernel`，只把指针移到 tile 的第一列，所以上游改这两者的内部时不用改 fork；`test_sampler_sort_tile.py` 的设备代码检查把它们从源码截出来运行，会跟着检查。要看的是：上游改了 `sampling_sort_launch` 的参数或行跨度（`row_stride`）、`sampling_wide_kernel` 的参数，或让一列的排序读别的列（跨列的 config、共享的 `token_counts`）时，按新写法改 `launch_tiles`，必要时删去 T148；上游改了 `make_sampling_workspace_layout` 的区域顺序或对齐时，重跑布局检查；上游让推测验证一次验证超过 16 列（`kMaximumMtpDraftTokens`、`kMaximumDFlashDraftTokens` 加 1，或 T78 的 `kMaxDrafts` 加 1）时，测试 `test_no_speculative_round_verifies_more_than_the_minimum_tile` 失败：`speculative_round.cu` 按每个 batch 行复制同一个布局，而它的大小由同一个 `sampling_workspace_capacity_bytes` 计算，要先把 `kMinimumTile` 提高到新宽度或让推测路线不经过 tile。上游自己缩小了排序工作区时，删去 T148。
+- 测试：`fork/patches/tests/native/test_sampler_sort_tile.py`（`fork/dev test patches`，不需要 GPU；布局检查需要 CUDA 头文件，没有时跳过）；`fork/patches/tests/native/test_sampler_bounded.py` 的启动点 pin 也计入 T148 的 hook。
+
 ### 移动过的上游笔记与删除的文件
 
 - 上游修改已移动的笔记：没有冲突，修改合入 `docs/upstream-notes/` 中的文件。
