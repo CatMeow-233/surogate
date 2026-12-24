@@ -136,17 +136,17 @@ ledger T20：`has_capture_unsafe_ops()` 在第一次 warmup 之前就已知（gr
 
 显存：不变（不分配东西）。速度：只少做事，不会变慢。
 
-日志：第一次在 delayed scaling 下用掩码时向 stderr 打印一行 `[fork T131] replay DCE under FP8 delayed scaling: on (a skipped matmul's amax record repeats the forward's)`；`SUROGATE_FORK_REPLAY_DCE_TRACE=1` 照旧每层打印 `[fork-replay-dce] layer=<L> skipped=<k> of <n> ops`。错误的值在第一次回放时（第一次优化器步之前）抛出 `std::invalid_argument`：不是 `0`、`1` 或空，或者设了 `1` 而没有设 `SUROGATE_FORK_REPLAY_DCE=1`。两个变量都不设时与上游完全相同。
+日志：第一次在 delayed scaling 下用掩码时向 stderr 打印一行 `[fork T131] replay DCE under FP8 delayed scaling: on (a skipped matmul's amax record repeats the forward's)`；`SUROGATE_FORK_REPLAY_DCE_TRACE=1` 照旧每层打印 `[fork-replay-dce] layer=<L> skipped=<k> of <n> ops`。错误的值在建 GraphExecutor 时（`init_compiled_execution` 的第一句，第一次前向之前）抛出 `std::invalid_argument`：不是 `0`、`1` 或空，或者设了 `1` 而没有设 `SUROGATE_FORK_REPLAY_DCE=1`。不开重计算、从不回放的运行也在这里被拒绝。两个变量都不设时与上游完全相同。
 
-估计（不是测量，待 RTX 5090 实测）：Qwen3-8B（36 层，C=4096，C_ff=12288），每个 micro-step 4096 个 token，重计算开启。回放里的 down GEMM 是 2 × 4096 × 4096 × 12288 × 36 = 14.8 TFLOP，在 650–830 TFLOPS 的持续 FP8 速率下约 17.9–22.8 ms；再加上 down 输入的 E4M3 量化（每层读 100 MB BF16、写 50 MB）、输出写回与 LoRA-down，约 2–4 ms。合计每个 micro-step 约少 20–27 ms，约 4–7%。没有 FP8 权重缓存、每次调用都量化冻结权重时，还少每层一次 down 权重的量化（约 0.25 GB 流量）。T130 在 FP8 配方下不起作用，所以 fp8-hybrid 下每个回放层都有这一项。
+估计（不是测量，待 RTX 5090 实测）：Qwen3-8B（36 层，C=4096，C_ff=12288），每个 micro-step 4096 个 token，重计算开启。回放里的 down GEMM 是 2 × 4096 × 4096 × 12288 × 36 = 14.8 TFLOP，在 650–830 TFLOPS 的持续 FP8 速率下约 17.9–22.8 ms；再加上旁边的访存：down 输入的 E4M3 量化（每层读 100.7 MB BF16、写 50.3 MB）、LoRA-down 再读一遍同一个 BF16 输入（100.7 MB）、LoRA-B 累加进 4096 × 4096 的 BF16 输出（读写约 67 MB），每层约 320 MB，每个 micro-step 约 11.5 GB，按 1.5–1.6 TB/s 的有效带宽约 7–7.7 ms（量化约 3.4 ms，LoRA-down 读约 2.2 ms，LoRA-B 读改写约 1.5 ms），记作 6–8 ms。合计每个 micro-step 约少 24–31 ms，约 5–8%。没有 FP8 权重缓存、每次调用都量化冻结权重时，还少每层一次 down 权重的量化（约 0.25 GB 流量）。T130 在 FP8 配方下不起作用，所以 fp8-hybrid 下每个回放层都有这一项。
 
-**本机检查**：`fork/dev test patches -k replay_dce_fp8_delayed`。探针把 fork 头文件编译成主机 C++，对一个 fp8-hybrid 的 Qwen3 稠密层（融合 gate/up + SwiGLU）打印回放的 op 表：只开 T31 时每个 op 都跑，开 T131 后 down 与它的 view 被跳过，被跳过的 op 的 quantizer 编号是前向记录的编号的子集；只有回放才会记录的编号让那个 op 和喂它的 view 照跑；开关的解析与报错。另一部分在 Python 里按位模拟记录（无符号最大值）与历史更新，按真实顺序（micro step 0 清零、前向各层、反向逆序回放、GA 个 micro step、优化器步）比较有无回放记录：amax 历史与 scale 逐位相同；回放输入与前向不同时则不同。其余是对上游代码的 pin。`compiled_ops_execute.cpp` 用 surogate-common 的编译命令编译通过；没有在 GPU 上运行过。
+**本机检查**：`fork/dev test patches -k replay_dce_fp8_delayed`。探针把 fork 头文件编译成主机 C++，对一个 fp8-hybrid 的 Qwen3 稠密层（融合 gate/up + SwiGLU）打印回放的 op 表：只开 T31 时每个 op 都跑，开 T131 后 down 与它的 view 被跳过，被跳过的 op 的 quantizer 编号是前向记录的编号的子集；只有回放才会记录的编号让那个 op 和喂它的 view 照跑；开关的解析与报错。另一部分在 Python 里按位模拟记录（无符号最大值）与历史更新，按真实顺序（micro step 0 清零、前向各层、反向逆序回放、GA 个 micro step、优化器步）比较有无回放记录：amax 历史与 scale 逐位相同；回放输入与前向不同时则不同。其余是对上游代码的 pin，包括 `init_compiled_execution` 的第一句是开关检查；探针也确认只调用这个检查（不回放）时错误的值同样被拒绝。`compiled_ops_execute.cpp` 与 `graph_executor.cpp` 用 surogate-common 的编译命令编译通过；没有在 GPU 上运行过。
 
 **在 RTX 5090 上验证（待做）**：`examples/sft/qwen3/qwen3-lora-fp8.yaml` 改为 `model: Qwen/Qwen3-8B`、`max_steps: 50`、`save_steps: 50`，`recompute` 保持默认。同一构建跑两次：A 设 `SUROGATE_FORK_REPLAY_DCE=1`，B 再加 `SUROGATE_FORK_REPLAY_DCE_FP8_DELAYED=1`；B 先加 `SUROGATE_FORK_REPLAY_DCE_TRACE=1` 跑 2 步。
 
 - 生效：B 的日志有 `[fork T131]` 那一行，每个回放层打印 `skipped=2`；A 不打印 trace 行。打印 `skipped=0` 说明这个模型的反向读了 `mlp_down`，记录下来。
 - 数值：50 步的 loss 与梯度范数逐位相同，第 50 步 adapter 权重的 sha256 相同。不相同就否定“逐位相同”（最可能的原因是回放与前向不逐位相同，scale 因此变了），开关保持关闭。
-- 速度：`nsys stats --report cuda_gpu_kern_sum` 中，B 每个 micro-step 少 36 次 FP8 GEMM、36 次 `quantize_with_delayed_scale_kernel` 和挂在 `down_proj` 上的 72 次 LoRA GEMM；50 步 tok/s 中位数快 4% 以上，步时间每个 micro-step 少 20 ms 上下。变慢则否定；快得少于 2% 说明 FP8 GEMM 在这张卡上比估计的快很多或回放不在关键路径上，记录下来。
+- 速度：`nsys stats --report cuda_gpu_kern_sum` 中，B 每个 micro-step 少 36 次 FP8 GEMM、36 次 `quantize_with_delayed_scale_kernel` 和挂在 `down_proj` 上的 72 次 LoRA GEMM；50 步 tok/s 中位数快 4% 以上，步时间每个 micro-step 少 25 ms 上下。变慢则否定；快得少于 2% 说明 FP8 GEMM 在这张卡上比估计的快很多或回放不在关键路径上，记录下来。
 - 显存：`debug_memory_breakdown` 的峰值在 ±1% 内。
 
 ### 本机检查

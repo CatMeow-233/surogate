@@ -86,11 +86,21 @@ inline Switches read_switches() {
     return s;
 }
 
-/// Whether the replay uses the mask: T31 on, and under FP8 delayed scaling T131 on as well. Called once per
-/// replayed layer; it validates both variables on its first call (the first replay, before the first optimizer
-/// step) and prints one line the first time the delayed-scaling path is taken.
-inline bool active(bool fp8_delayed_scaling) {
+/// The process-wide reading. A throwing first read leaves the static uninitialized, so every later call throws too.
+inline const Switches& switches() {
     static const Switches s = read_switches();
+    return s;
+}
+
+/// Refuses a wrong T131 value early: GraphExecutor::init_compiled_execution calls it once when the executor is
+/// built, so a bad value fails before the first forward, also in runs without recompute (no replay ever asks).
+inline void validate_switches() { (void)switches(); }
+
+/// Whether the replay uses the mask: T31 on, and under FP8 delayed scaling T131 on as well. Called once per
+/// replayed layer; it reads the switches validated at setup (validate_switches) and prints one line the first
+/// time the delayed-scaling path is taken.
+inline bool active(bool fp8_delayed_scaling) {
+    const Switches& s = switches();
     if (!s.dce) return false;
     if (!fp8_delayed_scaling) return true;
     if (!s.fp8_delayed) return false;

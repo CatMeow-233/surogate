@@ -3801,7 +3801,7 @@ conflict_history = []
 id = "T131"
 title = "T31's replay mask under FP8 delayed scaling: skip a dead matmul whose amax record the forward already wrote"
 commits = ["69211f6d"]
-switch = "SUROGATE_FORK_REPLAY_DCE_FP8_DELAYED=1 (default unset, empty or 0: upstream; needs SUROGATE_FORK_REPLAY_DCE=1; read once per process, any other value, or 1 without T31, throws std::invalid_argument at the first replay, before the first optimizer step; one stderr line the first time the delayed-scaling path is used). Expected bit-identical (loss, gradients, amax histories, scales) where the replay quantizes the forward's bits, the recompute contract T31 and T130 rely on; no memory, only less work; off by default until measured"
+switch = "SUROGATE_FORK_REPLAY_DCE_FP8_DELAYED=1 (default unset, empty or 0: upstream; needs SUROGATE_FORK_REPLAY_DCE=1; read once per process, any other value, or 1 without T31, throws std::invalid_argument when GraphExecutor is built (init_compiled_execution), before the first forward, also without recompute; one stderr line the first time the delayed-scaling path is used). Expected bit-identical (loss, gradients, amax histories, scales) where the replay quantizes the forward's bits, the recompute contract T31 and T130 rely on; no memory, only less work; off by default until measured"
 # Package P10 (idea N2i-2). fp8-hybrid always builds the FP8 scaling state (dsl_run_state.cpp), so T31 skipped
 # nothing in any fp8-hybrid run: under delayed scaling FP8HybridRecipe::forward_matmul folds each matmul input's
 # absmax into recorded_amaxes[q]. That record is an unsigned atomicMax on the float bits (handle_absmax_reduction,
@@ -3815,10 +3815,12 @@ switch = "SUROGATE_FORK_REPLAY_DCE_FP8_DELAYED=1 (default unset, empty or 0: ups
 # (fp8_quantizer_index) no op of the layer that ran in the forward (required_mask) records stays, before the
 # liveness walk, so its inputs stay live; a forward over a sub-range (dispatch-PP mFwdOpLo/mFwdOpHi) keeps every
 # op. On today's graphs that check keeps nothing. Estimate, not measured: Qwen3-8B at 4096 tokens per micro-step,
-# 36 replayed down GEMMs = 14.8 TFLOP (17.9-22.8 ms at 650-830 TFLOPS) plus 2-4 ms of quantization, output write and
-# LoRA-down: about -20 to -27 ms per micro-step (4-7%). T130 is off under FP8 recipes, so every replayed layer gains.
+# 36 replayed down GEMMs = 14.8 TFLOP (17.9-22.8 ms at 650-830 TFLOPS) plus 6-8 ms of side traffic (about 320 MB per layer,
+# 11.5 GB per micro-step at 1.5-1.6 TB/s: quantization ~3.4 ms, LoRA-down read ~2.2 ms, LoRA-B read-modify-write ~1.5 ms):
+# about -24 to -31 ms per micro-step (5-8%). T130 is off under FP8 recipes, so every replayed layer gains.
 files = [
     "csrc/src/runtime/executor/compiled_ops_execute.cpp", # the mask condition and the delayed-scaling branch (shared with T31, T130)
+    "csrc/src/runtime/executor/graph_executor.cpp",       # the include and the switch validation in init_compiled_execution (shared with T1, T17, T18, T35, T113, T117, T130)
 ]
 fork_files = [
     "fork/native/include/surogate_fork/replay_live_mask.h", # shared with T31

@@ -1411,7 +1411,7 @@ primary = "step_ms"
 reads = ["step_ms", "tok_s", "peak_mib"]
 expect = [{ metric = "step_ms", max_delta = -60.0 }]
 refute = [{ metric = "step_ms", verdict = "worse" }]
-pass = "B 打印 [fork T131] 一行，每个回放层 skipped=2；50 步 loss 与梯度范数逐位相同；步时间至少 −60 ms（GA=4，每个 micro-step 约 −20 到 −27 ms 的估计，未测量）；显存峰值在 ±1% 内。"
+pass = "B 打印 [fork T131] 一行，每个回放层 skipped=2；50 步 loss 与梯度范数逐位相同；步时间至少 −60 ms（GA=4，每个 micro-step 约 −24 到 −31 ms 的估计，未测量）；显存峰值在 ±1% 内。"
 refute_text = "loss 或梯度范数不逐位相同：回放没有量化出与前向相同的位（amax 记录因此变了，之后的 scale 跟着变），T131 在这个配方上不是逐位相同类，开关保持关闭；步时间不变短或变长：否定这里的估计；B 打印 skipped=0：这个模型的反向读了 mlp_down，没有收益，记录下来；没有 [fork T131] 一行：这个运行没有 FP8 delayed scaling 或没有回放（recompute 被关掉），结论无效而不是否定。"
 reads_text = "nsys stats --report cuda_gpu_kern_sum 中每个 micro-step 少 36 次 FP8 GEMM、36 次 quantize_with_delayed_scale_kernel 与 72 次 LoRA GEMM：人工。"
 priority = 2

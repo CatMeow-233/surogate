@@ -123,6 +123,22 @@ int main(int argc, char** argv) {
         }
         return 0;
     }
+    if (variant == "validate") {
+        // What GraphExecutor::init_compiled_execution does when the executor is built: no replay, no active().
+        try {
+            rlm::validate_switches();
+            std::printf("validated\n");
+        } catch (const std::invalid_argument& e) {
+            std::printf("throws %s\n", e.what());
+        }
+        try {
+            rlm::validate_switches();
+            std::printf("validated again\n");
+        } catch (const std::invalid_argument& e) {
+            std::printf("throws again %s\n", e.what());
+        }
+        return 0;
+    }
     if (variant == "active") {
         // Process-level reading of both variables (the caller passes has_fp8_delayed_scaling()).
         try {
@@ -309,6 +325,44 @@ def test_active_follows_both_switches_and_logs_once(probe, env, nondelayed, dela
 def test_active_refuses_at_the_first_call(probe, env):
     out, _ = run(probe, "active", env)
     assert out.startswith("throws SUROGATE_FORK_REPLAY_DCE_FP8_DELAYED"), out
+
+
+@pytest.mark.parametrize(
+    "env, refused",
+    [
+        ({}, None),
+        ({"SUROGATE_FORK_REPLAY_DCE": "1"}, None),
+        ({"SUROGATE_FORK_REPLAY_DCE": "1", "SUROGATE_FORK_REPLAY_DCE_FP8_DELAYED": "1"}, None),
+        ({"SUROGATE_FORK_REPLAY_DCE": "1", "SUROGATE_FORK_REPLAY_DCE_FP8_DELAYED": ""}, None),
+        ({"SUROGATE_FORK_REPLAY_DCE_FP8_DELAYED": "0"}, None),
+        ({"SUROGATE_FORK_REPLAY_DCE_FP8_DELAYED": "1"}, "SUROGATE_FORK_REPLAY_DCE_FP8_DELAYED=1 needs"),
+        ({"SUROGATE_FORK_REPLAY_DCE_FP8_DELAYED": "x"}, "SUROGATE_FORK_REPLAY_DCE_FP8_DELAYED must be 0 or 1"),
+        ({"SUROGATE_FORK_REPLAY_DCE": "1", "SUROGATE_FORK_REPLAY_DCE_FP8_DELAYED": "true"},
+         "SUROGATE_FORK_REPLAY_DCE_FP8_DELAYED must be 0 or 1"),
+    ],
+)
+def test_validation_refuses_without_any_replay(probe, env, refused):
+    # A run without recompute never calls active(); the setup call alone must refuse, and keep refusing.
+    out, err = run(probe, "validate", env)
+    if refused is None:
+        assert out == "validated\nvalidated again\n", out
+    else:
+        lines = out.splitlines()
+        assert lines[0].startswith("throws " + refused), out
+        assert lines[1].startswith("throws again " + refused), out
+    assert "[fork T131]" not in err  # the log line belongs to the first delayed-scaling replay
+
+
+def test_the_switches_are_validated_when_the_executor_is_built():
+    text = flat(GRAPH_EXEC)
+    assert '#include "surogate_fork/replay_live_mask.h" // fork ledger T131' in text
+    body = text.split("void GraphExecutor::init_compiled_execution() {", 1)[1]
+    call = "surogate_fork::replay_live_mask::validate_switches(); // fork ledger T131"
+    # First statement, before the executor exists and long before set_recompute_fn hands out the only replay path.
+    assert body.lstrip().startswith(call), body[:200]
+    assert body.index(call) < body.index("mCompiledExecutor->set_recompute_fn(")
+    ctor = text.split("void GraphExecutor::init_compiled_execution() {", 1)[0]
+    assert "init_compiled_execution();" in ctor  # the constructor builds it, every run
 
 
 # -- bit-exact emulation of the recorded amax in the real call order ------------------------------------------------
