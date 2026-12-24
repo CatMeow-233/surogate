@@ -9,7 +9,8 @@
 // not: linear_add (o and down projections with the residual add), attn_input_proj (one
 // q|k|gate|v parent) and gdn_input_proj (one qkv|z parent) quantize the activation and run the
 // W4A4 GEMM through nvfp4_cublaslt_gemm, which at 4096 rows and more takes the 256x128 CUTLASS
-// tile (nvfp4_cutlass_tile_for): one token on a 256-row tile, a 4096-row weight on 16 CTAs.
+// tile (nvfp4_cutlass_tile_for): one token on a 256-row tile, a 4096-row weight on 32 CTAs
+// (the tile's 128 side spans weight rows).
 //
 // SUROGATE_SERVE_NVFP4_GENERIC_GEMV_FUSED=1 sends those three ops, at exactly one token, through
 // upstream's own GEMV kernel (nvfp4_gemv_kernel with the generic-K schedule) with two output

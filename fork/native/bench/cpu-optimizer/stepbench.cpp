@@ -312,7 +312,7 @@ void mode_adamw(const std::vector<Param>& params, int pin_cpus, int reps) {
     }
     const double a = median(t16), b = median(t32);
     std::printf("adamw simd=%s: %zu elements: BF16 master %.1f ms (%.3f ns/elem, %.2f GB/s at 22 B/elem), "
-                "FP32 master %.1f ms (%.3f ns/elem, %.2f GB/s at 28 B/elem), hash %016llx %016llx\n",
+                "FP32 master %.1f ms (%.3f ns/elem, %.2f GB/s at 26 B/elem), hash %016llx %016llx\n",
                 surogate_fork::cpu_adamw_simd_enabled() ? "1" : "0",
                 total,
                 a,
@@ -320,7 +320,7 @@ void mode_adamw(const std::vector<Param>& params, int pin_cpus, int reps) {
                 22.0 * static_cast<double>(total) / a / 1e6,
                 b,
                 b * 1e6 / static_cast<double>(total),
-                28.0 * static_cast<double>(total) / b / 1e6,
+                26.0 * static_cast<double>(total) / b / 1e6,
                 static_cast<unsigned long long>(h16),
                 static_cast<unsigned long long>(h32));
 }

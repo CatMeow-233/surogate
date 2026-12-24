@@ -51,13 +51,10 @@
 //
 // T108, SUROGATE_FORK_LMHEAD_SKIP_NOOP (train-native #19, default on). Two passes whose result nothing reads:
 //   - temperature 1: the trainer uploads 1/t per token whenever rollouts carry temperatures, and every value is
-//     exactly 1.0f at the default T = 1. The CUDA build uses --use_fast_math (flush to zero), so x * 1.0f is x for
-//     every normal float and +-0 for a subnormal one; the BF16 round trip of a BF16 value is exact. Skipping the
-//     pass therefore leaves BF16-subnormal logits that upstream flushed. Every reader of the buffer is FTZ
-//     arithmetic too (cross-entropy forward and backward, logprob extraction), which flushes the same inputs, and
-//     the cross-entropy backward writes no subnormal (an FTZ result rounds to a normal BF16 or 0), so the results
-//     keep their bits: the three scale_logits_rows passes (forward, backward before and after the cross-entropy)
-//     are dropped. The uploads record on the host whether all their values are 1.0f; the dispatch then runs with a null
+//     exactly 1.0f at the default T = 1. surogate-common is built without --use_fast_math (no flush to zero), so
+//     x * 1.0f is exactly x for every finite float, subnormals included, and the BF16 round trip of a BF16 value
+//     is exact (only a NaN payload could differ), so the results keep their bits: the three scale_logits_rows
+//     passes (forward, backward before and after the cross-entropy) are dropped. The uploads record on the host whether all their values are 1.0f; the dispatch then runs with a null
 //     inverse temperature. Only without softcap: with one, a null temperature fuses the softcap into the
 //     cross-entropy (FP32, no BF16 rounding of the capped logits), which changes the results.
 //   - the accuracy argmax: argmax_correct_kernel (or the argmax loop of the fused kernel) runs in every forward,

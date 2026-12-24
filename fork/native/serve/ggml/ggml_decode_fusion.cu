@@ -110,8 +110,9 @@ __device__ __forceinline__ void range_pick_row(const ranges::Pick<const void*, _
 // Grid (sum of the ranges' rows, tokens), one warp a block, as dense_decode_kernel's grid
 // (rows, tokens) for each range. The range is uniform over a block, so the switch never diverges.
 // `Codecs` is the set of formats the launch holds (bit 1 << ranges::Codec): only those bodies are
-// compiled in, so a launch of one format keeps that format's register count (Q4_K 45, Q5_K 56,
-// Q6_K 74 on sm_120a), and a mixed launch takes the largest of its formats'.
+// compiled in, so a launch of one format stays near upstream's register count (sm_120a: Q4_K 51
+// against 45, Q5_K 58 against 56, Q6_K 80 against 74), and a mixed launch takes the largest of its
+// formats'. One-warp blocks are capped at 24 per SM on sm_120, so residency is the same either way.
 // `accumulate` is false on every call (the projections overwrite); it stays a runtime operand so
 // the store is the expression dense_decode_kernel evaluates.
 // `Dependent` (T89, SUROGATE_FORK_SERVE_DECODE_PDL): the instantiation launched as a programmatic

@@ -28,8 +28,6 @@
 | [8-bit AdamW 的 BF16 master 随机舍入](#8-bit-adamw-的-bf16-master-随机舍入) | T70 |
 | [蒸馏损失的尾桶 KL](#蒸馏损失的尾桶-kl) | T71 |
 | [GGUF 单列解码的多行 block](#gguf-单列解码的多行-blockledger-t82) | T82 |
-
-下文各节的 RTX 5090 检查都收进了 `fork/dev card` 的实验目录表（[card.md](card.md)）：一次会话按目录表跑正确性、速度与显存，写出结果页面与 `best.env`。
 | [cpu_training 的非块权重与梯度](#cpu_training-的非块权重与梯度ledger-t92) | T92 |
 | [recompute: auto](#recompute-autoledger-t93) | T93 |
 | [原生 co-located GRPO 的 rollout 并发](#原生-co-located-grpo-的-rollout-并发ledger-t94) | T94 |
@@ -51,6 +49,25 @@
 | [decode 图的 executable 只留 K 个批大小](#decode-图的-executable-只留-k-个批大小ledger-t136) | T136 |
 | [回放直接用前向保留的 qkv、注意力输出投影与 gate/up](#回放直接用前向保留的-qkv注意力输出投影与-gateupledger-t130) | T130 |
 | [可训练权重的 FP8 图像](#可训练权重的-fp8-图像t135) | T135 |
+| [GRPO 训练路径服务的排队与中止](#grpo-训练路径服务的排队与中止ledger-t28) | T28 |
+| [原生 GRPO SharedServer 睡眠前释放保留的 KV](#原生-grpo-sharedserver-睡眠前释放保留的-kvledger-t29) | T29 |
+| [服务端 NVFP4 通用形状的单 token GEMV](#服务端-nvfp4-通用形状的单-token-gemvledger-t46) | T46 |
+| [服务端 block-FP8 的 5–16 token 用窄 tensor-core kernel](#服务端-block-fp8-的-516-token-用窄-tensor-core-kernel路线图-serve-r7未改代码) | 无（路线图 serve R7，未改代码） |
+| [GGUF 解码的融合启动](#gguf-解码的融合启动) | T62、T63 |
+| [MTP 轮的查找草稿](#mtp-轮的查找草稿ledger-t78) | T78 |
+| [MTP 服务：长上下文的图预留与空闲引擎的 prompt 打包](#mtp-服务长上下文的图预留与空闲引擎的-prompt-打包ledger-t85t86以及没有实现的按会话草稿数) | T85、T86 |
+| [GGUF 解码链的依赖启动](#gguf-解码链的依赖启动ledger-t89) | T89 |
+| [解码注意力用满所有 SM](#解码注意力用满所有-smt95t96) | T95、T96 |
+| [训练 NVFP4 GEMM 的按形状 stream-K](#训练-nvfp4-gemm-的按形状-stream-kledger-t97) | T97 |
+| [常驻的量化冻结 base](#常驻的量化冻结-baset113t114) | T113、T114 |
+| [rollout 期间释放训练器 arena](#rollout-期间释放训练器-arenapython-rl-r26没有实现) | 无（路线图 python-rl R26，没有实现） |
+| [LM 头的 logits 复用与 forward_grad](#lm-头的-logits-复用与-forward_gradt107) | T107 |
+| [温度为 1 的 pass 与训练前向的 accuracy](#温度为-1-的-pass-与训练前向的-accuracyt108) | T108 |
+| [SFT 的 LM 头行压缩保留 CUDA graph](#sft-的-lm-头行压缩保留-cuda-grapht109) | T109 |
+| [长行与打包行上的训练注意力](#长行与打包行上的训练注意力ledger-t115t116t117) | T115、T116、T117 |
+| [FP8 矩阵指令的速率](#fp8-矩阵指令的速率ledger-t110t112) | T110、T111、T112 |
+
+下文各节的 RTX 5090 检查都收进了 `fork/dev card` 的实验目录表（[card.md](card.md)）：一次会话按目录表跑正确性、速度与显存，写出结果页面与 `best.env`。
 
 尚未实现的改进项、要先在 5090 上跑的零代码实验和研究中发现的缺陷见[性能路线图](perf-roadmap/README.md)（2026 年 10 月无 GPU 的效率研究，按收益排序，标出各项在本分支的状态）。
 
@@ -332,11 +349,11 @@ CPU AdamW 一整步（T15，`SUROGATE_FORK_CPU_ADAMW_SIMD=1`），小模型的�
 | BF16 | 1 | 3512 ms（19.73 ns） | 228 ms（1.28 ns） | 15.4× | 17.2 GB/s |
 | BF16 | 2 | 1806 ms（10.14 ns） | 115 ms（0.65 ns） | 15.7× | 34.1 GB/s |
 | BF16 | 4 | 972 ms（5.46 ns） | 64 ms（0.36 ns） | 15.1× | 61.0 GB/s |
-| FP32 | 1 | 851 ms（4.78 ns） | 242 ms（1.36 ns） | 3.5× | 20.6 GB/s |
-| FP32 | 2 | 450 ms（2.53 ns） | 129 ms（0.72 ns） | 3.5× | 38.7 GB/s |
-| FP32 | 4 | 243 ms（1.37 ns） | 75 ms（0.42 ns） | 3.2× | 66.2 GB/s |
+| FP32 | 1 | 851 ms（4.78 ns） | 242 ms（1.36 ns） | 3.5× | 19.1 GB/s |
+| FP32 | 2 | 450 ms（2.53 ns） | 129 ms（0.72 ns） | 3.5× | 35.9 GB/s |
+| FP32 | 4 | 243 ms（1.37 ns） | 75 ms（0.42 ns） | 3.2× | 61.5 GB/s |
 
-内存流量按每个元素的字节数计：加法 6 B（读两个 BF16、写一个），AdamW 的 BF16 master 22 B、FP32 master 28 B（读写 master、m、v，读梯度）。
+内存流量按每个元素的字节数计：加法 6 B（读两个 BF16、写一个），AdamW 的 BF16 master 22 B、FP32 master 26 B（读写 master、m、v，读 BF16 梯度）；FP32 一行的 GB/s 按 26 B 从测得的时间重新算过（测量时 `stepbench` 按 28 B 打印）。
 
 线程数与 serial group（`stepbench group`，PIN=0，即进程的全部 4 个 CPU）：一个常驻线程模拟 CUDA 回调线程，每步先做 3 个 micro-step 的主机加法；这期间 rank 线程或者阻塞等待，或者自旋（模拟反向期间的 rank 线程：它在排队 kernel，等 GPU 时按 CUDA 默认的调度方式自旋）；然后 rank 线程对全部参数运行一次 AdamW（BF16 master，T15 的 `adamw_step_bf16_param`，每 2^24 个元素一个并行区）。两者都按 `OmpTeam` 确定线程数。“之前”是这一项修正之前的规则（`ce939c53`：分组的主机函数得到整个份额），用同一个 `stepbench.cpp` 与那一版的 `omp_team.h`、`cpu_step_kernels.cpp` 构建；“现在”给 rank 线程留一个 CPU。这里的 8B 层是一个 Qwen3-8B 块（`llama:1:4096:12288:0`，1.93 亿个元素），不是上面两张表的两个块。每格是 3 轮的中位数；AdamW 一列取自“现在”的构建，两种构建的 rank 线程 team 相同。
 
@@ -392,7 +409,7 @@ T5 的 `ordered_block_sum` 把每个 16384 个元素的块按下标顺序加进�
 没有 GPU：GPU 上的行为由代码阅读确定；`dsl_grad_store.cpp`、`graph_executor.cpp`、`py_train.cpp`、`adamw_8bit_optimizer.cpp`、`cpu_adamw.cpp` 与 `cpu_step_kernels.cpp` 只按 sm_120a 构建的编译命令编译检查过。在 RTX 5090 主机上依次检查下列各项，配置都是 `examples/training/cpu-offload.yaml` 改为 `model: Qwen/Qwen3-8B`、`max_steps: 20`（下称 C8），用 `surogate sft C8` 运行：
 
 1. T13：在同一个构建（当前 HEAD）上运行 C8，一次设 `SUROGATE_FORK_HOST_GRAD_MEMSET=1`（上游的 memset），一次不设（T13）；两次只有 T13 不同。先设开关连跑两次，确认这个配置本身可复现。每步记录的 loss 与梯度范数应逐位相同；不设开关的一次 `step_seconds` 应更短，至多短 memset 的时间（16.4 GB 除以主机单核的 memset 带宽），实际减少量取决于已排队的前向遮住了多少。不要比较 T13 的提交与它的父提交：本分支落地时把各 topic 依次放到一条线上，796fdfa0 的父提交是 1bba063b，而 488e5f00 与 796fdfa0 之间还有 T17–T29 等提交，比较这两个提交分不出 T13；796fdfa0 与 1bba063b 只差 T13 的第一版，没有 e2f56d21 的 `before_copy()`。
-2. T14 的加法：C8 分别不设与设置 `SUROGATE_FORK_HOST_GRAD_ACCUM=1`。两者每步的梯度范数与 loss 应逐位相同（主机梯度逐位相同）。训练时先用 `grep -H Cpus_allowed_list /proc/<pid>/task/*/status` 记下 rank 线程、回调线程和 team 线程的掩码（主机函数的 team 应是回调线程掩码中的 CPU 数减 1，`OMP_NUM_THREADS` 更小时取它）。再用 `nsys profile -t cuda,osrt -s cpu -o t14 surogate sft C8` 比较 micro-step 1–3 与 micro-step 0 的每层反向耗时（目标：不超过 1.3 倍）和回调线程上主机函数的时长，并看主机函数运行期间 rank 线程是否占着一个 CPU（CPU 采样，或训练时 `top -H -p <pid>`）。然后按 team 大小比较 micro-step 1–3 的每层反向耗时：默认（掩码减 1）、`OMP_NUM_THREADS` 设为掩码的一半，以及本项修正之前的 `ce939c53`（54954e9b 的父提交，主机函数得到整个掩码；C8 走到的代码中它与 HEAD 只差这条规则，以及不设时不起作用的 `SUROGATE_FORK_HOST_GRAD_MEMSET`，其余差别在服务端与 GRPO 的 Python 代码中）。这一项没有开关，所以要换构建。默认应不慢于另外两种；如果整个掩码更快（rank 线程这时并不占 CPU），把三组数字记在 ledger T14 的 `conflict_history` 中，再决定是否去掉这一个 CPU 的预留。
+2. T14 的加法：C8 分别不设与设置 `SUROGATE_FORK_HOST_GRAD_ACCUM=1`。两者每步的梯度范数与 loss 应逐位相同（主机梯度逐位相同）。训练时先用 `grep -H Cpus_allowed_list /proc/<pid>/task/*/status` 记下 rank 线程、回调线程和 team 线程的掩码（主机函数的 team 应是回调线程掩码中的 CPU 数减 1，`OMP_NUM_THREADS` 更小时取它）。再用 `nsys profile -t cuda,osrt -s cpu -o t14 surogate sft C8` 比较 micro-step 1–3 与 micro-step 0 的每层反向耗时（目标：不超过 1.3 倍）和回调线程上主机函数的时长，并看主机函数运行期间 rank 线程是否占着一个 CPU（CPU 采样，或训练时 `top -H -p <pid>`）。然后按 team 大小比较 micro-step 1–3 的每层反向耗时：默认（掩码减 1）、`OMP_NUM_THREADS` 设为掩码的一半，以及本项修正之前的 `ce939c53`（54954e9b 的父提交，主机函数得到整个掩码）。这一项没有开关，所以要换构建；但 `ce939c53` 与 HEAD 之间有 174 个提交，C8 走到的原生代码也变了（默认打开的 T92、T107、T108，以及 T38、T121–T123 等的代码）。HEAD 一侧设 `SUROGATE_FORK_CPU_NONBLOCK_REUSE=0`、`SUROGATE_FORK_LMHEAD_GRAD=recompute`、`SUROGATE_FORK_LMHEAD_SKIP_NOOP=0`，关掉其中默认打开的三个；剩下的差别仍不止这条规则，读这一组数字时要记住。默认应不慢于另外两种；如果整个掩码更快（rank 线程这时并不占 CPU），把三组数字记在 ledger T14 的 `conflict_history` 中，再决定是否去掉这一个 CPU 的预留。
 3. T14 的 stream：再加 `SUROGATE_FORK_GRAD_D2H_STREAM=1`。nsys 中块梯度的 D2H 应出现在一条与权重预取的 H2D 不同的 stream 上，权重预取不再排在主机函数之后；梯度范数与 loss 与第 2 项逐位相同。先用 `deviceQuery` 记下 `asyncEngineCount`（为 2 时 D2H 与 H2D 可以同时进行）。有两张卡时加 `world_size: 2` 再跑一次，检查 NCCL 归约（`reduce_done`）之后的 D2H。
 4. T15：C8 改为 `max_steps: 5`、`save_steps: 5`，分别不设与设置 `SUROGATE_FORK_CPU_ADAMW_SIMD=1`。5090 主机是 x86-64：用 fork 的 x86-64 wheel，或不在 CXXFLAGS 中选 FMA 的本地构建；第二次的日志中不应出现 `SUROGATE_FORK_CPU_ADAMW_SIMD=1 is ignored`。两次的 loss 应逐位相同，checkpoint 中权重分片的 sha256 应相同；nsys 中最后一个反向 kernel 到下一步第一个前向 kernel 之间的空隙（CPU 优化器步）应缩短。
 5. T39：C8 分别不设与设置 `SUROGATE_FORK_CPU_NORM_ILP=1`。每步的梯度范数与 loss 应逐位相同（范数的求和顺序不变）。用 `nsys profile -s cpu` 的 CPU 采样比较 `cpu_gradient_norm_squared` 的时长；再在这台主机上运行 `fork/native/bench/cpu-optimizer/adam8.sh csrc/build`，`PINS` 包含 rank 线程掩码中的 CPU 数，并按上文的成对方式交替运行 `adam8bench norm`。只有在每个 PIN 下开关都不更慢、C8 中范数的时长缩短时，才考虑默认打开；本机 4 个线程时它每次都更慢，那样的结果就保持关闭。
@@ -541,7 +558,7 @@ ledger T38，开关 `SUROGATE_FORK_CPU_ADAMW_8BIT=1`，默认关闭（路线图 
 
 逐元素与设备上的 `kFlashAdamW8bitKernel`（`csrc/src/runtime/optimizers/flash_adamw_8bit.cu`）相同：梯度乘以 `grad_scale`；梯度（缩放之前）不是有限数时，该元素的 g、m、v 都置 0；m、v 由解码值按 beta 更新；g 与 m 不全为 0 时 p -= lr·(m/bc1)/(sqrt(v/bc2)+eps)，再在 weight decay 大于 0 时乘以 1 − lr·wd；更新用未量化的新 m、v，之后用组内新的 absmax 重新编码。偏差校正 bc1、bc2 按 `cpu_adamw.cpp` 的方式计算（`std::pow` 的 float 版本）。
 
-与设备 kernel 的差别：kernel 中除以本次调用或本组内不变的值（127、255、bc1、bc2、两个组 absmax）的地方，fork 的循环改为乘以预先算好的倒数，每个元素剩 3 次除法（解码的反 softsign、Adam 更新、编码的 softsign），kernel 是 9 次。这些商可能与 IEEE 除法差最后一位，编码在舍入边界上可能差 1。GPU 构建本身也不是 IEEE：nvcc 用 `--use_fast_math`（近似除法与平方根、flush to zero）并融合乘加，kernel 用 `__powf` 算偏差校正。所以 CPU 与 GPU 的状态只在这些近似之内一致，从一边换到另一边不会逐位相同（也没有实现这种换用）。
+与设备 kernel 的差别：kernel 中除以本次调用或本组内不变的值（127、255、bc1、bc2、两个组 absmax）的地方，fork 的循环改为乘以预先算好的倒数，每个元素剩 3 次除法（解码的反 softsign、Adam 更新、编码的 softsign），kernel 是 9 次。这些商可能与 IEEE 除法差最后一位，编码在舍入边界上可能差 1。GPU 构建本身也不完全按主机的顺序：nvcc 融合乘加（`surogate-common` 没有 `--use_fast_math`，除法与平方根是 IEEE），kernel 用 `__powf` 算偏差校正。所以 CPU 与 GPU 的状态只在这些近似之内一致，从一边换到另一边不会逐位相同（也没有实现这种换用）。
 
 与上游 FP32 矩的 CPU 循环的差别，除了量化之外：weight decay 在 Adam 项之后乘（上游在之前，两者差 lr²·wd·更新量）；g 与 m 都为 0 的元素不衰减；梯度不是有限数的元素清零自己的状态（上游的循环会让 m、v 与 master 变成 NaN）。
 
@@ -723,7 +740,7 @@ dense Qwen3/Qwen3.5 的 `grpo-colocate` 用原生 SharedServer。每步进入训
 
 “改动前的代码”是在 T11 所基于的 `488e5f00` 上用同样的输入测得的（T11 当时在单独的分支上）。本分支落地后 T11 的父提交是 `6450868b`，其中的 `_generate` 还有 T28 每步一次的 `check_client()`。复现这一列可以在当前代码上设 `SUROGATE_GRPO_DETOK=per_token` 运行 `grpo_rollout_host.py per-token <目录>`（即表中 `per_token` 一列）：这个模式跑上游的逐 token 循环，每步另有 T28 的 `check_client()` 和 T11 的一次 `view is not None` 判断；脚本不经构造函数建服务端，给它的 admission 对象没有记录连接，`check_client()` 立即返回。也可以把当前的脚本放到 `488e5f00` 检出目录的同一路径下运行：那里还没有这个脚本，代码也不读 `SUROGATE_GRPO_DETOK`，输出中的 `mode=` 没有意义；completion 取自所在检出目录中的文件，所以两处的 token 序列和响应摘要不同。另两次重复测量中 `final` 无停止字符串为 6.6–10.6 µs，`incremental` 有停止字符串为 8.4–14.3 µs（load average 到 3.5）；同一列不同 L 之间的差别是虚拟机的噪声，剩下的开销与 L 无关。`incremental` 第一次用到窗口时检查 tokenizer 一次（约 0.5 ms），结果按 tokenizer 缓存。剩余的约 7 µs 中，每个 token 的 `tokenizer.decode([token])`（logprob 条目里的 token 文本）约 2.9 µs，其余是采样参数字典、score 字典和脚本采样器本身。
 
-整个 rollout 路径：`grpo_rollout_host.py rollout <目录> <毫秒>`，16 个请求在真实线程上经 `generate()` 和真实的 `DecodeScheduler` 运行，一轮 GPU 计算用释放 GIL 的 `time.sleep` 代替（原生 decode 调用同样释放 GIL），每轮耗时固定：2.8 ms 是对 1B 稠密模型 B=16 一轮的估计，12.3 ms 是对每轮读取全部专家的约 10B 总参数 MoE 的估计（20 GB 权重 / 1.53 TB/s，加上 KV）。“等长”是 16 个请求都生成 1024 个 token；“不等长”是 256–1024 之间的固定随机长度，模拟 rollout 阶段的尾部。理想值假设每轮都包含全部存活请求。3 次的中位数：
+整个 rollout 路径：`grpo_rollout_host.py rollout <目录> <毫秒>`，16 个请求在真实线程上经 `generate()` 和真实的 `DecodeScheduler` 运行，一轮 GPU 计算用释放 GIL 的 `time.sleep` 代替（原生 decode 调用同样释放 GIL），每轮耗时固定：2.8 ms 是对 1B 稠密模型 B=16 一轮的估计，12.3 ms 是为每轮读取全部专家的约 10B 总参数 MoE 设定的一轮时间；按 20 GB 权重 / 1.53 TB/s，只读权重就要 13.1 ms，再加 KV，所以 12.3 ms 偏小，这两行的理想 tok/s 偏高。“等长”是 16 个请求都生成 1024 个 token；“不等长”是 256–1024 之间的固定随机长度，模拟 rollout 阶段的尾部。理想值假设每轮都包含全部存活请求。3 次的中位数：
 
 | 一轮 | 长度 | `per_token` | `final` | `final` + `SUROGATE_GRPO_LIVE_DISPATCH=1` |
 |---|---|---:|---:|---:|
@@ -803,7 +820,7 @@ RTX 5090 上（`make serve-test-build` 的构建目录 `csrc/build-serve`，`SER
 ```bash
 make serve-test-build
 # 正确性：四个条目都应通过（上游测试开关关闭的一次就是它原有的条目）。
-cd csrc/build-serve && ctest -R '^sinfer_gqa_(attention|fork_shapes)' --output-on-failure && cd -
+cd csrc/build-serve && ctest -R '^sinfer_gqa_(attention|attention_fork_shapes_on|fork_shapes|fork_shapes_on)_test$' --output-on-failure && cd -
 # 等价的手动运行，每次都应打印 PASS：
 csrc/build-serve/serve_tests/sinfer_gqa_attention_test
 SUROGATE_SERVE_GQA_FORK_SHAPES=1 csrc/build-serve/serve_tests/sinfer_gqa_attention_test
@@ -872,7 +889,7 @@ T34 与 T37 的图像通过 `ctx.cached_weight` 交给 recipe，recipe 原有的
 
 | 配置 | 上游每 micro-step 的权重量化流量 | 开关后 | 路线图的时间估计 |
 |---|---|---|---|
-| D8 FP8，auto 缓存放不下 | 前向 5 + 回放 5 + dgrad 7 = 17 B/param，约 118 GB | T34：3+3+3 = 9 B/param；T35 全部前向图像（约 6.6 GiB）：约 0+0+2.4 B/param（非方阵 2；方阵的 o_proj 约占 8.7% 的参数，没有 W^T 图像时 dgrad 仍是 7，开 T34 时是 3） | (A) −37 ms，(B) −70 ms（759 ms 的步） |
+| D8 FP8，auto 缓存放不下 | 前向 5 + 回放 5 + dgrad 7 = 17 B/param，约 118 GB | T34：3+3+3 = 9 B/param；T35 全部前向图像（约 6.5 GiB）：约 0+0+2.4 B/param（非方阵 2；方阵的 o_proj 约占 8.7% 的参数，没有 W^T 图像时 dgrad 仍是 7，开 T34 时是 3） | (A) −37 ms，(B) −70 ms（759 ms 的步） |
 | D8 QoFP8 / QoNF4，FP8 缓存已填好 | 前向与回放各反量化一次：2(s+2) B/param | T36：0 | −23–28 ms |
 | D8 QoFP8 / QoNF4，无缓存 | 前向与回放各 (s+2)+5，dgrad 7（回放后池中命中） | T34+T37：前向与回放各 s+1，dgrad s+1 | −75–80 ms（路线图对“无缓存”的估计，含 T34） |
 
@@ -958,7 +975,7 @@ nsys stats --report cuda_gpu_kern_sum d8-t34.nsys-rep | grep -E \
 
 ledger T46，开关 `SUROGATE_SERVE_NVFP4_GENERIC_GEMV_FUSED=1`，默认关闭；路线图 serve R2。
 
-通用 NVFP4 形状（不在五个注册几何和 hidden-2560 家族之内的形状，`nvfp4_config.h` 的 `is_nvfp4_generic_problem`）没有自己的 A16 kernel。上游的 `linear` 在一个 token 时已经让它们走通用 K 的解码 GEMV（`nvfp4_dispatch.cpp`，上游开关 `SUROGATE_NVFP4_GENERIC_GEMV`，默认开启），但三个融合 op 不走：`linear_add`（o 与 down，带残差加法）、`attn_input_proj`（一个 q|k|gate|v 父矩阵）和 `gdn_input_proj`（一个 qkv|z 父矩阵）先把激活量化为 NVFP4，再经 `nvfp4_cublaslt_gemm` 做 W4A4 GEMM；4096 行及以上时它选 256×128 的 CUTLASS tile（`nvfp4_cutlass_tile_for`），一个 token 占一个 256 行的 tile，4096 行的权重只有 16 个 CTA。在 Qwen3.5-9B 上受影响的是 o（4096×4096）、down（4096×12288）、注意力父矩阵（10240×4096）与 GDN 父矩阵（12288×4096）；gate/up 在一个 token 时本来就经 `linear` 走 GEMV，GDN 与注意力按两个矩阵分开导出（split/pair payload）的 artifact 也经 `linear` 投影，不受影响。
+通用 NVFP4 形状（不在五个注册几何和 hidden-2560 家族之内的形状，`nvfp4_config.h` 的 `is_nvfp4_generic_problem`）没有自己的 A16 kernel。上游的 `linear` 在一个 token 时已经让它们走通用 K 的解码 GEMV（`nvfp4_dispatch.cpp`，上游开关 `SUROGATE_NVFP4_GENERIC_GEMV`，默认开启），但三个融合 op 不走：`linear_add`（o 与 down，带残差加法）、`attn_input_proj`（一个 q|k|gate|v 父矩阵）和 `gdn_input_proj`（一个 qkv|z 父矩阵）先把激活量化为 NVFP4，再经 `nvfp4_cublaslt_gemm` 做 W4A4 GEMM；4096 行及以上时它选 256×128 的 CUTLASS tile（`nvfp4_cutlass_tile_for`），一个 token 占一个 256 行的 tile，4096 行的权重只有 32 个 CTA（tile 的 128 边沿权重行）。在 Qwen3.5-9B 上受影响的是 o（4096×4096）、down（4096×12288）、注意力父矩阵（10240×4096）与 GDN 父矩阵（12288×4096）；gate/up 在一个 token 时本来就经 `linear` 走 GEMV，GDN 与注意力按两个矩阵分开导出（split/pair payload）的 artifact 也经 `linear` 投影，不受影响。
 
 开关是进程级的，不按模型区分：它改变每一个一个 token 的通用 NVFP4 形状，不只是 9B 的。以 NVFP4 权重调用这三个 op 的 target 是 `qwen3_5`（各尺寸的 Qwen3.5 稠密模型）和 `qwen3_5_moe`（Qwen3.5-MoE 的注意力、GDN 与 `linear_add`）；`qwen3`、`llama`、`lfm2`、`qwen3_moe` 只有 W8 的导出 profile，NVFP4 到不了这里，Gemma 系列不调用这三个 op。受影响的还有 4096 行以下的形状，例如 Qwen3.5-2B 的 down（2048×6144）与 GDN 父矩阵（8192×2048）、Qwen3.5-0.8B 的 down（1024×3584）：在这些形状上上游的 W4A4 路线走 cuBLASLt，而不是 256 行的 CUTLASS tile（`nvfp4_cutlass_tile_for` 只对 4096 行及以上选它），所以路线图“去掉填充 tile”的收益论证对它们不成立，是否更快只能实测。hidden-2560 家族（Qwen3.5-4B）不受影响。
 
@@ -1165,8 +1182,11 @@ python3 -I fork/patches/bench/serve_sampled_diff.py diff off.jsonl on.jsonl
 # T68：27B nvfp4-all，FP8 KV，128 lane（先确认默认设置是否以 "minimum Engine runtime reservation requires" 拒绝），
 # 再在 64 与 48 lane 上对照默认、SUROGATE_SERVE_CONVERSATION_CHECKPOINTS=1 与 T68：auto 下读 resolved=，
 # 再用同一个显式 --kv-capacity 65536 各启动一次读 runtime=（之差应约为 (lane 数 − 1) × 76 MiB）。
-SUROGATE_FORK_SERVE_ELASTIC_CHECKPOINTS=1 surogate serve <27B artifact> --max-num-seqs 128 --max-model-len 2304 --kv-capacity auto 2>&1 | grep 'KV capacity'
-python3 surogate/serve/tools/bench/agentic_long_bench.py <url> <tokenizer> <label> --corpus <corpus> --tools --jsonl t68.jsonl
+SUROGATE_FORK_SERVE_ELASTIC_CHECKPOINTS=1 surogate serve <27B artifact> --served-model-name bench --max-num-seqs 128 --max-model-len 2304 --kv-capacity auto 2>&1 | grep 'KV capacity'
+# bench 的请求固定用模型名 bench；默认长度（--start 100000）超出 2304，所以显式给出能放进 2304 的长度。
+# --tools 的请求不是流式的：TTFT 与重算的轮数读服务端的请求日志与 checkpoint 日志。
+python3 surogate/serve/tools/bench/agentic_long_bench.py <url> <tokenizer> <label> --corpus <corpus> --tools --jsonl t68.jsonl \
+  --system 200 --start 700 --max 1600 --tool-min 100 --tool-max 300 --out 64 --agents 16,48,128
 # T68 与按需派生的平面：W8 权重的混合 GDN 模型（例如 Qwen3.5-4B 或 9B 的 W8 artifact），--enforce-eager，
 # 开关关闭与打开各启动一次；启动后立刻发 16 条并发多轮对话，再读 mem-trace 与 prefill 速度。
 SUROGATE_SERVE_MEM_TRACE=1 surogate serve <W8 artifact> --enforce-eager --kv-capacity auto --max-num-seqs 16
@@ -1215,7 +1235,7 @@ ledger T62 与 T63，开关 `SUROGATE_FORK_GGML_FUSED_PROJECTIONS=1`（T62）与
 
 ### T62：一次读同一激活的投影合成一个网格
 
-`ggml_linear_projections` 把同一个输入的 q、k、v（和 gate）在一次量化之后各启动一次 `dense_decode_kernel<Codec>`；`ggml_swiglu` 在 SwiGLU 对超过 64 MiB 时把 gate 与 up 各启动一次。开关打开时，连续几个各自会走行 kernel 的投影（`range_takes_row_kernel` 与 `run_dense` 的条件相同：Q4_K/Q5_K/Q6_K，T≤2，或 T≤4 且行数 ≤4096）合成一个网格（最多 4 段），每段保留自己的格式（Q4_K_M 的 q/k 是 Q4_K、v 是 Q6_K）。每个 block 是一个 warp 算一行，用 `dense_k_dot<Codec>` 和 `dense_decode_kernel` 的同一个存储表达式，所以逐位相同。kernel 按一次启动中出现的格式集合实例化：单一格式时寄存器与上游同级（Q4_K 51 对 45，Q6_K 80 对 74，每个 SM 驻留的 block 数相同）；Q4_K 与 Q6_K 混合时是 80 个寄存器，Q4_K 的行每个 SM 只能驻留 25 个 warp（上游 32 个）。这可能让这些行变慢，是默认关闭的原因。
+`ggml_linear_projections` 把同一个输入的 q、k、v（和 gate）在一次量化之后各启动一次 `dense_decode_kernel<Codec>`；`ggml_swiglu` 在 SwiGLU 对超过 64 MiB 时把 gate 与 up 各启动一次。开关打开时，连续几个各自会走行 kernel 的投影（`range_takes_row_kernel` 与 `run_dense` 的条件相同：Q4_K/Q5_K/Q6_K，T≤2，或 T≤4 且行数 ≤4096）合成一个网格（最多 4 段），每段保留自己的格式（Q4_K_M 的 q/k 是 Q4_K、v 是 Q6_K）。每个 block 是一个 warp 算一行，用 `dense_k_dot<Codec>` 和 `dense_decode_kernel` 的同一个存储表达式，所以逐位相同。kernel 按一次启动中出现的格式集合实例化：单一格式时寄存器与上游同级（Q4_K 51 对 45，Q6_K 80 对 74，每个 SM 驻留的 block 数相同）；Q4_K 与 Q6_K 混合时是 80 个寄存器。block 只有一个 warp，sm_120 每个 SM 至多驻留 24 个 block，所以混合启动（80 个寄存器）与上游 Q4_K（45 个）都是每 SM 24 个 warp，驻留数相同（不开 T82 时；T82 的多行 block 另算）。默认关闭只因为速度还没有在 GPU 上测量。
 
 与 T58（[GGUF K-quant 多列解码](#gguf-k-quant-多列解码ledger-t58)）同时打开时 T58 优先：一组投影里只要有一个会走 T58 的列 kernel，`dense_decode_ranges_launch` 就返回 false，这一组改为各自启动，由 T58 对每个权重只读一次。T62 的网格仍是每个 (行, 列) 一个 warp，列数大于 1 时会重复读权重。两条路线的输出逐位相同，所以这条规则只影响速度；单列（T=1）时 T58 从不接手，T62 照常生效。规则在 `ranges::columns_own`，主机检查的 `columns_go_first` 覆盖它。
 
@@ -1268,7 +1288,9 @@ for s in 00 10 01 11; do
   kill %1; wait
 done
 # 读法：serve_$s.log 中每 5 秒一行 "round-timing: ... decode <ms>ms/<rounds>"；
-# 丢掉前两行（预热），其余行的 ms 之和除以 rounds 之和就是一个 lane 下每个 token 的毫秒数。
+# 丢掉前两行（预热），其余行的 ms 之和除以 rounds 之和是每轮的毫秒数。一个 lane 时一轮是最多 8 个 token 的链式 burst
+# （SUROGATE_SERVE_BURST_CAP 默认 8），所以它只用于设置之间的比较；每个 token 的毫秒数取 90 秒除以客户端打印的
+# completion_tokens（含 prefill 与请求之间的间隔，偏大）。
 # 输出：四个文件两两比较都应打印 IDENTICAL。
 python fork/patches/bench/ggml_decode_fusion_client.py compare fusion_00.json fusion_11.json
 python fork/patches/bench/ggml_decode_fusion_client.py compare fusion_00.json fusion_10.json
@@ -1285,7 +1307,7 @@ nsys stats -r cuda_gpu_kern_sum fusion_$s.nsys-rep
 判定：
 
 - 证实：比较全部 IDENTICAL；nsys 中每个解码轮的 `quantize_q8_1_planes_kernel` 实例数按上表减少（Llama/Qwen3 每层少 2，Qwen3.5 每个注意力层少 2、每个 GDN 层少 1），`dense_decode_kernel` 换成 `dense_decode_ranges_kernel`；ms/token 在 3 次运行的离散之外下降。只有 T62 或 T63 单独达到时，只打开那一个。
-- 否定：任何一次比较 DIFFERENT（停用并报告，这是缺陷）；或者 ms/token 没有下降、变慢。T62 在 Q4_K + Q6_K 混合的层上变慢时，看 nsys 中 `dense_decode_ranges_kernel<5>` 与原来三个 `dense_decode_kernel` 的时间之和。
+- 否定：任何一次比较 DIFFERENT（停用并报告，这是缺陷）；或者 ms/token 没有下降、变慢。T62 在 Q4_K + Q6_K 混合的层上变慢时，看 nsys 中 `dense_decode_ranges_kernel<5, false>` 与原来三个 `dense_decode_kernel` 的时间之和。
 - 否定（T63）：非 GGUF 模型在 01 下比 00 慢超出 3 次运行的离散。那时要先只在 GGUF 层打开窗口，再考虑默认打开。
 - 两项都证实且在所有模型上（包括非 GGUF 模型）都不变慢时，可以考虑默认打开。
 
@@ -1356,7 +1378,7 @@ fork 的 kernel（`fork/native/serve/ggml_columns_kernels.cuh`）一个 warp 算
 #    每个都设 MAX=8、MIN_ROWS=0，让 2-8 列的每个 K-quant batch 都走 fork kernel）。
 python csrc/src/testing/serve/ops/linear/ggml/gen_fixture.py   # 测试 fixture，写到 /tmp/surogate_ggml_test
 make serve-test-build
-cd csrc/build-serve && ctest -R '^sinfer_linear_ggml_k' --output-on-failure && cd -
+cd csrc/build-serve && ctest -R '^sinfer_linear_ggml_k(_columns_.*)?_test$' --output-on-failure && cd -
 
 # 2. 列数扩展：27B 的形状，T=1,2,3,4,8，上游、dense（上游 dense_decode_kernel 在每个 T 直接 launch）、
 #    lean1/lean4、plain1/plain4、mmvq。上游的 tile 在 T≤2 不计时（ggml_linear.cu 不对外暴露它）。
@@ -1738,7 +1760,7 @@ python fork/patches/bench/ggml_decode_fusion_client.py compare rows_0.json rows_
 
 - 第 1 步全部通过。失败说明多行 block 改变了某个输出，按缺陷处理，不能放宽。fixture 缺失时 fork 的条目判为失败（同 T58）。
 - 第 2 步的 `columns.csv`：所有行 `bitwise` 为 1。`blocks_per_sm`：`dense` 在 T=1 应为 24（block 上限）；`rows2/4/8` 在 Q4_K 上应为 20/10/5（40 个 warp，48 个寄存器）、Q5_K 上 18/9/4（36/36/32 个 warp，55–56 个寄存器）、Q6_K 上 16/8/4（32 个 warp）；`rows4w48`、`rows8w48` 在 Q4_K、Q5_K 上应为 12、6，Q6_K 上为 10、5（数值按上面的驻留规则从本机 ptxas 的寄存器算出，见 `occupancy_model.py` 的 `t82_occupancy_warps`）。卡上读到的值不同说明卡上的寄存器与本机 ptxas 不同（更大的值是寄存器更少，不是错误；比 launch bounds 的 16/8/4、12/6、10/5 更小才是错误），记下来并按读到的值重跑模型。证实：`rows*` 在 down（5120×17408）、o（5120×6144）、`down_q5`、`ssm_out_q5`、`down_9b`、`o_8b` 上的 `vs_upstream_T1` 明显小于 1，在 head 与 gate 上约为 1。证伪：所有形状都在 1 的 ±2 % 内（说明尾波不是瓶颈），或者变慢（48 warp 的版本若在 Q6_K 上变慢，就是 load 提前得少的代价）。`ncu.csv` 的 `sm__warps_active` 与 `launch__waves_per_multiprocessor` 应显示多行版本的驻留更高、波数小于 1（5120 行）。其他格式：`down_iq4xs` 等在 T=2–4 的 `dram__bytes_read.sum` 约等于 T=1 的，`bitwise` 为 1，即已经只读一次。
-- 第 3 步：ms/token（`round-timing` 行的 decode ms 之和除以 rounds 之和，丢掉前两行）在 3 次运行的离散之外下降才算证实；比较全部 IDENTICAL。模型给出的范围（4 行、32 warp：27B 0–12.1 %、9B 0–18 %、8B 0–36 %、0.8B 0–2.7 % 的权重时间）只是估计。
+- 第 3 步：每轮的 decode 毫秒数（`round-timing` 行的 decode ms 之和除以 rounds 之和，丢掉前两行；一轮最多 8 个 token，见 T62/T63 一节）在 3 次运行的离散之外下降才算证实；比较全部 IDENTICAL。模型给出的范围（4 行、32 warp：27B 0–12.1 %、9B 0–18 %、8B 0–36 %、0.8B 0–2.7 % 的权重时间）只是估计。
 - 只有所有文件都不变慢、某个几何在所有文件上最快时，才讨论把它设为默认。
 
 ## MTP 轮的查找草稿（ledger T78）
@@ -2056,7 +2078,7 @@ SUROGATE_FORK_SERVE_DECODE_PDL=$p nsys profile --cuda-graph-trace=node --delay 3
 nsys stats -r cuda_gpu_trace pdl_$p.nsys-rep > trace_$p.csv
 ```
 
-模型：TinyLlama-1.1B Q5_K_M、Llama-3.2-1B Q4_K_M（2048 宽的 Plain norm 走 d2048 twin）、Qwen3.5-0.8B Q4_K_M、Qwen3.5-9B Q5_K_M、27B UD-Q4_K_M；小模型受启动约束最强。`serve_pdl$p.log` 的读法与 T62/T63 一节相同：每 5 秒一行 `round-timing: ... decode <ms>ms/<rounds>`，丢掉前两行，ms 之和除以 rounds 之和是每个 token 的毫秒数。`trace_$p.csv` 中 twin 的名字含 `_twin`，T62/T63 的依赖实例名字含 `Lb1E`；比较每对相邻 twin 的“后一个开始 − 前一个结束”。`compute-sanitizer --tool racecheck` 只查共享内存的竞争，查不到这里的跨 kernel 竞争；这里的判据是逐位比较。
+模型：TinyLlama-1.1B Q5_K_M、Llama-3.2-1B Q4_K_M（2048 宽的 Plain norm 走 d2048 twin）、Qwen3.5-0.8B Q4_K_M、Qwen3.5-9B Q5_K_M、27B UD-Q4_K_M；小模型受启动约束最强。`serve_pdl$p.log` 的读法与 T62/T63 一节相同：每 5 秒一行 `round-timing: ... decode <ms>ms/<rounds>`，丢掉前两行，ms 之和除以 rounds 之和是每轮（最多 8 个 token）的毫秒数，每 token 的时间按 T62/T63 一节从客户端的 completion_tokens 算。`trace_$p.csv` 中 twin 的名字含 `_twin`，T62/T63 的依赖实例是最后一个模板参数为 `true` 的实例（`nsys stats` 默认打印 demangled 名字，例如 `dense_decode_ranges_kernel<5, true>`；`Lb1E` 只出现在 mangled 名字里）；比较每对相邻 twin 的“后一个开始 − 前一个结束”。`compute-sanitizer --tool racecheck` 只查共享内存的竞争，查不到这里的跨 kernel 竞争；这里的判据是逐位比较。
 
 判定：
 
@@ -2255,23 +2277,25 @@ B=8 的网格在这四种几何上从 2K 起就超过一个 wave，都走原来�
 
 ```bash
 make serve-test-build
+cmake -S csrc -B csrc/build-serve -DSUROGATE_SERVE_BENCH=ON   # bench 不在 serve-test-build 里
+cmake --build csrc/build-serve --target sinfer_causal_softmax_attention_bench
 cd csrc/build-serve
 # 0. 正确性：上游的 GQA 测试（精度、query 与打包 prompt 的批不变、256K 以上）在三种设置下。
 ctest -R '^sinfer_gqa_(attention|long_context)_(fine|long)_partitions_on_test$|^sinfer_gqa_(attention|long_context)_decode_ring_on_test$' --output-on-failure
 # 1. kernel：每种设置一次，同一张卡；B=1 与 8，2K–128K。
-for t in 0 1 long; do for g in d512-h16-kv2 d256-h16-kv2 d128-h32-kv8; do
-  # d128-h32-kv8 是 T16 的形状：不开 T16 时它走 generic kernel，分区表不起作用。
+for t in 0 1 long; do for g in d512-h16-kv2 d256-h16-kv2 d128-h32-kv8; do for k in bf16 fp8; do
+  # d128-h32-kv8 是 T16 的形状：不开 T16 时它走 generic kernel，分区表不起作用。--kv-dtype 只接受一个值（或 all）。
   SUROGATE_SERVE_GQA_FORK_SHAPES=1 SUROGATE_SERVE_GQA_FINE_PARTITIONS=$t serve_bench/sinfer_causal_softmax_attention_bench --entry append \
-    --geometry $g --kv-dtype bf16,fp8 --tokens 1 --batch 1,8 --context 2048,4096,8192,16384,32768,65536,131072 \
-    --execution graph --cache cold --csv-out fine_${t}_$g.csv
-done; done
+    --geometry $g --kv-dtype $k --tokens 1 --batch 1,8 --context 2048,4096,8192,16384,32768,65536,131072 \
+    --execution graph --cache cold --csv-out fine_${t}_${g}_$k.csv
+done; done; done
 for r in 0 1; do SUROGATE_SERVE_GQA_DECODE_RING=$r serve_bench/sinfer_causal_softmax_attention_bench --entry append \
   --geometry d256-h16-kv2 --kv-dtype bf16 --tokens 1 --batch 1,8 --context 1024,2048,4096,8192,32768,65536,131072 \
   --execution graph --cache cold --csv-out ring_$r.csv; done
 # ncu（32K、B=1、d512-h16-kv2）：dram__throughput.avg.pct_of_peak_sustained_elapsed 与 sm__warps_active.avg.pct_of_peak_sustained_active，三种表各一次。
 cd -
 # 2. 端到端：Gemma 4 12B、1 用户、32K（与 100K 的 long 对 fine），fork/dev card 的 T95-gemma12b-32k 与 T95-gemma12b-100k-long。
-fork/dev card run --ids T95-ctest,T96-ctest,T95-bench-d512-h16-kv2-1,T96-bench-d256-h16-kv2,T95-gemma12b-32k
+fork/dev card run --inputs card-inputs.toml --ids T95-ctest,T96-ctest,T95-bench-d512-h16-kv2-1,T96-bench-d256-h16-kv2,T95-gemma12b-32k,T95-gemma12b-100k-long
 ```
 
 判定：
@@ -2517,7 +2541,7 @@ T101：`cpu_training`、GA > 1、规划没开时，第一个执行的训练步�
 2. T102：0.8B 例子 50 步，不设开关与 `SUROGATE_GDN_VARLEN=1`，各 3 次；每步 loss 与梯度范数应逐位相同，日志有 `[gdn varlen]` 一行。读 tok/s、步时间与显存峰值；路线图的 +7–13% 包括 T103 的 graph，T102 单独（eager）的收益没有估计。
 3. T103：再加 `SUROGATE_GDN_VARLEN_GRAPHS=1`，日志应写 `CUDA graphs stay on for this packed run`；loss 在 1e-3 之内（逐位相同时记下，T103 可以改为逐位相同类）。再跑一次 `sample_packing: false`（同样的 token 数）作参照。
 4. nsys：`nsys profile -t cuda --stats=true` 跑 20 步，`cuda_gpu_kern_sum` 中 `gdr_` 开头的 kernel 次数与时间、`cuda_api_sum` 的启动时间、GPU 空闲；每个 micro-step 的 gdr 启动应从约 14.4k 降到约 700（路线图的成功线是 1.5k 以下）。`cuobjdump --dump-resource-usage` 读 kernel 缓存（`~/.cache/surogate/kernels/gdn_varlen_*`）中 varlen cubin 的寄存器与栈，与同一目录的逐文档 cubin 比较。
-5. 失败要响：`SUROGATE_OUTER_CAPTURE_MAX_DOCS` 设得比一个 micro-step 的文档数小时，上游抛出 `outer capture doc cap exceeded`；把捕获上限调小、让捕获时溢出（T18 的 OverflowInCapture）时，varlen 的元数据 kernel 应以 `trap` 让这一步失败，而不是给出数值。
+5. 失败要响：`SUROGATE_OUTER_CAPTURE_MAX_DOCS` 设得比一个 micro-step 的文档数小时，上游抛出 `outer capture doc cap exceeded`。捕获中的溢出（T18 的 OverflowInCapture）从训练设置走不到：`train_step_graphed` 按同一次扫描定捕获上限，文档更多时重新捕获（`doc_mask_staging.h` 的 `plan_captured_step`）；varlen 元数据 kernel 对这种输入置状态位 2 并 `trap`，只由主机测试 `fork/patches/tests/native/test_gdn_varlen.py::test_metadata_status` 核对。
 
 ## co-located GRPO 阶段之间的空闲（ledger T104、T105）
 
@@ -2592,7 +2616,7 @@ T101：`cpu_training`、GA > 1、规划没开时，第一个执行的训练步�
 
 T118 与 T119 都用“采样器与训练器之间差多少”来判断。上游的步日志以四位小数打印 `kl=`，稠密模型约 6.4e-4 的水平显示为 0.0006，翻一倍也几乎看不出来；原生指标里也没有路线图要的“重要性比 > 2 的 token 比例”。
 
-- 原生 dloss kernel（`fused_classifier.cu` 的 `grpo_custom_dloss_kernel`）在第 12 个指标槽 `GRPO_METRIC_RATIO_GT2` 中数出 r > 2 的 loss token，按样本求平均，与 `is_masked` 一样再在样本间平均；`get_grpo_native_metrics()` 返回 `ratio_gt2`。梯度种子与其他每个指标都不变。槽数写在五个原生文件里（kernel 的枚举、执行器的枚举、三个暂存分配、绑定的字典、CUDA 测试的镜像），任何一处没跟上都会越界写，`test_grpo_mismatch.py` 把它们都读一遍；`test-grpo-dloss.cu` 的 fp64 参考也数这个量（需要 GPU）。资源（nvcc 13.5，sm_120a）：这个 kernel 从 1298 条 SASS 指令变为 1378，寄存器 40 不变，没有 local memory，共享内存 12288 → 13312 B；同一文件的其他 40 个 kernel 指令完全相同。`grpo_sample_metrics` 每个样本槽多 4 字节（2048 token 时 8 KiB）。
+- 原生 dloss kernel（`fused_classifier.cu` 的 `grpo_custom_dloss_kernel`）在第 12 个指标槽 `GRPO_METRIC_RATIO_GT2` 中数出 r > 2 的 loss token，按样本求平均，与 `is_masked` 一样再在样本间平均；`get_grpo_native_metrics()` 返回 `ratio_gt2`。梯度种子与其他每个指标都不变。槽数写在五个原生文件里（kernel 的枚举、执行器的枚举、三个暂存分配、绑定的字典、CUDA 测试的镜像），任何一处没跟上都会越界写，`test_grpo_mismatch.py` 把它们都读一遍；`test-grpo-dloss.cu` 的 fp64 参考也数这个量（需要 GPU）。资源（nvcc 13.5，sm_120a）：这个 kernel 从 648 条 SASS 指令变为 688（含 NOP 填充；以前写的 1298 → 1378 是 `cuobjdump -sass` 的行数），寄存器 40 不变，没有 local memory，共享内存 12288 → 13312 B；同一文件的其他 40 个 kernel 指令完全相同。`grpo_sample_metrics` 每个样本槽多 4 字节（2048 token 时 8 KiB）。
 - `native_colocate` 在每次 co-located 运行（两个开关都关时也一样，A/B 的两侧都打印）给训练器装上 `[grpo mismatch] step=<n> mismatch_kl=<4 位有效数字> ratio_gt2=<比例> masked=<比例> r3_unrouted=<无路由>/<可回放> policy=<策略> kv=<rollout 的 KV 存储>` 一行，在记录步打印，`train/ratio_gt2` 进入 metrics 行。`kv=` 是传给 SharedServer 的精度，没有传时为 `engine-auto`（引擎的 Auto）或 `trainer-pages`（训练路径）。诊断路径（`turn_diagnostics`）在 Python 中算指标，没有这个计数，打印 `n/a`。
 
 数值：结果逐位相同（只多一个计数），总是打开；多一行日志。检查：目录表 `T120-dloss`（integration-tests `[grpo][dloss]`）。
@@ -2784,7 +2808,7 @@ forward_grad 一栏包含 reuse 已省下的那一块。
 - 温度：两处上传在 `cudaMemcpyAsync` 之后各加一行，在主机上记下这次写入的设备区间里的值是否全是 1.0f（任何重叠的新上传替换旧记录，所以记录跟着设备内容走）。LM 头的前向与反向 dispatch 开一个作用域：读的区间落在全 1 的上传里、且没有 softcap 时，这次 dispatch 期间把 `mInvTemperatureGpu` 置空，返回时恢复；压缩路径在同一个作用域里。有 softcap 时保留：空的温度会让 softcap 融进交叉熵（FP32，不经过 BF16 的舍入），结果不同，这一种没有做。
 - accuracy：请求没有 `reduce_loss_on_completion`（训练前向：SFT、GRPO、DPO）时五处调用都传空指针；评估保留。
 
-数值：逐位相同，但理由要说完整。CUDA 用 `--use_fast_math` 编译（`csrc/CMakeLists.txt`），也就是 flush-to-zero：`x * 1.0f` 对正规数等于 x，对次正规数得 ±0；BF16 值转 float 再转回是精确的。所以跳过这一遍后，缓冲里会留下上游本来会清零的 BF16 次正规 logits。读这块缓冲的都是同样 FTZ 的浮点运算（交叉熵的前向与反向、logprob 的提取），会把同样的输入当作 0；交叉熵反向写出的值不会是次正规数（FTZ 的结果舍入到 BF16 是正规数或 0），反向第二遍缩放也就精确。于是 loss、梯度、logprob 和评估的 accuracy 都不变。本机的模型是主机浮点（不 FTZ），只说明正规数的部分；次正规数这一点要在卡上的逐位比较里确认。
+数值：逐位相同。`surogate-common` 不用 `--use_fast_math` 编译（`csrc/CMakeLists.txt` 里它只在 Hopper 的 `sinfer_gqa_sm90` 上；构建的 `compile_commands.json` 中没有 fast-math 或 ftz，`scale_logits_rows_kernel` 的 SASS 是不带 `.FTZ` 的 `FMUL`），所以 `x * 1.0f` 对每个有限的 x（包括次正规数）都精确等于 x，BF16 值转 float 再转回也精确。于是 loss、梯度、logprob 和评估的 accuracy 都不变；只有 NaN 的 payload 可能不同，而这时 loss 已经是 NaN。
 
 估计（按字节计算，未测量）：W-0.6B-GRPO（`examples/grpo/train.yaml`：2048 行，压缩到约 70% 的有效行，1434 行）每遍缩放读写 1434 × 151936 × 2 B = 436 MB，三遍 2.6 GB，按 1.6 TB/s 约 1.6 ms（256 行一块是 78 MB，刚写完时还在 96 MB 的 L2 里，实际可能更少）；argmax 读 436 MB，约 0.27 ms；合计约为一个学习器 micro-step（2048 token，按已发布的约 30k tok/s 约 68 ms）的 2.9%。SFT（D0.6，4096 行，没有温度）只省 argmax：1.24 GB，约 0.75 ms / 136 ms，0.55%，是上限。
 
@@ -2948,7 +2972,7 @@ FA2 的 dQ 累加器里一个 tile 是**打乱**存放的：收尾把线程片�
 
 **机器码**（本机，nvcc 13.5，`-gencode arch=compute_120a,code=sm_120a -O3`，`ptxas -v` 与 `cuobjdump -sass`，与 FA2 自己的同 traits kernel 对照编译；修正后的版本）：八个 head-dim 单元都编译通过。主 kernel 的 fp32 `REDG.E.ADD.F32.FTZ.RN.STRONG.GPU` 全部变成 int32 的 `REDG.E.ADD.STRONG.GPU`（hdim 128：32 条），没有调用。按 MMA 坐标取比例后一个线程只有 2 × MMA_M 个不同的行：片段不超过 32 个元素（hdim 64、96、128）时所有比例在第一次原子加之前读（原子加对编译器可能与比例别名，读在中间就每个元素重读一次），hdim 128 的主 kernel 是 46 条 `LDG`，FA2 的同 traits kernel 是 42 条；hdim 256 的 64 个元素在每次加之前读（提前读时 ptxas 溢出 36 字节）。寄存器 253–255 个（FA2 的同 traits kernel：hdim 128 为 254）。溢出：hdim 64、128 的各变体与 hdim 96 local 都是 0 字节；hdim 96 causal 一个变体 4 字节；hdim 256 causal 0 与 8 字节、local 8 与 12 字节；FA2 自己的 hdim 256 kernel 在同样的编译下溢出 32–52 字节（四个变体中三个）。转换 kernel：40–88 个寄存器、8–32 KB 共享内存、没有溢出。每个单元在这台 4 核、负载很高的机器上编译约 35–45 s。
 
-**估计（未测量）**：24k+8k 行（Qwen3-0.6B 的头，Hq 16、Hs 128）的注意力反向约 6.87e12 FLOP（前向 2·Hs·Hq·ΣL² = 2.75e12 的 2.5 倍）；24k 文档做的时候 split 路径只用 16 个 SM，满网格的上限是 170/16 = 10.6 倍（Hq 32：5.3 倍），路线图估计注意力反向快 4.8–9.6 倍（0.6B 一步约 12–14 s 变为 1.4–1.8 s）。新增的读：`kv_bound` 读 K、V 134 MB，`row_scale` 读 dO 与 Q 268 MB，共约 0.22 ms（1.79 TB/s）；省掉的写：dQ 累加器的 memset 269 MB 与 `d_qkv` 的清零 268 MB，约 0.3 ms。按 100–150 TFLOP/s 计，满网格的反向每层 46–69 ms，所以这些附加的 kernel 约占 0.3–0.5%。显存：累加器一份（S = 1 时与 split 路径相同，S = 4 时是它的四分之一），另加与 dsoftmax 一样大的行比例（32k 行 2.1 MB）。2k 的打包行（D0.6：2 × 2048、整步 graph、cap 32）上 split 路径每层每个 micro-step 清零 4 份副本共 268 MB、转换时再读 268 MB，整数网格只清零有 tile 的一份；扣掉预处理（约 50 MB 的读）和 cap-and-pad 下多出的空线程块（打开 T116 时主 kernel 是 32 × cap × Hq = 16384 个，split 路径 2048 个；按每个 0.2–1 µs 的 SM 槽位），估计每步省 19–24 ms；D0.6 是整步 graph，捕获中照旧清零 `d_qkv`（约 2.5 ms），所以是 16.5–21.5 ms，约 4–5%（python-rl R24 对原子路径的估计是约 −5%）。`auto` 只在 split 路径被 512 MiB 预算卡住时（`flash_varlen_max_dq_splits` < 4，长行）选它，所以 D0.6 上 `auto` 与默认相同，那里的收益要用 `1` 测。
+**估计（未测量）**：24k+8k 行（Qwen3-0.6B 的头，Hq 16、Hs 128）的注意力反向约 6.87e12 FLOP（前向 2·Hs·Hq·ΣL² = 2.75e12 的 2.5 倍）；24k 文档做的时候 split 路径只用 16 个 SM，满网格的上限是 170/16 = 10.6 倍（Hq 32：5.3 倍），路线图估计注意力反向快 4.8–9.6 倍（0.6B 一步约 12–14 s 变为 1.4–1.8 s）。新增的读：`kv_bound` 读 K、V 134 MB，`row_scale` 读 dO 与 Q 268 MB，共约 0.22 ms（1.79 TB/s）；省掉的写：dQ 累加器的 memset 269 MB 与 `d_qkv` 的清零 268 MB，约 0.3 ms。按 100–150 TFLOP/s 计，满网格的反向每层 46–69 ms，所以这些附加的 kernel 约占 0.3–0.5%。显存：累加器一份（S = 1 时与 split 路径相同，S = 4 时是它的四分之一），另加与 dsoftmax 一样大的行比例（32k 行 2.1 MB）。2k 的打包行（D0.6：2 × 2048、整步 graph、cap 32）上 split 路径每层每个 micro-step 清零 4 份副本共 138 MB（每份 (4096 + 128) × 16 × 128 × 4 B，`flash_varlen_dense_dq_stride_bytes`）、转换时再读 138 MB，整数网格清零并读回一份（约 36 MB，`test_flash_intgrid.py` 的计划探针）；扣掉预处理（约 50 MB 的读），112 个层与 micro-step 共约 17 GB，约 10 ms。再扣掉 cap-and-pad 下多出的空线程块（打开 T116 时主 kernel 是 32 × cap × Hq = 16384 个，split 路径 2048 个；按每个 0.2–1 µs 的 SM 槽位，约 2–7 ms），以及整步 graph 捕获中照旧的 `d_qkv` 清零（约 2.5 ms），估计每步省 0.3–5 ms，约 0.1–1.3%，可能低于卡上目录 1.5% 的门槛（python-rl R24 对原子路径的估计是约 −5%）。`auto` 只在 split 路径被 512 MiB 预算卡住时（`flash_varlen_max_dq_splits` < 4，长行）选它，所以 D0.6 上 `auto` 与默认相同，那里的收益要用 `1` 测。
 
 ### cap-and-pad 下 max_seqlen 用行长（T116）
 
@@ -3313,7 +3337,7 @@ ledger T127，开关 `SUROGATE_SERVE_SAMPLER_BOUNDED=1`，默认关闭（每个�
 
 ### 依据与核查
 
-`sample_batch_launch`（`csrc/src/serve/ops/launcher/sampling.cu`）把每个“过滤的宽行”（温度 > 0，且 `top_k` > 20，或 `top_k` 不设而 `top_p` < 1：Gemma 3/4 的默认 `top_k` 64、`top_p` 0.95，Llama 3.x 的默认 `top_p` 0.9）交给 `sampling_sort_launch`：整行以 64 位（值，id）键做 1024 个键的 tile 排序，再做 log2(V / 1024) 次整行归并（Gemma 262,144 个 token 时 8 次，Qwen 151,936 与 Llama 128,256 时 7 次），最后 `sampling_wide_kernel` 只读排好的前缀中 support 那一段。按当前代码核实：路线图 R17 的证据成立，`kSamplerFastCandidates` 仍是 20（`ops/common/sampling_workspace.h`），宽行没有别的路线。
+`sample_batch_launch`（`csrc/src/serve/ops/launcher/sampling.cu`）把每个“过滤的宽行”（温度 > 0，且 `top_k` > 20，或 `top_k` 不设而 `top_p` < 1：Gemma 3/4 的默认 `top_k` 64、`top_p` 0.95，Llama 3.x 的默认 `top_p` 0.9）交给 `sampling_sort_launch`：整行以 64 位（值，id）键做 1024 个键的 tile 排序，再做 ⌈log2(V / 1024)⌉ 次整行归并（Gemma 262,144 与 Qwen 151,936 个 token 时 8 次，Llama 128,256 时 7 次），最后 `sampling_wide_kernel` 只读排好的前缀中 support 那一段。按当前代码核实：路线图 R17 的证据成立，`kSamplerFastCandidates` 仍是 20（`ops/common/sampling_workspace.h`），宽行没有别的路线。
 
 估计（不是测量）：Gemma、B = 32 时一份键是 262,144 × 32 × 8 B = 67 MB，排序的两份共 134 MB，大于 96 MB 的 L2；每次归并读写各一份，8 次约 1.07 GB，按 1.5 TB/s 约 0.7 ms，加上 tile 排序（路线图估计 0.1–0.2 ms），一轮约 0.8–1.0 ms。Gemma 12B 一轮解码读一遍权重：NVFP4 约 6.5 GB 时约 4–5 ms，BF16 约 24 GB 时约 13 ms，所以排序约占一轮的 6–20%。Qwen3 的默认 `top_k` 20 走有界候选路线，不受影响。
 
@@ -3346,9 +3370,9 @@ ledger T127，开关 `SUROGATE_SERVE_SAMPLER_BOUNDED=1`，默认关闭（每个�
 
 ### 内存的四个方面
 
-- 分配：工作区多一段（只在开关打开时，由 `sampling_workspace_exact_bytes` 计入）：每列 64 B 的行状态、组最大值 8 × ceil(V/2048) × 8 B、幸存者 2048 × 8 B、每 tile 16 B、一份 config；Gemma 262,144 个 token、128 列约 4.7 MB。没有运行时分配。
+- 分配：工作区多一段（只在开关打开时，由 `sampling_workspace_exact_bytes` 计入）：每列 64 B 的行状态、组最大值 8 × ceil(V/2048) × 8 B、幸存者 2048 × 8 B、每 tile 16 B、一份 config；Gemma 262,144 个 token、128 列 3,428,352 B（约 3.4 MB，按 `layout()` 算）。没有运行时分配。
 - 存活时间：一次 `sample()` 调用。
-- 峰值：普通采样器 +约 5 MB（Gemma 262,144 个 token、128 列 3.4 MB）。另外，推测验证的接受工作区（`speculative_accept_greedy_drafts_workspace_capacity_bytes`）按每个 batch 行一份 `sampling_workspace_capacity_bytes(V, d + 1, d + 1)` 预留，这个数里也含 fork 的区域，而推测验证不走有界路线，这些字节预留了却从不使用：248,320 个 token、3 个草稿（4 列）时每个 batch 行 105,472 B（T128 再加 6,400 B），64 行约 7.2 MB（两个开关都打开，按 `layout()` 算，未在卡上看）。开关关闭时为 0。路线图说的“释放 311–537 MB 的排序工作区”没有做：没被接受的行仍要整行排序，而捕获的 graph 不能按这一轮有几行没被接受来改变排序的大小（排序工作区是 2 × V × 列数 × 8 B，Gemma 128 列 537 MB）。要省下它，排序 kernel 需要按槽位重映射行，并处理超过槽位数的轮，没有做。
+- 峰值：普通采样器 +约 3.4 MB（Gemma 262,144 个 token、128 列）。另外，推测验证的接受工作区（`speculative_accept_greedy_drafts_workspace_capacity_bytes`）按每个 batch 行一份 `sampling_workspace_capacity_bytes(V, d + 1, d + 1)` 预留，这个数里也含 fork 的区域，而推测验证不走有界路线，这些字节预留了却从不使用：248,320 个 token、3 个草稿（4 列）时每个 batch 行 105,472 B（T128 再加 6,400 B），64 行约 7.2 MB（两个开关都打开，按 `layout()` 算，未在卡上看）。开关关闭时为 0。路线图说的“释放 311–537 MB 的排序工作区”没有做：没被接受的行仍要整行排序，而捕获的 graph 不能按这一轮有几行没被接受来改变排序的大小（排序工作区是 2 × V × 列数 × 8 B，Gemma 128 列 537 MB）。要省下它，排序 kernel 需要按槽位重映射行，并处理超过槽位数的轮，没有做。
 - 吞吐：见下文的卡上测量。
 
 ### 本机检查
@@ -3415,7 +3439,7 @@ T127 处理宽行，T128 处理不截断行，互不相交；T42 只改宽行和
 
 ### 内存的四个方面
 
-分配：工作区多 行数 × ceil(V / 2048) × 12 B 加每行 4 B（开关打开时；151,936 个 token、128 列约 0.9 MB）；存活时间一次调用；峰值约 +1 MB；推测验证的接受工作区也按每个 batch 行多预留一份（248,320 个 token、4 列 6,400 B，64 行约 0.4 MB，从不使用，见 T127 的内存一段）；吞吐见下。
+分配：工作区多 行数 × ceil(V / 2048) × 12 B 加每行 4 B（开关打开时；151,936 个 token、128 列 115,712 B，约 0.12 MB，按 `layout()` 算）；存活时间一次调用；峰值约 +0.12 MB；推测验证的接受工作区也按每个 batch 行多预留一份（248,320 个 token、4 列 6,400 B，64 行约 0.4 MB，从不使用，见 T127 的内存一段）；吞吐见下。
 
 ### 本机检查
 
@@ -3486,6 +3510,8 @@ make serve-test-build
 # 上游的注意力用例（prompt、缓存的 prompt、打包 prompt、query batch 不变性）在开关下再跑一次。
 # 这些用例按容差与参考实现比较（test_gqa_attention.cpp），不检查逐位相同；逐位相同靠映射是双射（主机测试）加贪心输出逐字相同。
 cd csrc/build-serve && ctest -R '^sinfer_gqa_attention(_prompt_lpt)?_test$' --output-on-failure && cd -
+cmake -S csrc -B csrc/build-serve -DSUROGATE_SERVE_BENCH=ON   # bench 不在 serve-test-build 里
+cmake --build csrc/build-serve --target sinfer_causal_softmax_attention_bench
 # kernel 时间：同一构建只换开关；bench 只认它注册的几何（没有 d128 的 16 个 query 头、8 个 KV 头）。
 for g in d128-h32-kv8 d256-h16-kv2; do for o in asc lpt; do
   SUROGATE_SERVE_GQA_PROMPT_ORDER=$o csrc/build-serve/serve_bench/sinfer_causal_softmax_attention_bench \
