@@ -5227,7 +5227,7 @@ class = "identical"
 matrix = { m = ["gemma3-12b", "llama3-8b-fp8"], u = [1, 8, 32] }
 id_format = "T127-{m}-u{u}"
 vars = { users = "{u}" }
-checks = [{ name = "ctest-t127", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_sampler_bounded(_fp32|_on)?_test$", "--output-on-failure"], expect = 'OK T127/T128 cases', reject = 'No tests were found|\*\*\*Skipped|The following tests did not run' }]
+checks = [{ name = "ctest-t127", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_sampler_bounded(_fp32|_on)?_test$", "--output-on-failure"], expect = '100% tests passed', reject = 'No tests were found|\*\*\*Skipped|The following tests did not run' }]
 b = { env = { SUROGATE_SERVE_SAMPLER_BOUNDED = "1" } }
 primary = "output_tok_s"
 reads = ["output_tok_s", "tpot_p50_ms", "tpot_p99_ms", "requests_failed", "peak_mib"]
@@ -5318,7 +5318,7 @@ class = "identical"
 matrix = { m = ["q35-08b-q4km", "q8b-bf16"], u = [8, 64, 128] }
 id_format = "T128-{m}-u{u}"
 vars = { users = "{u}", lanes = "128", temperature = "1.0", top_p = "1.0", top_k = "-1" }
-checks = [{ name = "ctest-t128", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_sampler_bounded(_fp32|_on)?_test$", "--output-on-failure"], expect = 'OK T127/T128 cases', reject = 'No tests were found|\*\*\*Skipped|The following tests did not run' }]
+checks = [{ name = "ctest-t128", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_sampler_bounded(_fp32|_on)?_test$", "--output-on-failure"], expect = '100% tests passed', reject = 'No tests were found|\*\*\*Skipped|The following tests did not run' }]
 b = { env = { SUROGATE_SERVE_SAMPLER_SPLIT_ROW = "1" } }
 primary = "output_tok_s"
 reads = ["output_tok_s", "tpot_p50_ms", "tpot_p99_ms", "requests_failed", "peak_mib"]
@@ -5449,7 +5449,7 @@ id_format = "T148-s27b-c{c}"
 # 与 T136-k32-s27b 相同：27B 128 lane 在默认设置下预计拒绝启动，两侧都把对话 checkpoint 降到 1 个。
 vars = { lanes = "128", max_len = "2304", users = "100", output = "512" }
 args = ["--kv-cache-dtype", "fp8", "--max-num-batched-tokens", "{c}"]
-checks = [{ name = "ctest-t148", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_sampler_sort_tile_test$", "--output-on-failure"], expect = 'OK T127/T128 cases', reject = 'No tests were found|\*\*\*Skipped|The following tests did not run' }]
+checks = [{ name = "ctest-t148", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_sampler_sort_tile_test$", "--output-on-failure"], expect = '100% tests passed', reject = 'No tests were found|\*\*\*Skipped|The following tests did not run' }]
 a = { env = { SUROGATE_SERVE_CONVERSATION_CHECKPOINTS = "1" } }
 b = { env = { SUROGATE_SERVE_CONVERSATION_CHECKPOINTS = "1", SUROGATE_FORK_SERVE_SORT_TILE = "16" } }
 b_expect = ["[fork T148] SUROGATE_FORK_SERVE_SORT_TILE=16: sampler sort keys booked for 16 columns"]

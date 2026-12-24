@@ -200,6 +200,36 @@ def test_every_ctest_check_rejects_skipped_and_missing_tests():
     assert n
 
 
+# What `ctest --output-on-failure` prints when every selected test passes: the tests' own stdout is not shown.
+CTEST_PASS_TRANSCRIPT = """\
+Internal ctest changing into directory: /x/csrc/build-serve
+Test project /x/csrc/build-serve
+    Start 1: sinfer_sampler_sort_tile_test
+1/1 Test #1: sinfer_sampler_sort_tile_test ....   Passed    2.31 sec
+
+100% tests passed, 0 tests failed out of 1
+
+Total Test time (real) =   2.32 sec
+"""
+
+
+def test_every_ctest_check_expects_what_a_passing_ctest_prints():
+    """execute.py fails a check whose `expect` is not in its output; without -V ctest hides a passing test's stdout."""
+    cat = C.load(CARD / "experiments.toml")
+    n = 0
+    for e in cat.experiments:
+        for chk in e.checks:
+            if "{tool.ctest}" not in chk["cmd"] or not chk.get("expect"):
+                continue
+            if {"-V", "--verbose", "-VV", "--extra-verbose"} & set(chk["cmd"]):
+                continue
+            n += 1
+            assert re.search(chk["expect"], CTEST_PASS_TRANSCRIPT, re.MULTILINE), (
+                f"{e.id}: check {chk['name']} expects /{chk['expect']}/, which a passing ctest does not print"
+            )
+    assert n
+
+
 EVAL_KEYS = ("eval_steps", "validation_datasets", "validation_split_ratio")
 
 
