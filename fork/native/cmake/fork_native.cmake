@@ -197,6 +197,11 @@ function(_surogate_fork_attach_serve)
     if(TARGET sinfer_engine)
         target_include_directories(sinfer_engine PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/include")
     endif()
+    # T153: artifact/binder.cpp (sinfer_artifact) includes surogate_fork/offload_guard.h, the tied-head guard of
+    # --offload-embeddings that Binder::set_offload calls.
+    if(TARGET sinfer_artifact)
+        target_include_directories(sinfer_artifact PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/include")
+    endif()
     _surogate_fork_attach_ggml_columns()
     # T42's GPU case (serve tests only): upstream's speculative-round test, whose wide and nucleus distribution cases
     # run speculative_accept_wide_kernel, once more with the fork's FP32 kernel (its unset run is upstream's entry).

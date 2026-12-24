@@ -390,7 +390,11 @@ def serve(args: list[str]) -> int:
                             "event": "request_done",
                             "result": {"completion_tokens": 128},
                             "timings_seconds": {"total": total, "decode": 0.9 * total},
-                            "speculative": {"drafted_tokens": 1000, "accepted_tokens": round(1000 * acc)},
+                            "speculative": {
+                                "drafted_tokens": 1000,
+                                "accepted_tokens": round(1000 * acc),
+                                "rounds": 400,
+                            },
                         }
                     )
                     + "\n"
@@ -720,7 +724,46 @@ def hostmem(args: list[str]) -> int:
     return code
 
 
+def profile_reads(args: list[str]) -> int:
+    """profile_reads.py gaps|ncu: the summary lines the real helper prints (synthetic)."""
+    msg = failing("run")
+    if msg:
+        print(msg, file=sys.stderr)
+        return 1
+    if args[:1] == ["gaps"]:
+        idle = min(0.9, max(0.0, value("idle_share")))
+        line = {"busy_share": 1 - idle, "idle_share": idle, "gap_median_us": value("gap_median_us"),
+                "gap_p90_us": value("gap_median_us") * 3, "kernels_per_ms": value("kernels_per_ms"),
+                "kernel_median_us": value("kernel_us"), "short_gap_share": 0.6, "long_gap_share": 0.05,
+                "synthetic": True}
+        print("GAPS " + json.dumps(line, sort_keys=True))
+        return 0
+    for kernel in ("flash_bwd_dq_dk_dv_loop_seqk_parallel_kernel", "fork_intgrid_dq_dk_dv_kernel"):
+        for grid in ("128,16,1", "128,32,1"):
+            head = f"NCU kernel={kernel} grid={grid}"
+            print(f"{head} metric=gpu__time_duration.sum n=6 median={value('kernel_us') * 1000:.6g} unit=ns")
+            print(f"{head} metric=dram__throughput.avg.pct_of_peak_sustained_elapsed n=6 median=41.5 unit=%")
+            print(f"{head} metric=sm__throughput.avg.pct_of_peak_sustained_elapsed n=6 median=63.2 unit=%")
+    return 0
+
+
+def host_stream(args: list[str]) -> int:
+    """fork/native/bench/host-stream/run.sh: one STREAM line with every thread, one with a single thread."""
+    msg = failing("run")
+    if msg:
+        print(msg, file=sys.stderr)
+        return 1
+    for threads, share in ((16, 1.0), (1, 0.25)):
+        gbs = value("host_triad_gbs") * share
+        print(f"STREAM threads={threads} mib=1024 reps=10 copy_best_gbs={gbs:.1f} copy_median_gbs={gbs:.1f} "
+              f"scale_best_gbs={gbs:.1f} scale_median_gbs={gbs:.1f} add_best_gbs={gbs:.1f} add_median_gbs={gbs:.1f} "
+              f"triad_best_gbs={gbs:.1f} triad_median_gbs={gbs * 0.98:.1f} check=1.0")
+    return 0
+
+
 TOOLS = {
+    "profile_reads": profile_reads,
+    "host_stream_run": host_stream,
     "nvidia_smi": nvidia_smi,
     "nsys": nsys,
     "sampling_client": sampling_client,

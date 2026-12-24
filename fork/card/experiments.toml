@@ -6152,3 +6152,442 @@ refute_text = "loss 或梯度范数不逐位相同：同 T133-0.8b；步时间�
 reads_text = "日志的 [fork T133] keep GDN: layer N kept 行里每层的 MiB 与 chunk 槽数；nsys 的 gdr_vl_fwd_h 次数与时间：人工。"
 priority = 3
 est_s = 1500
+
+# -- 快速会话之后的 arm（包 P01：不需要新 kernel 的开关与测量；fork/docs/card.md 的“快速会话之后”一节）--------------
+# 都不在快速路径里（不是 ALL-* 行，profile 不变），id 都以 ARM- 开头、topic 是 "ARM"（T153 的两行是 "T153"），
+# 所以 --ids 'ARM-*' 选中全部。每个 A/B 行至少有一条开关不起作用时不能成立的规则（B 侧日志的 b_expect，或一条
+# 要经检验更好、更大或更小的比较；fork/card/tests/test_card.py 检查）。预期都是包 P01 的估计，不是测量。
+[input.s27b-nvfp4-dflash]
+kind = "artifact"
+desc = "Qwen3.8-27B nvfp4-all 加 DFlash 草稿模型的 .sinfer（同一个文件里有 MTP 与 dflash/*；fork/docs/card.md“快速会话之后”一节的转换命令）"
+local = true
+
+[tool.profile_reads]
+candidates = [["python3", "-I", "fork/card/src/surogate_card/profile_reads.py"]]
+[tool.ncu]
+candidates = [["ncu"], ["/usr/local/cuda/bin/ncu"]]
+# the command's own profile step uses the same candidates (execute.BUILTIN_TOOLS); named here for ARM-nsys-*.
+[tool.nsys]
+candidates = [["nsys"], ["/usr/local/cuda/bin/nsys"], ["/opt/nvidia/nsight-systems/bin/nsys"]]
+[tool.host_stream_run]
+candidates = [["fork/native/bench/host-stream/run.sh"]]
+
+# 一个用户读真实文本：serve_lookup_draft.py 的三类请求（仓库源文件里的改名重写、逐字摘录一节、没有可复制内容的散文），
+# 一次一个、贪心、--no-thinking。与 serve-lookup 相同的客户端，但服务端不固定 --spec（由 a、b 的 args 给出）；--max-model-len
+# 8192（DFlash 草稿模型的上下文上限比它小时服务拒绝启动，见 layouts_impl.h）。
+[workload.serve-text]
+kind = "serve"
+domain = "serve"
+desc = "surogate serve（1 lane）+ serve_lookup_draft.py（真实文本：rewrite、extract、prose）"
+server = ["{tool.surogate}", "serve", "{model}", "--host", "127.0.0.1", "--port", "{port}", "--served-model-name", "bench", "--no-thinking", "--no-prefix-reuse", "--max-num-seqs", "{lanes}", "--max-model-len", "{max_len}", "--request-log-jsonl", "{work}/requests.jsonl", "{args}"]
+ready = "http://127.0.0.1:{port}/health"
+client = [["{tool.lookup_client}", "run", "--url", "http://127.0.0.1:{port}", "--model", "bench", "--out", "{work}/lookup.jsonl", "--concurrency", "{users}", "--max-tokens", "{max_tokens}", "--temperature", "{temperature}", "--per-kind", "{per_kind}"]]
+capture = [["{tool.lookup_client}", "run", "--url", "http://127.0.0.1:{port}", "--model", "bench", "--out", "{work}/lookup.jsonl", "--concurrency", "{users}", "--max-tokens", "{max_tokens}", "--temperature", "{temperature}", "--per-kind", "{per_kind}"]]
+compare = { kind = "command", cmd = ["{tool.greedy_diff}", "diff", "{a}/lookup.jsonl", "{b}/lookup.jsonl"] }
+vars = { lanes = "1", users = "1", max_len = "8192", max_tokens = "1024", temperature = "0", per_kind = "3" }
+warmup_runs = 0
+est_s = 300
+[workload.serve-text.metrics]
+prose_tok_s = { reader = "regex", source = "client", pattern = '^prose: \d+ requests, \d+ decode tokens, ([\d.]+) tok/s', better = "higher", kind = "speed", unit = "tok/s", label = "prose 类（无可复制）decode tok/s（首 token 之后）" }
+rewrite_tok_s = { reader = "regex", source = "client", pattern = '^rewrite: \d+ requests, \d+ decode tokens, ([\d.]+) tok/s', better = "higher", kind = "speed", unit = "tok/s", label = "rewrite 类 decode tok/s" }
+extract_tok_s = { reader = "regex", source = "client", pattern = '^extract: \d+ requests, \d+ decode tokens, ([\d.]+) tok/s', better = "higher", kind = "speed", unit = "tok/s", label = "extract 类 decode tok/s" }
+acceptance = { reader = "jsonl", file = "{work}/requests.jsonl", where = { event = "request_done" }, num = "speculative.accepted_tokens", den = "speculative.drafted_tokens", agg = "ratio_of_sums", better = "higher", kind = "info", unit = "", label = "草稿接受率（accepted/drafted）" }
+accepted_per_round = { reader = "jsonl", file = "{work}/requests.jsonl", where = { event = "request_done" }, num = "speculative.accepted_tokens", den = "speculative.rounds", agg = "ratio_of_sums", better = "none", kind = "info", unit = "token", label = "每轮接受的草稿 token（τ − 1）" }
+peak_mib = { reader = "gpu", field = "peak_mib", better = "lower", kind = "memory", unit = "MiB", label = "显存峰值", min_noise = 0.003 }
+sm_mhz = { reader = "gpu", field = "sm_mhz_median", better = "none", kind = "info", unit = "MHz", label = "SM 时钟中位数" }
+
+# serve-board 加 SUROGATE_SERVE_ROUND_TIMING=1：服务每 5 秒打印一行 round-timing，纯解码轮（decode）与带 prompt 的轮
+# （mixed）各自的毫秒数与轮数；丢掉前两行，其余之和相除即每轮毫秒数。只记录（计时本身的代价没有测过）。
+[workload.serve-rounds]
+kind = "serve"
+domain = "serve"
+desc = "surogate serve + serve_http_bench，SUROGATE_SERVE_ROUND_TIMING=1（每轮时间）"
+server = ["{tool.surogate}", "serve", "{model}", "--host", "127.0.0.1", "--port", "{port}", "--served-model-name", "bench", "--no-prefix-reuse", "--max-num-seqs", "{lanes}", "--max-model-len", "{max_len}", "--kv-capacity", "{kv}", "--request-log-jsonl", "{work}/requests.jsonl", "{args}"]
+ready = "http://127.0.0.1:{port}/health"
+env = { SUROGATE_SERVE_ROUND_TIMING = "1" }
+client = [["{tool.http_bench}", "--url", "http://127.0.0.1:{port}", "--model", "bench", "--label", "{label}", "--concurrency", "{users}", "--prompt-tokens", "{prompt}", "--output-tokens", "{output}", "--warmup", "{warmup_s}", "--seconds", "{window_s}"]]
+compare = false
+vars = { lanes = "32", max_len = "2048", kv = "auto", users = "32", prompt = "512", output = "512", warmup_s = "15", window_s = "60" }
+warmup_runs = 0
+est_s = 420
+[workload.serve-rounds.metrics]
+decode_ms_round = { reader = "regex", source = "server", pattern = '\bdecode (\d+)ms/(\d+)\b', agg = "ratio_of_sums", skip = 2, better = "lower", kind = "speed", unit = "ms", label = "纯解码轮的每轮毫秒数（ROUND_TIMING）" }
+mixed_ms_round = { reader = "regex", source = "server", pattern = '\bmixed (\d+)ms/(\d+)\b', agg = "ratio_of_sums", skip = 2, better = "lower", kind = "speed", unit = "ms", label = "带 prompt 的轮的每轮毫秒数（ROUND_TIMING）" }
+decode_tok_s = { reader = "json", source = "client", key = "decode_tok_s", better = "higher", kind = "speed", unit = "tok/s", label = "生成 tok/s（窗口内）" }
+peak_mib = { reader = "gpu", field = "peak_mib", better = "lower", kind = "memory", unit = "MiB", label = "显存峰值", min_noise = 0.003 }
+sm_mhz = { reader = "gpu", field = "sm_mhz_median", better = "none", kind = "info", unit = "MHz", label = "SM 时钟中位数" }
+
+# 一个贪心请求在 nsys 下（--cuda-graph-trace=node：CUDA graph 里每个 kernel 单独记录），只看 trace 最后 tail_ms 毫秒
+# （单个请求的末尾就是解码）。profile_reads.py gaps 打印一行 GAPS {json}；profiler 的数字从来不是速度结果。
+[workload.nsys-gaps]
+kind = "command"
+domain = "serve"
+desc = "profile_reads.py gaps：nsys --cuda-graph-trace=node 下的 surogate-engine-cli 单请求，解码段的 kernel 间隙"
+cmd = ["{tool.profile_reads}", "gaps", "--out", "{work}/gaps", "--tail-ms", "{tail_ms}", "--nsys", "{tool.nsys}", "--", "{tool.engine_cli}", "{model}", "--prompt", "{prompt_text}", "--max-new", "{max_new}", "--greedy", "--no-thinking", "{args}"]
+compare = false
+vars = { tail_ms = "2000", max_new = "1024", prompt_text = "Write a long, detailed essay on the history of lighthouses, their engineering and the lives of their keepers, in at least 1500 words." }
+warmup_runs = 0
+est_s = 600
+[workload.nsys-gaps.metrics]
+idle_share = { reader = "regex", source = "stdout", pattern = '^GAPS .*?"idle_share": ([\d.eE+-]+)', better = "none", kind = "info", label = "解码段没有 kernel 的时间占比（node 级 trace，偏大）" }
+gap_median_us = { reader = "regex", source = "stdout", pattern = '^GAPS .*?"gap_median_us": ([\d.eE+-]+)', better = "none", kind = "info", unit = "µs", label = "kernel 间隙中位数" }
+gap_p90_us = { reader = "regex", source = "stdout", pattern = '^GAPS .*?"gap_p90_us": ([\d.eE+-]+)', better = "none", kind = "info", unit = "µs", label = "kernel 间隙 p90" }
+short_gap_share = { reader = "regex", source = "stdout", pattern = '^GAPS .*?"short_gap_share": ([\d.eE+-]+)', better = "none", kind = "info", label = "空闲时间里短间隙（< 10 µs，launch 级）的占比" }
+long_gap_share = { reader = "regex", source = "stdout", pattern = '^GAPS .*?"long_gap_share": ([\d.eE+-]+)', better = "none", kind = "info", label = "空闲时间里长间隙（≥ 1 ms，主机）的占比" }
+kernels_per_ms = { reader = "regex", source = "stdout", pattern = '^GAPS .*?"kernels_per_ms": ([\d.eE+-]+)', better = "none", kind = "info", label = "每毫秒的 kernel 数" }
+kernel_median_us = { reader = "regex", source = "stdout", pattern = '^GAPS .*?"kernel_median_us": ([\d.eE+-]+)', better = "none", kind = "info", unit = "µs", label = "kernel 时长中位数" }
+
+# T115 的反向微基准在 ncu 下：上游的 flash_bwd_dq_dk_dv_loop_seqk_parallel_kernel（split 与 atomic 两条路径）与
+# fork_intgrid_dq_dk_dv_kernel 的时间、SM 与 DRAM 吞吐（占峰值的百分比）。ncu 要读性能计数器的权限（fork/docs/card.md）。
+[workload.ncu-t115]
+kind = "command"
+domain = "train"
+desc = "profile_reads.py ncu：ncu 下的 integration-tests '[.flash-intgrid-bench]'（cu_seqlens {0,24576,32768}）"
+cmd = ["{tool.profile_reads}", "ncu", "--csv", "{work}/ncu.csv", "--ncu", "{tool.ncu}", "--kernel-name", "regex:flash_bwd_dq_dk_dv_loop_seqk_parallel|fork_intgrid_dq_dk_dv", "--metrics", "gpu__time_duration.sum,sm__cycles_active.avg,sm__throughput.avg.pct_of_peak_sustained_elapsed,dram__throughput.avg.pct_of_peak_sustained_elapsed", "--", "{tool.integration_tests}", "[.flash-intgrid-bench]"]
+compare = false
+warmup_runs = 0
+est_s = 900
+[workload.ncu-t115.metrics]
+upstream_bwd_ns = { reader = "regex", source = "stdout", pattern = '^NCU kernel=flash_bwd_dq_dk_dv_loop_seqk_parallel\S* grid=\S+ metric=gpu__time_duration\.sum n=\d+ median=([\d.eE+]+)', agg = "median", better = "none", kind = "info", unit = "ns", label = "上游反向 kernel 的时间（各 grid 的中位数之中位数）" }
+intgrid_ns = { reader = "regex", source = "stdout", pattern = '^NCU kernel=fork_intgrid_dq_dk_dv\S* grid=\S+ metric=gpu__time_duration\.sum n=\d+ median=([\d.eE+]+)', agg = "median", better = "none", kind = "info", unit = "ns", label = "整数网格反向 kernel 的时间" }
+intgrid_sm_pct = { reader = "regex", source = "stdout", pattern = '^NCU kernel=fork_intgrid_dq_dk_dv\S* grid=\S+ metric=sm__throughput\.avg\.pct_of_peak_sustained_elapsed n=\d+ median=([\d.eE+]+)', agg = "median", better = "none", kind = "info", unit = "%", label = "整数网格 kernel 的 SM 吞吐（占峰值）" }
+intgrid_dram_pct = { reader = "regex", source = "stdout", pattern = '^NCU kernel=fork_intgrid_dq_dk_dv\S* grid=\S+ metric=dram__throughput\.avg\.pct_of_peak_sustained_elapsed n=\d+ median=([\d.eE+]+)', agg = "median", better = "none", kind = "info", unit = "%", label = "整数网格 kernel 的 DRAM 吞吐（占峰值）" }
+upstream_sm_pct = { reader = "regex", source = "stdout", pattern = '^NCU kernel=flash_bwd_dq_dk_dv_loop_seqk_parallel\S* grid=\S+ metric=sm__throughput\.avg\.pct_of_peak_sustained_elapsed n=\d+ median=([\d.eE+]+)', agg = "median", better = "none", kind = "info", unit = "%", label = "上游反向 kernel 的 SM 吞吐（占峰值）" }
+rows = { reader = "regex", source = "stdout", pattern = '^NCU kernel=', agg = "count", better = "none", kind = "info", label = "（kernel、grid、指标）行数" }
+
+# 主机内存带宽：fork/native/bench/host-stream/run.sh（STREAM 的四个 kernel，全部硬件线程一次、单线程一次；不用显卡）。
+[workload.host-stream]
+kind = "command"
+domain = "train"
+desc = "fork/native/bench/host-stream/run.sh（主机 DRAM 带宽，不用显卡）"
+cmd = ["{tool.host_stream_run}", "{work}/host-stream"]
+compare = false
+warmup_runs = 0
+est_s = 120
+[workload.host-stream.metrics]
+triad_gbs = { reader = "regex", source = "stdout", pattern = '^STREAM threads=\d+ .*?triad_best_gbs=([\d.]+)', agg = "first", better = "none", kind = "info", unit = "GB/s", label = "triad，全部硬件线程（最好的一次）" }
+copy_gbs = { reader = "regex", source = "stdout", pattern = '^STREAM threads=\d+ .*?copy_best_gbs=([\d.]+)', agg = "first", better = "none", kind = "info", unit = "GB/s", label = "copy，全部硬件线程" }
+triad_1t_gbs = { reader = "regex", source = "stdout", pattern = '^STREAM threads=1 .*?triad_best_gbs=([\d.]+)', agg = "last", better = "none", kind = "info", unit = "GB/s", label = "triad，单线程" }
+
+# serve-startup 加 T153 的拒绝一行（只给 ARM-T153-* 用）。
+[workload.serve-startup-t153]
+kind = "serve"
+domain = "serve"
+desc = "surogate serve 启动，读 KV capacity 一行与 [fork T153] 的拒绝"
+server = ["{tool.surogate}", "serve", "{model}", "--host", "127.0.0.1", "--port", "{port}", "--served-model-name", "bench", "--max-num-seqs", "{lanes}", "--max-model-len", "{max_len}", "--kv-capacity", "{kv}", "{args}"]
+ready = "http://127.0.0.1:{port}/health"
+allow_exit = true
+compare = false
+vars = { lanes = "8", max_len = "4096", kv = "auto" }
+warmup_runs = 0
+est_s = 180
+[workload.serve-startup-t153.metrics]
+started = { reader = "run", field = "ready", better = "higher", kind = "capacity", label = "能否启动（1/0）", min_noise = 0.0 }
+guard_refused = { reader = "regex", source = "server", pattern = '\[fork T153\] --offload-embeddings refused', agg = "count", better = "higher", kind = "info", label = "T153 拒绝的行数（多于 A 侧即拒绝了）", min_noise = 0.0 }
+kv_tokens = { reader = "regex", source = "server", pattern = 'KV capacity \S+ resolved=(\d+)', better = "higher", kind = "capacity", unit = "token", label = "KV 容量", min_noise = 0.0 }
+peak_mib = { reader = "gpu", field = "peak_mib", better = "lower", kind = "memory", unit = "MiB", label = "显存峰值", min_noise = 0.003 }
+
+# 1 个用户的草稿深度：27B nvfp4-all，MTP 3–5 个草稿对 MTP 1 个（快速路径 ALL-nvfp4-27b-mtp1 与 BENCHMARKS.md 那一行的设置）。
+[[experiment]]
+id = "ARM-mtp-board-d{d}"
+topic = "ARM"
+title = "1 个用户的 MTP 草稿深度：27B nvfp4-all，{d} 个草稿对 1 个（board 的 512/128 prompt）"
+source = "fork/docs/card.md#快速会话之后不需要新-kernel-的-arm"
+workload = "serve-board"
+model = "s27b-nvfp4"
+class = "different"
+matrix = { d = [3, 4, 5] }
+id_format = "ARM-mtp-board-d{d}"
+vars = { lanes = "1", users = "1", greedy_conc = "1", window_s = "45" }
+args = ["--kv-cache-dtype", "fp8"]
+a = { args = ["--spec", "mtp", "--draft-tokens", "1"] }
+b = { args = ["--spec", "mtp", "--draft-tokens", "{d}"] }
+primary = "serve_tok_s"
+reads = ["serve_tok_s", "decode_only_tok_s", "decode_tok_s", "acceptance", "ttft_p50_ms", "latency_p50_ms", "peak_mib", "sm_mhz"]
+expect = [{ metric = "serve_tok_s", verdict = "better" }]
+refute = [{ metric = "serve_tok_s", verdict = "worse" }]
+pass = "生成 tok/s 在噪声之外高于 MTP 1（包 P01 的估计：每 token 5.0–5.8 ms，对 MTP 1 的 7.8–8.1 ms，未测量）。决定 1 个用户的默认草稿数：board 与真实文本（ARM-mtp-text-d{d}）都更快的最大 d 才改默认。"
+refute_text = "不快于 MTP 1：更深的草稿接受得太少（看 acceptance），或验证轮变宽的代价大于接受的 token；board 的 prompt 是重复的短文，接受率偏高，结论以 ARM-mtp-text-d{d} 为准。"
+reads_text = "greedy 输出与 A 不同从第一处分歧起是预期的（验证宽度不同，GEMM 的路线与累加顺序可能不同），本行只判速度；功率上限与时钟见页面的“机器”一节。"
+priority = 2
+est_s = 240
+
+[[experiment]]
+id = "ARM-mtp-text-d{d}"
+topic = "ARM"
+title = "1 个用户的 MTP 草稿深度，真实文本：27B nvfp4-all，{d} 个草稿对 1 个（serve_lookup_draft.py 的 prose、rewrite、extract）"
+source = "fork/docs/card.md#快速会话之后不需要新-kernel-的-arm"
+workload = "serve-text"
+model = "s27b-nvfp4"
+class = "different"
+matrix = { d = [3, 4, 5] }
+id_format = "ARM-mtp-text-d{d}"
+args = ["--kv-cache-dtype", "fp8"]
+a = { args = ["--spec", "mtp", "--draft-tokens", "1"] }
+b = { args = ["--spec", "mtp", "--draft-tokens", "{d}"] }
+primary = "prose_tok_s"
+reads = ["prose_tok_s", "rewrite_tok_s", "extract_tok_s", "acceptance", "accepted_per_round", "peak_mib", "sm_mhz"]
+expect = [{ metric = "prose_tok_s", verdict = "better" }]
+refute = [{ metric = "prose_tok_s", verdict = "worse" }]
+pass = "没有可复制内容的散文（prose）上 decode tok/s 在噪声之外高于 MTP 1；rewrite 与 extract 只记录（可复制的文本对任何草稿都有利）。与 ARM-mtp-board-d{d} 一起决定 1 个用户的默认草稿数。"
+refute_text = "prose 上不快于 MTP 1：board 上的收益来自重复的 prompt，不改默认。"
+reads_text = "accepted_per_round 是每轮接受的草稿 token（τ − 1）；greedy 输出的不同只记录。"
+priority = 2
+est_s = 300
+
+# DFlash：同一个文件里的 MTP 与 DFlash，所以两侧是同一个检查点、同一种 KV；A 是 MTP 3（DFlash 要成为 1 个用户的默认，
+# 必须先胜过它）。对 MTP 1 的比较用同一个会话里 ARM-mtp-*-d3 的 A 侧。
+[[experiment]]
+id = "ARM-dflash-board-d{d}"
+topic = "ARM"
+title = "1 个用户的 DFlash {d} 个草稿对 MTP 3：27B nvfp4-all 加 DFlash 草稿模型（board 的 512/128 prompt）"
+source = "fork/docs/card.md#快速会话之后不需要新-kernel-的-arm"
+workload = "serve-board"
+model = "s27b-nvfp4-dflash"
+class = "different"
+matrix = { d = [3, 5, 7] }
+id_format = "ARM-dflash-board-d{d}"
+vars = { lanes = "1", users = "1", greedy_conc = "1", window_s = "45" }
+args = ["--kv-cache-dtype", "fp8"]
+a = { args = ["--spec", "mtp", "--draft-tokens", "3"] }
+b = { args = ["--spec", "dflash", "--draft-tokens", "{d}"] }
+primary = "serve_tok_s"
+reads = ["serve_tok_s", "decode_only_tok_s", "decode_tok_s", "acceptance", "ttft_p50_ms", "latency_p50_ms", "peak_mib", "sm_mhz"]
+expect = [{ metric = "serve_tok_s", verdict = "better" }]
+refute = [{ metric = "serve_tok_s", verdict = "worse" }]
+pass = "生成 tok/s 在噪声之外高于 MTP 3（包 P01 的估计：τ = 4.1 时每 token 3.8–5.0 ms，τ = 3.0 时 5.2–6.5 ms；MTP 3 估计 5.5–6.0 ms；都未测量）。只有真实文本（ARM-dflash-text-d{d}）上也胜过 MTP 3，DFlash 才成为 1 个用户的默认。"
+refute_text = "不快于 MTP 3：草稿模型在这个目标上接受得不够（看 acceptance），或草稿模型自己的前向太贵；board 的重复 prompt 对 DFlash 偏有利，以真实文本为准。"
+reads_text = "草稿模型与目标不匹配时服务启动就失败（转换时 geometry_from_config 已经检查过形状）；greedy 输出的不同只记录。"
+priority = 4
+est_s = 240
+
+[[experiment]]
+id = "ARM-dflash-text-d{d}"
+topic = "ARM"
+title = "1 个用户的 DFlash {d} 个草稿对 MTP 3，真实文本：27B nvfp4-all 加 DFlash 草稿模型"
+source = "fork/docs/card.md#快速会话之后不需要新-kernel-的-arm"
+workload = "serve-text"
+model = "s27b-nvfp4-dflash"
+class = "different"
+matrix = { d = [3, 5, 7] }
+id_format = "ARM-dflash-text-d{d}"
+args = ["--kv-cache-dtype", "fp8"]
+a = { args = ["--spec", "mtp", "--draft-tokens", "3"] }
+b = { args = ["--spec", "dflash", "--draft-tokens", "{d}"] }
+primary = "prose_tok_s"
+reads = ["prose_tok_s", "rewrite_tok_s", "extract_tok_s", "acceptance", "accepted_per_round", "peak_mib", "sm_mhz"]
+expect = [{ metric = "prose_tok_s", verdict = "better" }]
+refute = [{ metric = "prose_tok_s", verdict = "worse" }]
+pass = "prose 上 decode tok/s 在噪声之外高于 MTP 3：DFlash 可以成为 1 个用户的默认（要 board 一行也不更慢）。"
+refute_text = "prose 上不快于 MTP 3：不改默认，MTP 保持。"
+reads_text = "accepted_per_round（τ − 1）与 acceptance 两侧各自记录：A 是 MTP 的，B 是 DFlash 的。"
+priority = 4
+est_s = 300
+
+# SUROGATE_SERVE_NVFP4_CUTLASS=128sk（上游的全局开关）对默认的行规则：Qwen3-8B NVFP4，32 与 128 路。
+[[experiment]]
+id = "ARM-128sk-l{l}"
+topic = "ARM"
+title = "上游的 SUROGATE_SERVE_NVFP4_CUTLASS=128sk 对默认：Qwen3-8B NVFP4，{l} 路解码"
+source = "fork/docs/performance.md#64255-tokentable255"
+workload = "serve-board"
+model = "q8b-nvfp4"
+class = "different"
+matrix = { l = [32, 128] }
+id_format = "ARM-128sk-l{l}"
+vars = { lanes = "{l}", max_len = "2048", users = "{l}", prompt = "512", output = "512", greedy_conc = "{l}" }
+b = { env = { SUROGATE_SERVE_NVFP4_CUTLASS = "128sk" } }
+primary = "decode_tok_s"
+reads = ["decode_tok_s", "ttft_p50_ms", "peak_mib", "runtime_mib"]
+expect = [{ metric = "decode_tok_s", verdict = "better" }]
+refute = [{ metric = "decode_tok_s", verdict = "worse" }]
+pass = "生成 tok/s 在噪声之外高于默认（包 P01 的估计：128 路的纯解码轮从 16–24 ms 到 11.7–17.2 ms，未测量；32 路没有估计）。与 T98w-u128-vs-128sk、ARM-128sk-vs-table255-l32 一起决定：表（table255）不比全局 128sk 差时用表，因为全局开关也改 prompt 轮。"
+refute_text = "不快于默认：128sk 在这些宽度上没有收益，T98 的推导（4096 行以上的权重 CTA 太少）在 8B 上不成立。"
+reads_text = "TTFT 只记录：全局 128sk 也改 ≥ 256 token 的 prompt 轮。greedy 输出的不同是预期的（另一个 tile）。"
+priority = 3
+est_s = 900
+
+[[experiment]]
+id = "ARM-128sk-vs-table255-l32"
+topic = "ARM"
+title = "table255 对全局 SUROGATE_SERVE_NVFP4_CUTLASS=128sk：Qwen3-8B NVFP4，32 路（T98w-u128-vs-128sk 的 32 路一格）"
+source = "fork/docs/performance.md#64255-tokentable255"
+workload = "serve-board"
+model = "q8b-nvfp4"
+class = "different"
+vars = { lanes = "32", max_len = "2048", users = "32", prompt = "512", output = "512", greedy_conc = "32" }
+a = { env = { SUROGATE_SERVE_NVFP4_CUTLASS = "128sk" } }
+b = { env = { SUROGATE_SERVE_NVFP4_SM120_RULE = "table255" } }
+b_expect = ['\[fork T98\] SUROGATE_SERVE_NVFP4_SM120_RULE=table255: 2-255 token']
+primary = "decode_tok_s"
+reads = ["decode_tok_s", "ttft_p50_ms", "peak_mib"]
+expect = [{ metric = "decode_tok_s", min_ratio = 0.97 }]
+refute = [{ metric = "decode_tok_s", max_ratio = 0.95 }]
+pass = "生成 tok/s 与全局 128sk 相差不到 3%（32 路的解码轮 ≤ 128 token，两者选同样的 tile）。"
+refute_text = "比全局 128sk 慢 5% 以上：表在这些形状上的选择比 128sk 差，看 T98w-route-bench 的实测行。"
+reads_text = "TTFT 的差是全局 128sk 在 prompt 轮上的作用：人工。"
+priority = 3
+est_s = 900
+
+# --offload-embeddings 的 1 个用户解码（P0-2 只测 64 个用户）：KV 容量要经检验更大，解码不变慢。
+[[experiment]]
+id = "ARM-offload-emb-u1-{m}"
+topic = "ARM"
+title = "--offload-embeddings 在 1 个用户的解码上：KV 容量更大，生成 tok/s 不变（{m}）"
+source = "fork/docs/perf-roadmap/serve.md"
+workload = "serve-board"
+model = "{m}"
+class = "identical"
+matrix = { m = ["s27b-nvfp4", "q8b-w8"] }
+id_format = "ARM-offload-emb-u1-{m}"
+vars = { lanes = "1", users = "1", greedy_conc = "1", window_s = "45" }
+b = { args = ["--offload-embeddings"] }
+primary = "serve_tok_s"
+reads = ["serve_tok_s", "decode_tok_s", "kv_tokens", "runtime_mib", "ttft_p50_ms", "peak_mib"]
+expect = [{ metric = "kv_tokens", verdict = "better" }, { metric = "serve_tok_s", min_ratio = 0.99 }]
+refute = [{ metric = "serve_tok_s", verdict = "worse" }, { metric = "ttft_p50_ms", verdict = "worse" }]
+pass = "KV 容量更大（P0-2 的计算：27B 约 1.18 GiB，8B 约 1.16 GiB；包 P01 估计 27B 多 22k–39k 个 KV token），greedy 输出逐字相同，1 个用户的生成 tok/s 与 TTFT 不变差。两个模型的输出头都是单独的对象（不是 tied），T153 不拒绝。"
+refute_text = "生成 tok/s 或 TTFT 在噪声之外变差：每个 token 读一行主机内存的代价在 1 个用户时看得见；服务以 [fork T153] 拒绝启动：这个 artifact 的输出头是 tied 的，换一个模型或同时加 --offload-output-head（那就是另一个实验）。"
+priority = 5
+est_s = 240
+
+# T153：tied 输出头的模型上单独的 --offload-embeddings 被拒绝；同时给 --offload-output-head 时照上游放到主机内存。
+[[experiment]]
+id = "ARM-T153-refuses"
+topic = "T153"
+title = "T153：tied 输出头的 Qwen3.5-0.8B 上单独的 --offload-embeddings 被拒绝（不悄悄把输出头放进主机内存）"
+source = "fork/docs/card.md#快速会话之后不需要新-kernel-的-arm"
+workload = "serve-startup-t153"
+model = "qwen35-0_8b"
+class = "different"
+b = { args = ["--offload-embeddings"] }
+b_expect = ['\[fork T153\] --offload-embeddings refused']
+primary = "guard_refused"
+reads = ["started", "guard_refused", "kv_tokens", "peak_mib"]
+expect = [{ metric = "guard_refused", verdict = "better" }, { metric = "started", b_max = 0.0 }]
+pass = "A（默认）启动；B 不启动，日志里有 [fork T153] --offload-embeddings refused 一行（Qwen3.5-0.8B 的 248320 × 1024 输出头与 embedding 是同一个对象）。"
+refute_text = "B 启动了：这个 artifact 里有 text/output_head（它是在转换器去掉 tied 副本之前转换的，或检查点不是 tied），T153 照设计不起作用；删掉 ~/.cache/surogate/serve 里那个缓存文件重新转换再测。B 因为别的原因失败（没有那一行）：看 server.log。"
+priority = 5
+est_s = 180
+
+[[experiment]]
+id = "ARM-T153-opt-out"
+topic = "T153"
+title = "T153：同时给 --offload-output-head 时照上游把共享的词表放进主机内存（Qwen3.5-0.8B）"
+source = "fork/docs/card.md#快速会话之后不需要新-kernel-的-arm"
+workload = "serve-startup-t153"
+model = "qwen35-0_8b"
+class = "different"
+b = { args = ["--offload-embeddings", "--offload-output-head"] }
+b_reject = ['\[fork T153\] --offload-embeddings refused']
+primary = "kv_tokens"
+reads = ["started", "guard_refused", "kv_tokens", "peak_mib"]
+expect = [{ metric = "started", b_min = 1.0 }, { metric = "kv_tokens", verdict = "better" }]
+pass = "B 启动、没有拒绝的一行，KV 容量更大（共享的词表不在显存里）。"
+refute_text = "B 被拒绝：T153 的判断错了（它应该只在没有 --offload-output-head 时拒绝），按缺陷处理；KV 容量不变：上游没有把共享的表放进主机内存。"
+priority = 5
+est_s = 180
+
+# 上游的共享前缀下限（1024 token）对 512：成员一个接一个到达的组（8 组 × 8 个、约 1000 token），没有 T124 的扣住。
+[[experiment]]
+id = "ARM-prefix512-stagger"
+topic = "ARM"
+title = "上游的 SUROGATE_SERVE_SHARED_PREFIX_MIN_TOKENS=512：约 1000 token 的共享 prompt，组员每隔 500 ms 到达（Qwen3-8B W8）"
+source = "fork/docs/performance.md#服务调度成组-prompt-只-prefill-一次批量收尾按积压决定轮次窗口ledger-t124t126"
+workload = "serve-groups"
+model = "q8b-w8"
+class = "tolerance"
+vars = { groups = "8", stagger = "500", temperature = "0" }
+b = { env = { SUROGATE_SERVE_SHARED_PREFIX_MIN_TOKENS = "512" } }
+primary = "ttft_p50_ms"
+reads = ["ttft_p50_ms", "ttft_p99_ms", "wave_s", "prefill_tokens", "shared_hits", "captures", "storage_failed", "preemptions", "peak_mib"]
+expect = [{ metric = "prefill_tokens", max_ratio = 0.7 }, { metric = "ttft_p50_ms", verdict = "better" }]
+refute = [{ metric = "ttft_p50_ms", verdict = "worse" }]
+pass = "B 侧实际 prefill 的 prompt token 不到 A 侧的 70%，截取次数与共享前缀命中大于 0，TTFT p50 在噪声之外变短。上游只截取前面的请求已经带过的前缀：组里第 2 个成员截取（约 960 token，15 页），第 3–8 个复用；默认的 1024 下限之下一次也不截取。决定：服务的默认下限是否降到 512（多轮 agent 与 GRPO 的约 1k 系统 prompt）。"
+refute_text = "prefill token 不减：第 2 个成员到达时第 1 个还没有把那些页算完，或截取被拒绝（看 SHARED_PREFIX_TRACE 的 shared-prefix 行），把间隔加大再测；TTFT 变差：截取本身的代价大于省下的 prefill。"
+reads_text = "先看 B 侧的 storage_failed（大于 0：这次运行无效）。温度 0：两侧的文本可以用 serve_group_prefill.py diff 比较，共享前缀的续算只在容差内相同。"
+priority = 5
+est_s = 600
+
+# GRPO 的训练侧 recompute: false（W-0.6B-GRPO，examples/grpo/train.yaml 默认 recompute 开）。
+[[experiment]]
+id = "ARM-grpo-norecompute"
+topic = "ARM"
+title = "GRPO colocate 的训练配置设 recompute: false（W-0.6B-GRPO）"
+source = "fork/docs/perf-roadmap/train-native.md"
+workload = "grpo"
+class = "tolerance"
+b = { set = { recompute = "false" } }
+primary = "cycle_s"
+reads = ["cycle_s", "pack_s", "publish_s", "cycle_first_s", "peak_mib"]
+expect = [{ metric = "cycle_s", verdict = "better" }]
+refute = [{ metric = "cycle_s", verdict = "worse" }]
+pass = "周期中位数在噪声之外变短（包 P01 的估计：每个周期少 0.09–0.28 s，未测量），显存峰值记录（0.6B LoRA 放得下）。决定 GRPO 示例与 W-0.6B-GRPO 是否默认关掉重计算。"
+refute_text = "周期不变短或变长：训练阶段在周期里占得太少（rollout 占大头，看 pack_s），或显存变多挤掉了推理侧的 KV。"
+reads_text = "GRPO 在卡上不可复现（采样不固定 seed），两侧的 loss 不能逐位比较；SFT 上同一个开关的数值见 Z3-*：人工。"
+priority = 5
+est_s = 1800
+
+# -- 测量（只记录，不是开关）：后面的包要用的数字 --------------------------------------------------------------
+[[experiment]]
+id = "ARM-nsys-gaps-nvfp4-mtp1"
+topic = "ARM"
+title = "27B nvfp4-all、MTP 1 个草稿的单请求解码在 nsys 下（--cuda-graph-trace=node）：kernel 间隙与空闲"
+source = "fork/docs/card.md#快速会话之后不需要新-kernel-的-arm"
+mode = "record"
+workload = "nsys-gaps"
+model = "s27b-nvfp4"
+args = ["--spec", "mtp", "--draft-tokens", "1", "--kv-dtype", "fp8"]
+reads = ["idle_share", "gap_median_us", "gap_p90_us", "short_gap_share", "long_gap_share", "kernels_per_ms", "kernel_median_us"]
+pass = "记录：解码段（最后 2 s）的空闲占比与间隙分布。短间隙（< 10 µs）占空闲的大头时，空闲是 launch 的代价（PDL、合并 kernel 有空间）；长间隙占大头时是主机在等。决定 P13 一类改动（launch 代价）值不值得做。"
+refute_text = "GAPS 一行没有出现：nsys 没有写出报告或报告里没有 kernel（看 stderr），这次运行不说明任何事。"
+reads_text = "node 级 trace 自己给每个 kernel 加了代价，空闲占比是上界；gaps.kernels.csv 有每个 kernel 的时间：人工。"
+priority = 3
+est_s = 600
+
+[[experiment]]
+id = "ARM-ncu-t115"
+topic = "ARM"
+title = "T115 打包行反向微基准在 ncu 下：上游与整数网格反向 kernel 的时间、SM 与 DRAM 吞吐"
+source = "fork/docs/performance.md#长行与打包行上的训练注意力ledger-t115t116t117"
+mode = "record"
+workload = "ncu-t115"
+reads = ["upstream_bwd_ns", "intgrid_ns", "upstream_sm_pct", "intgrid_sm_pct", "intgrid_dram_pct", "rows"]
+pass = "记录：每个（kernel、grid）的 gpu__time_duration、SM 与 DRAM 吞吐。整数网格 kernel 的 SM 吞吐低而 DRAM 也低：受延迟限制（P07 的 FA2 反向改写有空间）；SM 吞吐接近峰值：算力受限，改写收益小。与 T115-bench 的毫秒数对照。"
+refute_text = "rows 为 0：ncu 没有权限读计数器（ERR_NVGPUCTRPERM：用 sudo 运行，或设 options nvidia NVreg_RestrictProfilingToAdminUsers=0 后重启），或 kernel 名字的过滤没有匹配（看 ncu.csv）。"
+reads_text = "stdout 的 NCU 行按 grid 分开（split 与 atomic 两条上游路径的 grid 不同）；ncu.csv 是 ncu 的原始输出：人工。"
+priority = 3
+est_s = 900
+
+[[experiment]]
+id = "ARM-rounds-{m}-l{l}"
+topic = "ARM"
+title = "每轮时间（SUROGATE_SERVE_ROUND_TIMING=1）：{m}，{l} 路，纯解码轮与带 prompt 的轮"
+source = "fork/docs/card.md#快速会话之后不需要新-kernel-的-arm"
+mode = "record"
+workload = "serve-rounds"
+model = "{m}"
+matrix = { m = ["q8b-nvfp4", "lfm2-8b-a1b"], l = [32, 128] }
+id_format = "ARM-rounds-{m}-l{l}"
+vars = { lanes = "{l}", users = "{l}" }
+repeats = 2
+reads = ["decode_ms_round", "mixed_ms_round", "decode_tok_s", "peak_mib", "sm_mhz"]
+pass = "记录：纯解码轮的毫秒数（8B NVFP4 128 路估计 16–24 ms，是 ARM-128sk-l128 的基线）与 MoE（LFM2-8B-A1B）的每轮时间，给出专家 GEMM 的速率与流式读权重的界之差。"
+refute_text = "没有 round-timing 行：服务没有读到 SUROGATE_SERVE_ROUND_TIMING（看 server.log），这次运行不说明任何事。"
+reads_text = "计时本身的代价没有测过：这里的 tok/s 不与其他行比较。"
+priority = 3
+est_s = 420
+
+[[experiment]]
+id = "ARM-host-stream"
+topic = "ARM"
+title = "主机 DRAM 带宽（STREAM：copy、scale、add、triad；全部硬件线程与单线程）"
+source = "fork/docs/card.md#快速会话之后不需要新-kernel-的-arm"
+mode = "record"
+workload = "host-stream"
+reads = ["triad_gbs", "copy_gbs", "triad_1t_gbs"]
+pass = "记录：cpu_training 的优化器一步（每个参数读写 FP32 矩、BF16 master 与梯度）与主机 offload 读权重的速率上限。决定 cpu_training 的步时间模型里主机一侧用多少 GB/s（ALL-cpu-8b、T100 的估计）。"
+refute_text = "编译失败（没有 cc 或 OpenMP）：stderr 有原因，装 gcc 再测。"
+reads_text = "数组默认每个 1 GiB（STREAM_MIB）；主机上有别的负载时数字偏低。"
+priority = 3
+est_s = 120

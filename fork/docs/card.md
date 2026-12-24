@@ -129,7 +129,7 @@ fork/dev card report                                                # 用已有�
 
 ## 要多久
 
-`fork/dev card list` 按目录表的 `est_s` 给出每个实验和合计的小时数（估计，所有输入都在时；不含加测与合并运行，快速会话不含加测与二分）。用当前目录表：优先级 1（默认，下一节）约 13.6 小时，`--max-priority 2` 约 103 小时，全部（`--max-priority 999`）约 851 小时（`--ids 'P0-3*'` 的 72 格 MTP 扫描就占约 86 小时，`--ids 'T38*'` 的质量运行约 28 小时）；目录表改了就以 `fork/dev card list` 打印的为准。会话里实测过的运行时长会替代估计，用来决定下一步是否还放得进时间预算。
+`fork/dev card list` 按目录表的 `est_s` 给出每个实验和合计的小时数（估计，所有输入都在时；不含加测与合并运行，快速会话不含加测与二分）。用当前目录表：优先级 1（默认，下一节）约 13.6 小时，`--max-priority 2` 约 109 小时，全部（`--max-priority 999`）约 883 小时（`--ids 'P0-3*'` 的 72 格 MTP 扫描就占约 86 小时，`--ids 'T38*'` 的质量运行约 28 小时）；目录表改了就以 `fork/dev card list` 打印的为准。会话里实测过的运行时长会替代估计，用来决定下一步是否还放得进时间预算。
 
 ## 第一次会话
 
@@ -153,6 +153,18 @@ fork/dev card report                                                # 用已有�
 | `T20` | LFM2-8B-A1B MoE LoRA：只预热一次的整步是否至少 1.8 倍 tok/s（估计）且逐位相同 | 无（Hub） | 3.2 h |
 
 时长是 `fork/dev card list` 按 `est_s` 的估计，不是测量。原来在优先级 1 的 P0-1 与 T68 的 64、48 lane，T66（32 lane），T20 的冒烟与 T30 移到了优先级 2；T58 的 plain kernel（mode 2）在优先级 3，T78 的 NVFP4 3 个草稿与四个 GGUF 开关一起的组合（`T58-T62-T63-T82-d1..3`）在优先级 2。
+
+## 快速会话之后：不需要新 kernel 的 arm
+
+目录表末尾的 `ARM-*` 行（包 P01；T153 的两行 topic 是 `T153`）是各自独立的行，不在快速路径里（快速会话的行数与 profile 不变）。每个 A/B 行至少有一条开关不起作用时不能成立的规则（B 侧日志里必须出现的一行，或一条要经检验更好的比较）；都只在本仓库的 dry-run 上跑过，下面的时长是 `fork/dev card list` 按 `est_s` 的估计，预期都是包的估计，待卡上测量。快速会话（约 10 小时）之后按这个顺序运行，每一步是一个 `fork/dev card run --inputs card-inputs.toml --ids '…' --budget …`，用与快速会话不同的 `--out`（例如 `build/card/arms`）：
+
+1. `--ids 'ARM-mtp-*' --budget 6h`（约 5.4 h，输入就是快速路径的 `s27b-nvfp4`）：1 个用户的 MTP 3、4、5 个草稿对 1 个，board 与真实文本（`serve_lookup_draft.py` 的散文、改写、摘录）。决定 1 个用户的默认草稿数：两种文本都更快的最大 d。
+2. `--ids 'ARM-nsys-*,ARM-ncu-*,ARM-rounds-*,ARM-host-stream,T111-probe' --budget 2h`（约 1.6 h）：只记录的测量，给后面的包数字。`ARM-nsys-gaps-nvfp4-mtp1` 是 node 级 nsys 下解码段的 kernel 间隙（launch 代价对等待主机，P13 一类改动看它）；`ARM-ncu-t115` 是 T115 反向 kernel 的时间、SM 与 DRAM 吞吐（P07 的 FA2 反向看它；ncu 要读计数器的权限：用 sudo，或 `options nvidia NVreg_RestrictProfilingToAdminUsers=0` 后重启，否则这一行写“rows 为 0”）；`ARM-rounds-*` 是 8B NVFP4（输入 `q8b-nvfp4`，见第 3 步）与 LFM2-8B-A1B（Hub，先 `.venv/bin/hf download LiquidAI/LFM2-8B-A1B`）在 32、128 路的每轮时间（`SUROGATE_SERVE_ROUND_TIMING=1`）；`ARM-host-stream` 是主机 DRAM 带宽（cpu_training 的模型用它）；`T111-probe` 是已有的 FP8 指令速率。需要 `nsys`、`ncu`、`cc`（带 OpenMP）与 `csrc/build/integration-tests`、`csrc/build/compile_commands.json`；缺少时那一行记为“缺少工具”。
+3. `--ids 'ARM-128sk-*,T98w-u128-vs-128sk' --budget 10h`（约 9.0 h，`T98w-u128-vs-128sk` 另算，输入 `q8b-nvfp4`：Qwen3-8B 的一个 NVFP4 检查点，`surogate serve <检查点>` 转换出的缓存文件；名字没有在这里核对）：上游的全局 `SUROGATE_SERVE_NVFP4_CUTLASS=128sk` 对默认（32、128 路）与对 T98 的 table255。决定用表还是用全局开关。
+4. `--ids 'ARM-dflash-*' --budget 6h`（约 5.4 h），先准备输入 `s27b-nvfp4-dflash`：下载目标的检查点与一个为它训练的 DFlash 草稿模型（包里写的是 `z-lab/Qwen3.8-27B-DFlash2`，没有在 Hub 上核对；没有匹配的草稿模型就跳过这一步），再 `.venv/bin/hf download sakamakismile/Qwen3.8-27B-MTP-NVFP4 --local-dir /models/q38-27b-nvfp4` 与 `.venv/bin/python -m surogate.serve.convert.qwen3_5.convert --model /models/q38-27b-nvfp4 --dflash-model /models/<草稿模型> --out /models/qwen3_8_27b_nvfp4_all_dflash.sinfer --no-vision`（在显卡上转换；草稿模型的 hidden、词表或层数与目标不符时转换在写文件之前就停下）。DFlash 3、5、7 个草稿对同一文件里的 MTP 3：只有真实文本上也胜过 MTP 3，DFlash 才成为 1 个用户的默认。
+5. `--ids 'ARM-T153-*,ARM-offload-emb-*,ARM-prefix512-*,ARM-grpo-*' --budget 11h`（约 10.8 h；输入 `s27b-nvfp4`、`q8b-w8`、Hub 的 Qwen3.5-0.8B，`grpo-06b-train/infer/orch`：可以直接写 `examples/grpo/` 的 `train.yaml`、`infer.yaml`、`orch.yaml`，命令每次复制一份，orch 里环境的相对路径从仓库根目录算）：T153 在 tied 输出头上拒绝单独的 `--offload-embeddings`、同时给 `--offload-output-head` 时照上游放进主机内存；`--offload-embeddings` 的 1 个用户解码（KV 更多、tok/s 不变）；上游共享前缀下限 512 对 1024（组员每隔 500 ms 到达的约 1000 token prompt）；GRPO 的 `recompute: false`。
+
+全部 `ARM-*` 约 32 小时，多于一次会话：时间不够时只跑第 1、2 步。
 
 ## 它怎么跑
 

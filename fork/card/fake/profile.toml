@@ -36,6 +36,10 @@ host_peak_mib = 90000.0
 burst_max_ttft_ms = 220.0
 packed_rounds = 0.0
 wait_ckpt_s = 0.55
+idle_share = 0.18
+gap_median_us = 4.0
+kernels_per_ms = 40.0
+host_triad_gbs = 60.0
 
 # A switch that is identical and clearly faster: it should reach best.env.
 [[effect]]
@@ -289,3 +293,15 @@ message = "[fork frozen base] quantized_resident at the first compile, before th
 [[effect]]
 match = { SUROGATE_FORK_FROZEN_BASE_STORAGE = "quantized_resident" }
 message = "[fork frozen base] import_weights: images of 252 released weights built from one transient BF16 buffer at a time"
+
+# T153 (ARM-T153-*): the guard's refusal on B of the tied-head row, and the opt-out's freed KV.
+[[effect]]
+experiment = "ARM-T153-refuses"
+match = { CARD_SIDE = "B" }
+fail = "start"
+message = "surogate serve: [fork T153] --offload-embeddings refused: this artifact has no text/output_head (synthetic)"
+
+[[effect]]
+experiment = "ARM-T153-opt-out"
+match = { CARD_SIDE = "B" }
+scale = { kv_tokens = 1.08 }
