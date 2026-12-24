@@ -3832,7 +3832,7 @@ conflict_history = []
 [[topic]]
 id = "T132"
 title = "MoE without recompute: the backward rematerializes the permuted expert input and the expert activation instead of saving them"
-commits = ["68645803"]
+commits = ["68645803", "4c5ea705"]
 switch = "SUROGATE_FORK_MOE_LEAN_SAVES=1 (default unset, empty or 0: upstream; read once per process; any other value throws std::invalid_argument naming the variable in GraphExecutor::init, before the first forward: when it derives the backward (wrapped in its 'autodiff failed' runtime_error) and, unwrapped, when it takes a module-provided backward). Acts only with recompute off, a derived backward, EPSize 1 and not glm5_next (routed-FFN tiling); one stderr line [fork T132] MoE lean saves: on, <n> of <m> ... or off for this run (<reason>). Expected bit-identical (loss, gradients): the rebuild calls the forward's moe_permute_tokens over the forward's persisted gather indices and the forward's 2-D swiglu_forward on the saved H; frees X and A of every routed-expert layer (LFM2-8B-A1B at B*T 4096: 125.8 MB a layer, 2.77 GB) and their forward D2D copies, adds a gather and a SwiGLU per layer in the backward; off by default until measured"
 # Package P03 (idea N5i-1). With recompute off the save list holds X = moe_permute(x)[0] and A = swiglu(H) of every
 # routed-expert layer because the gate/up and down backward rules read saved_ref(inp); save_moe_layer_tensors copies
