@@ -317,6 +317,19 @@ def test_t148_launch_counts_in_the_card_text_follow_the_vocabulary():
     assert f"{8 * per} 次启动，上游 {per} 次，多 {7 * per} 次" in perf
 
 
+def test_t148_refute_in_performance_md_judges_by_resolved_as_the_catalog_does():
+    """Under --kv-capacity auto the saved reserve becomes KV and runtime= barely moves: the confirm and the refute
+    sentence of performance.md judge by resolved=, as the catalog's refute_text does."""
+    perf = (ROOT / "fork/docs/performance.md").read_text(encoding="utf-8")
+    para = next(
+        line for line in perf.splitlines() if line.startswith("确认：") and "分块 2048 时 `resolved=` 增加" in line
+    )
+    refute = para[para.index("否定：") :]
+    assert "分块 2048 时 `resolved=` 不增加" in refute and "`runtime=` 不变" not in refute
+    raw = _raw_catalog()
+    assert any("分块 2048 时 resolved= 不增加" in (e.get("refute_text") or "") for e in raw["experiment"])
+
+
 def test_t148_b_expect_matches_the_line_the_switch_prints():
     """session.py runs re.search on b_expect: an unescaped '[fork T148]' is a one-character class and never matches.
     The line is rebuilt from the fprintf format of sort_tile::tile() at T = 16."""

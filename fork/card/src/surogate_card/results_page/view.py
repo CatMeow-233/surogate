@@ -27,10 +27,14 @@ STATUS_ZH = {
     "pending": "未运行",
     "fail": "正确性未通过",
     "pass": "通过",
+    "pass_rerun": "通过（B 侧失败一次、再测通过）",
+    "unstable": "B 侧不稳定（一次不通过、再测通过）",
     "unproven": "通过（没有输出比较）",
     "pass_tolerance": "在容差内",
     "pass_within_baseline": "在基线自身差异之内",
 }
+# an all-on row reported from its bisection's re-measurement (bisection.row_result): what the row's state must add
+RERUN_ZH = {"pass_rerun": "B 侧失败一次、再测通过", "unstable": "B 侧输出不稳定，逐位相同没有得到证明"}
 NOT_RUN = ("manual", "missing_input", "missing_tool", "missing_build", "missing_memory", "pending")
 VERDICT_WORDS = {
     "speed": ("更快", "更慢"),
@@ -1172,6 +1176,8 @@ def all_on(res: dict) -> dict:
                 "bisect": bis.get(x["id"]),
                 "pass": x.get("pass", ""),
                 "worse_other": worse_other,
+                # reported from the bisection's re-measurement of all switches: the first failure did not recur
+                "caveat": RERUN_ZH.get(st, ""),
                 # memory metrics a test judged, whatever the row's primary metric
                 "memory_tested": [
                     mm
@@ -1214,6 +1220,7 @@ def all_on_headline(res: dict, ao: dict) -> str:
     parts = [
         f"{who(r)} {_spaced(_short_label(r['bar']['label']))}{_plain(r['bar']['word'])} {pct(r['bar']['gain'], sign=False)}"
         + (f"（但{'、'.join(r['worse_other'])}）" if r["worse_other"] else "")
+        + (f"（{r['caveat']}）" if r["caveat"] else "")
         for r in better[:2]
     ]
     text = lead + (
@@ -1233,6 +1240,9 @@ def all_on_headline(res: dict, ao: dict) -> str:
         text += f"；{len(bad)} 行正确性未通过或不更好，" + ("二分还在进行，进展在下面" if open_ else "二分的结果在下面")
     if base:
         text += f"；{len(base)} 行默认设置自己失败，这些开关还没有比较"
+    unstable = [r for r in rows if r["status"] == "unstable" and r not in better[:2]]
+    if unstable:
+        text += f"；{len(unstable)} 行 B 侧不稳定（一次不通过、再测通过），逐位相同没有得到证明"
     return text + "。"
 
 
@@ -1350,11 +1360,19 @@ def bisect_view(row: dict, inputs_file: str | None = None) -> dict | None:
     if culprits:
         reasons = b.get("culprit_reasons") or {}
         failed = [c for c in culprits if reasons.get(c) == "crash"]
-        measured = [c for c in culprits if reasons.get(c) != "crash"]
+        declined = [c for c in culprits if reasons.get(c) == "effect"]
+        measured = [c for c in culprits if reasons.get(c) not in ("crash", "effect")]
         if failed:
             lines.append(
                 f"单独打开时运行失败的是 {_switch_names(row, failed)}（运行失败，不是测出变差；"
                 "runs/ 下有失败那次运行的日志）。"
+            )
+        for c in declined:
+            leaf = next((s for s in b.get("steps") or [] if s.get("vars") == [c] and s.get("bad")), None)
+            why = ((leaf or {}).get("correct") or {}).get("why") or b.get("why", "")
+            lines.append(
+                f"打开时 B 侧日志显示没有生效的是 {_switch_names(row, [c])}（{why}；查的是这一行的生效与退回的行，"
+                "不是输出不同）。"
             )
         if measured:
             if kind == "correctness":
@@ -1386,9 +1404,9 @@ def bisect_view(row: dict, inputs_file: str | None = None) -> dict | None:
             )
         elif crashed:
             lines.append(
-                f"{_switch_names(row, s)} 的两半单独都没有失败，也没有判为更差：失败没有重现，"
-                "这一行的速度还不知道（不能说哪个开关拖慢了它）。下一步：续跑或重跑这一行，看失败是否再出现；"
-                "runs/ 下有失败那次运行的日志。"
+                f"这一行 B 侧的速度运行失败了两次（含再跑的一次），而 {_switch_names(row, s)} 的两半单独都没有失败，"
+                "也没有判为更差：失败要两半的开关一起打开才出现，这一行的速度不知道（不能说哪个开关拖慢了它）。"
+                "下一步：把两半的开关组合起来对照默认设置，查是哪几个一起失败；runs/ 下有失败那几次运行的日志。"
             )
         elif row_bad:
             lines.append(
@@ -1401,18 +1419,29 @@ def bisect_view(row: dict, inputs_file: str | None = None) -> dict | None:
                 f"{_switch_names(row, s)} 的两半单独都没有判为更差：没有找到拖慢这一行的单个开关；"
                 "这一行不更快可能是收益太小或次数不够判定，不能说某一个开关拖慢了它。"
             )
+    unstable = b.get("unstable") or []
     for s in b.get("not_reproduced") or []:
-        lines.append(
-            f"{_switch_names(row, s)} 打开时失败或输出不同了一次，再测一次通过：失败没有重现，不说是哪个开关，也不去掉哪个"
-            "（一次输出差异或一次启动失败，可能与开关无关）"
-            + ("；这一行的速度还没有测完，续跑或重跑这一行。" if kind == "speed" else "。")
-        )
+        if s in unstable:
+            lines.append(
+                f"{_switch_names(row, s)} 打开时 B 侧第一次不通过（{b.get('why', '')}），整组再对照一次却通过："
+                "B 侧不稳定，不是噪声：开关可能带来了竞争或不确定性（例如提前启动的 kernel），逐位相同没有得到证明。"
+                "没有点哪个开关，也没有去掉哪个；下一步：用单项的条目分别对照几次，看是哪个开关的输出会变。"
+            )
+        else:
+            lines.append(
+                f"{_switch_names(row, s)} 打开时 B 侧运行失败了一次，再测一次通过：失败没有重现，不说是哪个开关，"
+                "也不去掉哪个（runs/ 下有失败那次运行的日志）。"
+            )
     flaky = [s for s in b.get("steps") or [] if s.get("not_reproduced") and s.get("role") != "repeat"]
     if flaky:
         lines.append(
             "；".join(_switch_names(row, s.get("vars") or []) for s in flaky)
             + " 的 B 侧运行失败了一次，再跑一次通过：失败没有重现，不算原因"
-            + ("（这一组的速度没有测完）。" if any(s.get("not_reproduced") == "speed" for s in flaky) else "。")
+            + (
+                "；失败的那次速度运行在原位重跑，这一组的速度照常测完。"
+                if any(s.get("not_reproduced") == "speed" for s in flaky)
+                else "。"
+            )
         )
     in_noise = b.get("in_noise") or []
     if in_noise:
@@ -1426,6 +1455,8 @@ def bisect_view(row: dict, inputs_file: str | None = None) -> dict | None:
         rest = len(final.get("vars") or [])
         fc = final.get("correct") or {}
         head = f"去掉之后其余 {rest} 个开关" if culprits or dropped else f"全部 {rest} 个开关再测（正确性与速度）"
+        if not (culprits or dropped) and unstable:
+            head += "（B 侧不稳定，这次对照通过也不证明逐位相同）"
         if final.get("state") != "done":
             lines.append(f"{head}的复测还没有做完。")
         elif not fc.get("gate"):

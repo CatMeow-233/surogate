@@ -21,6 +21,8 @@ STATUS_ZH = {
     "pending": "未运行",
     "fail": "正确性未通过",
     "pass": "通过",
+    "pass_rerun": "通过（B 侧失败一次、再测通过）",
+    "unstable": "B 侧不稳定（一次不通过、再测通过）",
     "unproven": "通过（没有输出比较）",
     "pass_tolerance": "在容差内",
     "pass_within_baseline": "在基线自身差异之内",
@@ -31,8 +33,14 @@ def build(session, state: str) -> dict:
     cat = session.cat
     exps = []
     not_measured = []
+    all_on = [B.bisect(session, e, run=False) for e in session.selected if e.all_on and e.mode == "ab"]
+    by_row = {b["row"]: b for b in all_on}
     for e in session.selected:
         c = session.correct(e)
+        # an all-on row whose failure did not recur is reported from its bisection's re-measurement of all switches
+        rerun = B.row_result(session, e, by_row.get(e.id)) if e.all_on else None
+        if rerun:
+            c = rerun[0]
         item = {
             "id": e.id,
             "topic": e.topic,
@@ -59,7 +67,7 @@ def build(session, state: str) -> dict:
         }
         if c["gate"]:
             try:
-                an = session.analyse(e) if e.mode == "ab" else record_values(session, e)
+                an = rerun[1] if rerun else session.analyse(e) if e.mode == "ab" else record_values(session, e)
             except Exception as err:  # noqa: BLE001 - one unreadable experiment must not lose the page
                 c = item["correctness"] = {
                     "gate": False,
@@ -115,7 +123,6 @@ def build(session, state: str) -> dict:
             if item.get("build"):
                 item["build_text"] = V.build_text(known.get(item["build"]), item["build"])
     comb = session.combined_summary()
-    all_on = [B.bisect(session, e, run=False) for e in session.selected if e.all_on and e.mode == "ab"]
     m = session.j.data.get("machine") or {}
     res = {
         "schema": 1,

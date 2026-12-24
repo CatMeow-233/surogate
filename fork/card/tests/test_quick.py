@@ -523,30 +523,156 @@ def test_a_row_failure_that_does_not_happen_again_names_no_interaction(tmp_path,
     final = b["final"]
     assert final["state"] == "done" and final["correct"]["gate"] and final["metric"] is not None
     assert len(final["vars"]) == len(P.parse(PROFILES / "serve-gguf.env"))
-    text = re.sub(r"<[^>]+>", "", (out / "index.html").read_text(encoding="utf-8"))
-    assert "失败没有重现" in text and "相互作用涉及两个以上的开关" not in text
+    page = (out / "index.html").read_text(encoding="utf-8")
+    text = re.sub(r"<[^>]+>", "", page)
+    assert "相互作用涉及两个以上的开关" not in text
+    # The final step measured all switches: it is the row's result. The row is not reported as failing correctness
+    # nor as unmeasured; a flipped output is "B unstable" (not noise), a failed start a failure that did not recur.
+    res = results(out)
+    x = next(x for x in res["experiments"] if x["id"] == row)
+    flip = fault == "differs = true"
+    assert x["correctness"]["gate"] and x["correctness"]["status"] == ("unstable" if flip else "pass_rerun")
+    assert x["speed"]["metrics"][x["primary"]]["verdict"] == final["metric"]["verdict"]
+    assert all(n["id"] != row for n in res["not_measured"]), res["not_measured"]
+    head = re.sub(r"<[^>]+>", "", re.search(r"<h1>(.*?)</h1>", page, re.S).group(1))
+    assert "正确性未通过" not in head and "没有一行测完" not in head, head
+    assert ("B 侧输出不稳定" in head) == flip, head
+    assert "1 行测完" in text and "1 行正确性未通过" not in text
+    if flip:
+        assert b["unstable"] == b["not_reproduced"] and "不是噪声" in text and "可能与开关无关" not in text
+    else:
+        assert not b["unstable"] and "失败没有重现" in text
 
 
-def test_one_failed_speed_run_of_a_one_switch_node_names_no_culprit(tmp_path):
-    """T89 really slows the row; the T82-only leaf fails one B start. The leaf runs once more and passes: T82 is not
-    named, T89 is."""
-    row = "ALL-gguf-9b-mtp1"
-    leaf = "speed:bisect-ALL-gguf-9b-mtp1-28dba9ce:1:B"  # the T82-only node (node_id hashes the switch names)
+def slow_t89(tmp_path: Path, key: str) -> Path:
+    """The profile's base numbers, T89 slowing the GGUF rows by 5 %, and one transient failed B start on `key`."""
     fake = tmp_path / "fake.toml"  # the profile's base numbers without its planted effects
     fake.write_text(
         (CARD / "fake/profile.toml").read_text(encoding="utf-8").split("\n[[effect]]", 1)[0]
         + '\n[[effect]]\nmatch = { SUROGATE_FORK_SERVE_DECODE_PDL = "1" }\nscale = { decode_tok_s = 0.95 }\n'
-        f'[[effect]]\nmatch = {{ CARD_RUN_KEY = "{leaf}" }}\nfail = "start"\nmessage = "fake transient"\n',
+        f'[[effect]]\nmatch = {{ CARD_RUN_KEY = "{key}" }}\nonce = true\nfail = "start"\nmessage = "fake transient"\n',
         encoding="utf-8",
+    )
+    return fake
+
+
+@pytest.mark.parametrize(
+    "leaf",
+    [
+        "bisect-ALL-gguf-9b-mtp1-28dba9ce",  # the T82-only leaf (node_id hashes the switch names), not slow
+        "bisect-ALL-gguf-9b-mtp1-2149ebfa",  # the T89-only leaf: the slow one
+        "bisect-ALL-gguf-9b-mtp1-7a3996a9",  # the four-switch half that holds T89
+    ],
+)
+def test_one_failed_speed_run_of_a_node_names_no_culprit_and_hides_none(tmp_path, leaf):
+    """T89 really slows the row; one node fails one B start (transient: it passes on the retry and when run again).
+    The failed run is run again in its place and the node's series is completed: T89 is named for being slower, the
+    failing node is neither named nor cleared without a measurement."""
+    row = "ALL-gguf-9b-mtp1"
+    key = f"speed:{leaf}:1:B"
+    out = tmp_path / "o"
+    assert quick(out, "--ids", row, "--fake-profile", str(slow_t89(tmp_path, key))) == 0
+    b = next(x for x in results(out)["bisections"] if x["row"] == row)
+    assert b["kind"] == "speed" and b["state"] == "done"
+    assert b["culprits"] == ["SUROGATE_FORK_SERVE_DECODE_PDL"], b
+    assert b["culprit_reasons"] == {"SUROGATE_FORK_SERVE_DECODE_PDL": "worse"} and not b["unexplained"], b
+    node = next(s for s in b["steps"] if s["id"] == leaf)
+    assert node["not_reproduced"] == "speed" and node["failed_runs"] == 0 and node["runs"] >= 4, node
+    steps = json.loads((out / "state.json").read_text(encoding="utf-8"))["steps"]
+    assert steps[key]["ok"] and steps[key]["redone"] and steps[f"retry:{leaf}:B"]["ok"]
+    text = re.sub(r"<[^>]+>", "", (out / "index.html").read_text(encoding="utf-8"))
+    assert "这一组的速度照常测完" in text and "没有测完" not in text
+
+
+def test_a_lasting_decline_of_a_switch_in_a_row_of_three_names_it(tmp_path):
+    """T113 prints its decline line on every run of ALL-lora-fp8-8b. The nodes that hold T113 check the row's T113
+    lines (text_lines), so the decline recurs in the bisection and T113 is named for it, never "did not recur"."""
+    row = "ALL-lora-fp8-8b"
+    fake = planted(
+        tmp_path,
+        '[[effect]]\nmatch = { SUROGATE_FORK_FROZEN_BASE_STORAGE = "quantized_resident" }\n'
+        'message = "[fork frozen base] model.layers.3.mlp.down_proj.weight: an image was not built, the BF16 copy stays"\n',
     )
     out = tmp_path / "o"
     assert quick(out, "--ids", row, "--fake-profile", str(fake)) == 0
     b = next(x for x in results(out)["bisections"] if x["row"] == row)
-    assert b["kind"] == "speed" and b["state"] == "done"
-    assert b["culprits"] == ["SUROGATE_FORK_SERVE_DECODE_PDL"], b["culprits"]
-    t82 = next(s for s in b["steps"] if s["topics"] == ["T82"])
-    assert t82["not_reproduced"] == "speed" and not t82["bad"]
-    assert leaf in json.loads((out / "state.json").read_text(encoding="utf-8"))["steps"]
+    storage = "SUROGATE_FORK_FROZEN_BASE_STORAGE"
+    assert b["kind"] == "correctness" and b["state"] == "done"
+    assert b["culprits"] == [storage] and b["culprit_reasons"] == {storage: "effect"}, b
+    assert not b["not_reproduced"] and storage not in b["final"]["vars"]
+    page = (out / "index.html").read_text(encoding="utf-8")
+    text = re.sub(r"<[^>]+>", "", page.split('id="bisect"', 1)[1])
+    assert "打开时 B 侧日志显示没有生效的是 T113" in text and "失败没有重现" not in text
+
+
+def test_the_lines_of_a_row_go_to_the_nodes_that_hold_their_switch():
+    from surogate_card import bisection as B
+
+    cat = C.load(CARD / "experiments.toml")
+    row = next(e for e in cat.experiments if e.id == "ALL-lora-fp8-8b")
+    t113 = [v for v in row.profile_vars if v.topic == "T113"]
+    rest = [v for v in row.profile_vars if v.topic != "T113"]
+    assert len(t113) == 1 and rest
+    n = B.node(row, t113, cat)
+    assert n.b_expect == row.b_expect and n.b_reject == row.b_reject  # T113-fp8-8b has the same lines
+    n = B.node(row, rest, cat)
+    assert not n.b_expect and not n.b_reject and not n.b_effect
+    one = next(e for e in cat.experiments if e.id == "ALL-qwen35-packed")
+    n = B.node(one, list(one.profile_vars), cat)
+    assert n.b_expect == one.b_expect and n.b_reject == one.b_reject
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        'fail = "run"\nmessage = "fake transient: CUDA driver busy"',  # one failed run
+        "differs = true",  # one flipped output
+    ],
+)
+def test_one_failed_capture_of_a_one_switch_row_does_not_name_its_switch(tmp_path, fault):
+    """ALL-qwen35-packed has one switch: a failed B capture is captured once more before T102 is named. It passes:
+    T102 is not named, the row is measured (the final step), and a flipped output says B is unstable."""
+    row = "ALL-qwen35-packed"
+    fake = planted(tmp_path, f'[[effect]]\nmatch = {{ CARD_RUN_KEY = "capture:{row}:B" }}\n{fault}\n')
+    out = tmp_path / "o"
+    assert quick(out, "--ids", row, "--fake-profile", str(fake)) == 0
+    res = results(out)
+    b = next(x for x in res["bisections"] if x["row"] == row)
+    assert b["kind"] == "correctness" and b["state"] == "done" and not b["culprits"], b
+    assert b["not_reproduced"] == [["SUROGATE_GDN_VARLEN"]] and [s["role"] for s in b["steps"]] == ["repeat"]
+    assert bool(b["unstable"]) == (fault == "differs = true")
+    assert b["final"]["state"] == "done" and b["final"]["metric"] is not None
+    x = next(x for x in res["experiments"] if x["id"] == row)
+    assert x["correctness"]["gate"] and all(n["id"] != row for n in res["not_measured"])
+    text = re.sub(r"<[^>]+>", "", (out / "index.html").read_text(encoding="utf-8"))
+    assert "单独打开时运行失败的是" not in text and "这一行的开关都被判为原因" not in text
+
+
+@pytest.mark.parametrize("once", [True, False])
+def test_one_failed_speed_run_of_a_one_switch_row_continues_its_series(tmp_path, once):
+    """One B speed run of ALL-qwen35-packed fails. It is retried; when that passes, the failed run is run again in its
+    place and the row's series continues (the row is measured, nothing named); when it fails again there, T102 is."""
+    row = "ALL-qwen35-packed"
+    key = f"speed:{row}:1:B"
+    fake = planted(
+        tmp_path,
+        f'[[effect]]\nmatch = {{ CARD_RUN_KEY = "{key}" }}\n'
+        + ("once = true\n" if once else "")
+        + 'fail = "run"\nmessage = "fake transient: address already in use"\n',
+    )
+    out = tmp_path / "o"
+    assert quick(out, "--ids", row, "--fake-profile", str(fake)) == 0
+    res = results(out)
+    b = next(x for x in res["bisections"] if x["row"] == row)
+    steps = json.loads((out / "state.json").read_text(encoding="utf-8"))["steps"]
+    assert steps[f"retry:{row}:B"]["ok"] and steps[key]["redone"]
+    x = next(x for x in res["experiments"] if x["id"] == row)
+    if once:
+        assert steps[key]["ok"] and x["speed"]["failed_runs"] == 0 and x["speed"]["runs"] >= 4
+        assert not b["culprits"] and all(n["id"] != row for n in res["not_measured"])
+    else:
+        assert not steps[key]["ok"] and b["culprits"] == ["SUROGATE_GDN_VARLEN"]
+        assert b["culprit_reasons"] == {"SUROGATE_GDN_VARLEN": "crash"}
 
 
 def test_greedy_captures_of_the_column_pool_rows_cannot_differ_by_batch_order():

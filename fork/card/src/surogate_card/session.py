@@ -211,6 +211,9 @@ class Session:
         self.rebuilt: set[str] = set()  # experiments measured again on this build (RowRebuilt)
         # bisection node id -> the id of its all-on row: a node is part of its row (one build, RowRebuilt)
         self.parent: dict[str, str] = {}
+        # failed steps that run once more although they are recorded (bisection.rerun_b: a failure that did not recur
+        # on its retry is replaced, so the series it stopped continues)
+        self.redo: set[str] = set()
         self.runner.timeout_for = self.run_timeout
         self.runner.ready_timeout_for = self.ready_timeout
         self.unhealthy: list[str] = []  # failed steps recorded since the last run that worked (Session.health)
@@ -448,8 +451,9 @@ class Session:
             and done.get("build") not in (None, self.build_id)
         ):
             done = None  # this row (and its bisection) is measured again on this build
-        if done is not None and not (self.retry_failed and not done.get("ok", True)):
+        if done is not None and not ((self.retry_failed or key in self.redo) and not done.get("ok", True)):
             return done
+        replaced = done if done is not None and key in self.redo else None
         if e is not None and self.build_id and owner not in self.rebuilt:
             other = self.other_build(e) or (self.other_build_id(owner) if owner != e.id else None)
             if other:
@@ -469,6 +473,8 @@ class Session:
             raise BudgetExceeded(key)
         self.check_space(key)
         rec = fn()
+        if replaced is not None:
+            rec["redone"] = str(replaced.get("error", ""))[:300]  # the failure this run replaces
         if not rec.get("ok", True):
             if self.budget_cut(e, rec):
                 self.budget_stop(key)
@@ -1210,22 +1216,9 @@ class Session:
         for name, r in (("A", a), ("B", b)):
             if not r.get("ok"):
                 return {"gate": False, "status": "fail", "why": f"{name} 侧运行失败：{r.get('error', '')}"}
-        text_b = X.logs_text(self.ctx.out, b)
-        for pat in e.b_reject:
-            if re.search(pat, text_b, re.MULTILINE):
-                return {"gate": False, "status": "fail", "why": f"B 侧输出中出现 /{pat}/（开关可能没有生效）"}
-        for pat in e.b_expect:
-            if not re.search(pat, text_b, re.MULTILINE):
-                return {"gate": False, "status": "fail", "why": f"B 侧输出中没有 /{pat}/（开关可能没有生效）"}
-        for eff in e.b_effect:
-            on = {m.group(1) for m in re.finditer(eff["on"], text_b, re.MULTILINE)}
-            off = {m.group(1) for m in re.finditer(eff["off"], text_b, re.MULTILINE)}
-            if not on - off:
-                return {
-                    "gate": False,
-                    "status": "fail",
-                    "why": f"B 侧输出中 /{eff['on']}/ 的每一个都被 /{eff['off']}/ 撤回（{len(on)} 个），开关没有生效",
-                }
+        why_effect = self.effect_failure(e, b)
+        if why_effect:
+            return {"gate": False, "status": "fail", "why": why_effect, "effect": True}
         cmp = self.compare_spec(e)
         detail = None
         if cmp is None:
@@ -1274,6 +1267,24 @@ class Session:
             "detail": detail,
             "effect_checked": effect,
         }
+
+    def effect_failure(self, e: C.Experiment, b: dict) -> str | None:
+        """Why B's log shows that a switch did not take effect (b_reject, b_expect, b_effect), else None."""
+        if not (e.b_reject or e.b_expect or e.b_effect):
+            return None
+        text_b = X.logs_text(self.ctx.out, b)
+        for pat in e.b_reject:
+            if re.search(pat, text_b, re.MULTILINE):
+                return f"B 侧输出中出现 /{pat}/（开关可能没有生效）"
+        for pat in e.b_expect:
+            if not re.search(pat, text_b, re.MULTILINE):
+                return f"B 侧输出中没有 /{pat}/（开关可能没有生效）"
+        for eff in e.b_effect:
+            on = {m.group(1) for m in re.finditer(eff["on"], text_b, re.MULTILINE)}
+            off = {m.group(1) for m in re.finditer(eff["off"], text_b, re.MULTILINE)}
+            if not on - off:
+                return f"B 侧输出中 /{eff['on']}/ 的每一个都被 /{eff['off']}/ 撤回（{len(on)} 个），开关没有生效"
+        return None
 
     def series_compare(self, e, cmp, a, b):
         rtol = float(cmp.get("rtol", 0.0))

@@ -8,9 +8,13 @@ The search halves the row's switches (in the order of the profile files):
   - a node is a subset of the switches, run against the row's own A: correctness first (one capture of B,
     compared with the row's A capture, or with A and A2 for training series), then, when the row was not
     better, its speed series (A B B A, the row's repeats);
-  - a node is bad when its correctness fails, or when (speed) a B run fails (reason "crash": nothing was
-    measured, the page says the switch failed when on), its primary metric is worse or a refute rule holds on a
-    metric whose verdict passed the test (worse or better, see stats.py). A failed run of the node's A side (the
+  - a node checks the row's lines that show a switch took effect (b_expect, b_reject, b_effect) when it holds the
+    switch they belong to (text_lines); a node is bad when its correctness fails (reason "effect" when only those
+    lines fail), or when (speed) a B run fails twice (reason "crash": nothing was measured, the page says the switch
+    failed when on), its primary metric is worse or a refute rule holds on a metric whose verdict passed the test
+    (worse or better, see stats.py). A failed B run is retried once (retry:<node>:B); when the retry passes, the
+    failed run runs again in its place and the series continues (rerun_b), so the node is judged on a complete
+    series; the row's own failed B speed run is handled the same way before anything is split. A failed run of the node's A side (the
     row's default; Session.health has already run it once more) says nothing about the switches: the node stays
     open, without a split, until --retry-failed measures it again. A speed series is judged only once it is
     finished as planned (Session.series_done): one stopped between looks or inside a round stays open;
@@ -23,8 +27,12 @@ The search halves the row's switches (in the order of the profile files):
       together) with the switches found in `involved`. Either way x is dropped from the set to try next;
       speed: no half is measurably slower, so no single switch explains it; the set is recorded as unexplained;
     a row of a single switch is that switch's own measurement: the switch is the cause only when the row is bad
-    (correctness, a failed B run, worse, a decided refute rule); a row that is only not better records it in
-    `in_noise`;
+    (correctness, captured once more and failing again; a failed B run, twice; worse, a decided refute rule); a row
+    that is only not better records it in `in_noise`;
+  - a correctness failure that does not recur when the set is captured once more names no switch and drops none
+    (`not_reproduced`); when it was an output difference or an effect line, not a failed run, the set is also in
+    `unstable`: B is not shown stable, which is not noise. The final step then measures all switches, and the row is
+    reported from it (row_result);
   - last, the row's switches without the culprits and the dropped switches are measured once more
     (correctness and speed): the set to try next.
 
@@ -43,6 +51,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 from dataclasses import replace
 
 from . import catalog as C
@@ -56,8 +65,43 @@ def node_id(row: C.Experiment, names: list[str]) -> str:
     return f"bisect-{row.id}-{h}"
 
 
-def node(row: C.Experiment, subset: list) -> C.Experiment:
-    """The row with only `subset` of its profile switches on its B side (anything else of B kept)."""
+def text_lines(row: C.Experiment, subset: list, cat: C.Catalog | None = None) -> dict:
+    """The row's b_expect, b_reject and b_effect lines that a node with `subset` on must pass.
+
+    A line belongs to the switch whose own catalog row (one switch on, the same value) has the same line: T113's
+    lines in ALL-lora-fp8-8b are those of T113-fp8-8b. A line no such row has belongs to the switches the row's other
+    lines belong to, or to all of the row's switches. A node checks a line only when it holds every switch the line
+    belongs to: a node without the switch cannot print its line, and a decline of the switch must fail every set that
+    holds it, or a lasting decline would pass the bisection as a failure that did not recur."""
+    items = (
+        [("b_expect", p, p) for p in row.b_expect]
+        + [("b_reject", p, p) for p in row.b_reject]
+        + [("b_effect", x, x["on"]) for x in row.b_effect]
+    )
+    owners = {}
+    for _, _, pat in items:
+        found = set()
+        for e in cat.experiments if cat is not None else []:
+            if e.all_on or e.profile_vars or e.mode != "ab":
+                continue
+            pats = set(e.b_expect) | set(e.b_reject) | {x["on"] for x in e.b_effect}
+            if pat not in pats:
+                continue
+            found |= {v.name for v in row.profile_vars if e.b.env.get(v.name) == v.value != e.a.env.get(v.name)}
+        owners[pat] = found
+    known = set().union(*owners.values()) if owners else set()
+    every = {v.name for v in row.profile_vars}
+    held = {v.name for v in subset}
+    out = {"b_expect": [], "b_reject": [], "b_effect": []}
+    for kind, item, pat in items:
+        if (owners[pat] or known or every) <= held:
+            out[kind].append(item)
+    return out
+
+
+def node(row: C.Experiment, subset: list, cat: C.Catalog | None = None) -> C.Experiment:
+    """The row with only `subset` of its profile switches on its B side (anything else of B kept), and the row's
+    lines that show a switch took effect for the switches it holds (text_lines)."""
     names = {v.name for v in row.profile_vars}
     env = {k: v for k, v in row.b.env.items() if k not in names}
     env.update({v.name: v.value for v in subset})
@@ -67,9 +111,7 @@ def node(row: C.Experiment, subset: list) -> C.Experiment:
         b=C.Side(env=env, args=list(row.b.args), set=dict(row.b.set), model=row.b.model),
         checks=[],
         check_env_b={},
-        b_expect=[],
-        b_reject=[],
-        b_effect=[],
+        **text_lines(row, subset, cat),
         profile_vars=list(subset),
     )
 
@@ -123,6 +165,10 @@ def _correct(sess, row: C.Experiment, n: C.Experiment, run: bool, repeat: bool =
         b = None  # measured on another build than the row's A: not compared with it
     if b is None:
         return {"gate": False, "status": "pending", "why": "对照运行未完成"}
+    if b.get("ok"):
+        why = sess.effect_failure(n, b)
+        if why:
+            return {"gate": False, "status": "fail", "why": why, "effect": True}
     if not b.get("ok"):
         if not repeat:
             # One failed start (a port in use, a client timeout) must not name a switch: the set runs once more, and
@@ -162,6 +208,59 @@ def _correct(sess, row: C.Experiment, n: C.Experiment, run: bool, repeat: bool =
     return {"gate": True, "status": "pass", "identical": identical, "why": "", "detail": detail}
 
 
+def failed_b(sess, n: C.Experiment) -> list[tuple[str, dict]]:
+    """The failed B runs of n's speed series (as analyse() counts them: this spec, the row's build)."""
+    want = sess.spec(n, n.b)
+    rb = sess.row_build(n)
+    return [
+        (k, r)
+        for k, r in sess.j.steps.items()
+        if k.startswith(f"speed:{n.id}:")
+        and r.get("side") == "B"
+        and not r.get("ok", True)
+        and r.get("spec") == want
+        and (rb is None or r.get("build") in (None, rb))
+    ]
+
+
+def rerun_b(sess, row: C.Experiment, n: C.Experiment, run: bool) -> str:
+    """After a failed B speed run of n (a set, or the row itself): "crash" when it failed again (on its retry, or on
+    the run that replaced it), "pending" while a step is missing, "rerun" when the series was continued.
+
+    The failed run is retried once outside the series (retry_b). When the retry passes, the failure did not recur:
+    the failed run of the series runs once more in its place (Session.redo, the same key and place in the A B B A
+    order) and the series continues as planned, so the set is judged from a complete series like any other. Whether
+    a run is repeated depends only on its failure, never on a measured value."""
+    if retried(sess, n):
+        return "crash"  # a failure after one was already replaced: it failed twice
+    again = retry_b(sess, row, n, run)
+    if again is None:
+        return "pending"
+    if not again.get("ok"):
+        return "crash"
+    if not run:
+        return "pending"  # the failed run has not been replaced yet: a resume does it
+    keys = {k for k, _ in failed_b(sess, n)}
+    print(
+        f"fork/dev card: {n.id} 的 B 侧速度运行失败了一次，再跑一次通过；失败的那次在原位重跑，这一串接着测完。",
+        file=sys.stderr,
+    )
+    sess.redo |= keys
+    try:
+        sess.speed(n)
+    finally:
+        sess.redo -= keys
+    return "rerun"
+
+
+def retried(sess, n: C.Experiment) -> bool:
+    """Whether a run of n's speed series replaced a failure that did not recur (rerun_b)."""
+    want = sess.spec(n, n.b)
+    return any(
+        k.startswith(f"speed:{n.id}:") and "redone" in r and r.get("spec") == want for k, r in sess.j.steps.items()
+    )
+
+
 def retry_b(sess, row: C.Experiment, n: C.Experiment, run: bool) -> dict | None:
     """One more B speed run of a set whose B speed run failed (retry:<node>:B, outside the series): None while it is
     pending, else its record. A failure that does not happen again names no switch."""
@@ -186,7 +285,7 @@ def _evaluate(
     row_worse: bool = False,
     repeat: bool = False,
 ) -> dict:
-    n = node(row, subset)
+    n = node(row, subset, sess.cat)
     sess.parent[n.id] = row.id  # the node is part of the row: the row's build, the row's re-measurement
     a = sess.bisect_alpha(row, len(subset), role, row_worse)
     sess.node_alpha[n.id] = min(a, sess.node_alpha.get(n.id, a))  # a set measured twice keeps the stricter level
@@ -208,13 +307,22 @@ def _evaluate(
         out["state"] = "pending"
         return out
     if not c["gate"]:
-        out.update(bad=True, reason="crash" if c.get("crashed") else "correctness")
+        out.update(bad=True, reason="crash" if c.get("crashed") else "effect" if c.get("effect") else "correctness")
         return out
     if not speed:
         return out
     if run:
         sess.speed(n)
     an = sess.analyse(n)
+    state = None
+    if an["failed_b"] and not an["failed_a"]:
+        # failed once: retried; a failure that did not recur is replaced and the series continues (rerun_b)
+        state = rerun_b(sess, row, n, run)
+        if state == "rerun":
+            an = sess.analyse(n)
+            state = rerun_b(sess, row, n, False) if an["failed_b"] and not an["failed_a"] else None
+    if retried(sess, n) and state != "crash":
+        out["not_reproduced"] = "speed"
     pm = an["metrics"].get(row.primary)
     out["metric"] = pm
     out["runs"], out["failed_runs"], out["outcome"] = an["runs"], an["failed_runs"], an["outcome"]
@@ -222,16 +330,10 @@ def _evaluate(
         # The node's A is the row's default: its failure says nothing about the node's switches. The node stays
         # open (no split, no culprit); --retry-failed runs the failed step again.
         out.update(state="pending", baseline_failed=an["failed_a"])
-    elif an["failed_b"]:
-        again = retry_b(sess, row, n, run)
-        if again is None:
-            out["state"] = "pending"
-        elif again.get("ok"):
-            # failed once, ran on the retry: the series stopped at the failure, so the set is measured no further,
-            # and it is not named a cause
-            out["not_reproduced"] = "speed"
-        else:
-            out.update(bad=True, reason="crash")
+    elif state == "pending":
+        out["state"] = "pending"
+    elif state == "crash":
+        out.update(bad=True, reason="crash")
     elif not sess.series_done(n, an):
         out["state"] = "pending"
     elif refuted_and_decided(an) or (pm or {}).get("verdict") == "worse":
@@ -321,6 +423,9 @@ def bisect(sess, row: C.Experiment, run: bool) -> dict:
         "in_noise": [],
         # sets that failed once and passed when run again: no switch of them is named, none is dropped
         "not_reproduced": [],
+        # of those, the sets whose outputs (or effect lines) differed once and not on the second capture: B is not
+        # shown stable, which is not noise (a race a switch adds looks like this); only a failed start is transient
+        "unstable": [],
         "final": None,
         "best": None,
         "switches": len(row.profile_vars),
@@ -379,10 +484,38 @@ def bisect(sess, row: C.Experiment, run: bool) -> dict:
         out["hierarchical"] = worse  # the tree uses the row's own level (Session.bisect_alpha)
         if kind == "correctness":
             c = sess.correct(row)
-            row_reason = "crash" if str(c.get("why", "")).startswith("B 侧运行失败") else "correctness"
+            row_reason = (
+                "crash"
+                if str(c.get("why", "")).startswith("B 侧运行失败")
+                else "effect"
+                if c.get("effect")
+                else "correctness"
+            )
         else:
             row_reason = "crash" if out["row_crashed"] else "worse"
         reason_of = {tuple(v.name for v in row.profile_vars): row_reason}
+        if speed and out["row_crashed"]:
+            # The row's own B speed run failed: retried before anything is split or named. A failure that did not
+            # recur is replaced and the row's series continues (rerun_b); the row is then judged anew.
+            st = rerun_b(sess, row, row, run)
+            if st == "rerun":
+                return bisect(sess, row, run)
+            if st == "pending":
+                frontier, complete = [], False
+
+        def repeat(s: list) -> dict | None:
+            """The whole set s captured once more (capture:<node>:B:repeat); None while it is pending."""
+            r = _evaluate(sess, row, s, False, run, "repeat", worse, repeat=True)
+            r["parent"] = [v.name for v in s]
+            out["steps"].append(r)
+            if r["state"] == "pending":
+                return None
+            if not r["bad"]:
+                out["not_reproduced"].append([v.name for v in s])
+                if reason_of.get(tuple(v.name for v in s), row_reason) != "crash":
+                    out["unstable"].append([v.name for v in s])
+            return r
+
         while frontier:
             s = frontier.pop(0)
             if len(s) == 1:
@@ -390,17 +523,16 @@ def bisect(sess, row: C.Experiment, run: bool) -> dict:
                 # frontier after a split was; the row itself only when it is bad, not merely not better.
                 if len(row.profile_vars) == 1 and not row_bad:
                     out["in_noise"].append(s[0].name)
-                elif len(row.profile_vars) == 1 and speed and out["row_crashed"]:
-                    # the row's own B speed run failed: run it once more before naming its only switch
-                    again = retry_b(sess, row, row, run)
-                    if again is None:
+                elif len(row.profile_vars) == 1 and not speed:
+                    # the row's only switch: its failed capture is the one measurement of it, so the row is captured
+                    # once more first (as a set whose halves pass is); only a second failure names it
+                    r = repeat(s)
+                    if r is None:
                         complete = False
                         break
-                    if again.get("ok"):
-                        out["not_reproduced"].append([s[0].name])
-                    else:
+                    if r["bad"]:
                         out["culprits"].append(s[0].name)
-                        out["culprit_reasons"][s[0].name] = "crash"
+                        out["culprit_reasons"][s[0].name] = r["reason"]
                 else:
                     out["culprits"].append(s[0].name)
                     out["culprit_reasons"][s[0].name] = reason_of.get((s[0].name,), row_reason)
@@ -423,14 +555,11 @@ def bisect(sess, row: C.Experiment, run: bool) -> dict:
             if not bad and not speed:
                 # Both halves pass: before naming an interaction, capture the whole set once more. A failure that
                 # does not happen again (one flipped output, one failed start) names no switch and drops none.
-                r = _evaluate(sess, row, s, False, run, "repeat", worse, repeat=True)
-                r["parent"] = [v.name for v in s]
-                out["steps"].append(r)
-                if r["state"] == "pending":
+                r = repeat(s)
+                if r is None:
                     complete = False
                     break
                 if not r["bad"]:
-                    out["not_reproduced"].append([v.name for v in s])
                     continue
                 found = pair(sess, row, s, halves, run, out["steps"])
                 if found is None:
@@ -468,3 +597,34 @@ def bisect(sess, row: C.Experiment, run: bool) -> dict:
     out["culprit_topics"] = [names[c].topic for c in out["culprits"]]
     out["pair_topics"] = [[names[n].topic for n in p] for p in out["pairs"]]
     return out
+
+
+def row_result(sess, row: C.Experiment, b: dict | None) -> tuple[dict, dict] | None:
+    """The correctness and speed of an all-on row whose correctness failure did not recur: its bisection captured the
+    whole set again (it passed) and measured all of its switches once more (the final step, correctness and speed).
+    That final step is the row's all-on measurement, so the row is reported from it, with the first failure kept as
+    a note: "pass_rerun" when the first failure was a failed run, "unstable" when B's outputs (or effect lines) failed
+    once and passed the second time (not shown stable: not noise). None for any other row."""
+    if not b or b.get("kind") != "correctness" or b.get("state") != "done" or not b.get("not_reproduced"):
+        return None
+    f = b.get("final") or {}
+    fc = f.get("correct") or {}
+    if f.get("state") != "done" or not fc.get("gate") or set(f.get("vars") or []) != {v.name for v in row.profile_vars}:
+        return None
+    first = sess.correct(row)
+    unstable = bool(b.get("unstable"))
+    why = (
+        f"第一次不通过（{first.get('why', '')}），整组再对照一次与复测都通过：B 侧不稳定，逐位相同没有得到证明"
+        if unstable
+        else f"第一次 B 侧运行失败（{first.get('why', '')}），整组再测一次与复测都通过：失败没有重现"
+    )
+    c = {
+        **fc,
+        "gate": True,
+        "status": "unstable" if unstable else "pass_rerun",
+        "why": why + "；速度来自二分里全部开关的复测",
+        "first": {k: first.get(k) for k in ("status", "why", "detail")},
+        "measured_by": f.get("id"),
+        "effect_checked": bool(row.b_expect or row.b_effect),
+    }
+    return c, sess.analyse(node(row, list(row.profile_vars), sess.cat))

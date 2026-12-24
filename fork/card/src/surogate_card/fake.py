@@ -15,7 +15,8 @@ Profile keys:
   [base]        metric = value
   [[effect]]    match = {VAR = "value"} (all must hold), experiment = "glob" (optional),
                 scale = {metric = factor}, add = {metric = delta}, noise = sigma, differs = true,
-                fail = "run" | "start" | "check" | "nonzero", message = "printed to stderr"
+                fail = "run" | "start" | "check" | "nonzero", message = "printed to stderr",
+                once = true (the failure happens on the first run of each CARD_RUN_KEY only: a transient one)
   other_processes = ["pid, name, MiB"] when contended = "<CARD_RUN_KEY glob>"
 """
 
@@ -76,10 +77,28 @@ def value(name: str, prof: dict | None = None) -> float:
 
 
 def failing(kind: str) -> str | None:
-    for eff in matching(profile()):
+    for i, eff in enumerate(matching(profile())):
         if eff.get("fail") == kind:
+            if eff.get("once") and not first_time(f"{i}|{kind}"):
+                continue
             return eff.get("message", f"fake failure ({kind})")
     return None
+
+
+def first_time(tag: str) -> bool:
+    """Whether this run key reaches `tag` for the first time (a marker in CARD_FAKE_STATE): a run that runs again under
+    the same key (a failed step repeated in place) does not fail again."""
+    state = os.environ.get("CARD_FAKE_STATE")
+    if not state:
+        return True
+    h = hashlib.sha256(f"{os.environ.get('CARD_RUN_KEY', '')}|{tag}".encode()).hexdigest()[:16]
+    mark = Path(state) / f"once_{h}"
+    Path(state).mkdir(parents=True, exist_ok=True)
+    try:
+        mark.touch(exist_ok=False)
+    except FileExistsError:
+        return False
+    return True
 
 
 def messages() -> None:
