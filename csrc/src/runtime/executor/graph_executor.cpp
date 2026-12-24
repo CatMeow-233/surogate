@@ -21,6 +21,7 @@
 #include "surogate_fork/doc_mask_staging.h"  // fork T17, T18
 
 #include "surogate_fork/fp8_frozen_weights.h"  // fork T35
+#include "surogate_fork/fp8_trainable_images.h"  // fork ledger T135
 #include "surogate_fork/frozen_base_storage.h"  // fork T113
 #include "surogate_fork/keep_attention.h"  // fork T117
 #include "surogate_fork/lmhead_passes.h"  // fork T134
@@ -2066,6 +2067,7 @@ ExecutionResult GraphExecutor::execute_forward(const ExecutionRequest& request, 
     if (request.disable_forward_saves) {
         mCompiledExecutor->set_save_list(&empty_save_list);
     }
+    fork_fp8_trainable_forward(request, comm.world_size());  // fork ledger T135: rebuild the trainable FP8 images
     try {
         execute_forward(request.batch, request.sequence, comm, request.full_forward,
                         request.forward_hook, request.micro_step);
@@ -2241,6 +2243,7 @@ ExecutionResult GraphExecutor::execute_backward(const ExecutionRequest& request,
     mCompiledExecutor->set_execution_request_context(nullptr);
     mCompiledExecutor->set_runtime_bindings(nullptr);
     mActiveExecutionRequest = nullptr;
+    fork_fp8_trainable_backward_done(request);  // fork ledger T135: the last backward closes the window
 
     grads.end_micro_step(rs.MainStream, comm);
     if (last_step && comm.world_size() > 1 && !mSkipGradReduce) {
