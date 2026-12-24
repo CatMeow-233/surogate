@@ -17,6 +17,10 @@ native side reads the variable once, at the first record or restore, which is a 
 
 The ``training`` execution path (the resident training model answers rollouts) puts nothing to sleep and keeps the
 switch. Turning it off is process-wide; co-located GRPO owns the process. Not measured on a GPU.
+
+Ledger topic T133 (``SUROGATE_FORK_GDN_KEEP``, the gated delta rule's o, H and VNew kept from the training forward)
+sizes its slots by the same ``cudaMemGetInfo`` rule at the first training forward and never frees them either, so the
+same function turns it off on the ``serve`` path, with its own log line.
 """
 
 from __future__ import annotations
@@ -24,6 +28,7 @@ from __future__ import annotations
 import os
 
 ENV = "SUROGATE_FORK_KEEP_ATTENTION"
+GDN_KEEP_ENV = "SUROGATE_FORK_GDN_KEEP"  # ledger T133 (fork/native/include/surogate_fork/gdn_keep.h)
 
 
 def min_row_len(value: str | None) -> int:
@@ -39,11 +44,20 @@ def min_row_len(value: str | None) -> int:
 
 
 def disable_under_sleeping_server(execution: str, logger, env=None) -> bool:
-    """Called by grpo_native_colocate before the trainer is built; True when the switch was removed."""
+    """Called by grpo_native_colocate before the trainer is built; True when a switch (T117 or T133) was removed."""
     env = os.environ if env is None else env
+    gdn = env.get(GDN_KEEP_ENV)
+    removed_gdn = execution == "serve" and gdn in ("1", "on")  # a wrong value is left for the native side to refuse
+    if removed_gdn:
+        del env[GDN_KEEP_ENV]
+        logger.warning(
+            f"[fork T133] {GDN_KEEP_ENV}={gdn} is turned off for native co-located GRPO on the serve path: its GDN "
+            "slots would be allocated in the KV memory the sleeping SharedServer released and must map again at the "
+            "next publication"
+        )
     value = env.get(ENV)
     if execution != "serve" or min_row_len(value) <= 0:
-        return False
+        return removed_gdn
     del env[ENV]
     logger.warning(
         f"[fork T117] {ENV}={value} is turned off for native co-located GRPO on the serve path: its attention slots "

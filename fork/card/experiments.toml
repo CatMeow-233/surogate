@@ -316,6 +316,7 @@ wall_s = { reader = "run", field = "wall_s", better = "lower", kind = "speed", u
 peak_mib = { reader = "gpu", field = "peak_mib", better = "lower", kind = "memory", unit = "MiB", label = "显存峰值（nvidia-smi）", min_noise = 0.003 }
 saved_mib = { reader = "regex", source = "log", pattern = 'preallocate_exit.*?bytes=(\d+)', agg = "last", scale = 9.5367431640625e-07, better = "lower", kind = "memory", unit = "MiB", label = "saved-trace 持久缓冲", min_noise = 0.0 }
 auto_true = { reader = "regex", source = "log", pattern = '\[recompute: auto\] recompute=true:', agg = "count", better = "none", kind = "info", unit = "次", label = "recompute: auto 选 true 的次数（T93 的决定，0 或 1）", min_noise = 0.0 }
+gdn_kept = { reader = "regex", source = "log", pattern = '\[fork T133\] keep GDN: layer \d+ kept', agg = "count", better = "none", kind = "info", unit = "层", label = "T133 保留的 GDN 层数（每次运行的第一次训练前向）", min_noise = 0.0 }
 sm_mhz = { reader = "gpu", field = "sm_mhz_median", better = "none", kind = "info", unit = "MHz", label = "SM 时钟中位数" }
 # 训练质量的读数（T38、T70、T71）：训练器 JSON 日志中每步的 loss 取最后 200 步的中位数（500 步与 1000 步的运行各一个），
 # 以及最后一次评估的 loss。只给人看：质量类的实验都是 class = "different"，不进入 best.env。
@@ -5514,3 +5515,51 @@ refute_text = "B 仍选 true：省下的 2.77 GB 不够让探测留出余量，�
 reads_text = "两侧 [recompute: auto] 一行里的最小空闲、余量与探测耗时；墙钟包含探测：人工。要在这张卡上看到翻转本身：把 A 的 min free 记为 F（MiB），两侧都设 SUROGATE_FORK_RECOMPUTE_AUTO_MARGIN_MIB 为 F 加约 1400（省下的 2.77 GB 的一半）再跑一次，A 应选 true、B 应选 false：人工。"
 priority = 2
 est_s = 900
+
+[[experiment]]
+id = "T133-0.8b"
+topic = "T133"
+title = "GDN 训练保留前向的 o、H 与 VNew：打包的 Qwen3.5-0.8B LoRA（例子配置，2 × 4096 token，两侧都开 T102）"
+source = "fork/docs/performance.md#qwen35-gdn-训练保留前向的-oh-与-vnewledger-t133"
+workload = "sft"
+model = "qwen35-0_8b"
+class = "identical"
+vars = { base_yaml = "examples/sft/qwen35/qwen35-text-lora-bf16.yaml", steps = "30" }
+checks = [{ name = "gdn-keep-bits", cmd = ["{tool.check_pytest}", "-q", "{root}/fork/patches/tests/native/test_gdn_varlen.py", "{root}/fork/patches/tests/native/test_gdn_keep.py"], expect = "passed", reject = '\d+ (skipped|failed|errors?)\b|no tests ran' }]
+a = { env = { SUROGATE_GDN_VARLEN = "1" } }
+b = { env = { SUROGATE_GDN_VARLEN = "1", SUROGATE_FORK_GDN_KEEP = "1" } }
+b_expect = ['\[fork T133\] keep GDN: layer \d+ kept', '\[gdn varlen\] SUROGATE_GDN_VARLEN=1']
+b_reject = ['\[fork T133\] keep GDN: layer \d+ ran inside a CUDA graph capture', '\[fork T133\] keep GDN: layer \d+ not kept', '\[fork T133\] keep GDN: off in this run', "run upstream's per-document loops"]
+primary = "step_ms"
+reads = ["step_ms", "tok_s", "peak_mib", "gdn_kept", "wall_s"]
+expect = [{ metric = "step_ms", verdict = "better" }]
+refute = [{ metric = "step_ms", verdict = "worse" }]
+pass = "检查全部通过（含 GPU 上 test_gpu_bits_qwen35_shapes 的 kept 一项，不能有跳过）；30 步 loss 与梯度范数逐位相同；gdn_kept = 18（GDN 层数）；步时间在噪声之外短于只开 T102（估计：32k 一行 −0.10 到 −0.20 s，这个配置每个 micro-step 只有 8192 token，约为其四分之一，未测量）；显存峰值多约 2.84 GiB（每层 161.5 MiB，按代码计算）而不 OOM。"
+refute_text = "loss 或梯度范数不逐位相同：回放没有重现 GDN 的输入，或卡上前向与反向的 fwd_h 不逐位相同（先看检查里 GPU 的 kept 一项），T133 在这个配方上不是逐位相同类；步时间不变短或变长：o 的两次复制与多出的显存抵掉了省下的 kernel，否定这里的估计；日志有 ran inside a CUDA graph capture 一行：第一次训练前向就被捕获了（没有即时预热），结论无效而不是否定；not kept 一行：余量不够，降低 SUROGATE_FORK_GDN_KEEP_MARGIN_MIB 再测。"
+reads_text = "nsys 中每个 micro-step 的 gdr_vl_fwd_h（每层 3 次应变 1 次）与 gdr_vl_fwd_o（2 次变 1 次）：人工。"
+priority = 3
+est_s = 600
+
+[[experiment]]
+id = "T133-0.8b-32k"
+topic = "T133"
+title = "GDN 训练保留前向的 o、H 与 VNew：Qwen3.5-0.8B LoRA，一行 32k（两侧都开 T102，文档上限 256）"
+source = "fork/docs/performance.md#qwen35-gdn-训练保留前向的-oh-与-vnewledger-t133"
+workload = "sft"
+model = "qwen35-0_8b"
+class = "identical"
+vars = { base_yaml = "examples/sft/qwen35/qwen35-text-lora-bf16.yaml", steps = "30" }
+set = { sequence_len = "32768", per_device_train_batch_size = "1", gradient_accumulation_steps = "4" }
+a = { env = { SUROGATE_GDN_VARLEN = "1", SUROGATE_OUTER_CAPTURE_MAX_DOCS = "256" } }
+b = { env = { SUROGATE_GDN_VARLEN = "1", SUROGATE_OUTER_CAPTURE_MAX_DOCS = "256", SUROGATE_FORK_GDN_KEEP = "1" } }
+b_expect = ['\[fork T133\] keep GDN: layer \d+ kept']
+b_reject = ['\[fork T133\] keep GDN: layer \d+ ran inside a CUDA graph capture', '\[fork T133\] keep GDN: off in this run', "run upstream's per-document loops"]
+primary = "step_ms"
+reads = ["step_ms", "tok_s", "peak_mib", "gdn_kept", "wall_s"]
+expect = [{ metric = "step_ms", max_delta = -300.0 }]
+refute = [{ metric = "step_ms", verdict = "worse" }]
+pass = "30 步 loss 与梯度范数逐位相同；gdn_kept = 18；步时间每步至少 −300 ms（GA = 4，每行估计 −0.10 到 −0.20 s，取下端的 3/4，未测量）；显存峰值多出约 11.26 GiB（文档上限 256 时每层 H 为 767 个 chunk 槽 383.5 MiB，每层共 640.5 MiB，按代码计算）而不 OOM。GSM8K 的文档短，一行 32k 约 100 多个文档，所以两侧都把文档上限设为 256，T102 的栈预留也按它算。"
+refute_text = "loss 或梯度范数不逐位相同：同 T133-0.8b；步时间不变短或不到 −300 ms：否定 6–9% 的估计（记下串行 fwd_h 在 nsys 里的实际时间，它是估计里最不确定的输入）；日志有 not kept 的行：一部分层放不下（gdn_kept 少于 18），按保留的层数折算再比较，或降低余量再测；A 或 B 日志有 run upstream's per-document loops：文档数超过了 256 或栈不够，结论无效。"
+reads_text = "日志的 [fork T133] keep GDN: layer N kept 行里每层的 MiB 与 chunk 槽数；nsys 的 gdr_vl_fwd_h 次数与时间：人工。"
+priority = 3
+est_s = 1500

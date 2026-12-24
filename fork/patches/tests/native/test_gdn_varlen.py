@@ -12,7 +12,9 @@ without a GPU.
    multiples, documents that are not, empty documents in the middle and empty padded slots at the end.
 3. The metadata kernel flags a layout the plan cannot run (more documents than the plan's count, a document crossing
    a row, a decreasing list, a chunk count past the capacity) instead of computing a wrong answer.
-4. Launch counts and buffer sizes of the plan; the geometry's refusals.
+4. Launch counts and buffer sizes of the plan; the geometry's refusals. Ledger T133: the backward on the forward's
+   H and VNew (plan_backward(kept_h), gdr_vl_fwd_h left out, every other buffer poisoned) equals the recomputing
+   backward bit for bit in every case of (2), and its plan is the backward without exactly that launch.
 5. (Needs only Triton's CUDA backend, no GPU.) Each varlen kernel compiled for sm_120 with its per-document kernel's
    configuration runs the same floating-point operations in the same LLVM IR order as the per-document kernel.
 
@@ -181,7 +183,10 @@ def test_varlen_plan_equals_per_document_bits(plan_bin, name):
         for out, err in row["rel_err_fp64"].items():
             assert err < 0.05, (where, out, err)
         # One launch per stage, whatever the number of documents.
-        assert row["launches"] == {"forward": 8, "backward": 12}, where
+        assert row["launches"] == {"forward": 8, "backward": 12, "backward_kept": 11}, where
+        # Ledger T133: the backward on the training forward's H and VNew (no gdr_vl_fwd_h, every other buffer
+        # poisoned) gives the recomputing backward's bits.
+        assert row["kept_equal"] and all(row["kept_equal"].values()), (where, row["kept_equal"])
 
 
 # ------------------------------------------------------------------------------------------- 3. refusals
@@ -248,6 +253,31 @@ def test_launch_counts_and_buffers(plan_bin):
     assert grids["gdr_vl_fwd_h"] == [4, 64 * 16, 1] and grids["gdr_vl_bwd_dhu"] == [4, 64 * 16, 1]
     assert grids["gdr_vl_fwd_o"] == [2, p["NT_cap"], 16] and grids["gdr_vl_bwd_dqkwg"] == [2, p["NT_cap"], 16]
     assert grids["gdr_vl_indices"] == [65, 1, 1] and grids["gdr_vl_metadata"] == [1, 1, 1]
+
+
+def test_kept_backward_is_the_backward_without_fwd_h(plan_bin):
+    """Ledger T133: plan_backward(kept_h) is plan_backward with exactly the recomputed gdr_vl_fwd_h left out, at
+    Qwen3.5-0.8B shapes; the forward's fwd_h launch writes H and VNew with the same kernel, grid and arguments the
+    dropped launch has, except the final-state pointer and ht_row (the Ht store only, masked by K_ht in the kernel)."""
+    rc, p = plan(plan_bin, 1, 32768, 16, 128, 128, 64, 32, 64, 32, 64, 0.0883883476)
+    assert rc == 0
+    full, kept = p["backward"], p["backward_kept"]
+    fwd_h = [i for i, s in enumerate(full) if s["kernel"] == "gdr_vl_fwd_h"]
+    assert len(fwd_h) == 1 and not any(s["kernel"] == "gdr_vl_fwd_h" for s in kept)
+    assert kept == full[: fwd_h[0]] + full[fwd_h[0] + 1 :]
+    (fwd,) = [s for s in p["forward"] if s["kernel"] == "gdr_vl_fwd_h"]
+    dropped = full[fwd_h[0]]
+    assert fwd["grid"] == dropped["grid"]
+    differ = [i for i, (a, b) in enumerate(zip(fwd["args"], dropped["args"])) if a != b]
+    assert differ == [7, 10], differ  # ht (Ht vs Scratch) and ht_row (T vs 0)
+    assert fwd["args"][10] == ["i32", 32768] and dropped["args"][10] == ["i32", 0]
+    # H and VNew are what the backward kernels after the prefix read; the kept plan writes neither.
+    uses_h = [
+        s["kernel"]
+        for s in kept
+        if s["kind"] == "launch" and any(a[:2] in (["ptr", "H"], ["ptr", "VNew"]) for a in s["args"])
+    ]
+    assert uses_h == ["gdr_vl_bwd_dqkwg"]
 
 
 def test_capacity_bound_holds_for_random_layouts(plan_bin):
@@ -837,6 +867,8 @@ def test_gpu_bits_qwen35_shapes(plan_bin):
         assert row["status"] == [0, 0], i
         assert all(row["bit_equal"].values()), (i, row["bit_equal"])
         assert all(row["replay_equal"].values()), (i, row["replay_equal"])
+        # T133 on the tensor cores: the backward on the forward's H and VNew gives the recomputing backward's bits.
+        assert row["kept_equal"] and all(row["kept_equal"].values()), (i, row["kept_equal"])
         assert not any(row["nan"].values()), (i, row["nan"])
         for out, err in row["rel_err_fp64"].items():
             assert err < 0.05, (i, out, err)

@@ -34,6 +34,7 @@ function(surogate_fork_configure_common target)
         "${SUROGATE_FORK_NATIVE_DIR}/src/lmhead_passes.cu")
     target_sources(${target} PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/src/keep_attention_dispatch.cpp")   # T117: kept att/lse
     target_sources(${target} PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/src/keep_gemm_dispatch.cpp")   # T130: kept projection outputs
+    target_sources(${target} PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/src/gdn_keep_dispatch.cpp")   # T133: kept GDN o, H, VNew
     target_sources(${target} PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/src/moe_lean_saves_dispatch.cpp")   # T132: MoE X/A rematerialized
     # T110: per-tensor FP8 GEMM on the unit-scale block-scaled instruction (kernels.cpp's dispatcher calls it)
     target_sources(${target} PRIVATE

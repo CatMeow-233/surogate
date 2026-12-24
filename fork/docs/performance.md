@@ -46,6 +46,7 @@
 | [prompt 注意力的 tile 从最长的开始](#prompt-注意力的-tile-从最长的开始ledger-t129) | T129 |
 | [回放直接用前向保留的 qkv、注意力输出投影与 gate/up](#回放直接用前向保留的-qkv注意力输出投影与-gateupledger-t130) | T130 |
 | [不开重计算时 MoE 层在反向重建 X 与 A](#不开重计算时-moe-层在反向重建-x-与-aledger-t132) | T132 |
+| [Qwen3.5 GDN 训练保留前向的 o、H 与 VNew](#qwen35-gdn-训练保留前向的-oh-与-vnewledger-t133) | T133 |
 
 尚未实现的改进项、要先在 5090 上跑的零代码实验和研究中发现的缺陷见[性能路线图](perf-roadmap/README.md)（2026 年 10 月无 GPU 的效率研究，按收益排序，标出各项在本分支的状态）。
 
@@ -3404,3 +3405,69 @@ SUROGATE_FORK_MOE_LEAN_SAVES=1 surogate sft config.yaml
 确认：先跑 T132-compile（`test_moe_lean_saves_gpu.py` 两项通过、没有跳过）；第二次的日志有 `[fork T132] MoE lean saves: on, 22 of 22 routed-expert layers ...` 一行；20 步的 loss 与梯度范数逐位相同；显存峰值少 2 GB 以上（估计 2.77 GB）；步时间在 ±2% 内。时间收益用 T132-replay 量：A 写死 `recompute: true`、B 写死 `recompute: false` 并打开开关，这正是 auto 翻转时两边跑的东西，不靠探测的结果；每步应短 200 ms 以上（GA=4，估计每个 micro-step 少 75–105 ms）。T132-auto 两侧都用 `recompute: auto`，只检查 B 的 `[recompute: auto]` 一行选 false，并用 `auto_true` 记下 A 的决定，不判断时间：按上面的估计，通常 A 也选 false，这时收益只有显存，不是否定。要在卡上看到翻转本身，把 A 那一行的 min free 记为 F（MiB），两侧都设 `SUROGATE_FORK_RECOMPUTE_AUTO_MARGIN_MIB` 为 F 加约 1400（省下的 2.77 GB 的一半）再跑一次 T132-auto，A 应选 true、B 应选 false（手动，两步）。
 
 否定：T132-compile 列出没有形状规则的输出（开关打开时编译会抛出）；loss 或梯度范数不逐位相同（重建没有写出前向的字节：gather 下标被覆盖、或这个配方的 SwiGLU 不走二维路径）；显存峰值不降（保存列表之外还有别处保留 X 和 A，例如 SaveForBwd 的区域没有跟着缩小）；步时间变长超过 2%（重建比省下的复制贵）；T132-replay 的步时间不变短（否定回放时间的估计）；auto 仍选 true（省下的 2.77 GB 不够，记录探测写出的空闲显存；开关关闭时 auto 已经选 false 不算否定，只是收益只有显存）；日志写 `0 of 22`（真实的反向图与测试里的模型不同，需要重新看反向规则）。
+
+## Qwen3.5 GDN 训练保留前向的 o、H 与 VNew（ledger T133）
+
+ledger T133，开关 `SUROGATE_FORK_GDN_KEEP=1`（也认 `on`），默认不设（空、`0`、`off` 同样是关，走 T102 原来的路径；每个进程读一次；别的取值在建执行器时（`GraphExecutor::init_compiled_execution`）抛出 `std::invalid_argument`，消息里写出变量名）。余量 `SUROGATE_FORK_GDN_KEEP_MARGIN_MIB`，默认 max(2 GiB, 卡的 6%)（T93、T117 的规则），不是十进制的 MiB 整数时同样在建执行器时抛出。只在 T102 的 varlen 计划运行时起作用（`SUROGATE_GDN_VARLEN=1`、有文档边界、没有 sequence chunk、没有初始状态与最终状态梯度、不是 MoE rollout parity、不是 decode），并且要有 LoRA（全量微调的优化器状态在第一次前向之后才分配，会落进槽占掉的显存；没有 LoRA 时日志写一行 `[fork T133] keep GDN: off in this run: no LoRA`）。来源：性能分析的工作包 P18（想法 N3i-2，按审查的更正：除了 H 还要保留 VNew）。
+
+### 做什么，为什么
+
+T102 打开、重计算开启时，`chunk_gated_delta_rule` 的前向 6 个 kernel（cumsum、kkt、solve_tril、wy、fwd_h、fwd_o）在前向跑一次，在回放里再跑一次（这个 op 不在 T31 可以跳过的列表里；模块保存的每层 `out` 是 out_proj 之后的混合器输出，不是核心的 o）；反向 op 又先重算 cumsum、kkt、solve_tril、wy_fwd 与串行的 fwd_h（`gdn_varlen.h` 的 `plan_backward`）。所以前向的中间结果每个 micro-step 算三次，沿全部 chunk 的串行递推跑三次（再加反向自己的 dh 递推）。
+
+开关打开时（代码在 `fork/native/include/surogate_fork/gdn_keep.h` 与 `fork/native/src/gdn_keep_dispatch.cpp`）：
+
+- 训练前向（`ExecutionMode::Forward`、保存开着、LoRA 运行状态接着，也就是后面跟着反向的前向；与 T117 的判断相同）：T102 的执行器把计划里的 H 与 VNew 直接绑到这一层的槽上（零复制；栈上的临时缓冲照样分配、只是不用，所以 T20 预热量到的栈与 T102 按剩余栈的判断都和不开开关时一样），计划跑完再把 o（只在重计算开启时）与最终状态 Ht 复制进槽。
+- 回放：`dispatch_gated_delta_rule_common` 在 L2 norm 之前调用 `fork_gdn_keep_restore`，槽里有这一层这次前向的记录时把 o 与 Ht 复制回 op 的输出并返回，一个 GDN kernel 也不启动（L2 norm 的临时缓冲也不分配）。
+- 反向：反向 op 在 T102 的调用之前告诉执行器这是哪一层（`fork_gdn_keep_backward_layer`），T102 的反向计划用 `plan_backward(kept_h)`：前缀里去掉 `gdr_vl_fwd_h`，H 与 VNew 绑到槽上；chunk 并行、便宜的 cumsum、kkt、solve_tril、wy_fwd 照旧重算（反向要读 GCum、Ai 与 W）。
+
+结果：每个 micro-step 少一次完整的 GDN 前向（回放）与反向里的一次串行 fwd_h；串行递推从 4 次变成 2 次（前向的 h、反向的 dh）。重计算关闭时没有回放，只剩反向的那一半，o 不保留。
+
+槽：每个 GDN 层一块 `[o | Ht | H | VNew]`（每段 256 字节对齐），在第一次不在捕获中的训练前向（`train_step_graphed` 的即时预热，或 split-attention 前向里即时运行的 GDN op）`cudaMalloc`，前提是分配之后空闲显存仍不少于余量；放不下的层照旧重算（日志写 `not kept`，之后不再尝试）。H 按 max(N, `bound_documents()`) 个文档的 chunk 容量分配（T102 的公式 `min(tokens, ceil(tokens/64) + N − 1)`，默认上限 64 个文档，跟着 `SUROGATE_OUTER_CAPTURE_MAX_DOCS`），所以文档数不超过 graph 上限时槽的大小不随 micro-step 变化；文档更多时按 T117 的规则另分配一块（旧块保留，捕获用过的块不搬家）。槽的记账就是 T117 的 `Book`，另加每次记录的几何（B、T、H、K、V、N）：评估只让记录失效；捕获走到记录点却没有槽、或之后可能跟反向却不记录的前向（DPO 参考前向）在捕获里出现时，这一层在这次运行里不再保留（日志一行 `ran inside a CUDA graph capture`）；每次训练前向都写它放得下的那块，所以捕获的恢复与反向读到的总是最新的前向。
+
+### 结果是否相同
+
+逐位相同（在回放重现前向输入的配方上，T117 依赖的同一个重计算约定）。理由：保留的 H 与 VNew 是训练前向的 `gdr_vl_fwd_h` 写的；反向去掉的那次启动是同一个 kernel、同样的网格与参数，只差最终状态的指针与 `ht_row`，二者只控制 Ht 的写入（`gdn_varlen_kernels.py` 里用 `K_ht` 屏蔽，不是分支），输入来自同样的张量、经同样的确定性 kernel（L2 norm、cumsum、kkt、solve_tril、wy_fwd，没有原子操作）。回放恢复的 o 就是回放的 `fwd_o` 会写出的字节。回放不逐位重现前向输入时，反向读到的是前向真正用过的 o、H 与 VNew（这时结果与不开开关不同，卡上的条目会看出来）。
+
+### 显存与收益（估计，未在 RTX 5090 上测量）
+
+| 配置 | 每层的槽 | 18 个 GDN 层 |
+|---|---|---|
+| Qwen3.5-0.8B，一行 32k（B = 1），重计算开 | o 128 + Ht 1 + H 287.5（575 个 chunk 槽）+ VNew 128 = 544.5 MiB | 9.57 GiB |
+| 同上，重计算关 | 416.5 MiB | 7.32 GiB |
+| 0.8B 例子（2 × 4096 token），重计算开 | 32 + 2 + 95.5（191 个 chunk 槽）+ 32 = 161.5 MiB | 2.84 GiB |
+
+（按代码计算，`test_gdn_keep.py` 检查。）代价还有每层每个 micro-step 两次 128 MiB 的设备内复制（记录 o、恢复 o），18 层约 9 GB 读写，在 1.5–1.6 TB/s 下约 6 ms/行。
+
+时间（性能分析用 L-N3 的 q35 模型、审查更正后的数字，都是估计）：一次 GDN 前向约 0.028–0.057 s 的 FLOP（1.70e12，按 60–30 TF/s）、加上串行递推 18 × 384 × 2–4 µs = 0.014–0.028 s、加上约 0.025–0.044 s 的字节；跳过回放省一次完整的前向，跳过反向的 fwd_h 约省半次前向的 FLOP 与字节加一次串行递推。合计约 −0.10 到 −0.20 s 每个 32k 行，是 Qwen3.5-0.8B 在配置 B（1.72–2.36 s/行）的 6–9%；重计算关闭时约 −0.035 到 −0.075 s。0.8B 例子每个 micro-step 只有 8192 token，GDN 的工作按 token 线性，收益约为 32k 一行的四分之一。串行步时间 2–4 µs 是最不确定的输入。待 RTX 5090 实测。
+
+### 与已有开关的组合
+
+- T102：前提。T103（整步 CUDA graph）：预热是即时的，槽在那里分配，整步捕获记录进已有的块；`SUROGATE_DSL_GRAPH_SKIP_WARMUP=1` 时第一次训练前向就是捕获，所有层都被标记，T133 不起作用（日志一行）。
+- T117（注意力的槽）与 T130（投影输出的槽）：三者都按自己的余量用空闲显存。T130 在第一次前向之前定计划、先分配；T117 与 T133 在前向中按层的顺序分配，先到先得，后面的层可能 `not kept`。三者一起时把余量调大或缩短行。
+- T100：开关、T102 与 LoRA 都开着时 micro-batch 规划保持配置的切分（探测会量到槽压下来的余量；`micro_batch_auto.blockers`）。
+- 原生 co-located GRPO 的 serve 路径：与 T117 一样在构建 trainer 之前删掉这个变量并打印一行 `[fork T133] ... is turned off`（`surogate/_fork/keep_attention.py`）。
+- T31：从不跳过 GDN op；打开 T133 时回放里这个 op 只做复制。T93：探测训练器同样走这条路径。
+
+### 没有做的部分
+
+- 再保留 W 与 U、跳过整个反向前缀：多 4.5 GiB，省下的是 chunk 并行、便宜的 kernel，没有做。
+- 回放里 GDN op 之前的 op（q、k、v、g、β 的投影与卷积）照旧重算：它们是反向 op 的输入。
+
+### 本机检查
+
+- `fork/patches/tests/native/test_gdn_varlen.py`：Triton 解释器里在每个已有的布局上，先跑前向、再跑重算的反向，然后把除了 op 输入与 `cu_seqlens` 之外的缓冲全部重新填成 NaN/−7、只放回前向的 H 与 VNew，跑 `plan_backward(kept_h)`：dq、dk、dv、dg、dβ 与重算的反向逐位相同（启动数 8 / 12 / 11）；Qwen3.5-0.8B 形状下 kept 计划恰好是反向计划去掉 `gdr_vl_fwd_h` 那一步，被去掉的那次与前向的 fwd_h 只差第 7、10 个参数（Ht 指针、`ht_row`），去掉之后只有 `gdr_vl_bwd_dqkwg` 读 H 与 VNew。有 GPU 时 `test_gpu_bits_qwen35_shapes` 在张量核心上做同样的比较。
+- `fork/patches/tests/native/test_gdn_keep.py`：主机编译器编译 `gdn_keep.h`（探针 `fork/native/tests/host/gdn_keep_probe.cpp`）：开关与余量的取值与拒绝；上表的槽字节（与按公式的计算比较）、各段对齐且不重叠、chunk 容量覆盖 T102 的 NT_cap；路由表与 Python 的 oracle 相同；按执行器真实顺序驱动 `Keeper`（前向记录、回放恢复、反向读取，评估、不记录的前向、CUDA graph 捕获与重放；捕获的模型是“决定在捕获时定下、重放时不运行主机代码”）：即时的步每层都恢复并走 kept 反向，预热之后的整步捕获每层都保留，没有预热的捕获标记所有层，150 个随机顺序里从不读到不是最近一次训练前向写的块；hook 的位置与声明的固定。`test_micro_batch_auto.py` 与 `test_keep_attention_colocate.py` 覆盖 Python 一侧。
+- 用 `compile_commands.json` 的真实命令编译了 `gdn_keep_dispatch.cpp`、`gdn_varlen.cpp`、`gated_delta_rule.cpp` 与 `graph_executor.cpp`（都通过）。没有链接整个库，也没有在 GPU 上运行。
+
+### RTX 5090 上的检查
+
+```bash
+.venv/bin/python -m pytest -q -p no:cacheprovider fork/patches/tests/native/test_gdn_varlen.py fork/patches/tests/native/test_gdn_keep.py
+fork/dev card run --ids T133-0.8b,T133-0.8b-32k
+# 手动：同一配置跑两次，只差 SUROGATE_FORK_GDN_KEEP（两侧都开 T102）。
+SUROGATE_GDN_VARLEN=1 surogate sft config.yaml
+SUROGATE_GDN_VARLEN=1 SUROGATE_FORK_GDN_KEEP=1 surogate sft config.yaml
+nsys profile -t cuda --stats=true ...   # 两侧各一次：gdr_vl_* 的次数与时间
+```
+
+确认：两个 pytest 文件全部通过、没有跳过（含 GPU 上的 kept 一项）；loss 与梯度范数逐位相同；日志有 `[fork T133] keep GDN: layer N kept` 的行，数目等于 GDN 层数（18），没有 `ran inside a CUDA graph capture`、`not kept` 与 `off in this run` 的行；nsys 中每个 micro-step 的 `gdr_vl_fwd_h` 从每层 3 次变成 1 次、`gdr_vl_fwd_o` 从 2 次变成 1 次；步时间在噪声之外变短（32k 一行估计 −0.10 到 −0.20 s，6–9%；例子配置约四分之一）；显存峰值多出上表的量而不 OOM。否定：loss 或梯度范数不逐位相同（回放没有重现 GDN 的输入，或前向与反向的 fwd_h 在卡上不确定：先看 `test_gpu_bits_qwen35_shapes` 的 kept 一项）；步时间不变短或变长（复制与额外显存压力抵掉了省下的 kernel，否定这里的估计）；nsys 里 fwd_h 的次数没有变（槽没有被用上，看日志里的 `not kept` 与捕获那一行）。日志有捕获那一行时结论无效而不是否定（第一次训练前向就被捕获了）。

@@ -274,6 +274,13 @@ void CompiledExecutor::dispatch_gated_delta_rule_common(const CompiledOp& op, co
     const int BH = static_cast<int>(B * H);
     cudaStream_t stream = mRunState.MainStream;
 
+    // fork ledger T133: the replay copies back the kept o and final state and runs no GDN kernel
+    if (fork_gdn_keep_restore(op_layer_idx(op), initial_state != nullptr, out_val, state_val)) {
+        if (!op.outputs.empty() && !op.outputs[0].name.empty()) store_tensor(op.outputs[0], *out_ptr);
+        if (op.outputs.size() > 1 && !op.outputs[1].name.empty()) store_tensor(op.outputs[1], *final_state_ptr);
+        return;
+    }
+
     // Optional L2 normalization of q and k (Qwen3.5 requires this)
     const bool use_l2norm = op.attrs.use_qk_l2norm_in_kernel;
     void* q_eff = q.Data;
@@ -765,6 +772,7 @@ void CompiledExecutor::dispatch_chunk_gated_delta_rule_backward(const CompiledOp
         if (debug_replay) fprintf(stderr, "[GDR_BWD] l2norm path complete\n");
     }
 
+    fork_gdn_keep_backward_layer(op_layer_idx(op));  // fork ledger T133: the layer whose kept H/VNew T102 may read
     // fork T102: SUROGATE_GDN_VARLEN=1 runs packed documents as one launch per stage, also under graph capture.
     const bool fork_varlen =
         !mOptions.MoeRolloutParity &&

@@ -24,6 +24,7 @@
 #include "surogate_fork/frozen_base_storage.h"  // fork T113
 #include "surogate_fork/keep_attention.h"  // fork T117
 #include "surogate_fork/replay_live_mask.h"  // fork ledger T131
+#include "surogate_fork/gdn_keep.h"  // fork ledger T133
 
 #include <algorithm>
 #include <cctype>
@@ -956,6 +957,7 @@ const LayerForwardPlan* GraphExecutor::forward_plan(int layer_idx) const {
 
 void GraphExecutor::init_compiled_execution() {
     surogate_fork::replay_live_mask::validate_switches();  // fork ledger T131: a wrong value fails here, not at a replay
+    surogate_fork::gdn_keep::validate_switches();  // fork ledger T133: a wrong value fails here, not at the first GDN op
     mCompiler = std::make_unique<GraphCompiler>(mModule, mConfig, mOptions, mWeights, mGrads);
     mCompiledExecutor = std::make_unique<CompiledExecutor>(mRunState, mWeights, mGrads, mConfig, mOptions);
 

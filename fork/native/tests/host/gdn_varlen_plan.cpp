@@ -1,6 +1,6 @@
-// Fork-owned (ledger T102). Prints the varlen gated delta rule plan of surogate_fork/gdn_varlen.h as
-// JSON, so fork/patches/tests/native/test_gdn_varlen.py can run the exact launches the executor
-// issues (in the Triton interpreter) and check its buffer sizes. Host only, no CUDA.
+// Fork-owned (ledger T102; the backward_kept plan is T133's). Prints the varlen gated delta rule plan of
+// surogate_fork/gdn_varlen.h as JSON, so fork/patches/tests/native/test_gdn_varlen.py can run the exact
+// launches the executor issues (in the Triton interpreter) and check its buffer sizes. Host only, no CUDA.
 //
 // usage: gdn_varlen_plan B T H K V N BV_h BV_o BV_dhu BK_bwd scale
 //        gdn_varlen_plan route B T H K V N BV_h BV_o BV_dhu BK_bwd backward free_stack_bytes capturing
@@ -116,6 +116,8 @@ int main(int argc, char** argv) {
         print_plan("forward", gv::plan_forward(g, scale));
         std::printf(",\n");
         print_plan("backward", gv::plan_backward(g, scale));
+        std::printf(",\n");
+        print_plan("backward_kept", gv::plan_backward(g, scale, true));  // T133: H/VNew kept from the forward
         std::printf("}\n");
     } catch (const std::exception& e) {
         std::printf("{\"error\": \"%s\"}\n", e.what());

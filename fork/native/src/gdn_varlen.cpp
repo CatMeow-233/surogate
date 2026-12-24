@@ -21,6 +21,7 @@
 
 #include "runtime/dsl/dsl_run_state.h"
 #include "runtime/jit/jit_kernel.h"
+#include "surogate_fork/gdn_keep.h"  // T133
 #include "surogate_fork/gdn_varlen.h"
 #include "utilities/stack.h"
 #include "utilities/utils.h"
@@ -233,7 +234,15 @@ bool CompiledExecutor::fork_gdn_varlen_forward(const Tensor& qk,
         mTemps.push_back(t);
         bind(b, t.Data);
     }
+    // Ledger T133: a training forward writes H and VNew straight into the layer's kept slot (the stack temporaries
+    // stay allocated, so the stack layout is the one without the switch) and copies o and Ht there after the plan.
+    std::byte* kept = fork_gdn_keep_record_slot(geo);
+    if (kept) {
+        const auto l = surogate_fork::gdn_keep::layout(geo, mRecomputeEnabled);
+        bind(gv::Buf::H, kept + l.h_off()), bind(gv::Buf::VNew, kept + l.vnew_off());
+    }
     mForkGdnVarlen->run(gv::plan_forward(geo, scale), geo, bufs, mRunState.MainStream, mRunState.cublas_handle());
+    fork_gdn_keep_record_done(kept, out, final_state, geo);
     return true;
 }
 
@@ -279,7 +288,16 @@ bool CompiledExecutor::fork_gdn_varlen_backward(const Tensor& d_out,
         mTemps.push_back(t);
         bind(b, t.Data);
     }
-    mForkGdnVarlen->run(gv::plan_backward(geo, scale), geo, bufs, mRunState.MainStream, mRunState.cublas_handle());
+    // Ledger T133: with the training forward's H and VNew kept for this layer, the backward reads them and does not
+    // launch the recomputed gdr_vl_fwd_h.
+    const std::byte* kept = fork_gdn_keep_backward_slot(geo);
+    if (kept) {
+        const auto l = surogate_fork::gdn_keep::layout(geo, mRecomputeEnabled);
+        bind(gv::Buf::H, const_cast<std::byte*>(kept + l.h_off()));
+        bind(gv::Buf::VNew, const_cast<std::byte*>(kept + l.vnew_off()));
+    }
+    mForkGdnVarlen->run(gv::plan_backward(geo, scale, kept != nullptr), geo, bufs, mRunState.MainStream,
+                        mRunState.cublas_handle());
     return true;
 }
 

@@ -3880,3 +3880,56 @@ tests = [
     "fork/patches/tests/native/test_moe_replay_saves.py",
 ]
 conflict_history = []
+
+[[topic]]
+id = "T133"
+title = "Qwen3.5 GDN training: the core output o, the chunk states H and VNew kept from the forward (T102's varlen plan)"
+commits = []
+switch = "SUROGATE_FORK_GDN_KEEP=1|on (default unset, empty, 0 or off: T102's path; read once per process, any other value throws std::invalid_argument naming the variable in GraphExecutor::init_compiled_execution, when the executor is built); SUROGATE_FORK_GDN_KEEP_MARGIN_MIB (default max(2 GiB, 6% of the card); not a decimal number of MiB: throws there too). Needs SUROGATE_GDN_VARLEN=1 and LoRA (one log line without LoRA). Bit-identical where the replay reproduces the forward's GDN inputs (the recompute contract T117 relies on): the kept H/VNew are what the dropped gdr_vl_fwd_h launch writes (same kernel, grid and arguments except the masked Ht store), the restored o what the replay's fwd_o writes. Costs a slot per GDN layer (Qwen3.5-0.8B at one 32k row: 544.5 MiB, 9.57 GiB for 18 layers) and two 128 MiB device copies per layer and micro-step, so it stays off by default until measured"
+# Package P18 (idea N3i-2, with the skeptics' correction that VNew must be kept as well as H). With T102's varlen plan
+# and recompute on, chunk_gated_delta_rule runs its six forward kernels in the forward, again in the replay (the op is
+# not on T31's list; the module's saved per-layer `out` is the mixer output after out_proj), and its backward reruns
+# cumsum, kkt, solve_tril, wy_fwd and the serial fwd_h (gdn_varlen.h plan_backward). With the switch the T102
+# executor (gdn_varlen.cpp) binds H and VNew of a training forward's plan to the layer's slot (zero-copy; the stack
+# temporaries stay allocated, so the stack the T20 warmup measures and T102's free-stack decision do not change) and
+# copies o (recompute on only) and Ht there after the plan; dispatch_gated_delta_rule_common calls
+# fork_gdn_keep_restore before the L2 norm, which in the replay copies o and Ht back and returns (no GDN kernel; the
+# L2 norm temporaries are not allocated); the backward op names its layer (fork_gdn_keep_backward_layer) before T102's
+# call, whose plan is plan_backward(kept_h) on the slot: the prefix without gdr_vl_fwd_h. The slot holds
+# [o | Ht | H | VNew]; H is sized for max(N, bound_documents()) documents (T102's capacity formula), so it keeps its
+# size while a micro-step's document count stays at most the graph cap. The bookkeeping (gdn_keep.h Keeper) is T117's
+# Book plus the geometry key of each record: an evaluation invalidates, a capture that reaches the record point
+# without a slot or a forward without record a backward can follow poisons, a captured block never moves; slots are
+# allocated at the first training forward outside a capture (the eager warmup of train_step_graphed, or the eager GDN
+# op of the split-attention forward) while the margin stays free. With recompute off only the backward half applies.
+# T100's planner keeps the configured split, and native co-located GRPO drops the switch on the serve path with T117's
+# (surogate/_fork/keep_attention.py). Estimate, not measured: -0.10 to -0.20 s per 32k row of Qwen3.5-0.8B (6-9%),
+# -0.035 to -0.075 s with recompute off. Not done: keeping W and U as well (skips the whole prefix, +4.5 GiB for
+# chunk-parallel kernels). GPU-unverified.
+files = [
+    "csrc/src/runtime/ops/gated_delta_rule.cpp",          # the restore call before the L2 norm and the layer call before T102's backward (shared with T102)
+    "csrc/src/runtime/executor/compiled_ops.h",           # a forward declaration, the store and two layer members, five members (shared with T34, T36, T37, T102, T117, T130, T132)
+    "csrc/src/runtime/executor/graph_executor.cpp",       # the include and the switch check in init_compiled_execution (shared with T1, T17, T18, T35, T113, T117, T130, T131, T132)
+]
+fork_files = [
+    "fork/native/cmake/fork_native.cmake",
+    "fork/native/include/surogate_fork/gdn_keep.h",
+    "fork/native/src/gdn_keep_dispatch.cpp",
+    "fork/native/include/surogate_fork/gdn_varlen.h",      # plan_backward(kept_h) (shared with T102)
+    "fork/native/src/gdn_varlen.cpp",                      # the slot binding in T102's executor (shared with T102)
+    "fork/native/tests/host/gdn_keep_probe.cpp",
+    "fork/native/tests/host/gdn_varlen_plan.cpp",          # prints backward_kept (shared with T102)
+    "fork/patches/tests/native/gdn_varlen_oracle.py",      # runs the kept backward (shared with T102)
+    "fork/patches/tests/native/test_gdn_keep.py",
+    "fork/patches/tests/native/test_gdn_varlen.py",        # the kept-backward bits (shared with T102)
+    "surogate/_fork/keep_attention.py",                    # the serve-path drop (shared with T117)
+    "surogate/_fork/micro_batch_auto.py",                  # the T133 blocker (shared with T100, T117, T121, T130)
+    "fork/patches/tests/native/test_micro_batch_auto.py",
+]
+tests = [
+    "fork/patches/tests/native/test_gdn_keep.py",
+    "fork/patches/tests/native/test_gdn_varlen.py",
+    "fork/patches/tests/native/test_micro_batch_auto.py",
+    "fork/patches/tests/grpo/test_keep_attention_colocate.py",
+]
+conflict_history = []

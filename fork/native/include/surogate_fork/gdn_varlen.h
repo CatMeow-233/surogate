@@ -379,7 +379,10 @@ inline Step axpy(Buf dst, Buf src, long src_off, long count) {
 /// Metadata, the zeroed buffers and the five forward kernels both directions start with (upstream's
 /// backward recomputes the forward intermediates the same way). ht_row: T to store each row's final
 /// state into Ht, 0 to store none (the backward's recompute; upstream sends it to a scratch buffer).
-inline void prefix(std::vector<Step>& p, const Geometry& g, bool forward) {
+/// fwd_h = false (T133's kept backward): H and VNew already hold what gdr_vl_fwd_h would write (the training
+/// forward's, kept), so the serial recurrence is not launched; the chunk-parallel kernels before it still run
+/// because the backward reads GCum, Ai and W (U is written by wy_fwd and then unused).
+inline void prefix(std::vector<Step>& p, const Geometry& g, bool forward, bool fwd_h = true) {
     const long ntc = g.NT_cap, H = g.H, NH = static_cast<long>(g.N) * g.H;
     p.push_back(
         launch("gdr_vl_metadata",
@@ -412,6 +415,7 @@ inline void prefix(std::vector<Step>& p, const Geometry& g, bool forward) {
                         ptr(Buf::GCum),
                         ptr(Buf::Cu),
                         ptr(Buf::Indices)}));
+    if (!fwd_h) return;
     p.push_back(launch("gdr_vl_fwd_h",
                        cdiv(g.V, g.BV_h),
                        NH,
@@ -453,12 +457,15 @@ inline std::vector<Step> plan_forward(const Geometry& g, float scale) {
 
 /// The backward op: DQ, DK, DV, DG, DB from DO (upstream's order of operations within a document;
 /// documents are disjoint, so running each stage for all of them at once changes no value).
-inline std::vector<Step> plan_backward(const Geometry& g, float scale) {
+/// kept_h (T133, surogate_fork/gdn_keep.h): H and VNew are bound to the training forward's kept bytes, and the
+/// recomputed gdr_vl_fwd_h is left out; every other step is the same, so the outputs are the same bits whenever
+/// the kept H/VNew are the bits that launch would write (same kernel, same inputs: the forward's).
+inline std::vector<Step> plan_backward(const Geometry& g, float scale, bool kept_h = false) {
     using namespace detail;
     std::vector<Step> p;
     const long ntc = g.NT_cap, H = g.H, NH = static_cast<long>(g.N) * g.H, th = g.tokens * g.H;
     p.push_back(memset(Buf::DHt, g));  // upstream's zero final-state gradient
-    detail::prefix(p, g, false);
+    detail::prefix(p, g, false, !kept_h);
     p.push_back(launch("gdr_vl_bwd_dv_local",
                        ntc,
                        H,
