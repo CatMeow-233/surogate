@@ -59,3 +59,16 @@ def test_the_hook_runs_before_the_trainer_is_built():
     hook = body.index("disable_under_sleeping_server(execution, logger)")
     assert body.index("execution = shared_execution(") < hook < body.index("trainer = GRPOTrainer(")
     assert len(re.findall(r"disable_under_sleeping_server\(", text)) == 1
+
+
+def test_without_env_it_edits_the_process_environment(monkeypatch, caplog):
+    """grpo_native_colocate passes no env: the switch is removed from os.environ itself."""
+    import os
+
+    monkeypatch.setenv(kc.ENV, "auto")
+    with caplog.at_level(logging.WARNING, logger="t117-colocate"):
+        assert kc.disable_under_sleeping_server("serve", LOG)
+    assert kc.ENV not in os.environ
+    monkeypatch.setenv(kc.ENV, "auto")
+    assert not kc.disable_under_sleeping_server("training", LOG)
+    assert os.environ[kc.ENV] == "auto"

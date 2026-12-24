@@ -2188,6 +2188,7 @@ fork_files = [
     "fork/patches/tests/grpo/test_sample_exclude.py",
     "fork/patches/tests/grpo/test_thor_env.py",
     "fork/patches/tests/grpo/test_thor_env_pool.py",
+    "fork/patches/tests/grpo/test_thor_env_units.py",
     "fork/patches/tests/grpo/test_thor_source_forms.py",
     "fork/docs/thor-grpo.md",
 ]
@@ -2195,6 +2196,7 @@ tests = [
     "fork/patches/tests/grpo/test_sample_exclude.py",
     "fork/patches/tests/grpo/test_thor_env.py",
     "fork/patches/tests/grpo/test_thor_env_pool.py",
+    "fork/patches/tests/grpo/test_thor_env_units.py",
     "fork/patches/tests/grpo/test_thor_source_forms.py",
 ]
 conflict_history = []

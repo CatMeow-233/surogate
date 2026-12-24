@@ -426,7 +426,7 @@ git log --oneline HEAD..MERGE_HEAD -- <文件>                # 上游改了什�
 - 文件：`surogate/grpo/orchestrator/buffer.py` 的 `Buffer.update` 一处（局部导入；`rewards = kept_group_rewards(...)`；返回 None 时 `continue`）；`surogate/grpo/orchestrator/grpo_orch.py` 的步循环两处（`compute_advantages` 之后局部导入并调用 `exclude_samples`；`asyncio.gather(*futures)` 之后 `results = drop_excluded(results, excluded)`，把被排除 rollout 的结果换成 None）。开关 `SUROGATE_GRPO_SAMPLE_EXCLUDE`、`SUROGATE_GRPO_SAMPLE_EXCLUDE_MIN_KEPT`，说明见 [thor-grpo.md](thor-grpo.md)。
 - 反向回放：没有做三方合并预演。merge base 到 upstream/main `33fc9573` 之间上游没有改 `buffer.py`，改过 `grpo_orch.py` 3 次（`17a82d18`、`a3980954`、`81f9cedc`），三处挂接点所在的行（`def update`、`advantages = compute_advantages(`、`results = await asyncio.gather(*futures)`）在 upstream/main 上仍然存在。
 - 解决：以上游为准，再把三处放回。前提：`Buffer.update` 仍按 `example_id` 分组、由平组判断决定一组是否进入 `rollout_buffer`；`compute_advantages` 仍按连续的 `rollouts_per_example` 个 rollout 分组；`results` 仍与 `train_rollouts` 一一对应，值为 None 时该 rollout 不产生样本。上游改了其中任何一点时按新代码调整 `grpo_sample_exclude.py`。上游自己提供“排除出基线”的过滤器时，比较两种做法，再决定是否删去 T75。
-- 测试：`fork/patches/tests/grpo/test_sample_exclude.py`（其中一个用例按语法树检查 `grpo_orch.py` 的挂接位置，挂接点移动后它会失败）、`fork/patches/tests/grpo/test_thor_env.py` 与 `fork/patches/tests/grpo/test_thor_env_pool.py`（`fork/dev test patches`；与 THOR 比较的用例需要 `THOR_ROOT` 指向 owner 的 THOR 检出目录，没有时跳过），以及上游的 `tests/grpo/test_buffer.py`。
+- 测试：`fork/patches/tests/grpo/test_sample_exclude.py`（其中一个用例按语法树检查 `grpo_orch.py` 的挂接位置，挂接点移动后它会失败；另一个从检出目录执行 `orchestrate()` 中从 `compute_advantages` 到 `exclude_samples` 的语句，开关关闭时必须得到上游的优势，参数顺序错了就失败）、`fork/patches/tests/grpo/test_thor_env.py`、`fork/patches/tests/grpo/test_thor_env_pool.py` 与 `fork/patches/tests/grpo/test_thor_env_units.py`（`fork/dev test patches`；与 THOR 比较的用例需要 `THOR_ROOT` 指向 owner 的 THOR 检出目录，没有时跳过），以及上游的 `tests/grpo/test_buffer.py`。
 
 ### T85 长上下文的 MTP 图预留（`SUROGATE_FORK_SERVE_MTP_GRAPH_MIB=N`，默认关闭）
 
@@ -523,7 +523,7 @@ git log --oneline HEAD..MERGE_HEAD -- <文件>                # 上游改了什�
 - 文件与位置，五处都是对 `surogate/_fork/grpo_phase_handoff.py` 的局部导入：`surogate/grpo/native_colocate.py` 中 `grpo_native_colocate` 开头的 `validate_configs(...)` 之后调用 `check_switches()`（拼错的 T104 或 T105 取值在建 trainer 与服务之前就报错），以及 `policy = SharedPolicy(...)` 之后、第一次 `policy.broadcast` 之前调用 `install_handoff`；`surogate/grpo/orchestrator/scheduler.py` 的 `_apply_policy_update` 里，`policy_waiter(self.inference_pool)` 不为 None 时等它，否则照上游 `wait_for_path`（与 T105 共用这个文件，互不相邻）；`surogate/grpo/orchestrator/grpo_orch.py` 中 `setup_training_batch_sender(...)` 之后用 `batch_sender(inference_pool, ...)` 包一层；`surogate/grpo/trainer.py` 的 `_setup_data` 里，上游设 `check_cancelled` 之后调用 `attach_receiver`（与 T6、T7、T10 共用这个文件）。原因与 5090 检查见 [performance.md](performance.md#co-located-grpo-阶段之间的空闲ledger-t104t105)。
 - 反向回放：还没有做；照“测量依据”的方法补上，记进 T104 的 `conflict_history`。
 - 解决：以上游为准，再把五处放回。上游改了 `rollouts.bin` 的路径或编码（`FileSystemTrainingBatchSender`、`BATCH_FILE_NAME`）、`SharedPolicy.broadcast` 写 STABLE 的方式、`SinglePacker.pack` 的等待循环或 `FileSystemTrainingBatchReceiver` 的起始步时，`test_phase_handoff.py` 的逐位比较会失败，按新代码改 fork 模块。上游自己改成事件驱动的交接时，比较两种做法，再决定是否删去 T104。
-- 测试：`fork/patches/tests/grpo/test_phase_handoff.py`（`fork/dev test patches`，不需要 GPU）。
+- 测试：`fork/patches/tests/grpo/test_phase_handoff.py`（`fork/dev test patches`，不需要 GPU；其中一个用例从检出目录执行 `grpo_orch.py` 中建立发送器的语句，`memory` 下批次必须进入打包器等待的信箱，挂接被删或参数换了位置时失败）。
 
 ### T105 批末不再发放多余的 rollout 组（`SUROGATE_FORK_GRPO_STOP_SURPLUS=1`，默认关闭）
 

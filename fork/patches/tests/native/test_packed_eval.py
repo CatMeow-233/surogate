@@ -326,3 +326,20 @@ def test_engine_premises():
         PackedStep.__dataclass_fields__
     )
     assert callable(RowPacker.add_batch) and callable(RowPacker.build)
+
+
+def test_the_runtime_ir_reaches_the_isolation_check(monkeypatch):
+    """packing_problem hands document_isolation_problem the IR of runtime_config, as production configs carry it."""
+    import json
+
+    from surogate.train import row_packing
+
+    monkeypatch.delenv("SUROGATE_ALLOW_UNVERIFIED_ROW_PACKING", raising=False)
+    monkeypatch.setattr(row_packing, "linear_attention_doc_boundaries", lambda: False)
+    positions = np.zeros((B, T), np.int32)
+    for op in ("chunk_gated_delta_rule", "mamba_ssm_scan"):
+        runtime = SimpleNamespace(doc_masking=True, dsl_ir_json=json.dumps({"ops": [{"op": "matmul"}, {"op": op}]}))
+        problem = packed_eval.packing_problem(wrapper([], oracle(), runtime_config=runtime), positions)
+        assert problem is not None and op in problem
+    plain = SimpleNamespace(doc_masking=True, dsl_ir_json=json.dumps({"ops": [{"op": "matmul"}]}))
+    assert packed_eval.packing_problem(wrapper([], oracle(), runtime_config=plain), positions) is None

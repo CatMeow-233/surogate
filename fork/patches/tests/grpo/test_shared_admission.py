@@ -423,3 +423,76 @@ def test_cancelled_rollouts_release_their_queue_place_and_lane(serve):
     # The queued call's connection closes with the running one's, so it is skipped
     # in the queue; were its lane free first, it would stop before its first step.
     assert summary["admission_disconnected_waiting"] + summary["admission_aborted_running"] == 2
+
+
+# -- latency and host cost, by counting -------------------------------------------------------------------------
+
+
+class CountingCondition:
+    """A condition whose wait runs a scripted event instead of blocking, and that counts notifications."""
+
+    def __init__(self, on_wait):
+        self.on_wait, self.waits, self.notified = on_wait, 0, 0
+
+    def wait(self, timeout=None):
+        self.waits += 1
+        self.on_wait()
+        return True
+
+    def notify_all(self):
+        self.notified += 1
+
+
+def bare_server(**state):
+    return SimpleNamespace(**(dict(sleeping=False, closed=False, active=0, capacity=1, model="base", adapter="policy")
+                              | state))
+
+
+@pytest.mark.parametrize("leave", ["admitted", "timeout", "training"])
+def test_a_waiter_that_leaves_the_queue_wakes_the_others(monkeypatch, leave):
+    """Without the notification the next waiter would sleep up to WAIT_POLL_S while a lane is free."""
+    for name in (shared_admission.QUEUE_ENV, shared_admission.ABORT_ENV):
+        monkeypatch.delenv(name, raising=False)
+    admission = shared_admission.Admission(dict(max_concurrency=1, pending_timeout_ms=60_000))
+    head = object()
+    admission.queue.append(head)  # another request waits ahead of this one
+    server = bare_server()
+    now = [0.0]
+    monkeypatch.setattr(shared_admission, "time", SimpleNamespace(monotonic=lambda: now[0]))
+
+    def on_wait():
+        if leave == "admitted":
+            admission.queue.remove(head)  # the head went to its lane and the lane came free again
+        elif leave == "timeout":
+            now[0] += 120.0
+        else:
+            server.sleeping = True
+
+    server.condition = CountingCondition(on_wait)
+    if leave == "timeout":
+        with pytest.raises(Exception, match="pending_timeout_ms"):
+            admission.wait(server, "policy")
+    else:
+        admission.wait(server, "policy")
+    assert server.condition.waits == 1 and server.condition.notified == 1
+    assert list(admission.queue) == ([] if leave == "admitted" else [head])
+
+
+def test_an_admitted_request_polls_its_socket_once_per_abort_interval(monkeypatch):
+    """check_client runs on every token; the socket is polled at most once per ABORT_CHECK_S."""
+    for name in (shared_admission.QUEUE_ENV, shared_admission.ABORT_ENV):
+        monkeypatch.delenv(name, raising=False)
+    now = [0.0]
+    monkeypatch.setattr(shared_admission, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    polls = []
+    monkeypatch.setattr(shared_admission, "peer_closed", lambda connection: polls.append(now[0]) or False)
+    admission = shared_admission.Admission(dict(max_concurrency=1))
+    admission.wait(bare_server(), "policy", connection=object())  # a free lane: admitted at once
+    assert polls == []
+    tokens = 1000
+    step = shared_admission.ABORT_CHECK_S / 10  # ten tokens per interval
+    for _ in range(tokens):
+        now[0] += step
+        admission.check_client()
+    assert 80 <= len(polls) <= 100  # about one poll per interval (float steps), not one per token
+    assert all(b - a >= shared_admission.ABORT_CHECK_S - 1e-9 for a, b in zip(polls, polls[1:]))

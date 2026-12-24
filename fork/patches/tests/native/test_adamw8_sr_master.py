@@ -322,3 +322,27 @@ def test_note_with_the_switch_on(monkeypatch):
     monkeypatch.setenv(note.ENV, "yes")
     with pytest.raises(ValueError):
         note.bf16_master_note(_config())
+
+
+class RecordingLogger:
+    def __init__(self):
+        self.lines = []
+
+    def info(self, message):
+        self.lines.append(("info", message))
+
+    def warning(self, message):
+        self.lines.append(("warning", message))
+
+
+def test_the_start_up_note_reaches_the_logger(monkeypatch):
+    """log_bf16_master_note as SFTConfig calls it: one line at the note's level, nothing when there is no note."""
+    monkeypatch.delenv(note.ENV, raising=False)
+    logger = RecordingLogger()
+    note.log_bf16_master_note(_config(), logger)
+    assert logger.lines == [note.bf16_master_note(_config())] and logger.lines[0][0] == "warning"
+    note.log_bf16_master_note(_config(learning_rate=2e-4), logger)
+    assert len(logger.lines) == 1
+    monkeypatch.setenv(note.ENV, "1")
+    note.log_bf16_master_note(_config(), logger)
+    assert logger.lines[1][0] == "info"

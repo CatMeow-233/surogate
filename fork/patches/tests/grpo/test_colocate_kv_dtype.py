@@ -111,3 +111,13 @@ def test_hook_runs_before_the_lanes_are_sized():
     assert colocate.index("apply_kv_dtype(settings") < colocate.index("resize_concurrency(trainer.trainer")
     shared = read("csrc/src/binding/py_serve_shared.cpp")
     assert shared.index('settings.contains("kv_cache_dtype")') < shared.index("GenerationService>(options)")
+
+
+def test_without_env_it_reads_the_process_environment(monkeypatch):
+    """grpo_native_colocate passes no env: the switch is read from os.environ."""
+    infer = SimpleNamespace(kv_cache_dtype="fp8")
+    monkeypatch.setenv(kd.ENV, "infer")
+    settings = {}
+    assert kd.apply_kv_dtype(settings, infer, "serve", LOG) == "fp8_e4m3" and settings == {"kv_cache_dtype": "fp8_e4m3"}
+    monkeypatch.delenv(kd.ENV)
+    assert kd.apply_kv_dtype({}, infer, "serve", LOG) is None

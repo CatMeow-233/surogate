@@ -401,3 +401,53 @@ def test_a_mistyped_switch_fails_before_the_trainer_is_built(monkeypatch, env, b
     with pytest.raises(ValueError, match=env):
         NC.grpo_native_colocate(SimpleNamespace(), SimpleNamespace(), SimpleNamespace())
     assert built == []  # nothing after the switch check ran: no checkpoint coordinator, no trainer, no server
+
+
+def test_the_packer_waits_on_the_mailbox_instead_of_spinning(tmp_path):
+    """While the expected step is missing, each take() blocks up to STOP_POLL_S rather than returning at once."""
+    manager = _manager(tmp_path, tmp_path / "run_default")
+    takes = []
+
+    class CountingMailbox(H.BatchMailbox):
+        def take(self, step, timeout):
+            takes.append(step)
+            return super().take(step, timeout)
+
+    mailbox = CountingMailbox()
+    stop = threading.Event()
+    rx = H.MemoryTrainingBatchReceiver(mailbox, 3, stop, manager=manager)
+    sender = H.MemoryTrainingBatchSender(tmp_path, mailbox)
+    try:
+        threading.Timer(0.2, lambda: sender.send(TrainingBatch(_samples(3), 3))).start()
+        (batch,) = _within(rx.receive, stop)
+        assert batch.step == 3
+        # 0.2 s of waiting against a 0.5 s poll: one blocking take, two if the timer fired late.
+        assert len(takes) <= 2, len(takes)
+    finally:
+        sender.close()
+
+
+@pytest.mark.parametrize("mode", ["memory", "fs"])
+def test_orchestrate_sets_up_its_sender_through_the_hook(monkeypatch, tmp_path, source_block, mode):
+    """orchestrate()'s sender setup, executed from the checkout: under memory the batches reach the mailbox the
+    packer waits on (without the hook the orchestrator would write files and the packer wait forever)."""
+    monkeypatch.setenv(H.ENV, mode)
+    policy = SimpleNamespace(version=-1, broadcast=Mock(), stop_event=threading.Event(), start_step=0)
+    handoff = H.install_handoff(policy, SimpleNamespace(output_dir=str(tmp_path)))
+    pool = NC.SharedInferencePool(SimpleNamespace(), policy)
+    config = SimpleNamespace(output_dir=str(tmp_path), rollout_transport=SimpleNamespace(type="filesystem"))
+    ns = dict(Path=Path, config=config, inference_pool=pool, setup_training_batch_sender=setup_training_batch_sender,
+              logger=SimpleNamespace(info=lambda message: None))
+    ns, _ = source_block("surogate/grpo/orchestrator/grpo_orch.py", "orchestrate",
+                         "training_batch_sender = setup_training_batch_sender(",
+                         "training_batch_sender = batch_sender(", ns)
+    sender = ns["training_batch_sender"]
+    try:
+        if mode == "memory":
+            assert isinstance(sender, H.MemoryTrainingBatchSender) and sender.mailbox is handoff.mailbox
+            sender.send(TrainingBatch(_samples(0), 0))
+            assert handoff.mailbox.pending() == [0]
+        else:
+            assert handoff is None and not isinstance(sender, H.MemoryTrainingBatchSender)
+    finally:
+        sender.close()
