@@ -187,11 +187,13 @@
 | `_surogate` | PRIVATE | `"${SUROGATE_FORK_NATIVE_DIR}/include"` | `fork/native/cmake/fork_native.cmake` |
 | `sinfer_ggml_columns_bench` | PRIVATE | `"${SUROGATE_FORK_NATIVE_DIR}/include"` | `fork/native/cmake/fork_native.cmake` |
 | `sinfer_ops` | PRIVATE | `"${SUROGATE_FORK_NATIVE_DIR}/include"` | `fork/native/cmake/fork_native.cmake` |
+| `sinfer_fp8_block_sm120` | PRIVATE | `"${SUROGATE_FORK_NATIVE_DIR}/include"` | `fork/native/cmake/fork_native.cmake` |
 | `sinfer_engine` | PRIVATE | `"${SUROGATE_FORK_NATIVE_DIR}/include"` | `fork/native/cmake/fork_native.cmake` |
 | `sinfer_sampler_fp32_wide_test` | PRIVATE | `"${SUROGATE_FORK_NATIVE_DIR}/include"` | `fork/native/cmake/fork_native.cmake` |
 | `sinfer_sampler_bounded_test` | PRIVATE | `"${SUROGATE_FORK_NATIVE_DIR}/include"` | `fork/native/cmake/fork_native.cmake` |
 | `sinfer_gqa_attention_test` | PRIVATE | `"${SUROGATE_FORK_NATIVE_DIR}/include"` | `fork/native/cmake/fork_native.cmake` |
 | `sinfer_gdn_fused_strips_test` | PRIVATE | `"${SUROGATE_FORK_NATIVE_DIR}/include"` | `fork/native/cmake/fork_native.cmake` |
+| `sinfer_fp8bs_streamk_test` | PRIVATE | `"${SUROGATE_FORK_NATIVE_DIR}/include"` | `fork/native/cmake/fork_native.cmake` |
 | `sinfer_nvfp4_generic_gemv_fused_test` | PRIVATE | `"${SUROGATE_FORK_NATIVE_DIR}/include"` | `fork/native/cmake/fork_native.cmake` |
 | `sinfer_fork_ggml_decode_fusion_test` | PRIVATE | `"${SUROGATE_FORK_NATIVE_DIR}/include"` | `fork/native/cmake/fork_native.cmake` |
 | `sinfer_executor_failure_lock_test` | PRIVATE | `"${SUROGATE_FORK_NATIVE_DIR}/include"` | `fork/native/cmake/fork_native.cmake` |

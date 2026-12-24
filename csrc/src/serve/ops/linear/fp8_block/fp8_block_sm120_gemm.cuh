@@ -18,7 +18,8 @@ using namespace cute;
 using sm90::Operands;
 
 // clang-format off
-template <bool WithResidual, bool PerRow, class MmaTileShape, class KernelSchedule, bool SwapAB>
+template <bool WithResidual, bool PerRow, class MmaTileShape, class KernelSchedule, bool SwapAB,
+          class TileScheduler = void> // fork ledger T141: the stream-K twin's scheduler; void is upstream's
 struct BlockwiseGemm {
   static constexpr bool kSwapAB = SwapAB;
   static constexpr bool kPerRow = PerRow;
@@ -81,7 +82,7 @@ struct BlockwiseGemm {
   >::CollectiveOp;
 
   using GemmKernel = cutlass::gemm::kernel::GemmUniversal<
-      Shape<int, int, int, int>, CollectiveMainloop, CollectiveEpilogue>;
+      Shape<int, int, int, int>, CollectiveMainloop, CollectiveEpilogue, TileScheduler>; // fork ledger T141
   using Gemm = cutlass::gemm::device::GemmUniversalAdapter<GemmKernel>;
 };
 
@@ -172,6 +173,9 @@ bool launch_blockwise(const Operands& o) {
     typename Gemm::Arguments args{cutlass::gemm::GemmUniversalMode::kGemm, problem, mainloop,
                                   epilogue, hw_info};
 
+    // fork ledger T141: the stream-K twin (fork/native/serve/fp8bs_streamk_wide.cu) runs with its own workspace.
+    if constexpr (requires { typename Def::ForkStreamK; }) { return Def::fork_run(args, o.stream); }
+
     // One adapter per instantiation and thread: initialize validates the arguments and sets the
     // kernel's shared-memory attribute; the persistent scheduler needs no workspace, and a
     // configuration that would ask for one declines rather than allocate under a capture.
@@ -188,5 +192,8 @@ bool launch_narrow(const Operands& o, bool residual, bool per_row);
 bool launch_mid(const Operands& o, bool residual, int tile_tokens);     // 32 or 64, block weights
 bool launch_mid_row(const Operands& o, bool residual, int tile_tokens); // 32 or 64, per-row weights
 bool launch_wide(const Operands& o, bool residual, bool per_row);
+// fork ledger T141: the 128-token tile on block-scaled weights with CUTLASS's stream-K scheduler
+// (fork/native/serve/fp8bs_streamk_wide.cu); `force` asks DecompositionMode::StreamK, else the heuristic.
+bool launch_wide_streamk(const Operands& o, bool residual, bool force);
 
 } // namespace sinfer::ops::detail::fp8_block::sm120
