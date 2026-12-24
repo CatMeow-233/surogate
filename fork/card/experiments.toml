@@ -6009,7 +6009,13 @@ compare = false
 warmup_runs = 0
 est_s = 300
 [workload.prompt-kv-split-bench.metrics]
-wall_s = { reader = "run", field = "wall_s", better = "none", kind = "info", unit = "s", label = "墙钟（kernel 时间见 stdout 的 BENCH 行）" }
+off_8b_us = { reader = "regex", source = "stdout", pattern = '^BENCH qwen3-8b history=32768 width=512 off_us=([\d.]+)', agg = "last", better = "none", kind = "info", unit = "us", label = "8B，32K 历史加 512 token，开关关" }
+on_8b_us = { reader = "regex", source = "stdout", pattern = '^BENCH qwen3-8b history=32768 width=512 off_us=[\d.]+ on_us=([\d.]+)', agg = "last", better = "none", kind = "info", unit = "us", label = "8B，32K 历史加 512 token，开关开" }
+off_9b_us = { reader = "regex", source = "stdout", pattern = '^BENCH qwen3\.5-9b history=32768 width=512 off_us=([\d.]+)', agg = "last", better = "none", kind = "info", unit = "us", label = "9B，32K 历史加 512 token，开关关" }
+on_9b_us = { reader = "regex", source = "stdout", pattern = '^BENCH qwen3\.5-9b history=32768 width=512 off_us=[\d.]+ on_us=([\d.]+)', agg = "last", better = "none", kind = "info", unit = "us", label = "9B，32K 历史加 512 token，开关开" }
+off_short_us = { reader = "regex", source = "stdout", pattern = '^BENCH qwen3-8b history=1000 width=512 off_us=([\d.]+)', agg = "last", better = "none", kind = "info", unit = "us", label = "8B，1000 token 历史（不拆），开关关" }
+on_short_us = { reader = "regex", source = "stdout", pattern = '^BENCH qwen3-8b history=1000 width=512 off_us=[\d.]+ on_us=([\d.]+)', agg = "last", better = "none", kind = "info", unit = "us", label = "8B，1000 token 历史（不拆），开关开" }
+wall_s = { reader = "run", field = "wall_s", better = "none", kind = "info", unit = "s", label = "墙钟（全部例子见 stdout 的 BENCH 行）" }
 
 [[experiment]]
 id = "T142-attn"
@@ -6017,19 +6023,15 @@ topic = "T142"
 title = "prompt 注意力的 KV 拆分：e4m3 缓存上 8B 与 9B 的 warm chunk（同一进程里 off_us 对 on_us），拆开时不逐位相同"
 source = "fork/docs/performance.md#短-prompt-chunk-的长-kv-历史拆到多个-ctaledger-t142"
 workload = "prompt-kv-split-bench"
-class = "different"
+mode = "record"
 needs = ["csrc/build-serve/serve_tests/sinfer_prompt_kv_split_test"]
 checks = [{ name = "ctest-t142", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_prompt_kv_split_test$", "--output-on-failure"], expect = '100% tests passed', reject = 'No tests were found|\*\*\*Skipped|The following tests did not run' }]
-b = { env = { SUROGATE_FORK_SERVE_GQA_PROMPT_KV_SPLIT = "1" } }
-b_expect = ['gqa prompt KV split \(ledger T142\): on \(wave rule\)', 'gqa prompt KV split \(ledger T142\): first split grid (enqueued eagerly|captured into a graph)']
-b_reject = ['gqa prompt KV split \(ledger T142\): an eligible launch runs unsplit']
-compare = false
-primary = "wall_s"
-reads = ["wall_s"]
-refute = [{ metric = "wall_s", verdict = "worse" }]
+a = { env = { SUROGATE_FORK_SERVE_GQA_PROMPT_KV_SPLIT = "1" } }
+# 同一个进程用测试钩子把每个例子关、开各跑一遍，所以只记录一次运行，不是 A/B。
+reads = ["off_8b_us", "on_8b_us", "off_9b_us", "on_9b_us", "off_short_us", "on_short_us", "wall_s"]
 pass = "ctest 通过（设备规则不拆的历史与上游逐位相同，只有第 0 段干活；应拆的历史与上游的位不同（设备真的拆了），对 float64 的最大误差不超过上游的 1.5 倍加 4e-3、RMS 不超过 1.1 倍加 1e-3；split_calls 与按本卡 SM 数和波数规则算出的 expected 相同（取的形状 eager 与捕获各拆一次、不取的为 0），declines 为 0；短历史捕获、长历史回放的图与 eager 逐位相同）；BENCH 行里 8B history=32768 width=512 的 on_us 比 off_us 至少少 10%，9B 同一行至少少 15%（估计，不是测量）；history=1000、history=2048 与 width=4096 的行不变慢超过 2%。"
 refute_text = "拆开的行 on_us 不少于 off_us（部分结果的读写或合并吃掉了收益，或一个 SM 上两个 CTA 并不比一个快），或不拆的行慢了 2% 以上（两个近乎空的启动比估计贵）：开关保持关闭。ctest 不通过（误差超界、应拆的历史与上游逐位相同、split_calls 与 expected 不同或 declines 不为 0、回放与 eager 不同、短历史的位与上游不同）：实现有缺陷，不能用；stderr 的 `an eligible launch runs unsplit: …` 一行说明是哪一步拒绝了拆分。"
-reads_text = "stdout 的 BENCH 行（每个例子一行 off_us 与 on_us，同一个进程、同一个开关值里用测试钩子切换）：人工比较；wall_s 只是整个测试的墙钟。"
+reads_text = "页面列出 8B、9B 的 warm chunk 与一个不拆的短历史，开关各自的 us；其余例子看 stdout 的 BENCH 行（off_us 与 on_us）。人工比较。"
 priority = 3
 est_s = 300
 
