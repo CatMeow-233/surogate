@@ -3,6 +3,7 @@
 #include "core/device.h"
 #include "ops/linear/nvfp4/nvfp4_config.h"
 #include "ops/linear/nvfp4/nvfp4_gemv.cuh"
+#include "surogate_fork/nvfp4_decode_pdl.cuh" // fork ledger T145
 #include "ops/linear_add/nvfp4/nvfp4_linear_add_epilogue.cuh"
 
 namespace sinfer::ops::detail {
@@ -14,6 +15,12 @@ void launch(const Tensor& x, const Weight& weight, Tensor& residual, cudaStream_
     constexpr int kBlocks = Geometry::kOutputRows / Schedule::kRowsPerCta;
     const float inverse   = 1.0F / weight.weight_scale_divisor;
     auto* output          = static_cast<__nv_bfloat16*>(residual.data);
+    // fork ledger T145: dependent launch, SUROGATE_FORK_SERVE_NVFP4_DECODE_PDL (default off)
+    if (surogate_fork::nvfp4_decode_pdl::gemv<Geometry, Schedule>(
+            kBlocks, static_cast<const __nv_bfloat16*>(x.data), static_cast<const std::uint8_t*>(weight.qdata),
+            static_cast<const std::uint8_t*>(weight.scales), inverse,
+            Nvfp4AddResidualEpilogue{output, Geometry::kOutputRows},
+            Nvfp4ContiguousOutput{output, Geometry::kOutputRows}, stream)) { return; }
     nvfp4_gemv_kernel<Geometry, Schedule><<<kBlocks, Schedule::kThreads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(x.data), static_cast<const std::uint8_t*>(weight.qdata),
         static_cast<const std::uint8_t*>(weight.scales), inverse,

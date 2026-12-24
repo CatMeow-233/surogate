@@ -59,6 +59,7 @@
 | [MTP 轮的查找草稿](#mtp-轮的查找草稿ledger-t78) | T78 |
 | [MTP 服务：长上下文的图预留与空闲引擎的 prompt 打包](#mtp-服务长上下文的图预留与空闲引擎的-prompt-打包ledger-t85t86以及没有实现的按会话草稿数) | T85、T86 |
 | [GGUF 解码链的依赖启动](#gguf-解码链的依赖启动ledger-t89) | T89 |
+| [NVFP4 单 token GEMV 的依赖启动](#nvfp4-单-token-gemv-的依赖启动ledger-t145) | T145 |
 | [解码注意力用满所有 SM](#解码注意力用满所有-smt95t96) | T95、T96 |
 | [训练 NVFP4 GEMM 的按形状 stream-K](#训练-nvfp4-gemm-的按形状-stream-kledger-t97) | T97 |
 | [常驻的量化冻结 base](#常驻的量化冻结-baset113t114) | T113、T114 |
@@ -2039,6 +2040,7 @@ python3 -I fork/patches/bench/mtp_burst_ttft.py diff off8.jsonl on8.jsonl
 - T62、T63：两个开关打开时，融合 kernel 以各自的 `Dependent` 实例启动。
 - T82（`SUROGATE_FORK_GGML_DECODE_ROWS`）：一块多行的 kernel（单独的和 T62 网格里的）没有依赖形式，T82 接手的单列调用用普通启动；norm、量化与 SwiGLU 的 twin 照常。两个开关一起打开时输出仍逐位相同，但 T89 能藏住的边变少。
 - T46 与其他 NVFP4、W8、BF16、FP8 的 GEMV：没有转换，普通启动；这些模型上只有 norm twin 生效，前后都是不触发的 kernel，预计没有收益。
+- T145（`SUROGATE_FORK_SERVE_NVFP4_DECODE_PDL`）：NVFP4 的单 token GEMV 有自己的 twin（下一节）；两个开关一起打开时，norm twin 后面的 GEMV 也是依赖启动。
 - graph 捕获、链式 graph（每轮最多 8 次 graph launch）与 `cudaGraphExecUpdate`：开关每个进程固定，捕获的拓扑与边类型每次相同。
 
 没转换的：rope、注意力、GDN（路线图 R31）、采样器；T=2 的 `swiglu_k_dual_kernel`、mixed 与 tile 路线、`dense_i8_kernel`（T≥3 的大矩阵）、Q8_0/IQ4_NL/F16 的路线、T58 的列 kernel、Gated/Add/d128/warp 的 norm。它们保持普通启动，与相邻 twin 的边就是普通的串行边。
@@ -2101,6 +2103,106 @@ nsys stats -r cuda_gpu_trace pdl_$p.nsys-rep > trace_$p.csv
 
 - 证实：第 0 步通过，第 1 步两项 ok，第 2 步 IDENTICAL，开关 1 的 ms/token 在 3 次运行的离散之外下降，第 3 步相邻 twin 的间隙缩小或为负。所有模型（包括一个 NVFP4 或 BF16 模型，那里只有 norm twin）都不变慢时，才考虑默认打开。
 - 否定：第 0 步失败（这个编译器把内存访问或退出放到了等待之前：不要打开开关，报告编译器版本与检查器的输出）；任何一次比较不同（停用并报告，这是缺陷）；或者 ms/token 没有下降、变慢。变慢时看第 3 步：等待中的 block 占住了 SM，或依赖 kernel 被提前调度后拖慢了前一个 kernel 的尾部。
+
+## NVFP4 单 token GEMV 的依赖启动（ledger T145）
+
+开关 `SUROGATE_FORK_SERVE_NVFP4_DECODE_PDL`，默认关闭（未设置、空或 `0`），每个进程读一次：`1` 打开依赖启动，`2` 打开依赖启动并在等待之前把权重预取到 L2；其他值在第一次单 token NVFP4 GEMV 启动时（引擎预热或捕获第一个解码 graph 时，在服务请求之前）抛出 `std::invalid_argument`，报错里写出变量名。设了 `SUROGATE_SERVE_NO_PDL` 或设备低于 sm_90 时保持关闭。设为 `1` 或 `2` 时 stderr 打印一行 `[fork T145] ...`，写明模式以及 T89 的 norm twin 是否打开（PDL 不可用时写明被忽略）。按构造与关闭时逐位相同，还没有在 GPU 上确认；不分配显存；速度没有测量，所以默认关闭。这是 P13 包里 S1i-4 一半中单 token 的部分。
+
+### 做了什么
+
+T89 只把 GGUF 解码链和共用的 rmsnorm 改成依赖启动；NVFP4 模型上 norm twin 后面的 GEMV 仍是普通启动，要等 norm 的 grid 全部结束才开始调度。开关打开时，单 token（解码）的 NVFP4 A16 GEMV 改成 twin，以 programmatic dependent launch（`sinfer::pdl::launch_dependent`）启动：
+
+| kernel | 上游启动处 | 说明 |
+|---|---|---|
+| `nvfp4_gemv_kernel<G, S, E, O>` | `nvfp4_gemv.cu` 的 `launch_exact`、`launch_generic` | 注册形状与 hidden 2560 形状、通用 K 的单 token GEMV（`launch_nvfp4_decode`） |
+| 同上 | `nvfp4_attn_input_decode.cu` | 注意力输入投影（q、k、gate、v 四段输出） |
+| 同上 | `nvfp4_gdn_input_decode.cu`、`nvfp4_gdn_snapshot_decode.cu` | GDN 输入投影（含带卷积状态的快照输出） |
+| 同上 | `nvfp4_linear_add_decode.cu` | o 与 down 投影，累加进残差 |
+| `nvfp4_linear_swiglu_decode_kernel` | `nvfp4_linear_swiglu_decode.cu` | 27B 的 gate|up，输出 SiLU(gate)·up |
+
+twin（`fork/native/include/surogate_fork/nvfp4_decode_pdl.cuh`）是上游 kernel 的主体原样复制，前面加一个序言：模式 2 时每个 warp 先对它要读的那几行权重的编码字节发 `prefetch.global.L2`（每个 lane 隔 32 步取一个 128 字节的位置，lane 0 再取行的最后一个字节，所以不管行怎样对齐，每条 L2 行都被点到；行号按上游 kernel 的算法从 `blockIdx`、`threadIdx` 重新算），然后是 T89 的 `decode_pdl::enter<true>()`（`griddepcontrol.wait`，再 `griddepcontrol.launch_dependents`）。twin 是模板，在上游的六个 TU 里与普通 kernel 并排实例化，因为其中三个 Output 类型是那些文件里的局部类型。每个上游文件加一行 include，每次启动之前加一个钩子，参数与网格就是那次普通启动的。
+
+### 为什么不会读到旧数据
+
+沿用 T89 的规则与论证（见上一节）：R1 等待之前没有全局或通用内存指令，R2 等待之前不能退出，R3 每条到达退出的路径都触发。R1 原本就允许 L2 预取（SASS `CCTL.*.PF*`）出现在等待之前：预取不把任何值送进寄存器，也不写内存；L2 是设备内存的一致点，前驱在完成之前写的内容都在 L2 里，等待之后的加载照样读到它们；等待之前也没有任何东西进入 L1。源码层面再把预取限制在权重编码上：twin 比上游 kernel 多一个参数 `prefetch_codes`，钩子把同一个 `codes` 指针再传一次，预取只用这个副本。权重在服务期间不被写，所以预取也不会去拉前驱正在写的行。用副本而不用 `codes` 本身，是因为从 `codes` 派生的指针一进入内联汇编，nvcc 13.5 就不再把主体里的权重加载编成只读形式（`LDG.E.64.CONSTANT` 变成 `LDG.E.64`），这样模式 2 读权重的方式就和上游不同了；用副本后两种模式的加载指令与上游逐类相同。`test_nvfp4_decode_pdl.py` 检查每个预取的来源只有 `codes`，并且植入的“预取激活”会被发现。
+
+在不触发的前驱（cuBLASLt、CUTLASS、gated norm、注意力、所有没转换的 kernel）后面，twin 只是在前驱的 block 全部退出后才被调度，和 T89 一样。
+
+### 能藏住什么
+
+- 有收益的位置是 T89 的 norm twin 后面（`SUROGATE_FORK_SERVE_DECODE_PDL=1`）：norm twin 的第一条语句就触发，norm 只有一个或几个 block，GEMV 的 block 可以在 norm 运行时就驻留在其他 SM 上；模式 2 时这些 block 的权重行同时流进 L2。这样的边（按代码计数，27B nvfp4-all，64 层中 16 层注意力、48 层 GDN）：注意力层的输入 norm → 注意力输入投影（16 条），post norm → gate|up（64 条），共 80 条。GDN 层没有这条边：nvfp4-all 的 GDN 层先调 `gdn_norm_control_projection`，即 `ops::gdn_norm_gating_proj`，它以 bf16 的 gating 投影 kernel 结束（普通启动，不触发），GDN 输入投影的 twin 紧跟在它后面，和 T89 一节“GDN 层只有 MLP 一段”一致。
+- 反方向的新边：T145 的 GEMV twin 也在第一条语句之后触发，所以后面的 norm twin 可以提前被调度（只能挤进 GEMV 的尾部，藏住的是启动间隙）：o 或 GDN 输出投影 → post norm（64 条），down → 下一层注意力层的输入 norm（16 条），共 80 条。down → GDN 层的输入 norm（48 条）没有收益，因为那个 norm 就是上面那个不等待的 gating kernel。
+- GEMV twin 后面的 GEMV twin（gate|up → down）：后者的 block 只能挤进前者的尾部，预取还会和前者抢带宽，预计收益很小。
+- T89 关闭时 GEMV twin 的 norm 前驱是普通启动、不触发，基本没有可藏的；日志那一行会提示这一点。
+- 模式 2 的预取：每个 block 都发（序言没有按 block 区分）。只有在前驱运行时就驻留的第一批 block 能把预取和前驱重叠；之后的 block 的等待立即返回，它们的预取只是在主体再读同样的字节之前多出一份 L1 → L2 请求（27B 的 gate|up 有 2176 个 block，每个 warp 约 42 条行预取）。p2 对 p1 的比较因此同时检验这些多余的请求有没有代价。
+- 估计（未测量）：每条 norm → GEMV 边 0.5–1.5 us，27B 的 80 条约 0.04–0.12 ms/token；GEMV → norm 的 80 条每条最多同样多，合计上限约 0.24 ms/token。不带草稿时约 13–14 ms/token，约 0.3–1.8%。待 RTX 5090 实测。
+
+### 没有做的
+
+- small-T（T = 2..7，MTP-1 的验证轮主要走这里）的 kernel：`nvfp4_small_t_kernel` 与 `nvfp4_linear_swiglu_small_t` 的 twin 没有做；因此 MTP-1 下只有草稿步受益。按同样的写法可以加，留给下一步。
+- W4A4 与 CUTLASS GEMM（P13 的 S2i-3）：要给 `sinfer_nvfp4_cutlass` 打开 `CUTLASS_ENABLE_GDC_FOR_SM100`，这会改变开关关闭时上游 GEMM 的机器码；而在 fork 的 TU 里另编一份带 GDC 的实例，会和上游的 CUTLASS kernel 有相同的 mangled 名字、不同的主体（ODR 冲突）。两条路都不满足“关闭时上游机器码不变”，所以没有做。
+- T46 的融合通用 GEMV（`SUROGATE_SERVE_NVFP4_GENERIC_GEMV_FUSED=1` 接手的调用）保持普通启动。
+
+### 与其他开关的组合
+
+- T89（`SUROGATE_FORK_SERVE_DECODE_PDL=1`）：建议一起打开，见上面。两者都只改启动方式，输出逐位相同。
+- `SUROGATE_SERVE_NO_PDL=1`：本开关一起关闭。
+- T46：接手的调用不经过本开关的钩子。
+- graph 捕获与重放：开关每个进程固定，捕获的拓扑与边类型每次相同。
+
+### 本机检查
+
+2026-12-24，4 vCPU 虚拟机，无 GPU，nvcc 13.5，GCC 13：
+
+- 编译：改过的六个上游 TU 与 `fork/native/serve/nvfp4_decode_pdl.cu` 用 serve 归档的选项（`-O3 -std=c++20 -Xcompiler=-fPIC --compress-mode=size -lineinfo`，没有 `--expt-relaxed-constexpr`）为 sm_120a 编译通过，六个上游 TU 另为 sm_90a 编译通过；GPU 测试 `test-fork-nvfp4-decode-pdl.cpp` 只做了 g++ 13 与 clang 的语法检查，没有链接，也没有在 GPU 上运行。
+- 开关关闭时上游的机器码：六个 TU 里上游自己的 40 个 kernel（`nvfp4_gemv.cu` 30 个、注意力输入 2 个、GDN 输入 2 个、GDN 快照 1 个、linear_add 4 个、SwiGLU 1 个）的 sm_120a SASS 与合并基点（同一提交、没有本改动的构建）逐条相同（只把 `.reuse` 标记与结尾的 NOP 填充归一化，匿名命名空间的名字按路径不同）。主机上每次启动多一次返回 false 的函数调用（graph 捕获之后没有）。
+- 检查器：sm_90a 与 sm_120a 各 80 个 twin（40 个 kernel 的等待形式与预取形式），用 ctest 的参数检查，160 个全部通过 R1、R2、R3；上游的 kernel 里没有 `ACQBULK`、`PREEXIT` 或 `CCTL`；等待形式里没有 `CCTL`，预取形式的 `CCTL` 都是 `CCTL.E.PF2`，都在等待之前；把激活的加载放到序言之前的变体，检查器报 R1 失败。
+- 与上游相同的证据：两种形式的算术、转换、加载与存储指令按操作码计数都与对应的上游 kernel 相同（包括 `LDG.E.64.CONSTANT` 这类只读加载；第一版直接把 `codes` 传给预取的汇编，预取形式的权重加载变成了 `LDG.E.64`，这项检查发现了它，于是改成多传一个指针副本）；没有栈，没有 local memory。等待形式去掉两条 `griddepcontrol` 与多出的参数 `prefetch_codes` 的声明后，PTX 与上游相同（linear_add 与 SwiGLU 两个 TU 上比较）。sm_120a 上 `nvfp4_gemv.cu` 的 30 个等待形式中 16 个的 SASS 去掉 `ACQBULK`/`PREEXIT` 后与上游逐条相同，其余只是指令顺序不同。
+- 主机检查（`nvfp4_decode_pdl_check.cpp`）：开关取值；每种行宽、每种 16 字节对齐下预取都点到行的每条 128 字节 L2 行、不越过行；预取的行号与上游 kernel 的行号相同，整个网格每行恰好一次（gemv 两种调度、五种行数；SwiGLU 的 gate 与 up 行）。
+- pytest：`test_nvfp4_decode_pdl.py`（主机检查、源码 pin、钩子参数、预取来源、找到 nvcc 时的 SASS/PTX 检查）。
+
+### RTX 5090 上的测量
+
+```bash
+make serve-test-build
+# 0. 机器码（不需要 GPU）：应以 "160 functions checked, 0 failures" 结束（默认架构 89;90a;120a 时 sm_90 与
+#    sm_120 各 80 个）。
+cd csrc/build-serve && ctest -R '^sinfer_fork_nvfp4_decode_pdl_sass_test$' --output-on-failure && cd -
+# 1. 正确性：应打印 ok。子进程在 T89 / T145 的六种设置（0/0、0/1、0/2、1/0、1/1、1/2）下各跑两条链
+#    （hidden 2560 的注意力输入、o、GDN 输入、gate、down、通用 K；27B 的 gate|up 与 down），先即时执行，
+#    再捕获 graph 重放 8 次、每次比较，再连续重放 8 次比较一次；父进程要求全部输出与 0/0 逐位相同，
+#    T145 为 1 或 2 时两种 kernel 在对应模式下的依赖启动次数 > 0、另一模式为 0，T145 为 0 时都为 0。
+cd csrc/build-serve && ctest -R '^sinfer_fork_nvfp4_decode_pdl_test$' --output-on-failure && cd -
+
+# 2. 端到端：同一张卡、同一构建，T89 打开，T145 取 0、1、2 各至少 3 次；不带草稿（--spec none），1 lane。
+#    记录 GPU 序号、PCIe 宽度、功率上限与采样到的 SM 时钟。
+nvidia-smi --query-gpu=index,pci.bus_id,power.limit,clocks.sm --format=csv
+for p in 0 1 2; do
+  SUROGATE_SERVE_ROUND_TIMING=1 SUROGATE_FORK_SERVE_DECODE_PDL=1 SUROGATE_FORK_SERVE_NVFP4_DECODE_PDL=$p \
+    surogate serve <qwen3_8_27b_nvfp4_all.sinfer> --port 8000 --served-model-name bench --no-thinking \
+      --max-model-len 4096 --max-num-seqs 1 --no-prefix-reuse --spec none 2> serve_t145_$p.log &
+  # 等待服务就绪后：
+  python fork/patches/bench/ggml_decode_fusion_client.py run --model bench --seconds 90 --out t145_$p.json
+  kill %1; wait
+done
+python fork/patches/bench/ggml_decode_fusion_client.py compare t145_0.json t145_1.json   # 应打印 IDENTICAL
+python fork/patches/bench/ggml_decode_fusion_client.py compare t145_0.json t145_2.json   # 应打印 IDENTICAL
+grep -h '\[fork T145\]' serve_t145_1.log serve_t145_2.log                               # 各一行，"T89's norm twins are on"
+
+# 3. 节点间隙：解码中段录 10 秒，看 norm twin（名字含 rmsnorm_cta_twin）结束到下一个 nvfp4_gemv_twin /
+#    nvfp4_swiglu_gemv_twin 开始的间隙，以及 GEMV twin 结束到下一个 norm twin 开始的间隙。GDN 输入投影的
+#    GEMV twin 跟在 gating kernel（名字含 bf16_gdn_gating_proj）后面，它的间隙应没有变化。
+SUROGATE_FORK_SERVE_DECODE_PDL=1 SUROGATE_FORK_SERVE_NVFP4_DECODE_PDL=$p nsys profile --cuda-graph-trace=node \
+  --delay 30 --duration 10 -o t145_$p surogate serve ...   # 同上，另开 client
+nsys stats -r cuda_gpu_trace t145_$p.nsys-rep > trace_t145_$p.csv
+```
+
+模型：27B nvfp4-all（hidden 5120，注册形状）与 Qwen3.5-4B NVFP4（hidden 2560，单 token 的每条路线都是解码 GEMV）。其他通用形状在 T=1 时大多不经过本开关：`linear_add` 与融合的注意力、GDN 输入投影走 W4A4（`nvfp4_linear_add_plan.cpp` 的 `resolve_route`、`nvfp4_attn_input_plan.cpp`），只有普通的 `ops::linear` 调用到 `launch_generic`；Qwen3-8B 的 NVFP4 导出连加载都不行（`targets/qwen3/impl/package.cpp` 只接受 `groupwise-int`），所以不用它。`serve_t145_$p.log` 的读法与 T62/T63 一节相同（`round-timing: ... decode <ms>ms/<rounds>`，丢掉前两行）。
+
+判定：
+
+- 证实：第 0 步通过，第 1 步 ok，第 2 步两次 IDENTICAL，模式 1 或 2 的 ms/token 在 3 次运行的离散之外比 0 低，第 3 步 norm → GEMV 的间隙缩小或为负。模式 2 不慢于模式 1 时预取（包括后面 block 多余的请求）没有净代价，快于模式 1 时预取有用；两种模式都在所有模型上不变慢时，才考虑默认打开。
+- 否定：第 0 步失败（这个编译器把内存访问或退出放到了等待之前：不要打开开关，报告编译器版本与检查器输出）；任何一次比较不同（停用并报告，这是缺陷）；ms/token 没有下降或变慢（等待中的 block 占住了 SM，或模式 2 的预取拖慢了前一个 kernel 的尾部，或后面 block 多余的 L2 请求有代价）；第 3 步间隙没有变化（GEMV 的 block 在 norm 运行时没能驻留）。
 
 ## 开关值的检查（ledger T34–T37、T70、T92、T117、T122）
 

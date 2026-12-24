@@ -5,6 +5,7 @@
 #include "ops/common/warp.cuh"
 #include "ops/linear/nvfp4/nvfp4_config.h"
 #include "ops/linear/nvfp4/nvfp4_gemv.cuh"
+#include "surogate_fork/nvfp4_decode_pdl.cuh" // fork ledger T145
 
 #include <cuda_bf16.h>
 
@@ -67,6 +68,11 @@ void nvfp4_linear_swiglu_decode_launch(const Tensor& x, const Weight& weight, Te
                                        cudaStream_t stream) {
     constexpr int kBlocks = kIntermediate / Schedule::kWarpsPerCta;
     const float inverse   = 1.0F / weight.weight_scale_divisor;
+    // fork ledger T145: dependent launch, SUROGATE_FORK_SERVE_NVFP4_DECODE_PDL (default off)
+    if (surogate_fork::nvfp4_decode_pdl::swiglu_gemv<Geometry, Schedule, kIntermediate>(
+            kBlocks, static_cast<const __nv_bfloat16*>(x.data), static_cast<const std::uint8_t*>(weight.qdata),
+            static_cast<const std::uint8_t*>(weight.scales), inverse, static_cast<__nv_bfloat16*>(out.data),
+            stream)) { return; }
     nvfp4_linear_swiglu_decode_kernel<<<kBlocks, Schedule::kThreads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(x.data), static_cast<const std::uint8_t*>(weight.qdata),
         static_cast<const std::uint8_t*>(weight.scales), inverse,

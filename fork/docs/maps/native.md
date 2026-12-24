@@ -198,6 +198,7 @@
 | `sinfer_fork_ggml_decode_fusion_test` | PRIVATE | `"${SUROGATE_FORK_NATIVE_DIR}/include"` | `fork/native/cmake/fork_native.cmake` |
 | `sinfer_executor_failure_lock_test` | PRIVATE | `"${SUROGATE_FORK_NATIVE_DIR}/include"` | `fork/native/cmake/fork_native.cmake` |
 | `sinfer_fork_decode_pdl_test` | PRIVATE | `"${SUROGATE_FORK_NATIVE_DIR}/include"` | `fork/native/cmake/fork_native.cmake` |
+| `sinfer_fork_nvfp4_decode_pdl_test` | PRIVATE | `"${SUROGATE_FORK_NATIVE_DIR}/include"` | `fork/native/cmake/fork_native.cmake` |
 | `sinfer_fork_nvfp4_sm120_widths_test` | PRIVATE | `"${SUROGATE_FORK_NATIVE_DIR}/include"` | `fork/native/cmake/fork_native.cmake` |
 | `training-openmp-probe` | PRIVATE | `${CMAKE_CURRENT_SOURCE_DIR}/../include` | `fork/native/openmp-contract/CMakeLists.txt` |
 | `cpu-step-contract` | PRIVATE | `${CMAKE_CURRENT_SOURCE_DIR}/../include` | `fork/native/openmp-contract/CMakeLists.txt` |
