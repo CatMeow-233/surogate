@@ -3,6 +3,7 @@
 #include "core/device.h"
 #include "ops/linear/nvfp4/nvfp4_config.h"
 #include "ops/linear/nvfp4/nvfp4_gemv.cuh"
+#include "surogate_fork/nvfp4_decode_pdl.cuh" // fork ledger T145
 
 #include <cuda_bf16.h>
 
@@ -23,6 +24,11 @@ void launch_exact(const Tensor& x, const Weight& weight, Tensor& out, cudaStream
                                        Geometry::kOutputRows};
     constexpr int kBlocks              = Geometry::kOutputRows / Schedule::kRowsPerCta;
     const float inverse_weight_divisor = 1.0F / weight.weight_scale_divisor;
+    // fork ledger T145: dependent launch, SUROGATE_FORK_SERVE_NVFP4_DECODE_PDL (default off)
+    if (surogate_fork::nvfp4_decode_pdl::gemv<Geometry, Schedule>(
+            kBlocks, static_cast<const __nv_bfloat16*>(x.data), static_cast<const std::uint8_t*>(weight.qdata),
+            static_cast<const std::uint8_t*>(weight.scales), inverse_weight_divisor, Nvfp4IdentityEpilogue{},
+            output, stream)) { return; }
     nvfp4_gemv_kernel<Geometry, Schedule><<<kBlocks, Schedule::kThreads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(x.data), static_cast<const std::uint8_t*>(weight.qdata),
         static_cast<const std::uint8_t*>(weight.scales), inverse_weight_divisor,
@@ -43,6 +49,11 @@ void launch_generic(const Tensor& x, const Weight& weight, Tensor& out, cudaStre
     const Nvfp4ContiguousOutput output{static_cast<__nv_bfloat16*>(out.data), weight.n};
     const int blocks                   = weight.n / Schedule::kRowsPerCta;
     const float inverse_weight_divisor = 1.0F / weight.weight_scale_divisor;
+    // fork ledger T145: dependent launch, SUROGATE_FORK_SERVE_NVFP4_DECODE_PDL (default off)
+    if (surogate_fork::nvfp4_decode_pdl::gemv<Geometry, Schedule>(
+            blocks, static_cast<const __nv_bfloat16*>(x.data), static_cast<const std::uint8_t*>(weight.qdata),
+            static_cast<const std::uint8_t*>(weight.scales), inverse_weight_divisor, Nvfp4IdentityEpilogue{},
+            output, stream)) { return; }
     nvfp4_gemv_kernel<Geometry, Schedule><<<blocks, Schedule::kThreads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(x.data), static_cast<const std::uint8_t*>(weight.qdata),
         static_cast<const std::uint8_t*>(weight.scales), inverse_weight_divisor,

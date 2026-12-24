@@ -20,7 +20,7 @@ fork/dev card report --out build/card/quick                          # 用已有
 |---|---|---|---|
 | `ALL-gguf-27b-mtp1` | 27B UD-Q4_K_M GGUF（`q38-27b-udq4km`），1 用户，`--spec mtp --draft-tokens 1`，生成 tok/s；公开的对照行 83.3 tok/s | T58、T62、T63、T82、T89、T78、T129（`serve-gguf`） | 0.4 h |
 | `ALL-gguf-9b-mtp1` | Qwen3.5-9B Q5_K_M GGUF（`q35-9b-q5km`），同上；对照行 221.9 tok/s | 同上 | 0.3 h |
-| `ALL-nvfp4-27b-mtp1` | 27B nvfp4-all（`s27b-nvfp4`），1 用户，MTP 1 个草稿，固定 fp8 KV；对照行 107.3 tok/s | T78、T89、T129（`serve-nvfp4`） | 0.4 h |
+| `ALL-nvfp4-27b-mtp1` | 27B nvfp4-all（`s27b-nvfp4`），1 用户，MTP 1 个草稿，固定 fp8 KV；对照行 107.3 tok/s | T78、T89、T145、T129（`serve-nvfp4`） | 0.4 h |
 | `ALL-kv-q8b-w8` | Qwen3-8B W8（`q8b-w8`），128 lane，启动时的 KV 容量 | T66、T67（`serve-memory`） | 0.4 h |
 | `ALL-cpu-8b` | cpu_training，Qwen3-8B 全参（`examples/training/cpu-offload.yaml`，8 步），步时间；**主机内存要约 100 GiB**，不够时跳过（见“前提”） | T14 的两个开关、T15、T39、T122、T123（`train-cpu`；T13、T92 默认已开，T121 有自己的一行） | 1.2 h |
 | `ALL-lora-fp8-8b` | fp8-hybrid LoRA，Qwen3-8B（`qwen3-lora-fp8.yaml`，30 步），步时间 | T34、T35、T113（`train-lora-fp8`；T31 单独在 fp8-hybrid 下不起作用，加上 T131 要先过 `T131-8b-fp8`，都不在这一行） | 0.9 h |

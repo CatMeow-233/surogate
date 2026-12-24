@@ -4,6 +4,7 @@
 #include "ops/gdn_input_proj/nvfp4/nvfp4_gdn_input_output.cuh"
 #include "ops/linear/nvfp4/nvfp4_config.h"
 #include "ops/linear/nvfp4/nvfp4_gemv.cuh"
+#include "surogate_fork/nvfp4_decode_pdl.cuh" // fork ledger T145
 
 namespace sinfer::ops::detail {
 
@@ -35,6 +36,11 @@ void launch(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z, cudaS
 
     constexpr int kBlocks = Geometry::kOutputRows / Schedule::kRowsPerCta;
     const float inverse   = 1.0F / weight.weight_scale_divisor;
+    // fork ledger T145: dependent launch, SUROGATE_FORK_SERVE_NVFP4_DECODE_PDL (default off)
+    if (surogate_fork::nvfp4_decode_pdl::gemv<Geometry, Schedule>(
+            kBlocks, static_cast<const __nv_bfloat16*>(x.data), static_cast<const std::uint8_t*>(weight.qdata),
+            static_cast<const std::uint8_t*>(weight.scales), inverse, Nvfp4IdentityEpilogue{},
+            Output{static_cast<__nv_bfloat16*>(qkv.data), static_cast<__nv_bfloat16*>(z.data)}, stream)) { return; }
     nvfp4_gemv_kernel<Geometry, Schedule><<<kBlocks, Schedule::kThreads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(x.data), static_cast<const std::uint8_t*>(weight.qdata),
         static_cast<const std::uint8_t*>(weight.scales), inverse, Nvfp4IdentityEpilogue{},

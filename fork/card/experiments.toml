@@ -753,6 +753,7 @@ expect = [{ metric = "decode_tok_s", verdict = "better" }]
 refute = [{ metric = "decode_tok_s", verdict = "worse" }]
 pass = "greedy 输出逐字相同（serve_greedy_diff diff）；生成 tok/s 在噪声之外高于默认。公开的对照行：surogate/serve/BENCHMARKS.md “Earlier comparisons”的 Board of record、Qwen3.8-27B 表，unsloth/Qwen3.8-27B-GGUF UD-Q4_K_M、1 用户、--spec mtp --draft-tokens 1 为 83.3 tok/s（2026-09-04 22:03，GPU 0，RTX 5090，512/128）。那一行写明的只有模型文件、1 用户与 --spec mtp --draft-tokens 1；--max-num-seqs、--max-model-len 与 KV 精度它没有写：这里的 lanes = 1、--max-model-len 4096（serve-board 的值）是本目录表的选择，KV 精度用默认的 auto（同一文件 2026-09-04 的说明：GDN 3:1 的层组选 e4m3，所以那一行大概也是 fp8，这是推断）。A 与 83.3 的差说明这次的卡、构建、时钟或这些设置与那次不同。"
 excluded = [
+    "T145（NVFP4 单 token GEMV 的依赖启动）：只作用于 NVFP4 A16 的单 token GEMV，GGUF 模型上不起作用",
     "T67（采样表列池）：1 个 lane 时 min(K, lanes) = 1 列，与上游的一列相同，没有作用；它在 ALL-kv-q8b-w8 一行",
     "T66（嵌入投影）：只作用于 W8 artifact 的 token embedding，GGUF 模型没有",
     "T42（FP32 采样归一化，容差类）：只作用于 nucleus、宽采样与宽的投机验证行；这里的客户端是贪心的",
@@ -790,6 +791,7 @@ expect = [{ metric = "decode_tok_s", verdict = "better" }]
 refute = [{ metric = "decode_tok_s", verdict = "worse" }]
 pass = "greedy 输出逐字相同；生成 tok/s 在噪声之外高于默认。公开的对照行：surogate/serve/BENCHMARKS.md “Local models”（2026-09-11，RTX 5090，400 W 功率上限，512/128）的 Generation 表，Qwen3.5-9B Q5_K_M、Resident, MTP 1、1 个客户端为 221.9 tok/s。那一节写明 MTP 一行是一个活动序列、--spec mtp --draft-tokens 1、KV 精度 auto（Qwen 为 FP8）；它的 --max-model-len 没有写（同一节的基线行是 2048），这里的 4096 是本目录表的选择。"
 excluded = [
+    "T145（NVFP4 单 token GEMV 的依赖启动）：只作用于 NVFP4 A16 的单 token GEMV，GGUF 模型上不起作用",
     "T67（采样表列池）：1 个 lane 时没有作用；它在 ALL-kv-q8b-w8 一行",
     "T66（嵌入投影）：只作用于 W8 artifact 的 token embedding，GGUF 模型没有",
     "T42（容差类）与 T43：这里是贪心、不受约束的请求，两者都不起作用",
@@ -863,6 +865,7 @@ expect = [{ metric = "kv_tokens", verdict = "better" }]
 refute = [{ metric = "kv_tokens", verdict = "worse" }, { metric = "decode_tok_s", verdict = "worse" }]
 pass = "greedy 输出逐字相同（并发 32，请求里有 bias 与 penalty）；KV 容量（启动日志的 resolved=）大于默认：T66 约 0.92 GiB 的 embedding 投影、T67 约 139 MiB 的采样表（计算，performance.md）；--kv-capacity auto 下省下的固定预留变成 KV，runtime= 基本不变，所以只判 resolved=；decode tok/s 不变差。"
 excluded = [
+    "T145（NVFP4 单 token GEMV 的依赖启动）：只改启动方式，不改启动时的显存规划，这个 W8 模型上也不起作用；这一行只判 KV 容量",
     "T68（对话 checkpoint 按使用计费）：ledger 与目录都是结果不同类（本来会从 checkpoint 恢复的一轮改为重新 prefill）；128 lane 时约少 9.4 GiB（计算），单独测在 T68-l128",
     "T85（MTP 图预留）：只作用于 MTP 计划且容量超过 4096 token，这一行没有草稿头；目录归为结果不同类（KV 变大改变显存压力下的准入）",
     "P0-1（SUROGATE_SERVE_CONVERSATION_CHECKPOINTS=1）：上游的设置，不是 ledger 中的 fork 开关",
@@ -3283,6 +3286,51 @@ pass = "输出 IDENTICAL，ms/token 不变慢。"
 priority = 4
 est_s = 200
 
+[[experiment]]
+id = "T145-{m}-p{p}"
+topic = "T145"
+title = "NVFP4 单 token GEMV 的依赖启动：T89 打开时再加 T145（{p} = 1 等待在前，2 先预取权重到 L2）"
+source = "fork/docs/performance.md#nvfp4-单-token-gemv-的依赖启动ledger-t145"
+workload = "serve-fusion"
+model = "{m}"
+class = "identical"
+matrix = { m = ["s27b-nvfp4", "q8b-nvfp4"], p = [1, 2] }
+id_format = "T145-{m}-p{p}"
+args = ["--spec", "none"]
+checks = [{ name = "ctest-t145", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_fork_nvfp4_decode_pdl(_sass)?_test$", "--output-on-failure"], expect = '100% tests passed', reject = 'No tests were found|\*\*\*Skipped|The following tests did not run' }]
+a = { env = { SUROGATE_FORK_SERVE_DECODE_PDL = "1" } }
+b = { env = { SUROGATE_FORK_SERVE_DECODE_PDL = "1", SUROGATE_FORK_SERVE_NVFP4_DECODE_PDL = "{p}" } }
+b_expect = ['\[fork T145\] one-token NVFP4 GEMVs launch as programmatic dependents \(SUROGATE_FORK_SERVE_NVFP4_DECODE_PDL={p}: .*\); T89.s norm twins are on']
+b_reject = ['\[fork T145\] .* ignored']
+primary = "ms_per_token"
+reads = ["ms_per_token", "peak_mib", "sm_mhz"]
+expect = [{ metric = "ms_per_token", verdict = "better" }]
+refute = [{ metric = "ms_per_token", verdict = "worse" }, { metric = "peak_mib", verdict = "worse" }]
+pass = "ctest 两项通过（GPU 测试：六种设置的输出逐位相同、次数对；SASS 检查：每个架构 80 个 twin）；比较输出 IDENTICAL；ms/token 在噪声之外下降（估计，未测量：每层 norm 到输入投影、norm 到 gate|up 两条边，每条 0.5–1.5 us；27B 按 64 层约 0.06–0.19 ms/token，约 0.5–1.5%；8B 走通用形状的 launch_generic，每层的边数按代码阅读，未确认）。p2 应不慢于 p1；p2 比 p1 快说明等待期间的 L2 预取有用。"
+refute_text = "输出有任何不同（缺陷，停用并报告）；ms/token 变慢（等待中的 block 占住 SM，或 p2 的预取与前一个 kernel 抢带宽）；显存峰值变大（不应该：没有新分配）。"
+reads_text = "nsys --cuda-graph-trace=node 的节点间隙（performance.md 第 3 步）：norm twin 结束到 GEMV twin 开始的间隙应缩小或为负，人工看。"
+priority = 3
+est_s = 200
+
+[[experiment]]
+id = "T145-s27b-alone"
+topic = "T145"
+title = "T145 单独打开（T89 关闭）：GEMV 的 norm 前驱不触发，预计没有收益，不能变慢"
+source = "fork/docs/performance.md#nvfp4-单-token-gemv-的依赖启动ledger-t145"
+workload = "serve-fusion"
+model = "s27b-nvfp4"
+class = "identical"
+args = ["--spec", "none"]
+b = { env = { SUROGATE_FORK_SERVE_NVFP4_DECODE_PDL = "2" } }
+b_expect = ['\[fork T145\] one-token NVFP4 GEMVs launch as programmatic dependents \(SUROGATE_FORK_SERVE_NVFP4_DECODE_PDL=2: .*\); T89.s norm twins are off']
+primary = "ms_per_token"
+reads = ["ms_per_token", "peak_mib"]
+refute = [{ metric = "ms_per_token", verdict = "worse" }]
+pass = "输出 IDENTICAL，ms/token 不变慢（只剩 gate|up 到 down 的 GEMV 之间一条边，前驱占满 SM，估计约为 0）。"
+refute_text = "变慢：预取或等待中的 block 有代价，T145 只能与 T89 一起用，或不用。"
+priority = 5
+est_s = 200
+
 # 训练的三项（T92、T93、T94） ------------------------------------------------------------------------
 [[experiment]]
 id = "T92-{m}"
@@ -3618,6 +3666,7 @@ expect = [{ metric = "decode_tok_s", verdict = "better" }]
 refute = [{ metric = "decode_tok_s", verdict = "worse" }]
 pass = "greedy 输出逐字相同；生成 tok/s 不变差。一个用户、4K 历史时每层是 8 个 KV 头 × 最多 33 个分区 ≤ 340 个 CTA，环启用（Gqa128_16q8，两槽 36 KB）。0.6B 的一轮多半受启动与延迟限制，注意力只占一部分：按 performance.md 的估计，提升不超过几个百分点。profile 还打开 T89（BF16 rmsnorm 的依赖启动，作用于解码）与 T129（prompt 注意力的 tile 顺序，只改 4K prompt 的 prefill）：T129 的效果读 ttft_p50_ms，不在主指标里；生成 tok/s 是 T96 与 T89 一起的效果，T96 单独的端到端读数是 T96-ring-06b（同一负载，只开 T96）；T96-bench-* 只计一个解码注意力 kernel 的时间，T96-ctest 只跑检查；T89 单独的读数在 T89-*（GGUF 与 NVFP4 模型，没有 BF16 的 0.6B），T129 的在 T129-ttft-*。"
 excluded = [
+    "T145（NVFP4 单 token GEMV 的依赖启动）：只作用于 NVFP4 A16 的单 token GEMV，这个模型是 BF16",
     "T95（细分解码分区）：ledger 与目录都是结果不同类（另一种合并顺序），单独测在 T95-*",
     "T58、T62、T63、T82：只作用于 GGUF K-quant 的矩阵，这个模型不是 GGUF（T89 不看权重格式，BF16 rmsnorm 的 twin 在这里也起作用，所以它在 profile 里）",
     "T66（嵌入投影）：只作用于 W8 artifact，这里是 BF16 检查点",

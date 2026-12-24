@@ -4396,3 +4396,55 @@ tests = [
     "fork/patches/tests/grpo/test_keep_attention_colocate.py",
 ]
 conflict_history = []
+
+[[topic]]
+id = "T145"
+title = "serve: programmatic dependent launch of the one-token NVFP4 GEMVs, optionally with the weight codes prefetched to L2 before the wait"
+commits = []
+switch = "SUROGATE_FORK_SERVE_NVFP4_DECODE_PDL=1|2 (default off: unset, empty or 0 keep upstream's plain launches; read once per process at the first hook call, which the engine makes when it warms up or captures its first decode graph; any other value throws std::invalid_argument naming the variable; also off when SUROGATE_SERVE_NO_PDL is set or below sm_90; one stderr line [fork T145] when set). 1: the one-token NVFP4 GEMV kernels run as dependent twins that wait and trigger first; 2: the same, each warp issuing prefetch.global.L2 for the code bytes of its weight rows before the wait. Outputs bit-identical by construction (upstream's bodies, the SASS rules of T89), not yet confirmed on a GPU; no memory; speed unmeasured, gain expected only behind T89's norm twins (SUROGATE_FORK_SERVE_DECODE_PDL=1)"
+# Package P13, half S1i-4 (the T=1 part). Extends T89 (GGUF chain and norms) to the NVFP4 A16 decode route: every
+# launch of nvfp4_gemv_kernel at one token (launch_exact and launch_generic in nvfp4_gemv.cu, the attention, GDN and
+# GDN-snapshot input projections, linear_add) and of nvfp4_linear_swiglu_decode_kernel (the 27B's gate|up). The twins
+# are templates in fork/native/include/surogate_fork/nvfp4_decode_pdl.cuh, instantiated in the upstream TUs (three of
+# the Output policies are local to them): upstream's body unchanged behind gemv_enter/swiglu_enter, i.e. (mode 2) the
+# prefetch of the warp's rows' codes (the row mapping recomputed from blockIdx/threadIdx), then T89's
+# decode_pdl::enter<true>(). Each upstream file gets one include and one hook per launch, right before the plain launch,
+# with the plain launch's grid and arguments (pinned). Ordering: T89's R1/R2 argument; R1 already lets L2 prefetches
+# (CCTL.*.PF*) pass, which return nothing to a register and write nothing, and L2 is device memory's point of coherence,
+# so the later loads see the predecessor's writes; the source keeps the prefetch to the immutable weight codes (pinned,
+# with a planted activation prefetch). The twins take one parameter more than upstream's kernels, prefetch_codes (the
+# hook passes codes again), and the prefetch asm reads only that copy: a codes-derived pointer reaching an asm made
+# nvcc 13.5 drop the read-only form of the body's code loads (LDG.E.64.CONSTANT -> LDG.E.64). Checks without a GPU: the 40 upstream kernels of the six TUs are SASS-identical
+# to the merge base with the switch compiled in (nvcc 13.5, sm_120a, only reuse flags and NOP padding normalised); 80
+# twins per architecture pass R1, R2, R3 (pytest on sm_90a + sm_120a; ctest sinfer_fork_nvfp4_decode_pdl_sass_test on
+# the serve build's objects); the Wait twins' PTX equals upstream's minus the two griddepcontrol instructions and the extra parameter's declaration (linear_add and SwiGLU TUs); both
+# forms keep upstream's arithmetic opcode counts, no local memory. Not covered: the small-T kernels (T = 2..7, the
+# MTP-1 verify round), W4A4 and the CUTLASS GEMMs (idea S2i-3: enabling CUTLASS_ENABLE_GDC_FOR_SM100 on
+# sinfer_nvfp4_cutlass changes upstream's GEMM code with the switch off, and a twin instantiation in a fork TU would
+# share the CUTLASS kernels' mangled names with different bodies), T46's fused generic GEMV. Not a defect fix.
+# GPU-unverified; the RTX 5090 measurement is in fork/docs/performance.md ("NVFP4 单 token GEMV 的依赖启动").
+files = [
+    "csrc/src/serve/ops/linear/nvfp4/nvfp4_gemv.cu",
+    "csrc/src/serve/ops/attn_input_proj/nvfp4/nvfp4_attn_input_decode.cu",
+    "csrc/src/serve/ops/gdn_input_proj/nvfp4/nvfp4_gdn_input_decode.cu",
+    "csrc/src/serve/ops/gdn_input_proj/nvfp4/nvfp4_gdn_snapshot_decode.cu",
+    "csrc/src/serve/ops/linear_add/nvfp4/nvfp4_linear_add_decode.cu",
+    "csrc/src/serve/ops/linear_swiglu/nvfp4/nvfp4_linear_swiglu_decode.cu",
+]
+fork_files = [
+    "fork/native/cmake/fork_native.cmake",   # adds nvfp4_decode_pdl.cu to sinfer_ops, the GPU test and the SASS ctest
+    "fork/native/include/surogate_fork/nvfp4_decode_pdl.h",
+    "fork/native/include/surogate_fork/nvfp4_decode_pdl.cuh",
+    "fork/native/include/surogate_fork/nvfp4_decode_pdl_policy.h",   # host-checked
+    "fork/native/serve/nvfp4_decode_pdl.cu",
+    "fork/native/tests/host/nvfp4_decode_pdl_check.cpp",
+    "fork/native/tests/test-fork-nvfp4-decode-pdl.cpp",
+    "fork/patches/tests/native/test_nvfp4_decode_pdl.py",
+]
+tests = [
+    "fork/patches/tests/native/test_nvfp4_decode_pdl.py",
+    "fork/native/tests/host/nvfp4_decode_pdl_check.cpp",
+    "fork/native/tests/test-fork-nvfp4-decode-pdl.cpp",   # sinfer_fork_nvfp4_decode_pdl_test (GPU)
+    "fork/tools/pdl_sass_check.py",   # sinfer_fork_nvfp4_decode_pdl_sass_test (ctest, no GPU): the serve build's objects
+]
+conflict_history = []

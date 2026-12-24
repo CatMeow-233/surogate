@@ -179,6 +179,10 @@ function(_surogate_fork_attach_serve)
             # T89: the dependent-launch twins that rmsnorm.cu, ggml_q8_1.cu, ggml_linear.cu and
             # ggml_swiglu.cu call (and ggml_decode_fusion.cu's switch).
             "${SUROGATE_FORK_NATIVE_DIR}/serve/decode_pdl.cu"
+            # T145: the switch and counters of the one-token NVFP4 GEMV dependent launches; the twins
+            # are templates (surogate_fork/nvfp4_decode_pdl.cuh) that six upstream NVFP4 decode TUs
+            # instantiate and call.
+            "${SUROGATE_FORK_NATIVE_DIR}/serve/nvfp4_decode_pdl.cu"
         )
         # T46: the one-token NVFP4 GEMV that the linear_add, attn_input_proj and gdn_input_proj
         # plans call for generic shapes under SUROGATE_SERVE_NVFP4_GENERIC_GEMV_FUSED=1 (an
@@ -412,6 +416,19 @@ function(_surogate_fork_attach_serve)
                 ENVIRONMENT "SUROGATE_FORK_SERVE_DECODE_PDL=1")
         endif()
     endif()
+    # T145's GPU case: the one-token NVFP4 GEMV launchers the hooks sit in (two chains, behind ops::rmsnorm) with
+    # T89 / T145 at 0/0, 0/1, 0/2, 1/0, 1/1, 1/2, eager and from replayed graphs, bit for bit, with the dependent
+    # launches of each kind and mode counted (the test runs the six settings as children itself).
+    if(TARGET sinfer_ops AND COMMAND sinfer_add_op_test)
+        sinfer_add_op_test(sinfer_fork_nvfp4_decode_pdl_test
+            SOURCES "${SUROGATE_FORK_NATIVE_DIR}/tests/test-fork-nvfp4-decode-pdl.cpp"
+            LIBRARIES sinfer_ops)
+        set_target_properties(sinfer_fork_nvfp4_decode_pdl_test PROPERTIES EXCLUDE_FROM_ALL ON)
+        target_include_directories(sinfer_fork_nvfp4_decode_pdl_test PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/include")
+        if(TARGET serve-tests)
+            add_dependencies(serve-tests sinfer_fork_nvfp4_decode_pdl_test)
+        endif()
+    endif()
     # T89's machine-code check, no GPU needed: fork/tools/pdl_sass_check.py on the objects of
     # decode_pdl.cu and ggml_decode_fusion.cu that sinfer_ops archives (whole-archived into
     # libsinfer.so unchanged, no device link), every cubin of sm_90 and above in them: the 20 twins
@@ -434,6 +451,20 @@ function(_surogate_fork_attach_serve)
                 --cuobjdump "${SUROGATE_FORK_CUOBJDUMP}"
                 "$<FILTER:$<TARGET_OBJECTS:sinfer_ops>,INCLUDE,/decode_pdl\\.cu\\.o$>"
                 "$<FILTER:$<TARGET_OBJECTS:sinfer_ops>,INCLUDE,/ggml_decode_fusion\\.cu\\.o$>")
+            # T145: the same checker on the six upstream NVFP4 decode TUs that instantiate the GEMV twins
+            # (surogate_fork/nvfp4_decode_pdl.cuh): 40 kernels, each in a Wait and a Prefetch form, R1+R2+R3,
+            # exactly 80 per architecture. R1 lets the Prefetch forms' L2 prefetches (CCTL.*.PF*) pass.
+            add_test(NAME sinfer_fork_nvfp4_decode_pdl_sass_test COMMAND "${SUROGATE_FORK_PYTHON3}" -I
+                "${SUROGATE_FORK_NATIVE_DIR}/../tools/pdl_sass_check.py"
+                --select "^_ZN13surogate_fork16nvfp4_decode_pdl.*_twinI"
+                --min-arch 90 --expect-per-arch 80 --require-trigger
+                --cuobjdump "${SUROGATE_FORK_CUOBJDUMP}"
+                "$<FILTER:$<TARGET_OBJECTS:sinfer_ops>,INCLUDE,/nvfp4_gemv\\.cu\\.o$>"
+                "$<FILTER:$<TARGET_OBJECTS:sinfer_ops>,INCLUDE,/nvfp4_attn_input_decode\\.cu\\.o$>"
+                "$<FILTER:$<TARGET_OBJECTS:sinfer_ops>,INCLUDE,/nvfp4_gdn_input_decode\\.cu\\.o$>"
+                "$<FILTER:$<TARGET_OBJECTS:sinfer_ops>,INCLUDE,/nvfp4_gdn_snapshot_decode\\.cu\\.o$>"
+                "$<FILTER:$<TARGET_OBJECTS:sinfer_ops>,INCLUDE,/nvfp4_linear_add_decode\\.cu\\.o$>"
+                "$<FILTER:$<TARGET_OBJECTS:sinfer_ops>,INCLUDE,/nvfp4_linear_swiglu_decode\\.cu\\.o$>")
         endif()
     endif()
     # T98's GPU check (serve tests only): tests/test-fork-nvfp4-sm120-widths.cpp runs every CUTLASS tile against
