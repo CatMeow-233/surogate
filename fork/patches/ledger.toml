@@ -3733,7 +3733,7 @@ conflict_history = []
 [[topic]]
 id = "T130"
 title = "recompute replay: the qkv, attention-output and gate/up projection outputs kept from the forward"
-commits = ["18415319", "51339830", "1fbd527b"]
+commits = ["18415319", "51339830", "1fbd527b", "fdd7e6d9"]
 switch = "SUROGATE_FORK_KEEP_GEMM=1|on (default unset, 0 or off: upstream; read once per process, any other value throws std::invalid_argument naming the variable at the first forward, in fork_keep_gemm_prepare); SUROGATE_FORK_KEEP_GEMM_MARGIN_MIB (default max(2 GiB, 6% of the card); not a number of MiB: throws when the plan is made). Bit-identical where the replay reproduces the forward's GEMM outputs (the recompute contract T117 also relies on): the kept bytes are what the replay's GEMMs and LoRA slices would compute. Costs the kept outputs (Qwen3-0.6B at one 32k row: 64 MiB att_out, 256 MiB qkv, 384 MiB gate/up per layer) and one device copy each per micro-step, so it stays off by default until measured. BF16 forward only"
 # Package P04 (ideas N3i-1, N2i-1). Under recompute qkv, att_out and the fused gate/up output `up` are share_policy
 # when_recomputed (attention.py, mlp.py, pinned), so replay_layer_forward reruns three of a dense layer's four frozen
