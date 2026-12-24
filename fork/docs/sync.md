@@ -663,6 +663,13 @@ git log --oneline HEAD..MERGE_HEAD -- <文件>                # 上游改了什�
 - 解决：以上游为准，再放回这几处。kernel 中除了那两行不得再读 `blockIdx.x`/`blockIdx.y`（`test_prompt_tile_order.py` 检查）：上游新增读它们的地方时，改成读 `q_block`/`q_head`；上游新增 bf16 kernel 的启动点时，也传 `tile_order()`；上游改变 grid 的维度含义（例如把头放到 x）时，相应修改 `tile_of()`。上游自己改了启动顺序时，删去 T129。
 - 测试：`fork/patches/tests/native/test_prompt_tile_order.py`（`fork/dev test patches`，不需要 GPU）；GPU 上的 `ctest -R '^sinfer_gqa_attention(_prompt_lpt)?_test$'`。
 
+### T136 decode 图的 executable 只留 K 个批大小（`SUROGATE_FORK_SERVE_GRAPH_LRU=K`，默认关闭）
+
+- 文件：`csrc/src/serve/family/impl/runtime/layouts_impl.h`：一行 include，建计划时读一次开关（`setting()`），None 分支的批容量改为经过 `booked_batches()`；`csrc/src/serve/family/impl/runtime/program.h`：一行 include 与成员 `ordinary_graph_lru`；`csrc/src/serve/family/impl/runtime/program_impl.h`：`prepare_graphs` 里打开缓存、两个普通 family 改由 `qualify()` 检验、`fill()`、显存检查的拒绝条件与信息，`launch_ordinary_round` 里 `install_graph_profile` 之前的 `admit`/`ensure`（普通）与 `ensure`（串联）。逻辑都在 `fork/native/include/surogate_fork/decode_graph_lru.h`。原因与 5090 检查见 [performance.md](performance.md#decode-图的-executable-只留-k-个批大小ledger-t136)。
+- 反向回放：还没有做；照“测量依据”的方法补上，记进 T136 的 `conflict_history`。
+- 解决：以上游为准，再放回这几处。`qualify()` 照抄 `instantiate_graph_family` 的检验调用，`test_decode_graph_lru.py` 把两者的调用序列逐条比较：上游改了检验步骤（多一次 launch、改用 instantiate 代替 update 等）时测试失败，照着改 `qualify()`。上游改了 `DecodeGraphProfile`/`DecodeGraphTopology`/`DecodeGraphFamily` 的字段、`topology_class` 的编码（测试的假引擎按 `class × limit + (b − 1)` 捕获）、`install_graph_profile` 的重建条件，或在别处使用普通 family 的 executable 时，看 `release()` 与 `ensure()` 是否仍对。上游改了普通图的每 lane 预留（qwen3_5 `variant.h`）或开始按需实例化、把 executable 在批大小之间共享时，重新评估 T136，可能删去。
+- 测试：`fork/patches/tests/native/test_decode_graph_lru.py`（`fork/dev test patches`，不需要 GPU）。
+
 ### 移动过的上游笔记与删除的文件
 
 - 上游修改已移动的笔记：没有冲突，修改合入 `docs/upstream-notes/` 中的文件。

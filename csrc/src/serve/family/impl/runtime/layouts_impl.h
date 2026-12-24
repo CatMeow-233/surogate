@@ -29,6 +29,7 @@
 #include "surogate_fork/elastic_checkpoints.h"
 #include "surogate_fork/sampling_row_pool.h"
 #include "surogate_fork/mtp_graph_allowance.h"
+#include "surogate_fork/decode_graph_lru.h" // ledger T136
 
 #include <algorithm>
 #include <cstdlib>
@@ -1199,6 +1200,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
                 "concurrent Gemma image transients");
         }
     }
+    (void)surogate_fork::graph_lru::setting(); // ledger T136: a malformed value refuses every plan
     if (impl->use_cuda_graph) {
         // Definitions remain per execution profile, but only one executable is instantiated for
         // each reachable node-topology class. These bounds cover the largest profile installed in
@@ -1213,7 +1215,8 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
             // DFlash's is larger still.
             impl->graph_allowance_bytes = checked_mul(
                 checked_mul(ordinary_graph_allowance_per_lane_bytes<Variant>(impl->weights_profile),
-                            decode_batch_capacity(impl->max_concurrency, impl->speculative_backend),
+                            surogate_fork::graph_lru::booked_batches( // ledger T136
+                                decode_batch_capacity(impl->max_concurrency, impl->speculative_backend)),
                             "ordinary exact-b graph allowance"),
                 impl->base_rounds ? 2U : 1U, "ordinary graph allowance for both round flavors");
         } else if (impl->speculative_backend == SpeculativeBackend::Mtp) {

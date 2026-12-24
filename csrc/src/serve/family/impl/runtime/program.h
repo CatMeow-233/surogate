@@ -32,6 +32,7 @@
 #include "surogate_fork/lookup_draft.h" // ledger T78
 #include "surogate_fork/prefix_hold.h" // ledger T124
 #include "surogate_fork/batched_finish.h" // ledger T125
+#include "surogate_fork/decode_graph_lru.h" // ledger T136
 
 #include <cstddef>
 #include <cstdlib>
@@ -872,6 +873,7 @@ public:
     // host-side burst plumbing (per-round egress copies via stream host
     // functions, row-major token assembly for the ragged round result).
     DecodeGraphFlavors ordinary_chained_graphs;
+    surogate_fork::graph_lru::Cache<DecodeGraphFamily> ordinary_graph_lru; // ledger T136: off unless configured
     void* chain_one_storage = nullptr;
     Tensor chain_one;
     static constexpr std::uint32_t kChainBurstLimit = 8;

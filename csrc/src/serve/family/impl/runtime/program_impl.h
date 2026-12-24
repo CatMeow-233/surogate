@@ -2527,18 +2527,37 @@ void ProgramImplCore::prepare_graphs() {
         }
     }
 
+    // ledger T136: with SUROGATE_FORK_SERVE_GRAPH_LRU below the batch capacity, the ordinary
+    // families are qualified through the LRU, which never holds more than K batch sizes a flavor.
+    if (speculative_backend == SpeculativeBackend::None && surogate_fork::graph_lru::lowers(batch_capacity)) {
+        ordinary_graph_lru.configure(surogate_fork::graph_lru::setting().entries,
+                                     {&ordinary_graphs.rounds, &ordinary_graphs.base_rounds},
+                                     {&ordinary_chained_graphs.rounds, &ordinary_chained_graphs.base_rounds});
+    }
+    const auto synchronize_device = [&] { device.synchronize(); }; // ledger T136
     for (std::size_t flavor = 0; flavor < round_flavors; ++flavor) {
         DecodeGraphFamily& graphs = ordinary_graphs.of(kRoundFlavors[flavor]);
-        if (!graphs.profiles.empty()) {
+        if (!graphs.profiles.empty() && ordinary_graph_lru.enabled()) { // ledger T136
+            ordinary_graph_lru.qualify(flavor, graphs, flavor == 0 ? "ordinary" : "ordinary base",
+                                       device.stream, prepare_representative, synchronize_device);
+        } else if (!graphs.profiles.empty()) {
             instantiate_graph_family(graphs, flavor == 0 ? "ordinary" : "ordinary base",
                                      device, prepare_representative);
         }
         DecodeGraphFamily& chained = ordinary_chained_graphs.of(kRoundFlavors[flavor]);
-        if (!chained.profiles.empty()) {
+        if (!chained.profiles.empty() && ordinary_graph_lru.enabled()) { // ledger T136
+            ordinary_graph_lru.qualify(flavor, chained,
+                                       flavor == 0 ? "ordinary chained" : "ordinary chained base",
+                                       device.stream, prepare_representative, synchronize_device);
+        } else if (!chained.profiles.empty()) {
             instantiate_graph_family(chained,
                                      flavor == 0 ? "ordinary chained" : "ordinary chained base",
                                      device, prepare_representative);
         }
+    }
+    if (ordinary_graph_lru.enabled()) { // ledger T136: K full entries a flavor, as the plan books
+        ordinary_graph_lru.fill(device.stream, synchronize_device);
+        if (memory_trace_enabled()) { trace_memory_phase("ordinary graphs instantiated (LRU)"); }
     }
     ops::detail::marlin_plane_freeze_scratch();
     if (speculative_backend == SpeculativeBackend::Mtp) {
@@ -2632,7 +2651,9 @@ void ProgramImplCore::prepare_graphs() {
         // -- the headroom the pool reserves is what actually protects serving,
         // and it is checked against the device, not against this delta.
         const bool mtp_plan = speculative_backend == SpeculativeBackend::Mtp; // ledger T85
-        if (!prepared.attributed && !surogate_fork::mtp_graph_allowance::refuse_unattributed(mtp_plan, capacity)) {
+        const bool lru_plan = speculative_backend == SpeculativeBackend::None; // ledger T136
+        if (!prepared.attributed && !surogate_fork::mtp_graph_allowance::refuse_unattributed(mtp_plan, capacity) &&
+            !surogate_fork::graph_lru::refuse_unattributed(lru_plan, batch_capacity)) { // ledger T136
             std::fprintf(stderr,
                          "CUDA Graph preparation: device free fell by %zu bytes against a planned "
                          "allowance of %zu, but this figure counts every process on the device "
@@ -2644,7 +2665,8 @@ void ProgramImplCore::prepare_graphs() {
                                      " bytes, exceeding the planned allowance of " +
                                      std::to_string(graph_allowance_bytes) + " bytes" +
                                      surogate_fork::mtp_graph_allowance::refusal_note(
-                                         mtp_plan, capacity, consumed, batch_capacity, prepared.attributed));
+                                         mtp_plan, capacity, consumed, batch_capacity, prepared.attributed) +
+                                     surogate_fork::graph_lru::refusal_note(lru_plan, batch_capacity)); // ledger T136
         }
     }
     // surogate vendor patch (PATCHES.md #27): prefill CUDA graphs.
@@ -3409,6 +3431,10 @@ ProgramImplCore::launch_ordinary_round(std::span<const std::uint32_t> lanes,
             DecodeGraphProfile& profile =
                 select_graph_profile(graphs, static_cast<std::uint32_t>(lanes.size()),
                                      maximum_frontier, "ordinary batch");
+            if (ordinary_graph_lru.enabled()) { // ledger T136: b most recent, its executable resident
+                ordinary_graph_lru.admit(base_round ? 1 : 0, profile.batch_size);
+                ordinary_graph_lru.ensure(base_round ? 1 : 0, graphs, profile, device.stream);
+            }
             executable = &install_graph_profile(graphs, profile, "ordinary batch", device.stream);
             envelope   = {profile.min_execution_frontier + 1, profile.max_execution_frontier + 1};
             burst      = std::min(burst,
@@ -3418,6 +3444,9 @@ ProgramImplCore::launch_ordinary_round(std::span<const std::uint32_t> lanes,
                 DecodeGraphProfile& chained_profile = select_graph_profile(
                     chained_graphs, static_cast<std::uint32_t>(lanes.size()),
                     maximum_frontier, "ordinary chained batch");
+                if (ordinary_graph_lru.enabled()) { // ledger T136
+                    ordinary_graph_lru.ensure(base_round ? 1 : 0, chained_graphs, chained_profile, device.stream);
+                }
                 chained =
                     &install_graph_profile(chained_graphs, chained_profile, "ordinary chained batch", device.stream);
             }

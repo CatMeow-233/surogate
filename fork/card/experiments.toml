@@ -749,6 +749,7 @@ excluded = [
     "T125（同一轮结束的 prompt 一起采样首个 token，容差类）：一个用户时一轮最多结束一个 prompt；带草稿头的引擎也不走它",
     "T126（混合轮的 prompt 窗口按积压定，容差类）：一个用户时没有既有解码行又有待算 prompt 的轮",
     "T127（有界 top-128 采样）与 T128（不截断的整词表一行拆给几个 CTA）：逐位相同，但只作用于温度 > 0 的宽采样行与不截断的行；这里的客户端是贪心的，开着只多几次 launch",
+    "T136（decode 图 executable 的 LRU）：只作用于没有草稿头的引擎，这一行是 MTP",
 ]
 priority = 1
 est_s = 240
@@ -783,6 +784,7 @@ excluded = [
     "T125（同一轮结束的 prompt 一起采样首个 token，容差类）：一个用户时一轮最多结束一个 prompt；带草稿头的引擎也不走它",
     "T126（混合轮的 prompt 窗口按积压定，容差类）：一个用户时没有既有解码行又有待算 prompt 的轮",
     "T127（有界 top-128 采样）与 T128（不截断的整词表一行拆给几个 CTA）：逐位相同，但只作用于温度 > 0 的宽采样行与不截断的行；这里的客户端是贪心的，开着只多几次 launch",
+    "T136（decode 图 executable 的 LRU）：只作用于没有草稿头的引擎，这一行是 MTP",
 ]
 priority = 2
 est_s = 180
@@ -819,6 +821,7 @@ excluded = [
     "T125（同一轮结束的 prompt 一起采样首个 token，容差类）：一个用户时一轮最多结束一个 prompt；带草稿头的引擎也不走它",
     "T126（混合轮的 prompt 窗口按积压定，容差类）：一个用户时没有既有解码行又有待算 prompt 的轮",
     "T127（有界 top-128 采样）与 T128（不截断的整词表一行拆给几个 CTA）：逐位相同，但只作用于温度 > 0 的宽采样行与不截断的行；这里的客户端是贪心的，开着只多几次 launch",
+    "T136（decode 图 executable 的 LRU）：只作用于没有草稿头的引擎，这一行是 MTP",
 ]
 priority = 3
 est_s = 240
@@ -852,6 +855,7 @@ excluded = [
     "T95（细分解码分区）：结果不同类",
     "T124（同一 prompt 同时到达的请求只 prefill 一次，容差类）：要前缀复用，serve-board 用 --no-prefix-reuse",
     "T125、T126（容差类：同一轮结束的 prompt 一起采样、混合轮的 prompt 窗口）：32 个用户时会起作用（prompt 的切块、首个 token 的 head 计算），但不改变启动时的显存规划；不是逐位相同，不放进这一行",
+    "T136（decode 图 executable 的 LRU）：输出逐位相同，但未命中把实例化与上传放进轮里，时间代价没有量过，先单独测在 T136-k32-s27b 与 T136-misses-s27b",
 ]
 priority = 4
 est_s = 240
@@ -3575,6 +3579,7 @@ excluded = [
     "T125（同一轮结束的 prompt 一起采样首个 token，容差类）：一个用户时一轮最多结束一个 prompt",
     "T126（混合轮的 prompt 窗口按积压定，容差类）：一个用户时没有既有解码行又有待算 prompt 的轮",
     "T127（有界 top-128 采样）与 T128（不截断的整词表一行拆给几个 CTA）：逐位相同，但只作用于温度 > 0 的宽采样行与不截断的行；这里的客户端是贪心的，开着只多几次 launch",
+    "T136（decode 图 executable 的 LRU）：1 个 lane 时批容量是 1，K 不小于它，开关不起作用",
 ]
 priority = 8
 est_s = 240
@@ -5385,3 +5390,47 @@ pass = "贪心输出逐字相同；TTFT p50 低于开关 0（估计 prefill −0
 refute_text = "TTFT 不变或变差：尾部不是 prefill 的瓶颈，开关保持关闭。"
 priority = 4
 est_s = 420
+
+# decode 图的 executable 只留 K 个批大小（T136） ---------------------------------------------------------
+[[experiment]]
+id = "T136-k32-s27b"
+topic = "T136"
+title = "decode 图的 executable 只留 32 个批大小（27B nvfp4-all，128 lane，100 个用户）"
+source = "fork/docs/performance.md#decode-图的-executable-只留-k-个批大小ledger-t136"
+workload = "serve-board"
+model = "s27b-nvfp4"
+class = "identical"
+# 与 T67-s27b-nvfp4 相同：27B 128 lane 在默认设置下预计拒绝启动，两侧都把对话 checkpoint 降到 1 个。
+vars = { lanes = "128", max_len = "2304", users = "100", output = "512" }
+args = ["--kv-cache-dtype", "fp8"]
+a = { env = { SUROGATE_SERVE_CONVERSATION_CHECKPOINTS = "1" } }
+b = { env = { SUROGATE_SERVE_CONVERSATION_CHECKPOINTS = "1", SUROGATE_FORK_SERVE_GRAPH_LRU = "32" } }
+b_expect = ["SUROGATE_FORK_SERVE_GRAPH_LRU=32: ordinary decode graph executables kept"]
+b_reject = ["CUDA Graph preparation consumed"]
+primary = "kv_tokens"
+reads = ["kv_tokens", "runtime_mib", "decode_tok_s", "ttft_p99_ms", "latency_p50_ms", "peak_mib"]
+expect = [{ metric = "kv_tokens", verdict = "better" }]
+refute = [{ metric = "decode_tok_s", verdict = "worse" }]
+pass = "两侧都能启动；resolved= 增加约 1.125 GiB 的 KV（计算，FP8 KV 每 token 32 KiB 约 36k token），graphs= 的实测不超过 B 侧的预留；greedy 对照逐字相同；生成 tok/s 不低于 A 侧超出噪声。"
+refute_text = "B 侧拒绝启动（CUDA Graph preparation consumed …）：每 lane 预留里有大块不随 executable 个数变化，K 个条目的界不够；或 tok/s 变差：未命中太贵，K 调大或不用。greedy 不同是缺陷。"
+reads_text = "未命中的次数与每次的 ms 由 T136-misses-s27b 记录。"
+priority = 2
+est_s = 600
+
+[[experiment]]
+id = "T136-misses-s27b"
+topic = "T136"
+title = "decode 图 LRU 的未命中：次数与每次的时间（K = 32，27B nvfp4-all，128 lane，100 个用户）"
+source = "fork/docs/performance.md#decode-图的-executable-只留-k-个批大小ledger-t136"
+mode = "record"
+workload = "serve-board"
+model = "s27b-nvfp4"
+vars = { lanes = "128", max_len = "2304", users = "100", output = "512" }
+args = ["--kv-cache-dtype", "fp8"]
+a = { env = { SUROGATE_SERVE_CONVERSATION_CHECKPOINTS = "1", SUROGATE_FORK_SERVE_GRAPH_LRU = "32", SUROGATE_FORK_SERVE_GRAPH_LRU_TRACE = "1" } }
+reads = ["decode_tok_s", "kv_tokens"]
+pass = "服务端日志里每行 graph-lru: miss … ms：每次未命中在 30 ms 以内，次数占轮数的 1–2% 以内（模拟的估计是 0.9%）。"
+refute_text = "每次超过 30 ms，或次数远多于模拟：负载里的批大小变化比模型快，K 要调大。"
+reads_text = "graph-lru: miss 各行在服务端日志里，人工统计次数与 ms 的分布。"
+priority = 3
+est_s = 600
