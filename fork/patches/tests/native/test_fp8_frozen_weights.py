@@ -450,6 +450,15 @@ def test_priming_in_the_executor_captures_can_follow_the_decision():
                              ("execute_backward", [capture, capture, eager])):
         body = text[text.index(f"void GraphExecutor::{function}("):]
         body = squash(body[:body.index("auto run_ops = [&]()")])
+        if function == "execute_forward":
+            # T152 primes the backward's W^T before T130 plans, by the rule of the backward's own branches: its helper
+            # gets fp8_weight_cache_enabled() and captures_follow_decision() (test_keep_gemm_fp8.py compares it).
+            first = body.index("if (!in_capture && mCompiledExecutor->fork_keep_gemm_fp8_primes(")
+            last = body.index("prime_fp8_weight_cache_transposed({});", first) + len("prime_fp8_weight_cache_transposed({});")
+            hook = body[first:last]
+            assert "keep_gemm_fp8::primes_transposed_before_forward( true, fp8_weight_cache_enabled()," in hook
+            assert "surogate_fork::fp8_frozen::captures_follow_decision()))" in hook and ";" not in hook[:-1]
+            body = body[:first] + body[last:]
         found = []
         for m in re.finditer(r"prime_fp8_weight_cache(_transposed)?\(\{\}\);", body):
             guard, at = max(((g, body.rfind(g, 0, m.start())) for g in (eager, capture)), key=lambda x: x[1])
