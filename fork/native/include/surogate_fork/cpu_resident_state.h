@@ -24,7 +24,10 @@
 //     block. The kernel reads the BF16/FP32 gradient and the master from host memory through their mapped pinned
 //     pointers (cudaHostAllocMapped, as every cpu_training master and host gradient is), reads and writes the device
 //     moments, and writes the master back to the pinned host master. The host master stays the master everyone reads;
-//     gather_block's H2D copy is unchanged. start_step() leaves the resident slots out of T122's jobs.
+//     gather_block's H2D copy is unchanged. start_step() leaves the resident slots out of T122's jobs. The kernels do
+//     not overlap the next forward: MultiGPUPyTrainer::update_with_config (py_train.cpp) ends with
+//     cudaDeviceSynchronize, which waits for T138's non-blocking stream as well, so they run alone on the card between
+//     the optimizer step and the first forward kernel while T122's worker keeps updating blocks k.. on the host.
 //   - Readers: gather_block(l) calls cpu_step_pipeline::wait_master_for_copy, which makes its copy stream wait for block
 //     l's event (no host wait); every host reader of a master (get_master, iterate_tensors, synchronize_master, ...)
 //     goes through wait_master, which T138 extends with a host wait on the block's event; every drain (start_micro_step,

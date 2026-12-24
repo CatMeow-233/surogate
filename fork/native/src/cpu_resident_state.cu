@@ -20,9 +20,10 @@ namespace surogate_fork::cpu_resident_state {
 namespace {
 
 // Eight elements a thread and step: one 16-byte load of a BF16 array, two of an FP32 one; a warp reads 256 or 512
-// contiguous bytes of host memory per array. The kernel waits on PCIe while it overlaps the forward, so its grid is
-// capped low: 32 blocks of 256 threads hold 32 of the RTX 5090's 170 SMs (about 16K registers and 8 warps each) and
-// keep 256 KiB (BF16) to 512 KiB (FP32) of mapped loads in flight, several times the PCIe 5.0 bandwidth-delay product
+// contiguous bytes of host memory per array. The kernel waits on PCIe; it does not overlap the forward, because
+// update_with_config (py_train.cpp) ends with cudaDeviceSynchronize, which waits for this stream too, before the next
+// forward is enqueued. 32 blocks of 256 threads (about 16K registers and 8 warps each) keep 256 KiB (BF16) to
+// 512 KiB (FP32) of mapped loads in flight, several times the PCIe 5.0 bandwidth-delay product
 // (about 45 GB/s x 1.5 us = 68 KB). Unmeasured; the grid size does not change any result (each element is independent).
 constexpr int kThreads = 256;
 constexpr int kMaxBlocks = 32;

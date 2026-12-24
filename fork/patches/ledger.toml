@@ -4001,16 +4001,18 @@ switch = "SUROGATE_FORK_CPU_RESIDENT_STATE=auto|<N> (default unset, empty or 0: 
 # DslGradStore's D2H stay upstream's and the same memory holds 1.5x the parameters; the kernel's host traffic is 6 B/param
 # (gradient and master read, master write, over PCIe) instead of the worker's 22 B. Estimate (model.py, not measured;
 # k from the study's assumed free memory, 16.8 GB for 8B and 22 GB for 4B, minus 2 GiB): GA=1, 16384 tokens, FP32
-# moments, 180 TF, DRAM 65 GB/s, PCIe 45 GB/s: Qwen3-8B 7.27 -> 6.84 s (9 blocks, -0.43 s), Qwen3-4B 3.92 -> 3.49 s (24
-# blocks, -0.43 s); -0.37..-0.51 s (8B) and -0.28..-0.62 s (4B) for DRAM 75..55 GB/s; the model takes the PCIe rate for
-# the kernel's mapped accesses. Memory: device 8 B/param of the resident blocks (1.55 GB a Qwen3-8B block), host
+# moments, 180 TF, DRAM 65 GB/s, PCIe 45 GB/s: Qwen3-8B 7.27 -> 6.84 s (9 blocks, -0.43 s), Qwen3-4B 3.92 -> 3.52 s (24
+# blocks, -0.40 s); -0.37..-0.51 s (8B) and -0.26..-0.59 s (4B) for DRAM 75..55 GB/s; the model takes the PCIe rate for
+# the kernel's mapped accesses. The kernels do not overlap the next forward: update_with_config (py_train.cpp) ends
+# with cudaDeviceSynchronize, which waits for T138's stream, so they run alone between the optimizer and the first
+# forward kernel (modelled) and share no SMs with the forward; the gain is the shorter host queue of blocks k.. Memory: device 8 B/param of the resident blocks (1.55 GB a Qwen3-8B block), host
 # unchanged. Combinations: needs T122; T123, T137, T92, T13 unchanged (different tensors, or the drains wait for T138's
 # stream); T121 plans first (micro-step 1 of the first GA>1 step) and T138 takes what is left; T117, T130, T133 keep
 # slots only with LoRA and T135 skips streamed weights, so none of them meets a cpu_training full fine-tune; T93's and
 # T100's probes would measure T138's margin, so both refuse to probe when it is set (recompute_auto.blockers,
 # micro_batch_auto.blockers); co-located GRPO requires LoRA and refuses cpu_training (native_colocate.py), so T138 never
-# runs there. CPU proof: test_cpu_resident_state.py, 13 host checks against upstream's serial loop with an emulated
-# device whose work runs only when waited for, 9 planted mutants that must fail, the PTX check, the switch values against
+# runs there. CPU proof: test_cpu_resident_state.py, 14 host checks against upstream's serial loop with an emulated
+# device whose work runs only when waited for, 10 planted mutants that must fail, the PTX check, the switch values against
 # the Python rules and pins of the hooks. GPU test test-fork-resident-state.cu ([resident-state]) compiled for sm_120a,
 # not run. GPU-unverified.
 files = [

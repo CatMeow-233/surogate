@@ -471,3 +471,39 @@ def test_the_probes_refuse_to_measure_t138s_memory():
     for off in ({}, {"SUROGATE_FORK_CPU_RESIDENT_STATE": "0"}):
         assert not any("T138" in r for r in recompute_auto.blockers(Config(), off))
         assert not any("T138" in r for r in micro_batch_auto.blockers(Config(), off))
+
+
+def test_the_kernels_finish_before_the_next_forward():
+    # performance.md and the card rows rest on this order: update_with_config syncs the whole device after the
+    # optimizer (T138's non-blocking stream included) and cpu_training forces graphs off, so the resident kernels never
+    # overlap the next forward. Upstream dropping that sync would put them on the forward's SMs: re-estimate then.
+    trainer = body(REPO / "csrc/src/binding/py_train.cpp", r"MultiGPUPyTrainer::update_with_config\(")
+    call = trainer.index("ctx.Model->update_with_config(")
+    assert "CUDA_CHECK(cudaDeviceSynchronize());" in trainer[call:]
+    binding = flat(REPO / "csrc/src/binding/binding.cpp")
+    assert ".UseCudaGraphs = cpu_training ? false : use_cuda_graphs," in binding
+
+    # The model carries the same barrier: in every step the first forward kernel starts after the last T138 write.
+    import importlib.util
+    import sys
+
+    spec = importlib.util.spec_from_file_location("t138_overlap_model", FORK_NATIVE / "bench/cpu-step-overlap/model.py")
+    model = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = model  # its dataclasses look their module up
+    try:
+        spec.loader.exec_module(model)
+    finally:
+        del sys.modules[spec.name]
+    rates = model.Rates(tflops=180.0, pcie=45.0, dram=65.0, cpu=65.0, act=0.0)
+    for m in (model.QWEN3_8B, model.QWEN3_4B):
+        k = model.t138_layers(m)
+        assert k > 0
+        pol = model.Policy("T138", 0, True, True, 22.0, 0.05, k)
+        p = model.build(m, pol, rates, 16384, 1, steps=3)
+        model.simulate(p, rates)
+        fwd = [t for t in p.tasks if t.tag == "fwd"]
+        writes = [t for t in p.tasks if t.lane == "t138_w"]
+        assert len(writes) == 3 * k  # one optimizer step after each of the three steps
+        for s in range(2):
+            first_fwd = fwd[(s + 1) * m.layers]
+            assert first_fwd.start >= max(t.end for t in writes[s * k : (s + 1) * k]) - 1e-12

@@ -21,7 +21,9 @@ CPU 步与下一步重叠（T121–T123）"):
   * Host DRAM is one shared resource (max-min fair, progressive filling); each PCIe direction is another one (copy
     engines, asyncEngineCount = 2); CPU loops are capped at the DRAM rate (T14/T15 are memory bound with a team).
   * T138's device kernels (lanes `t138_r` and `t138_w`): block l reads 4 B/param from host memory (H2D) and writes 2
-    B/param back (D2H) after the norm; gather_block(l) of the next forward waits for block l's write.
+    B/param back (D2H) after the norm; gather_block(l) of the next forward waits for block l's write. The rank
+    thread's cudaDeviceSynchronize at the end of update_with_config waits for all of them, so they run before the
+    next forward is enqueued and never share the SMs with it (T122's worker keeps running on the host meanwhile).
   * T122's host wait: gather_block(l+1) is called at handle_layer_start(l) before compute(l) is enqueued, and it now
     waits on the rank thread for layer l+1's update, so compute(l) of the first forward after a step also depends on
     the update of layer l+1 (one layer of lag). Non-block weights: embedding first, lm_head before the head.
@@ -281,8 +283,11 @@ def build(model: Model, pol: Policy, rates: Rates, tokens: int, ga: int, steps: 
                 )
             if model.tied:
                 upd_done["head"] = upd_done["emb"]
-            # the rank thread returns at once; the next forward only waits per tensor
-            serial_opt_done = norm
+            # the rank thread returns at once; the next forward only waits per tensor. With T138 it does not:
+            # update_with_config (py_train.cpp) ends with cudaDeviceSynchronize, which also waits for T138's
+            # non-blocking stream, so the next forward is enqueued only after every resident block's kernel.
+            t138 = [upd_done[f"L{l}"] for l in range(on_card)]
+            serial_opt_done = p.add("rank", [norm] + t138, dur=0.0, tag="sync") if t138 else norm
         else:
             serial_opt_done = p.add("rank", [norm], host_bytes=pol.adam_bytes * model.total_params, cap=cpu, tag="adam")
             upd_done = {}
