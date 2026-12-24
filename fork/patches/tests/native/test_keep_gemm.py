@@ -13,7 +13,14 @@ The probe compiles the header (with T117's Book, which keeps the slots) and chec
   24 (the analysis' numbers), which removes 88% of the replay's GEMM FLOP (2.31e13 per row; estimate);
 - a real-order run: the first training forward plans and records layer by layer in graph order, the replay
   restores in reverse order exactly the planned outputs, an evaluation invalidates, the next training forward
-  records again, a capture before the first record poisons, a refused allocation stays recomputed.
+  records again, a capture before the first record poisons, a refused allocation stays recomputed;
+- several matmuls of one kind in a layer (Qwen3.5/3.6's separate q, k, v and lin_in_proj_qkv/z, all MatmulOp::QKV)
+  get one slot each, and the replay binds every op to the block its own forward wrote (tagged host blocks);
+- the packed-row order with CUDA graphs on: the prepare step allocates outside any capture, the first record runs
+  inside a captured split-attention segment and the replay restores inside a capture, for two steps; without the
+  prepare step the same order poisons every output.
+Pins: the prepare call in GraphExecutor::execute_forward (outside capture, after the eager priming, before the ops
+run), record/restore keyed by the op's own slot, T121's free-memory note naming T130's slots.
 The pins check the hunks in matmul.cpp, matmul_swiglu.cpp, compiled_ops_execute.cpp, compiled_ops.h, the CMake
 line and the DSL premise (the three outputs are share_policy when_recomputed). Step time, memory and bit-identical
 gradients are GPU-unverified: the 5090 check is fork/card/experiments.toml T130-long.
@@ -200,8 +207,108 @@ int main() {
     ka::Book book3;
     EXPECT(book3.slot_for_record(kg::slot_index(1, kg::kMLPUp), cands[5].bytes, 0, false, alloc_refused) == nullptr);
     EXPECT(book3.slot_for_record(kg::slot_index(1, kg::kMLPUp), cands[5].bytes, 0, false, alloc_ok) == nullptr);
-    // Slot indices of different (layer, kind) never collide.
-    EXPECT(kg::slot_index(1, 0) == kg::slot_index(0, 2) + 1);
+    // Slot indices of different (layer, kind, ordinal) never collide.
+    EXPECT(kg::slot_index(1, 0) == kg::slot_index(0, 2, kg::kMaxPerKind - 1) + 1);
+
+    // Several matmuls of one kind in a layer (Qwen3.5/3.6: separate q, k, v projections in a full-attention layer,
+    // lin_in_proj_qkv and lin_in_proj_z in a linear-attention one, all MatmulOp::QKV): each gets its own slot, and the
+    // replay binds each op to the block its own forward wrote. k and v have the same size, so a slot shared by the
+    // three would hand V to k_proj with matching sizes.
+    {
+        struct Op { kg::OpFacts f; std::size_t bytes; char tag; long in; };
+        auto mm = [](int layer, int mop) { kg::OpFacts x; x.plain_matmul = true; x.outputs = 1; x.layer = layer; x.matmul_op = mop; return x; };
+        auto swf = [](int layer) { kg::OpFacts x; x.fused_swiglu = true; x.outputs = 2; x.layer = layer; x.matmul_op = kg::kMLPUp; return x; };
+        const std::size_t BTn = 32768;
+        // Qwen3.5-0.8B-like shapes: hidden 1024, q+gate 2 x 8 x 256, kv 2 x 256, intermediate 3584
+        std::vector<Op> ops = {
+            {mm(0, kg::kQKV), BTn * 4096 * 2, 'Q', 1024}, {mm(0, kg::kQKV), BTn * 512 * 2, 'K', 1024},
+            {mm(0, kg::kQKV), BTn * 512 * 2, 'V', 1024},  {mm(0, -1), 0, '-', 0},  // a norm or a view between
+            {mm(0, kg::kAttnOut), BTn * 1024 * 2, 'O', 2048}, {swf(0), BTn * 7168 * 2, 'U', 1024},
+            {mm(1, kg::kQKV), BTn * 6144 * 2, 'q', 1024}, {mm(1, kg::kQKV), BTn * 2048 * 2, 'z', 1024},
+            {mm(1, kg::kAttnOut), BTn * 1024 * 2, 'o', 2048}, {swf(1), BTn * 7168 * 2, 'u', 1024},
+        };
+        std::vector<kg::OpFacts> facts;
+        for (const Op& o : ops) facts.push_back(o.f);
+        const std::vector<int> slots = kg::assign_slots(facts);
+        EXPECT(slots[0] == kg::slot_index(0, kg::kQKV, 0));
+        EXPECT(slots[1] == kg::slot_index(0, kg::kQKV, 1));
+        EXPECT(slots[2] == kg::slot_index(0, kg::kQKV, 2));
+        EXPECT(slots[3] == -1);
+        EXPECT(slots[4] == kg::slot_index(0, kg::kAttnOut, 0) && slots[5] == kg::slot_index(0, kg::kMLPUp, 0));
+        EXPECT(slots[6] == kg::slot_index(1, kg::kQKV, 0) && slots[7] == kg::slot_index(1, kg::kQKV, 1));
+        int distinct = 0;
+        for (std::size_t i = 0; i < slots.size(); ++i) {
+            if (slots[i] < 0) continue;
+            bool dup = false;
+            for (std::size_t j = 0; j < i; ++j) dup |= slots[j] == slots[i];
+            distinct += !dup;
+        }
+        EXPECT(distinct == 9);
+        // Non-contiguous layers still count per (layer, kind).
+        { std::vector<kg::OpFacts> x = {mm(2, kg::kQKV), mm(3, kg::kQKV), mm(2, kg::kQKV)};
+          const auto sx = kg::assign_slots(x);
+          EXPECT(sx[0] == kg::slot_index(2, kg::kQKV, 0) && sx[1] == kg::slot_index(3, kg::kQKV, 0) && sx[2] == kg::slot_index(2, kg::kQKV, 1)); }
+        // Past kMaxPerKind an op is not kept; the indices never collide across (layer, kind, ordinal).
+        { std::vector<kg::OpFacts> x(kg::kMaxPerKind + 1, mm(0, kg::kAttnOut));
+          EXPECT(kg::assign_slots(x).back() == -1); }
+        EXPECT(kg::slot_index(0, kg::kQKV, kg::kMaxPerKind) == -1);
+        EXPECT(kg::slot_index(0, kg::kMLPUp, kg::kMaxPerKind - 1) + 1 == kg::slot_index(1, kg::kQKV, 0));
+        EXPECT(kg::slot_ordinal(kg::slot_index(5, kg::kAttnOut, 3)) == 3);
+
+        std::vector<kg::Candidate> c35;
+        std::vector<std::size_t> op_of;
+        for (std::size_t i = 0; i < ops.size(); ++i) {
+            if (slots[i] < 0) continue;
+            c35.push_back({ops[i].f.layer, kg::keepable_kind(ops[i].f), ops[i].bytes, ops[i].in, 2});
+            c35.back().ordinal = kg::slot_ordinal(slots[i]);
+            op_of.push_back(i);
+        }
+        kg::Plan p35; p35.set(c35, kg::plan(c35, std::size_t(64) * G));  // room for all
+        std::size_t want = 0;
+        for (const auto& c : c35) want += c.bytes;
+        EXPECT(p35.count() == 9 && p35.bytes() == want);
+        for (std::size_t i = 0; i < ops.size(); ++i) EXPECT(p35.keeps_slot(slots[i]) == (slots[i] >= 0));
+
+        // The packed-row order with CUDA graphs on (train_step_graphed): fork_keep_gemm_prepare plans and allocates
+        // outside any capture; the warmup forward runs in split-attention mode, whose matmul segments are captured
+        // at their first execution, so the first record is inside a capture; then the replay restores (also inside
+        // captured backward segments). Each block is a host buffer tagged by what its forward wrote.
+        std::vector<std::vector<char>> blocks;
+        blocks.reserve(64);
+        auto alloc_tag = [&](std::size_t) -> void* { blocks.emplace_back(1, '\0'); return blocks.back().data(); };
+        ka::Book b35;
+        for (std::size_t i = 0; i < ops.size(); ++i) {  // prepare: not capturing
+            if (!p35.keeps_slot(slots[i])) continue;
+            EXPECT(b35.slot_for_record(slots[i], ops[i].bytes, 0, false, alloc_tag) != nullptr);
+        }
+        EXPECT(blocks.size() == 9);
+        for (int step = 0; step < 2; ++step) {
+            for (std::size_t i = 0; i < ops.size(); ++i) {  // forward, captured segments
+                if (!p35.keeps_slot(slots[i])) continue;
+                ka::Slot* s = b35.slot_for_record(slots[i], ops[i].bytes, 0, true, alloc_tag);
+                EXPECT(s != nullptr);
+                if (!s) continue;
+                *static_cast<char*>(s->att) = static_cast<char>(ops[i].tag + step);  // the device copy
+                b35.mark_recorded(*s, ops[i].bytes, 0);
+            }
+            for (std::size_t i = ops.size(); i-- > 0;) {  // replay, backward order
+                if (slots[i] < 0) continue;
+                const ka::Slot* s = b35.slot_for_restore(slots[i], ops[i].bytes, 0, true);
+                EXPECT(s != nullptr);
+                if (s) EXPECT(*static_cast<const char*>(s->att) == static_cast<char>(ops[i].tag + step));
+            }
+        }
+        EXPECT(blocks.size() == 9 && b35.poisoned_layers() == 0);
+        // Without the prepare step (the first record inside the segment capture), every output is poisoned.
+        ka::Book late;
+        for (std::size_t i = 0; i < ops.size(); ++i) {
+            if (!p35.keeps_slot(slots[i])) continue;
+            EXPECT(late.slot_for_record(slots[i], ops[i].bytes, 0, true, alloc_tag) == nullptr);
+            EXPECT(late.slot_for_restore(slots[i], ops[i].bytes, 0, true) == nullptr);
+        }
+        EXPECT(late.poisoned_layers() == 9);
+        std::printf("qwen35 slots=%d kept=%d\n", distinct, p35.count());
+    }
 
     std::printf("enabled %d\n", kg::enabled() ? 1 : 0);
     std::printf("bad %d\n", bad);
@@ -308,6 +415,47 @@ def test_upstream_hunks():
                  "bool fork_keep_gemm_owns(const std::byte* ptr) const;"):
         assert decl in h, decl
     assert "src/keep_gemm_dispatch.cpp" in CMAKE.read_text(encoding="utf-8")
+
+
+def test_qwen35_projections_keep_their_own_slots(probe):
+    # Qwen3.5/3.6: q, k, v (and lin_in_proj_qkv, lin_in_proj_z) are all MatmulOp::QKV in one layer
+    out = run(probe).stdout
+    assert "qwen35 slots=9 kept=9" in out, out
+    utils = (REPO / "csrc/src/runtime/executor/graph_executor_utils.cpp").read_text(encoding="utf-8")
+    m = re.search(r'field == "full_q_proj_weight" \|\| field == "full_k_proj_weight" \|\|\s*'
+                  r'field == "full_v_proj_weight" \|\| field == "lin_in_proj_qkv_weight" \|\|\s*'
+                  r'field == "lin_in_proj_z_weight"\) \{\s*return modules::MatmulOp::QKV;', utils)
+    assert m, "the premise of the ordinal key moved: re-check which matmuls share a (layer, kind)"
+
+
+def test_prepare_runs_before_the_forward_outside_capture():
+    ge = (REPO / "csrc/src/runtime/executor/graph_executor.cpp").read_text(encoding="utf-8")
+    body = ge.split("void GraphExecutor::execute_forward(long B,", 1)[1].split("void GraphExecutor::execute_backward(", 1)[0]
+    line = "if (!in_capture) mCompiledExecutor->fork_keep_gemm_prepare(*mCompiledForward, T);  // fork ledger T130"
+    assert body.count(line) == 1
+    i = body.index(line)
+    # after the eager branch's saved-buffer preallocation and weight priming, before the ops run (or are captured)
+    assert body.index("prepare_saved_buffers_for_capture(save_list, mCompiledForward.get());") < i
+    assert body.rindex("prime_profile_fp8_weight_caches(/*backward=*/false, /*transposed=*/false);", 0, i) < i
+    assert i < body.index("auto run_ops = [&]() {") < body.index("trace_or_execute_cuda_graph_with_stack(run_ops,")
+    h = COMPILED_OPS_H.read_text(encoding="utf-8")
+    assert "void fork_keep_gemm_prepare(const CompiledGraph& graph, long T);" in h
+    d = DISPATCH.read_text(encoding="utf-8")
+    prep = d.split("void CompiledExecutor::fork_keep_gemm_prepare(", 1)[1].split("void CompiledExecutor::fork_keep_gemm_record(", 1)[0]
+    assert "capturing(mRunState.MainStream)) return;" in prep
+    assert "!= ka::Route::Record" in prep and "fork_keep_gemm_make_plan(store, graph, T, mRecomputeEnabled)" in prep
+    assert "store.book.slot_for_record(idx, want, 0, false," in prep
+    # record and restore key the Book by the op's own slot, never by (layer, kind) alone
+    rec = d.split("void CompiledExecutor::fork_keep_gemm_record(", 1)[1]
+    assert "op_slot(*mForkKeepGemm, mCurrentGraph, op)" in rec
+    assert "slot_index(layer, kind)" not in d
+    assert "kg::assign_slots(facts)" in d
+
+
+def test_t121_names_t130s_slots():
+    src = (REPO / "fork/native/src/cpu_grad_store_fork.cpp").read_text(encoding="utf-8")
+    assert "surogate_fork::keep_gemm::kept_bytes_total().load()" in src
+    assert "SUROGATE_FORK_KEEP_GEMM_MARGIN_MIB" in src
 
 
 def test_dispatch_contract():

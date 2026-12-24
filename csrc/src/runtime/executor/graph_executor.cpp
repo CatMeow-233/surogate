@@ -1784,6 +1784,7 @@ void GraphExecutor::execute_forward(long B,
         mWeightCachesPrimed = true;
         prime_profile_fp8_weight_caches(/*backward=*/false, /*transposed=*/false);
     }
+    if (!in_capture) mCompiledExecutor->fork_keep_gemm_prepare(*mCompiledForward, T);  // fork ledger T130
 
     auto run_ops = [&]() {
         mCompiledExecutor->set_dimensions(B, T);

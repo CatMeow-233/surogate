@@ -221,6 +221,8 @@ public:
 
     void set_recompute_fn(std::function<void(int, long, long, bool)> fn);
     void set_recompute_enabled(bool enabled);
+    // fork ledger T130: plan and slots before a forward, outside any capture (fork/native/src/keep_gemm_dispatch.cpp)
+    void fork_keep_gemm_prepare(const CompiledGraph& graph, long T);
     void set_recompute_use_graphs(bool enabled) {
         mRecomputeUseGraphs = enabled;
     }

@@ -1,6 +1,8 @@
 // Fork ledger T130: the CompiledExecutor side of keeping the qkv, attention-output and gate/up projection outputs
-// for the replay (surogate_fork/keep_gemm.h). dispatch_matmul (ops/matmul.cpp) calls fork_keep_gemm_record after
-// the GEMM and its LoRA slices; replay_layer_forward (compiled_ops_execute.cpp) calls fork_keep_gemm_restore before
+// for the replay (surogate_fork/keep_gemm.h). GraphExecutor::execute_forward calls fork_keep_gemm_prepare outside
+// any capture before the forward runs (plan and slot allocation happen there, so that a forward whose matmuls run
+// inside captured split-attention segments or a full-step capture records into slots that already exist);
+// dispatch_matmul (ops/matmul.cpp) calls fork_keep_gemm_record after the GEMM and its LoRA slices; replay_layer_forward (compiled_ops_execute.cpp) calls fork_keep_gemm_restore before
 // an op and skips the op when it returns true, and fork_keep_gemm_owns in its persist pass. The plan, the route and
 // the slot bookkeeping are the headers' pure functions (keep_gemm.h, and T117's Book in keep_attention.h); this file
 // gathers the executor's inputs and moves the bytes.
@@ -32,9 +34,14 @@ namespace surogate_fork::keep_gemm {
 /// The device memory behind the slots of one executor; frees every block, current and retired, with it.
 class Store {
 public:
-    keep_attention::Book book;  ///< indexed by slot_index(layer, kind); the lse half is unused (0 bytes)
+    keep_attention::Book book;  ///< indexed by slot_index(layer, kind, ordinal); the lse half is unused (0 bytes)
     Plan plan;
     std::size_t bytes = 0;
+    // assign_slots of the graph last looked up (rebuilt when the executor runs another graph object)
+    const void* keyed_graph = nullptr;
+    const void* keyed_ops = nullptr;
+    std::size_t keyed_count = 0;
+    std::vector<int> op_slots;
 
     ~Store() {
         kept_bytes_total() -= bytes;
@@ -90,6 +97,23 @@ kg::OpFacts op_facts(const CompiledOp& op) {
     }
     f.layer = op.attrs.layer_idx;
     return f;
+}
+
+// The slot of `op`, an op of `graph`, or -1 (not keepable, or not an op of that graph).
+int op_slot(kg::Store& store, const CompiledGraph* graph, const CompiledOp& op) {
+    if (graph == nullptr || graph->ops.empty()) return -1;
+    const CompiledOp* begin = graph->ops.data();
+    if (&op < begin || &op >= begin + graph->ops.size()) return -1;
+    if (store.keyed_graph != graph || store.keyed_ops != begin || store.keyed_count != graph->ops.size()) {
+        std::vector<kg::OpFacts> facts;
+        facts.reserve(graph->ops.size());
+        for (const CompiledOp& o : graph->ops) facts.push_back(op_facts(o));
+        store.op_slots = kg::assign_slots(facts);
+        store.keyed_graph = graph;
+        store.keyed_ops = begin;
+        store.keyed_count = graph->ops.size();
+    }
+    return store.op_slots[static_cast<std::size_t>(&op - begin)];
 }
 
 }  // namespace
@@ -152,13 +176,15 @@ static void fork_keep_gemm_make_plan(kg::Store& store, const CompiledGraph& grap
             reserved += ref_bytes(op.outputs[0]) + ref_bytes(op.outputs[1]);
             continue;
         }
+        const int idx = op_slot(store, &graph, op);
+        if (idx < 0) continue;
         const kg::OpFacts f = op_facts(op);
         const int kind = kg::keepable_kind(f);
-        if (kind < 0) continue;
         const TensorRef& kept = op.outputs[static_cast<std::size_t>(kg::kept_output(f))];
         kg::Candidate c;
         c.layer = op.attrs.layer_idx;
         c.kind = kind;
+        c.ordinal = kg::slot_ordinal(idx);
         c.bytes = ref_bytes(kept);
         c.in_features = op.inputs[0].shape.empty() ? 0 : op.inputs[0].shape.back();
         c.elem_bytes = get_dtype_size(kept.dtype);
@@ -180,37 +206,116 @@ static void fork_keep_gemm_make_plan(kg::Store& store, const CompiledGraph& grap
                  reserved >> 20, row_len);
 }
 
+// A slot block of `want` bytes for (layer, kind), or nullptr when it would leave less than the margin free (the
+// output then stays recomputed) or cudaMalloc refuses. Never called inside a capture (the Book only allocates
+// outside one).
+static void* fork_keep_gemm_alloc(kg::Store& store, int layer, int kind, std::size_t want) {
+    std::size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+        cudaGetLastError();
+        return nullptr;
+    }
+    if (!kg::fits(free_b, want, kg::margin_bytes(total_b, std::getenv(kg::kMarginSwitch)))) {
+        std::fprintf(stderr,
+                     "[fork T130] keep GEMM: layer %d %s not kept (%zu MiB would leave %zu MiB free, below the "
+                     "margin); it is recomputed\n",
+                     layer, kg::kind_name(kind), want >> 20, (free_b > want ? free_b - want : 0) >> 20);
+        return nullptr;
+    }
+    void* p = nullptr;
+    if (cudaMalloc(&p, want) != cudaSuccess) {
+        cudaGetLastError();
+        return nullptr;
+    }
+    store.bytes += want;
+    kg::kept_bytes_total() += want;
+    return p;
+}
+
+// Before a forward, outside any capture (GraphExecutor::execute_forward): at a training forward, make the plan once
+// and give every planned output a block that fits this geometry. The forward's matmuls may then run inside a
+// capture (the captured split-attention segments of a document-masked packed row, or the full-step capture) and
+// still record: the Book only refuses to allocate inside a capture, a fitting block is written there and pinned.
+void CompiledExecutor::fork_keep_gemm_prepare(const CompiledGraph& graph, long T) {
+    if (!kg::enabled() || mInReplay || capturing(mRunState.MainStream)) return;
+    if (fork_keep_gemm_route(mOptions, mExecutionRequest, mRecipe, mRunState, mWeightManager, &graph,
+                             mLoRAConfig != nullptr, mLoRARunState != nullptr, mRecomputeEnabled, mInReplay,
+                             sequence_chunk_active(), T) != ka::Route::Record) {
+        return;
+    }
+    if (!mForkKeepGemm) mForkKeepGemm = std::make_shared<kg::Store>();
+    kg::Store& store = *mForkKeepGemm;
+    if (!store.plan.planned()) fork_keep_gemm_make_plan(store, graph, T, mRecomputeEnabled);
+    for (const CompiledOp& op : graph.ops) {
+        const int idx = op_slot(store, &graph, op);
+        if (!store.plan.keeps_slot(idx)) continue;
+        const kg::OpFacts f = op_facts(op);
+        const std::size_t want = ref_bytes(op.outputs[static_cast<std::size_t>(kg::kept_output(f))]);
+        if (want == 0) continue;
+        const auto& slots = store.book.slots();
+        if (static_cast<std::size_t>(idx) < slots.size()) {
+            const ka::Slot& s = slots[static_cast<std::size_t>(idx)];
+            if ((s.att && s.att_cap >= want) || s.refused || s.poisoned || s.captured) continue;
+        }
+        const int kind = kg::keepable_kind(f);
+        const int layer = op.attrs.layer_idx;
+        store.book.slot_for_record(idx, want, 0, false,
+                                   [&](std::size_t n) { return fork_keep_gemm_alloc(store, layer, kind, n); });
+    }
+}
+
 void CompiledExecutor::fork_keep_gemm_record(const CompiledOp& op, const Tensor& out) {
     if (!kg::enabled() || mInReplay) return;
     const int kind = kg::keepable_kind(op_facts(op));
     if (kind < 0) return;
     const int layer = op.attrs.layer_idx;
-    const int idx = kg::slot_index(layer, kind);
     const ka::Route r = fork_keep_gemm_route(mOptions, mExecutionRequest, mRecipe, mRunState, mWeightManager,
                                              mCurrentGraph, mLoRAConfig != nullptr, mLoRARunState != nullptr,
                                              mRecomputeEnabled, mInReplay, sequence_chunk_active(),
                                              static_cast<long>(mT));
     const bool cap = capturing(mRunState.MainStream);
+    if (!mForkKeepGemm && (cap || r == ka::Route::Record)) mForkKeepGemm = std::make_shared<kg::Store>();
+    const int idx = mForkKeepGemm ? op_slot(*mForkKeepGemm, mCurrentGraph, op) : -1;
+    // An op this executor cannot key (not an op of the graph it runs): no slot of its (layer, kind) holds this
+    // forward any more, and inside a capture none ever will.
+    auto forget_layer_kind = [&]() {
+        if (!mForkKeepGemm) return;
+        const int before = mForkKeepGemm->book.poisoned_layers();
+        for (int o = 0; o < kg::kMaxPerKind; ++o) mForkKeepGemm->book.forward_without_record(kg::slot_index(layer, kind, o), cap);
+        note_poisoned_gemm(mForkKeepGemm.get(), before, layer, kind);
+    };
     if (r != ka::Route::Record) {
         // As T117: the evaluation only invalidates; any other non-recording forward poisons inside a capture.
         if (mExecutionRequest != nullptr &&
             ka::is_eval_forward(mExecutionRequest->mode == ExecutionMode::Forward,
                                 mExecutionRequest->reduce_loss_on_completion)) {
-            if (mForkKeepGemm) mForkKeepGemm->book.eval_forward(idx);
+            if (!mForkKeepGemm) return;
+            if (idx < 0) {
+                for (int o = 0; o < kg::kMaxPerKind; ++o) mForkKeepGemm->book.eval_forward(kg::slot_index(layer, kind, o));
+            } else {
+                mForkKeepGemm->book.eval_forward(idx);
+            }
             return;
         }
-        if (!mForkKeepGemm && !cap) return;
-        if (!mForkKeepGemm) mForkKeepGemm = std::make_shared<kg::Store>();
+        if (!mForkKeepGemm) return;
+        if (idx < 0) {
+            forget_layer_kind();
+            return;
+        }
         const int before = mForkKeepGemm->book.poisoned_layers();
         mForkKeepGemm->book.forward_without_record(idx, cap);
         note_poisoned_gemm(mForkKeepGemm.get(), before, layer, kind);
         return;
     }
-    if (!mForkKeepGemm) mForkKeepGemm = std::make_shared<kg::Store>();
     kg::Store& store = *mForkKeepGemm;
+    if (idx < 0) {
+        forget_layer_kind();
+        return;
+    }
     if (!store.plan.planned()) {
         if (cap || mCurrentGraph == nullptr) {
-            // No plan inside a capture (no memory may be taken there): nothing is recorded, so the layer is poisoned.
+            // No plan inside a capture (no memory may be taken there): nothing is recorded, so the output is poisoned.
+            // fork_keep_gemm_prepare plans before the forward, so this is a forward that bypassed it.
             const int before = store.book.poisoned_layers();
             store.book.forward_without_record(idx, cap);
             note_poisoned_gemm(&store, before, layer, kind);
@@ -218,32 +323,11 @@ void CompiledExecutor::fork_keep_gemm_record(const CompiledOp& op, const Tensor&
         }
         fork_keep_gemm_make_plan(store, *mCurrentGraph, static_cast<long>(mT), mRecomputeEnabled);
     }
-    if (!store.plan.keeps(layer, kind)) return;
+    if (!store.plan.keeps_slot(idx)) return;
     const int poisoned_before = store.book.poisoned_layers();
     const std::size_t bytes = out.bytes();
-    auto alloc = [&](std::size_t want) -> void* {
-        std::size_t free_b = 0, total_b = 0;
-        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
-            cudaGetLastError();
-            return nullptr;
-        }
-        if (!kg::fits(free_b, want, kg::margin_bytes(total_b, std::getenv(kg::kMarginSwitch)))) {
-            std::fprintf(stderr,
-                         "[fork T130] keep GEMM: layer %d %s not kept (%zu MiB would leave %zu MiB free, below the "
-                         "margin); it is recomputed\n",
-                         layer, kg::kind_name(kind), want >> 20, (free_b > want ? free_b - want : 0) >> 20);
-            return nullptr;
-        }
-        void* p = nullptr;
-        if (cudaMalloc(&p, want) != cudaSuccess) {
-            cudaGetLastError();
-            return nullptr;
-        }
-        store.bytes += want;
-        kg::kept_bytes_total() += want;
-        return p;
-    };
-    ka::Slot* s = store.book.slot_for_record(idx, bytes, 0, cap, alloc);
+    ka::Slot* s = store.book.slot_for_record(idx, bytes, 0, cap,
+                                             [&](std::size_t n) { return fork_keep_gemm_alloc(store, layer, kind, n); });
     note_poisoned_gemm(&store, poisoned_before, layer, kind);
     if (s == nullptr) return;
     CUDA_CHECK(cudaMemcpyAsync(s->att, out.Data, bytes, cudaMemcpyDeviceToDevice, mRunState.MainStream));
@@ -259,12 +343,14 @@ bool CompiledExecutor::fork_keep_gemm_restore(const CompiledOp& op) {
                              sequence_chunk_active(), static_cast<long>(mT)) != ka::Route::Restore) {
         return false;
     }
+    // replay_layer_forward sets mCurrentGraph to the forward graph whose op this is
+    const int idx = op_slot(*mForkKeepGemm, mCurrentGraph, op);
+    if (idx < 0) return false;
     const int layer = op.attrs.layer_idx;
     const kg::OpFacts f = op_facts(op);
     const TensorRef& kept_ref = op.outputs[static_cast<std::size_t>(kg::kept_output(f))];
     Tensor kept = ensure_output_tensor(kept_ref);
-    const ka::Slot* s =
-        mForkKeepGemm->book.slot_for_restore(kg::slot_index(layer, kind), kept.bytes(), 0, capturing(mRunState.MainStream));
+    const ka::Slot* s = mForkKeepGemm->book.slot_for_restore(idx, kept.bytes(), 0, capturing(mRunState.MainStream));
     if (s == nullptr) return false;
     // Zero-copy: the op's output is the slot's block, for the replay's later ops and (through mSaved) the backward.
     kept.Data = static_cast<std::byte*>(s->att);

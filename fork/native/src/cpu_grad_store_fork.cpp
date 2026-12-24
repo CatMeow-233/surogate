@@ -20,6 +20,7 @@
 #include "surogate_fork/cpu_step_pipeline.h"
 #include "surogate_fork/host_grad_overwrites.h"
 #include "surogate_fork/keep_attention.h"
+#include "surogate_fork/keep_gemm.h"
 #include "surogate_fork/omp_team.h"
 #include "utilities/utils.h"
 
@@ -159,6 +160,14 @@ void DslGradStore::fork_plan_resident(int total_steps) {
         std::fprintf(stderr,
                      "[surogate fork T121] %.1f MiB of the card are SUROGATE_FORK_KEEP_ATTENTION's slots (T117, "
                      "allocated at the first forward); raise SUROGATE_FORK_KEEP_ATTENTION_MARGIN_MIB to leave room "
+                     "for resident gradients\n",
+                     kept / 1048576.0);
+    }
+    // T130 allocates its slots before the first training forward, down to its own margin, as well.
+    if (const std::size_t kept = surogate_fork::keep_gemm::kept_bytes_total().load(); kept > 0) {
+        std::fprintf(stderr,
+                     "[surogate fork T121] %.1f MiB of the card are SUROGATE_FORK_KEEP_GEMM's slots (T130, "
+                     "allocated before the first forward); raise SUROGATE_FORK_KEEP_GEMM_MARGIN_MIB to leave room "
                      "for resident gradients\n",
                      kept / 1048576.0);
     }

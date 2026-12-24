@@ -8,13 +8,17 @@
 // For Qwen3-0.6B at one 32k row that is 2 x 12.58M x 28 x 32768 = 2.31e13 FLOP per row (estimate).
 //
 // SUROGATE_FORK_KEEP_GEMM=1|on (read once per process; unset, "0" or "off" = off; any other value throws
-// std::invalid_argument naming the variable at the first matmul): at the first training forward that is not being
-// captured, a plan picks which (layer, projection) outputs to keep from the free memory minus the margin
+// std::invalid_argument naming the variable at the first matmul): before the first training forward, outside any
+// capture (GraphExecutor::execute_forward calls fork_keep_gemm_prepare after its weight-cache priming), a plan picks
+// which projection outputs to keep from the free memory minus the margin
 // (SUROGATE_FORK_KEEP_GEMM_MARGIN_MIB, default max(2 GiB, 6% of the card), T93's and T117's rule) minus what T117
 // would keep when it is on. The plan is greedy by FLOP saved per byte kept (2 x in_features / element size), ties
 // by layer then projection: for Qwen3-0.6B every layer's attention-output projection first (in 2048), then whole
-// layers of qkv and gate/up (in 1024). Every slot is then allocated with cudaMalloc at its layer's first record only
-// while the margin still stays free (a refused one stays recomputed). The training forward copies the matmul's
+// layers of qkv and gate/up (in 1024). Every planned slot is allocated there with cudaMalloc while the margin still
+// stays free (a refused one stays recomputed), so a forward whose matmuls run inside a capture (the captured
+// split-attention segments of a document-masked packed row, the full-step capture) records into existing blocks.
+// A slot is keyed by (layer, projection, ordinal): Qwen3.5/3.6 layers have several QKV-tagged matmuls (q, k, v;
+// lin_in_proj_qkv, lin_in_proj_z), each with its own slot. The training forward copies the matmul's
 // output (after its LoRA slices) into the slot; the replay stores a tensor on the slot's block as the op's output
 // (zero-copy: the downstream replay ops and the backward read the slot, and the replay's persist pass does not copy
 // it again) instead of running the GEMM and the LoRA forward. A fused matmul+SwiGLU (the production fusion of
@@ -96,8 +100,16 @@ inline bool fits(std::size_t free_bytes, std::size_t want, std::size_t margin) {
     return free_bytes >= want && free_bytes - want >= margin;
 }
 
-/// Index of a (layer, kind) slot in the Book.
-inline int slot_index(int layer, int kind) { return layer * kKinds + kind; }
+/// A layer may hold several matmuls of one kind: the Qwen3.5/3.6 full-attention layers emit separate q, k and v
+/// projections, and the linear-attention layers lin_in_proj_qkv and lin_in_proj_z, all tagged MatmulOp::QKV. Each
+/// keeps its own slot, keyed by its ordinal among the keepable matmuls of that (layer, kind) in graph order.
+inline constexpr int kMaxPerKind = 8;
+
+/// Index of a (layer, kind, ordinal) slot in the Book; -1 when the ordinal does not fit (that op is not kept).
+inline int slot_index(int layer, int kind, int ordinal = 0) {
+    if (layer < 0 || kind < 0 || kind >= kKinds || ordinal < 0 || ordinal >= kMaxPerKind) return -1;
+    return (layer * kKinds + kind) * kMaxPerKind + ordinal;
+}
 
 /// One keepable matmul of the forward graph.
 struct Candidate {
@@ -106,6 +118,7 @@ struct Candidate {
     std::size_t bytes = 0;  ///< the output, B*T*out_features*element size
     long in_features = 0;   ///< K: the GEMM does 2*K FLOP per output element
     int elem_bytes = 2;
+    int ordinal = 0;  ///< among the keepable matmuls of (layer, kind) in graph order
 };
 
 /// FLOP of the GEMM a kept byte saves (2*K per output element of elem_bytes).
@@ -122,7 +135,8 @@ inline std::vector<char> plan(const std::vector<Candidate>& cands, std::size_t b
         const double fa = flop_per_byte(cands[a]), fb = flop_per_byte(cands[b]);
         if (fa != fb) return fa > fb;
         if (cands[a].layer != cands[b].layer) return cands[a].layer < cands[b].layer;
-        return cands[a].kind < cands[b].kind;
+        if (cands[a].kind != cands[b].kind) return cands[a].kind < cands[b].kind;
+        return cands[a].ordinal < cands[b].ordinal;
     });
     std::vector<char> keep(cands.size(), 0);
     std::size_t left = budget;
@@ -150,7 +164,7 @@ public:
         count_ = 0;
         for (std::size_t i = 0; i < cands.size() && i < keep.size(); ++i) {
             if (!keep[i]) continue;
-            const int idx = slot_index(cands[i].layer, cands[i].kind);
+            const int idx = slot_index(cands[i].layer, cands[i].kind, cands[i].ordinal);
             if (idx < 0) continue;
             if (static_cast<std::size_t>(idx) >= flags_.size()) flags_.resize(static_cast<std::size_t>(idx) + 1, 0);
             flags_[static_cast<std::size_t>(idx)] = 1;
@@ -159,8 +173,8 @@ public:
         }
     }
     bool planned() const { return planned_; }
-    bool keeps(int layer, int kind) const {
-        const int idx = slot_index(layer, kind);
+    bool keeps(int layer, int kind, int ordinal = 0) const { return keeps_slot(slot_index(layer, kind, ordinal)); }
+    bool keeps_slot(int idx) const {
         return idx >= 0 && static_cast<std::size_t>(idx) < flags_.size() && flags_[static_cast<std::size_t>(idx)];
     }
     std::size_t bytes() const { return bytes_; }
@@ -194,6 +208,27 @@ inline int keepable_kind(const OpFacts& f) {
 /// The output of the op that is kept: the GEMM's own result (`up` of the fused op, its second output).
 inline int kept_output(const OpFacts& f) { return f.fused_swiglu ? 1 : 0; }
 
+/// The slot of every op of a graph (same order), -1 for ops that are not keepable: the ordinal of an op is the number
+/// of keepable ops of the same (layer, kind) before it, wherever they sit in the graph. An op whose ordinal reaches
+/// kMaxPerKind gets -1 (recomputed).
+inline std::vector<int> assign_slots(const std::vector<OpFacts>& ops) {
+    std::vector<int> slots(ops.size(), -1);
+    std::vector<int> seen;  // by slot_index(layer, kind, 0) / kMaxPerKind
+    for (std::size_t i = 0; i < ops.size(); ++i) {
+        const int kind = keepable_kind(ops[i]);
+        if (kind < 0) continue;
+        const int base = slot_index(ops[i].layer, kind, 0);
+        if (base < 0) continue;
+        const std::size_t key = static_cast<std::size_t>(base / kMaxPerKind);
+        if (key >= seen.size()) seen.resize(key + 1, 0);
+        slots[i] = slot_index(ops[i].layer, kind, seen[key]++);
+    }
+    return slots;
+}
+
+/// The ordinal encoded in a slot index (slot_index's inverse for the last field).
+inline int slot_ordinal(int idx) { return idx >= 0 ? idx % kMaxPerKind : -1; }
+
 /// Run-level conditions on top of T117's route (keep_attention::route with the switch as min_row_len 1).
 struct RunFacts {
     bool fp8_or_fp4_forward = false;
@@ -206,7 +241,8 @@ inline bool run_allows(const RunFacts& r) {
     return !r.fp8_or_fp4_forward && !r.fp8_delayed_scaling && !r.weight_manager && !r.tiled_mlp;
 }
 
-/// Slot bytes every live executor of the process keeps (a Store's destructor takes its bytes off).
+/// Slot bytes every live executor of the process keeps (a Store's destructor takes its bytes off). T121 reads it
+/// when it sizes its resident gradients from the free memory (cpu_grad_store_fork.cpp).
 inline std::atomic<std::size_t>& kept_bytes_total() {
     static std::atomic<std::size_t> n{0};
     return n;
