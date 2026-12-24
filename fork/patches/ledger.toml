@@ -4406,7 +4406,7 @@ conflict_history = []
 [[topic]]
 id = "T152"
 title = "recompute replay under fp8-hybrid: T130's kept qkv, attention-output and gate/up outputs for frozen-base LoRA"
-commits = []
+commits = ["92233ca1"]
 switch = "SUROGATE_FORK_KEEP_GEMM_FP8=1|on (default unset, empty, 0 or off: T130 stays off under FP8 recipes, upstream's replay; needs SUROGATE_FORK_KEEP_GEMM=1; read once per process; any other value throws std::invalid_argument naming the variable at the first forward, in fork_keep_gemm_prepare, also with T130 off, and surogate/_fork/switch_values.py refuses it when the configuration is built). One stderr line when it acts (with T130's plan), one when it is on but cannot act (T130 off, NVFP4, not fp8-hybrid, recompute off). Expected bit-identical (loss, gradients, amax histories, scales) where the replay reproduces the forward's FP8 GEMM outputs, the recompute contract T117, T130 and T131 rely on; costs T130's slots (Qwen3-8B, 4096 tokens per micro-step: 272 MiB per layer, 9.56 GiB for 36) and one device copy each per micro-step, so it stays off until measured. GPU-unverified"
 # Package P04, idea N2i-1 (the part T130 left open: the 8B fp8-hybrid LoRA workload). Instead of a fourth consumer of
 # the free memory (a per-layer lean save set in the buffer plan), T130's planner, slots, margin and graph rules are
