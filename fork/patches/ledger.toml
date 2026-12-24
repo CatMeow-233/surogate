@@ -1208,7 +1208,7 @@ conflict_history = [
 id = "T31"
 title = "the recompute replay skips dense matmuls and views whose results the backward never reads"
 commits = ["bfeea9b8"]
-switch = "SUROGATE_FORK_REPLAY_DCE=1 (default off, read once per process; never with FP8 delayed scaling, and fp8-hybrid always creates the FP8 scaling state (dsl_run_state.cpp), so it is inert for every fp8-hybrid run including QLoRA; it acts under bf16 and nvfp4); SUROGATE_FORK_REPLAY_DCE_TRACE=1 prints the skipped ops per replayed layer"
+switch = "SUROGATE_FORK_REPLAY_DCE=1 (default off, read once per process; never with FP8 delayed scaling unless T131 is on too, and fp8-hybrid always creates the FP8 scaling state (dsl_run_state.cpp), so alone it is inert for every fp8-hybrid run including QLoRA; it acts under bf16 and nvfp4); SUROGATE_FORK_REPLAY_DCE_TRACE=1 prints the skipped ops per replayed layer"
 # Upstream's replay_layer_forward runs every op of the layer's forward range except loss ops. In a dense SwiGLU block
 # the down projection's output is read only by the next block's fused residual norm, whose backward reads its own
 # residual and rstd, so the replay's down GEMM, its input quantization and the LoRA-down GEMMs are dead (roadmap
@@ -3795,4 +3795,34 @@ fork_files = [
     "fork/patches/tests/native/test_micro_batch_auto.py",
 ]
 tests = ["fork/patches/tests/native/test_keep_gemm.py", "fork/patches/tests/native/test_micro_batch_auto.py"]
+conflict_history = []
+
+[[topic]]
+id = "T131"
+title = "T31's replay mask under FP8 delayed scaling: skip a dead matmul whose amax record the forward already wrote"
+commits = []
+switch = "SUROGATE_FORK_REPLAY_DCE_FP8_DELAYED=1 (default unset, empty or 0: upstream; needs SUROGATE_FORK_REPLAY_DCE=1; read once per process, any other value, or 1 without T31, throws std::invalid_argument at the first replay, before the first optimizer step; one stderr line the first time the delayed-scaling path is used). Expected bit-identical (loss, gradients, amax histories, scales) where the replay quantizes the forward's bits, the recompute contract T31 and T130 rely on; no memory, only less work; off by default until measured"
+# Package P10 (idea N2i-2). fp8-hybrid always builds the FP8 scaling state (dsl_run_state.cpp), so T31 skipped
+# nothing in any fp8-hybrid run: under delayed scaling FP8HybridRecipe::forward_matmul folds each matmul input's
+# absmax into recorded_amaxes[q]. That record is an unsigned atomicMax on the float bits (handle_absmax_reduction,
+# quant.cu), GraphExecutor::begin_step zeroes it once per optimizer step (micro step 0), and only
+# delayed_scaling_update in the optimizer step reads it; the scale does not change between a layer's forward and its
+# replay. The replay therefore folds max(a, a) = a into a slot the forward wrote. Under delayed scaling no producer
+# pre-quantizes (SwiGLU, matmul+SwiGLU and the fused residual norm require !has_fp8_delayed_scaling()), so the down
+# projection's E4M3 input quantization (FWD_SWIGLU) goes away with the skipped GEMM, and the backward never reads
+# fp8_forward_quants(). With the switch the replay uses T31's mask under delayed scaling too, with its own cache and
+# a narrower prunable set (surogate_fork/replay_live_mask.h, delayed_prunable): an op whose quantizer index
+# (fp8_quantizer_index) no op of the layer that ran in the forward (required_mask) records stays, before the
+# liveness walk, so its inputs stay live; a forward over a sub-range (dispatch-PP mFwdOpLo/mFwdOpHi) keeps every
+# op. On today's graphs that check keeps nothing. Estimate, not measured: Qwen3-8B at 4096 tokens per micro-step,
+# 36 replayed down GEMMs = 14.8 TFLOP (17.9-22.8 ms at 650-830 TFLOPS) plus 2-4 ms of quantization, output write and
+# LoRA-down: about -20 to -27 ms per micro-step (4-7%). T130 is off under FP8 recipes, so every replayed layer gains.
+files = [
+    "csrc/src/runtime/executor/compiled_ops_execute.cpp", # the mask condition and the delayed-scaling branch (shared with T31, T130)
+]
+fork_files = [
+    "fork/native/include/surogate_fork/replay_live_mask.h", # shared with T31
+    "fork/patches/tests/native/test_replay_dce_fp8_delayed.py",
+]
+tests = ["fork/patches/tests/native/test_replay_dce_fp8_delayed.py", "fork/patches/tests/native/test_replay_live_mask.py"]
 conflict_history = []

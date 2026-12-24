@@ -901,7 +901,8 @@ refute = [{ metric = "step_ms", verdict = "worse" }]
 pass = "30 步 loss 与梯度范数逐位相同；步时间在噪声之外短于默认（估计：每 micro-step 至少 −50 ms，来自 T113，见 T113-fp8-8b，未测量）。profile 打开了 T113：它在第一次编译时给全部合格的冻结块权重建好两份 FP8 图像并释放 BF16，T34、T35 在这些权重上不再做事（图像已在，T35 的计划跳过已释放的权重），只作用于保留 BF16 的权重；显存峰值应与默认相差约 1 GiB 以内（8B 的图像与 BF16 一样大）。"
 excluded = [
     "T36、T37（QLoRA 跳过反量化、直接转 E4M3）：只作用于 QLoRA 的存储格式，这个配方是 LoRA",
-    "T31（回放跳过不读的 op）：fp8-hybrid 总是建 FP8 delayed scaling 的状态，T31 在这个配方下一个 op 也不跳（只在 bf16 与 nvfp4 下生效，见 T31-0.6b-bf16 与 T31-0.6b-fp4）",
+    "T31（回放跳过不读的 op）：fp8-hybrid 总是建 FP8 delayed scaling 的状态，T31 单独在这个配方下一个 op 也不跳（只在 bf16 与 nvfp4 下生效，见 T31-0.6b-bf16 与 T31-0.6b-fp4）",
+    "T131（T31 的掩码在 FP8 delayed scaling 下也生效，需要 T31）：逐位相同的论证依赖回放量化出与前向相同的位，这一点要先在 T131-8b-fp8 上确认，通过后 T31 与 T131 一起进 best.env",
     "T93（recompute: auto，容差类）：fp8-hybrid LoRA 加 fp8_weight_cache auto 时 auto 不探测、直接选 true，与默认相同",
     "T100（SUROGATE_FORK_MICRO_BATCH=auto）：结果不同类（micro-batch 的切分改变求和顺序、dropout 与评估）；T101 只多一行日志，没有开关",
     "T50（评估打包）：packed 与默认相比是结果不同类",
@@ -1389,6 +1390,30 @@ reads = ["tok_s", "step_ms", "peak_mib"]
 expect = [{ metric = "tok_s", min_ratio = 1.04 }]
 refute = [{ metric = "tok_s", verdict = "worse" }]
 pass = "skipped=2；loss、梯度范数逐位相同；8B 至少快 4%（路线图的目标）。"
+priority = 2
+est_s = 900
+
+[[experiment]]
+id = "T131-8b-fp8"
+topic = "T131"
+title = "FP8 delayed scaling 下的回放掩码（Qwen3-8B，fp8-hybrid LoRA，两侧都开 T31）"
+source = "fork/docs/performance.md#fp8-delayed-scaling-下的回放掩码t131"
+workload = "sft"
+model = "qwen3-8b"
+class = "identical"
+# A 只开 T31：fp8-hybrid 下它一个 op 也不跳，等于上游的回放；B 再开 T131。
+vars = { base_yaml = "examples/sft/qwen3/qwen3-lora-fp8.yaml", steps = "50" }
+a = { env = { SUROGATE_FORK_REPLAY_DCE = "1" } }
+b = { env = { SUROGATE_FORK_REPLAY_DCE = "1", SUROGATE_FORK_REPLAY_DCE_FP8_DELAYED = "1" } }
+check_env_b = { SUROGATE_FORK_REPLAY_DCE_TRACE = "1" }
+b_expect = ['\[fork T131\] replay DCE under FP8 delayed scaling: on', '\[fork-replay-dce\] layer=\d+ skipped=2']
+primary = "step_ms"
+reads = ["step_ms", "tok_s", "peak_mib"]
+expect = [{ metric = "step_ms", max_delta = -60.0 }]
+refute = [{ metric = "step_ms", verdict = "worse" }]
+pass = "B 打印 [fork T131] 一行，每个回放层 skipped=2；50 步 loss 与梯度范数逐位相同；步时间至少 −60 ms（GA=4，每个 micro-step 约 −20 到 −27 ms 的估计，未测量）；显存峰值在 ±1% 内。"
+refute_text = "loss 或梯度范数不逐位相同：回放没有量化出与前向相同的位（amax 记录因此变了，之后的 scale 跟着变），T131 在这个配方上不是逐位相同类，开关保持关闭；步时间不变短或变长：否定这里的估计；B 打印 skipped=0：这个模型的反向读了 mlp_down，没有收益，记录下来；没有 [fork T131] 一行：这个运行没有 FP8 delayed scaling 或没有回放（recompute 被关掉），结论无效而不是否定。"
+reads_text = "nsys stats --report cuda_gpu_kern_sum 中每个 micro-step 少 36 次 FP8 GEMM、36 次 quantize_with_delayed_scale_kernel 与 72 次 LoRA GEMM：人工。"
 priority = 2
 est_s = 900
 

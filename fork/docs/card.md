@@ -23,7 +23,7 @@ fork/dev card report --out build/card/quick                          # 用已有
 | `ALL-nvfp4-27b-mtp1` | 27B nvfp4-all（`s27b-nvfp4`），1 用户，MTP 1 个草稿，固定 fp8 KV；对照行 107.3 tok/s | T78、T89、T129（`serve-nvfp4`） | 0.4 h |
 | `ALL-kv-q8b-w8` | Qwen3-8B W8（`q8b-w8`），128 lane，启动时的 KV 容量 | T66、T67（`serve-memory`） | 0.4 h |
 | `ALL-cpu-8b` | cpu_training，Qwen3-8B 全参（`examples/training/cpu-offload.yaml`，8 步），步时间 | T14 的两个开关、T15、T39、T122、T123（`train-cpu`；T13、T92 默认已开，T121 有自己的一行） | 1.2 h |
-| `ALL-lora-fp8-8b` | fp8-hybrid LoRA，Qwen3-8B（`qwen3-lora-fp8.yaml`，30 步），步时间 | T34、T35、T113（`train-lora-fp8`；T31 在 fp8-hybrid 下不起作用，不在这一行） | 0.9 h |
+| `ALL-lora-fp8-8b` | fp8-hybrid LoRA，Qwen3-8B（`qwen3-lora-fp8.yaml`，30 步），步时间 | T34、T35、T113（`train-lora-fp8`；T31 单独在 fp8-hybrid 下不起作用，加上 T131 要先过 `T131-8b-fp8`，都不在这一行） | 0.9 h |
 | `ALL-ring-06b` | Qwen3-0.6B，BF16 KV，1 用户，4K prompt，生成 tok/s（T129 看 TTFT） | T96、T89、T129（`serve-bf16kv`） | 0.4 h |
 | `ALL-lora-bf16-06b` | bf16 LoRA，Qwen3-0.6B（`qwen3-lora-bf16.yaml`，30 步），步时间 | T31、T107（forward_grad）、T108（`train-lora-bf16`；T108 与 T107 的 reuse 默认已开） | 0.9 h |
 | `ALL-qwen35-packed` | 打包的 Qwen3.5-0.8B LoRA bf16（`qwen35-text-lora-bf16.yaml`，30 步），步时间 | T102（`train-qwen35-packed`；容差类的 T103 不在这一行） | 0.8 h |

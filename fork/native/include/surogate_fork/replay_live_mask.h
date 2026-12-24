@@ -20,13 +20,28 @@
 // gradients are expected to be bit for bit identical. One effect is mirrored by the caller instead
 // (see compiled_ops_execute.cpp): a skipped matmul that would have consumed an FP8 pre-quantized-input
 // flag consumes it. With FP8 delayed scaling the caller keeps every op (the recipe records amaxes per
-// matmul call). All of this is code reading, unverified on a GPU; fork/docs/performance.md has the
-// 5090 check. Hence the default: off until the owner has measured it.
+// matmul call) unless SUROGATE_FORK_REPLAY_DCE_FP8_DELAYED=1 (ledger T131, below). All of this is code
+// reading, unverified on a GPU; fork/docs/performance.md has the 5090 check. Hence the default: off until
+// the owner has measured it.
+//
+// Ledger T131 (FP8 delayed scaling). fp8-hybrid always builds the FP8 scaling state, so without T131 the mask
+// never acts there. Under delayed scaling FP8HybridRecipe::forward_matmul quantizes the matmul input with the
+// history scale and folds its absmax into recorded_amaxes[q] (quantize_with_delayed_scale_kernel ->
+// handle_absmax_reduction: an unsigned atomicMax on the float bits, idempotent). GraphExecutor::begin_step zeroes
+// those records once per optimizer step (micro step 0), and only delayed_scaling_update reads them, in the
+// optimizer step; the scale does not change between the forward and the replay of a layer. The replay therefore
+// folds max(a, a) = a into a slot the forward of the same layer already wrote in this step, as long as it
+// quantizes the forward's bits. A skipped op whose record would be the only one of its quantizer index (no op of
+// the layer that ran in the forward records it) must stay: `delayed_prunable` makes such ops non-prunable before
+// the liveness walk, so their inputs stay live too.
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <stdexcept>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -41,6 +56,78 @@ inline bool parse_switch(const char* value) {
 inline bool enabled() {
     static const bool on = parse_switch(std::getenv("SUROGATE_FORK_REPLAY_DCE"));
     return on;
+}
+
+/// SUROGATE_FORK_REPLAY_DCE_FP8_DELAYED (ledger T131): unset, empty or "0" off, "1" on; any other value throws.
+/// On needs SUROGATE_FORK_REPLAY_DCE=1 (`dce`), otherwise it throws as well (it would do nothing).
+inline bool parse_fp8_delayed_switch(const char* value, bool dce) {
+    if (value == nullptr || *value == '\0' || std::string_view(value) == "0") return false;
+    if (std::string_view(value) != "1") {
+        throw std::invalid_argument(std::string("SUROGATE_FORK_REPLAY_DCE_FP8_DELAYED must be 0 or 1, got '") + value +
+                                    "'");
+    }
+    if (!dce) {
+        throw std::invalid_argument(
+            "SUROGATE_FORK_REPLAY_DCE_FP8_DELAYED=1 needs SUROGATE_FORK_REPLAY_DCE=1 (it extends that mask)");
+    }
+    return true;
+}
+
+/// Both switches, read once per process (a wrong T131 value throws on every call until it is fixed).
+struct Switches {
+    bool dce = false;
+    bool fp8_delayed = false;
+};
+
+inline Switches read_switches() {
+    Switches s;
+    s.dce = parse_switch(std::getenv("SUROGATE_FORK_REPLAY_DCE"));
+    s.fp8_delayed = parse_fp8_delayed_switch(std::getenv("SUROGATE_FORK_REPLAY_DCE_FP8_DELAYED"), s.dce);
+    return s;
+}
+
+/// Whether the replay uses the mask: T31 on, and under FP8 delayed scaling T131 on as well. Called once per
+/// replayed layer; it validates both variables on its first call (the first replay, before the first optimizer
+/// step) and prints one line the first time the delayed-scaling path is taken.
+inline bool active(bool fp8_delayed_scaling) {
+    static const Switches s = read_switches();
+    if (!s.dce) return false;
+    if (!fp8_delayed_scaling) return true;
+    if (!s.fp8_delayed) return false;
+    static const bool logged = [] {
+        std::fprintf(stderr,
+                     "[fork T131] replay DCE under FP8 delayed scaling: on (a skipped matmul's amax record repeats "
+                     "the forward's)\n");
+        return true;
+    }();
+    (void)logged;
+    return true;
+}
+
+/// Ledger T131: `prunable` restricted for FP8 delayed scaling over ops [start, end) of one layer.
+/// `recorded_by(i)` is the quantizer index whose amax op i folds in when it runs (-1: none), `ran_in_forward(i)`
+/// whether the forward of this step ran op i. An op that records index q stays prunable only if some op of the
+/// range that ran in the forward records q; otherwise its record would be the only one this step and it runs.
+template <class Prunable, class RecordedBy, class RanInForward>
+auto delayed_prunable(std::size_t start,
+                      std::size_t end,
+                      Prunable prunable,
+                      RecordedBy recorded_by,
+                      RanInForward ran_in_forward) {
+    std::vector<int> forward;  // quantizer indices the forward of the range recorded (few: one per projection)
+    for (std::size_t i = start; i < end; ++i) {
+        const int q = recorded_by(i);
+        if (q >= 0 && ran_in_forward(i)) forward.push_back(q);
+    }
+    return [=](std::size_t i) {
+        if (!prunable(i)) return false;
+        const int q = recorded_by(i);
+        if (q < 0) return true;
+        for (int f : forward) {
+            if (f == q) return true;
+        }
+        return false;
+    };
 }
 
 /// Live flags for ops [start, end) of `graph` (index i - start). `live_tid` holds the roots (sized to
