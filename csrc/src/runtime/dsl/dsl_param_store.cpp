@@ -208,7 +208,7 @@ DslParamStore::DslParamStore(const Module& module,
                               !entry.external && (!mUsesWeightManager || !freeze_base);
         if (entry.external || entry.managed_by_weight_manager || entry.storage_alias) {
             entry.tensor = Tensor::empty(dtype, shape);
-        } else if (!surogate_fork::frozen_base::defer_storage(name, dtype, shape, freeze_base, entry.tensor)) {  // T113
+        } else if (!surogate_fork::frozen_base::defer_storage(*this, name, dtype, shape, freeze_base, entry.tensor)) {  // T113
             entry.tensor = mAllocator->allocate(dtype, name.c_str(), EAllocationType::ON_DEVICE, shape);
         }
         entry.trainable = !info.frozen && !is_rope_param(name);

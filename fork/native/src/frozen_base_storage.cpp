@@ -50,9 +50,10 @@ namespace {
 
 constexpr const char* kVar = "SUROGATE_FORK_FROZEN_BASE_STORAGE";
 
-/// Where a store's weights came from (before_fill), for the export reload. Keyed by the store's address and
-/// rewritten by every fill of that store, so an entry left by a destroyed store is replaced before a new store at
-/// the same address can be released (a store is released only after a fill).
+/// Where a store's weights came from (before_fill), for the export reload. Keyed by the store's address: the
+/// constructor of a store that defers a weight (defer_storage) erases the entry, so an entry a destroyed store left
+/// at the same address is gone before the new store has a released weight, and every fill rewrites it. A store
+/// exported before any fill then finds no source and export throws instead of reading another trainer's file.
 struct Source {
     bool from_file = false;
     std::string file;
@@ -196,7 +197,8 @@ void before_fill(const dsl::DslParamStore& store,
     sources()[&store] = std::move(s);
 }
 
-bool defer_storage(const std::string& name,
+bool defer_storage(const dsl::DslParamStore& store,
+                   const std::string& name,
                    ETensorDType dtype,
                    const std::vector<long>& shape,
                    bool frozen_base,
@@ -213,6 +215,11 @@ bool defer_storage(const std::string& name,
                                   dsl::is_mlp_gate_weight(name),
                                   dsl::tensor_role_is_shared_expert_name(name))) {
         return false;
+    }
+    {
+        // a new store at this address: what a destroyed one recorded is not where these weights come from
+        std::lock_guard<std::mutex> lock(sources_mutex());
+        sources().erase(&store);
     }
     out = Tensor::empty(dtype, shape);
     int device = -1;
@@ -355,8 +362,8 @@ Tensor Reloader::reload_if_released(const dsl::DslParamStore& store,
         }
         if (!impl->source.from_file) {
             throw std::runtime_error(std::string(kVar) + " released the BF16 copy of '" + name +
-                                     "', and these weights were not imported from a file (init_weights), so export "
-                                     "cannot read them back; set " +
+                                     "', and these weights were not imported from a file (init_weights, or no "
+                                     "import_weights yet), so export cannot read them back; set " +
                                      kVar + "=bf16 to export them");
         }
         impl->mapping = &import_mapping;

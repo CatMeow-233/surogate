@@ -162,6 +162,12 @@ def test_the_8b_arithmetic_the_documentation_quotes(host_checks):
         "36.53 GB; switch: construction 2.49 GB, after the compile 15.23 GB, import +7.09 GB (largest buffer 0.201 GB), "
         "peak 24.18 GB, saving 12.35 GB"
     ) in text
+    # T113-fp4-8b's own setting (examples/sft/qwen3/qwen3-lora-fp4.yaml as written)
+    assert (
+        "Qwen3-8B nvfp4 skip_last=4, arenas 1.84 GB (B=2 x 2048, recompute on), step extra 2.00 GB: upstream peak "
+        "27.17 GB; switch: construction 2.49 GB, after the compile 5.87 GB, import +7.09 GB (largest buffer 0.201 GB), "
+        "peak 14.82 GB, saving 12.35 GB"
+    ) in text
     assert "Qwen3-8B fp8 lean, arenas 1.84 GB (B=2 x 2048, recompute on), step extra 2.00 GB: upstream peak 20.22 GB" in text
     assert "peak 13.88 GB, saving 6.34 GB" in text
     assert "import +13.99 GB (largest buffer 0.201 GB), peak 20.22 GB, saving -0.00 GB" in text
@@ -197,7 +203,7 @@ def test_the_store_defers_the_candidates_at_construction():
     ctor = squash(definition(PARAM_STORE, r"DslParamStore::DslParamStore\("))
     assert (
         "if (entry.external || entry.managed_by_weight_manager || entry.storage_alias) { entry.tensor = "
-        "Tensor::empty(dtype, shape); } else if (!surogate_fork::frozen_base::defer_storage(name, dtype, shape, "
+        "Tensor::empty(dtype, shape); } else if (!surogate_fork::frozen_base::defer_storage(*this, name, dtype, shape, "
         "freeze_base, entry.tensor)) { entry.tensor = mAllocator->allocate(dtype, name.c_str(), "
         "EAllocationType::ON_DEVICE, shape); }"
     ) in ctor
@@ -206,6 +212,14 @@ def test_the_store_defers_the_candidates_at_construction():
     assert "if (mode() == Mode::Bf16 || !frozen_base) return false;" in runtime
     assert "deferred_at_construction(mode(), frozen_base, true, dtype == ETensorDType::BF16," in runtime
     assert "out = Tensor::empty(dtype, shape);" in runtime
+    # the export source is keyed by the store's address: a deferring store erases what a destroyed store at the same
+    # address recorded, before it has a released weight, so export before a fill throws instead of reading that file
+    assert runtime.index("sources().erase(&store);") < runtime.index("out = Tensor::empty(dtype, shape);")
+    assert runtime.index("deferred_at_construction(") < runtime.index("sources().erase(&store);")
+    fill = squash(definition(RUNTIME, r"void before_fill\("))
+    assert "sources()[&store] = std::move(s);" in fill
+    reload = squash(definition(RUNTIME, r"Tensor Reloader::reload_if_released\("))
+    assert reload.index("auto it = sources().find(&store);") < reload.index("if (!impl->source.from_file) { throw")
     # nothing between construction and the first compile reads a parameter's bytes: the compile reads shapes only
     exe = EXECUTOR.read_text(encoding="utf-8")
     assert "mWeights.get(" not in exe and "mWeights.template_tensor(ref.name)" in exe

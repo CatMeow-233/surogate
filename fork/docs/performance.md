@@ -2596,7 +2596,7 @@ R26 的设想：rollout 期间训练器不需要它的激活、重计算、工�
 | T34 的 amax 存储（第一次 eager 访问时从 BF16 算 amax） | 缓存命中时不准备（`decide_forward` / `decide_dgrad`）；T114 的 dgrad 在 T34 之前拿到前向图像 |
 | T36、T37（QLoRA） | QLoRA 被拒绝，组合不存在 |
 | `import_weights`、`init_weights` | 经过 `Filler`：已释放的权重写进临时缓冲，从它建图像（再次写入时重建）；`before_fill` 记下 base 来自哪个文件 |
-| `export_weights` | 逐个参数从导入时的文件重读（导入的 loader 与叠加 adapter 的合并），写完即释放；权重来自 `init_weights` 时抛出 |
+| `export_weights` | 逐个参数从导入时的文件重读（导入的 loader 与叠加 adapter 的合并），写完即释放；权重来自 `init_weights`、或还没有 `import_weights` 时抛出 |
 | GRPO 的进程内共享 base（`shared_base_weights`，服务读训练器的 BF16） | 开关不是 bf16 时一律抛出（合格权重从 store 构造起就没有 BF16） |
 | LoRA checkpoint 的保存与加载、续训、`import_adapter`/`export_adapter`、LoRA 合并、优化器 | 不读：checkpoint 只有 adapter（续训先 `import_weights` 再加载 adapter 与优化器状态），`surogate/utils/adapter_merge.py` 从磁盘读 base，优化器只碰可训练参数；全量模型的 checkpoint（`write_safetensors(model.weights())`）只在非 LoRA 时写，开关拒绝非 LoRA |
 | Python 读权重的接口 | 读 base 的只有 `get_shared_base_weights`（拒绝）；`get_lora_weights` 读 adapter；调试用的权重读出跳过空指针 |
@@ -2615,7 +2615,7 @@ R26 的设想：rollout 期间训练器不需要它的激活、重计算、工�
 | nvfp4（`qwen3-lora-fp4.yaml`，skip 最后 4 层） | BF16 13.89 + 图像 6.95 GB | 图像 6.95 + 保留的 BF16 1.54 GB，少 12.35 GB | 拒绝 |
 | nvfp4，不 skip | 13.89 + 7.81 GB | 7.81 GB，少 13.89 GB | 拒绝 |
 
-合格权重的 BF16 从 store 构造起就不在卡上，导入时一次只有一个临时缓冲（见“存储在哪一步、在哪里”），所以表中“少”的部分也是第一步显存峰值的减少；第一步自己的分配（优化器状态、工作区）小于最大的缓冲（8B 0.20 GB）时，少的量再减去两者之差。上游在第一次前向才建的 NVFP4 图像与 T113 的图像一样大，所以 nvfp4 的峰值少的就是表中的数。`trainer_order` 的算术（Qwen3-8B，arena 与第一步的分配是假设值）：nvfp4 skip 4、arena 11.2 GB、第一步另 2 GB：上游 16.38 + 11.2 + 6.95 + 2 = 36.53 GB，开关 2.49（构造）→ 15.23（编译后：embedding/head 2.49、保留的 BF16 1.54、arena 11.2）→ 22.18（导入后）→ 24.18 GB，少 12.35 GB；导入时最多比编译后多 7.09 GB（6.95 的图像加一个缓冲的瞬时量）。fp8 lean、arena 1.84 GB（B=2 × 2048，重计算）、第一步另 2 GB：上游 20.22 GB，T114 13.88 GB，少 6.34 GB；T113 fp8 两边都是 20.22 GB。参数各自分配（不进 arena）多出的分配粒度没有算进去，卡上看两行 `[fork frozen base]` 的 device free 前后之差。
+合格权重的 BF16 从 store 构造起就不在卡上，导入时一次只有一个临时缓冲（见“存储在哪一步、在哪里”），所以表中“少”的部分也是第一步显存峰值的减少；第一步自己的分配（优化器状态、工作区）小于最大的缓冲（8B 0.20 GB）时，少的量再减去两者之差。上游在第一次前向才建的 NVFP4 图像与 T113 的图像一样大，所以 nvfp4 的峰值少的就是表中的数。`trainer_order` 的算术（Qwen3-8B，arena 与第一步的分配是假设值）：nvfp4 skip 4、arena 11.2 GB、第一步另 2 GB：上游 16.38 + 11.2 + 6.95 + 2 = 36.53 GB，开关 2.49（构造）→ 15.23（编译后：embedding/head 2.49、保留的 BF16 1.54、arena 11.2）→ 22.18（导入后）→ 24.18 GB，少 12.35 GB；导入时最多比编译后多 7.09 GB（6.95 的图像加一个缓冲的瞬时量）。同样的 nvfp4，按 `qwen3-lora-fp4.yaml` 原样（B=2 × 2048、重计算，arena 1.84 GB）：上游 16.38 + 1.84 + 6.95 + 2 = 27.17 GB，开关 2.49 + 1.54 + 1.84 + 6.95 + 2 = 14.82 GB，同样少 12.35 GB（少的量与 arena 大小无关）。fp8 lean、arena 1.84 GB（B=2 × 2048，重计算）、第一步另 2 GB：上游 20.22 GB，T114 13.88 GB，少 6.34 GB；T113 fp8 两边都是 20.22 GB。参数各自分配（不进 arena）多出的分配粒度没有算进去，卡上看两行 `[fork frozen base]` 的 device free 前后之差。
 
 32 GiB（34.36 GB）的卡上 8B 因此能做什么（估计，算术如下，未在卡上运行）：路线图 #6 给出 8B 关掉重计算时保存的激活约 22.4 GB / 4096 token，即约 5.47 MB/token；T93 的余量是 2 GiB（2.15 GB）。记其他占用（LoRA 权重、梯度与优化器状态、cuBLAS 工作区、LM head 分块、stack）为 O（未知，估计 1–3 GB）。
 
@@ -2630,7 +2630,7 @@ R26 的设想：rollout 期间训练器不需要它的激活、重计算、工�
 - T93（`recompute: auto`）：探测训练器也按同样的顺序（构造时不给存储，编译时释放，`init_weights` 经缓冲建图像；它的权重不导出），所以它步后读到的空闲显存就是开关下的状态，真正的训练器导入时只比它多一个 0.20 GB 的缓冲、且在第一步的分配之前。fp8-hybrid 的 LoRA 在 `fp8_weight_cache: auto` 时 T93 不探测；T113 下图像不再取决于空闲显存，设 `fp8_weight_cache: on` 就能探测。T93/T100 设的 `SUROGATE_FORK_FP8_CACHE_STRICT`（T35，评估的捕获只按决定 priming）对已释放的权重不起作用：它们的图像总是在，priming 循环跳过它们。
 - T100（自动最大 micro-batch）：每个候选都是一个新构造的探测训练器，`init_weights` 之后跑几步再读空闲显存；构造时就不给合格权重存储、编译在构造之内，所以读数已经是开关下的状态，不需要另外加上释放量。
 - T94 与 GRPO 的共享 base：T113 拒绝。T20 与 `SUROGATE_DSL_GRAPH_SKIP_WARMUP`：释放在第一次编译时、图像在导入时，都不在捕获里；第一次前向的 hook 已经无事可做，被捕获也不拒绝。
-- 同一进程里的第二个训练器（T93/T100 的探测之后的真正训练器、DPO 的两个模型）：每个 store 与执行器各自走一遍；导出用的来源按 store 的地址记录，每次写入覆盖。
+- 同一进程里的第二个训练器（T93/T100 的探测之后的真正训练器、DPO 的两个模型）：每个 store 与执行器各自走一遍；导出用的来源按 store 的地址记录，每次写入覆盖；新 store 构造时（`defer_storage`）先删掉同一地址上已销毁的 store 留下的记录，所以导入之前导出会抛出，不会读到别的训练器导入的文件。
 - tied head、MoE：tied 的 lm_head 是 embedding 的存储，不是候选；routed experts 是 rank 3，不是候选；有专家的模型的 QKV 是候选但不合格，编译时拿到存储。
 - 多卡 DDP：每张卡各自转换。`cpu_training` 与 offload：有 weight manager，拒绝（那里已有 `stream_fp8`/`stream_fp4` 与 `SUROGATE_RESIDENT_LAYERS`）。
 

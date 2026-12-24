@@ -778,6 +778,8 @@ static void check_trainer_order() {
     const Case cases[] = {
         {"nvfp4 skip_last=4, arenas 11.20 GB (2048 tokens, recompute off)", fb::Mode::QuantizedResident,
          fb::Recipe::Nvfp4Cutlass, 4, true, 11200000000ull, 2000000000ull},
+        {"nvfp4 skip_last=4, arenas 1.84 GB (B=2 x 2048, recompute on)", fb::Mode::QuantizedResident,
+         fb::Recipe::Nvfp4Cutlass, 4, true, 1840000000ull, 2000000000ull},
         {"fp8 lean, arenas 1.84 GB (B=2 x 2048, recompute on)", fb::Mode::QuantizedResidentLean,
          fb::Recipe::Fp8Hybrid, 0, false, 1840000000ull, 2000000000ull},
         {"fp8, arenas 1.84 GB (B=2 x 2048, recompute on)", fb::Mode::QuantizedResident, fb::Recipe::Fp8Hybrid, 0,

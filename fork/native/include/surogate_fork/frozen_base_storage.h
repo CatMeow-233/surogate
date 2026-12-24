@@ -79,8 +79,11 @@ void require_dgrad_served(const dsl::DslParamStore& store,
 bool lean_dgrad_reads_forward_image(const dsl::DslParamStore& store, const std::string& name);
 
 /// DslParamStore's constructor: true (and `out` an empty tensor of that shape on the current device) when the
-/// parameter is created without storage (frozen_base_policy.h deferred_at_construction); false in mode bf16.
-bool defer_storage(const std::string& name,
+/// parameter is created without storage (frozen_base_policy.h deferred_at_construction); false in mode bf16. A
+/// deferral also erases the export source recorded for `store`'s address (before_fill), which a destroyed store
+/// at the same address may have left.
+bool defer_storage(const dsl::DslParamStore& store,
+                   const std::string& name,
                    ETensorDType dtype,
                    const std::vector<long>& shape,
                    bool frozen_base,

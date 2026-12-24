@@ -2889,8 +2889,9 @@ switch = "SUROGATE_FORK_FROZEN_BASE_STORAGE=quantized_resident (default unset or
 # the weight operand of quantized NT matmuls (forward Matmul/MatmulBias input 1, MatmulBackward input 2, outside
 # tiled-MLP ranges) and held in its own allocation, gets its images (surogate_fork/frozen_base_policy.h images_for);
 # trainer_order (fork/native/tests/host/frozen_base_check.cpp) drives a device ledger through that order: Qwen3-8B
-# nvfp4 skip 4, arenas 11.2 GB, 2 GB more at the first step (assumed): upstream 36.53 GB, switch 24.18 GB; fp8 lean,
-# arenas 1.84 GB: 20.22 -> 13.88 GB. graph_executor.cpp keeps base_persistent_bytes at 0
+# nvfp4 skip 4, 2 GB more at the first step (assumed): arenas 11.2 GB (2048 tokens, recompute off) upstream
+# 36.53 GB, switch 24.18 GB; arenas 1.84 GB (B=2 x 2048, recompute on, qwen3-lora-fp4.yaml as written) 27.17 ->
+# 14.82 GB; fp8 lean, arenas 1.84 GB: 20.22 -> 13.88 GB. graph_executor.cpp keeps base_persistent_bytes at 0
 # and skips the parameter rebind under the switch (the parameters keep the allocations the store made; the arena
 # rebind would also have copied them into the LoRA slab's range); the weight manager, LoRA and extras slabs are as
 # upstream. Released = local parameter with no Data while the mode is not bf16 (only defer_storage and the
@@ -2905,7 +2906,9 @@ switch = "SUROGATE_FORK_FROZEN_BASE_STORAGE=quantized_resident (default unset or
 # for_each_fp8_cacheable_weight) and every other priming and the prefetch see an initialized image and return; T34
 # never prepares (cache hit), T36/T37 are QLoRA-only (refused); import_weights and init_weights go through the
 # Filler and record the source file (before_fill); export_weights reads each released weight back from that file
-# with import's loader and stacked-adapter merge, one parameter at a time (Reloader); shared_base_weights refuses.
+# with import's loader and stacked-adapter merge, one parameter at a time (Reloader); the record is keyed by the
+# store's address and a deferring store's constructor erases it (defer_storage), so a store exported before any
+# import throws instead of reading a file a destroyed store at the same address imported; shared_base_weights refuses.
 # LoRA checkpoints hold adapters only, the LoRA merge reads the base from disk (surogate/utils/adapter_merge.py), the
 # optimizer touches trainable weights only. CPU proof: fork/patches/tests/native/test_frozen_base_storage.py
 # (host check of the decisions, exhaustive where finite, the trainer_order ledger, and pins of the order of calls and
