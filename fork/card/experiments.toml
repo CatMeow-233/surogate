@@ -5480,7 +5480,29 @@ primary = "output_tok_s"
 reads = ["output_tok_s", "tpot_p50_ms", "tpot_p99_ms", "requests_failed", "peak_mib"]
 expect = [{ metric = "output_tok_s", min_ratio = 0.98 }]
 refute = [{ metric = "output_tok_s", max_ratio = 0.98 }, { metric = "requests_failed", verdict = "worse" }]
-pass = "serve_sampled_diff 的文本与 logprob 逐请求相同；32 个用户时一轮有 17–32 列，每个宽行仍整行排序，只是分两个 tile：同样的排序字节，多一组启动（估计 +10 次，约 20–50 µs 一轮），tok/s 在 2% 以内不变。"
+pass = "测速：32 个用户时一轮有 17–32 列，每个宽行仍整行排序，只是分两个 tile：同样的排序字节，多一组启动（V = 128,256 时 1 次排序 + 7 次归并 + 1 次宽 kernel，估计 +9 次，约 20–50 µs 一轮），tok/s 在 2% 以内不变。这里的 serve_sampled_diff 一次一个请求（diff_conc = 1），每次采样只有 1 列，不经过 tile，只说明单列路径不变；tile 的输出由 ctest 与 T148-sampled-q8b-bi 检查。"
 refute_text = "输出不同：缺陷。tok/s 下降超过 2%：每个 tile 的排序与归并在 L2 里的局部性变差或启动比估计贵，宽行多的负载不要开。"
 priority = 4
 est_s = 600
+
+[[experiment]]
+id = "T148-sampled-q8b-bi"
+topic = "T148"
+title = "采样排序键只按 16 列预留：并发 32 的带温度采样逐请求相同（--batch-invariant，一轮超过 16 列，走 tile）"
+source = "fork/docs/performance.md#采样排序键只按一个列-tile-预留ledger-t148"
+workload = "serve-sampled"
+model = "q8b-bf16"
+class = "identical"
+# --batch-invariant：输出与同批的其他请求无关，diff 才能并发 32 地跑；一轮的列数超过 16 时 ops::sample() 分 tile。
+args = ["--batch-invariant", "--no-thinking"]
+vars = { users = "32", diff_conc = "32" }
+b = { env = { SUROGATE_FORK_SERVE_SORT_TILE = "16" } }
+b_expect = ["[fork T148] SUROGATE_FORK_SERVE_SORT_TILE=16: sampler sort keys booked for 16 columns"]
+primary = "output_tok_s"
+reads = ["output_tok_s", "requests_failed", "peak_mib"]
+refute = [{ metric = "requests_failed", verdict = "worse" }]
+pass = "serve_sampled_diff（并发 32，156 个请求，13 种采样设置）的文本与 logprob 逐请求相同，没有请求失败。32 个 lane 同时解码时一轮有 17–32 列，排序与宽 kernel 分两个 tile（Qwen3 的 V 约 151,700–151,936，每个 tile 1 次排序 + 8 次归并 + 1 次宽 kernel）。"
+refute_text = "输出不同：tile 的 logits、config、位置或输出没有随 tile 移动，或排序键的缓冲区不够一个 tile（缺陷）。一轮超过 16 列是按负载推算的（32 个 lane、并发 32，没有按轮列数的日志）；lane 少于 17 时这个检查不经过 tile，不能算通过。"
+reads_text = "速度只作参考：--batch-invariant 本身较慢。"
+priority = 3
+est_s = 900

@@ -230,6 +230,62 @@ def test_every_ctest_check_expects_what_a_passing_ctest_prints():
     assert n
 
 
+def _raw_catalog() -> dict:
+    return tomllib.loads((CARD / "experiments.toml").read_text(encoding="utf-8"))
+
+
+def _sampled_runs(raw: dict):
+    """Each serve-sampled experiment with its effective vars (workload defaults, then the experiment's) and args."""
+    base = raw["workload"]["serve-sampled"]["vars"]
+    for e in raw["experiment"]:
+        if e.get("workload") == "serve-sampled":
+            yield e, {**base, **e.get("vars", {})}, list(e.get("args", []))
+
+
+def test_a_concurrent_sampled_diff_runs_batch_invariant():
+    """serve_sampled_diff.py: above one request at a time only --batch-invariant makes the two sides comparable."""
+    n = 0
+    for e, v, args in _sampled_runs(_raw_catalog()):
+        if v["diff_conc"] != "1":
+            n += 1
+            assert "--batch-invariant" in args, f"{e['id']}: diff_conc {v['diff_conc']} without --batch-invariant"
+    assert n
+
+
+def test_t148_tiles_are_checked_at_serve_level():
+    """sort_tile::launch() leaves calls of at most 16 columns (the minimum tile) to upstream: a serve-level diff of
+    T148 must put more than 16 requests in flight on more than 16 lanes, or it never reaches launch_tiles."""
+    tiled = [
+        e["id"] for e, v, args in _sampled_runs(_raw_catalog())
+        if e["topic"] == "T148" and int(v["diff_conc"]) > 16 and int(v["lanes"]) > 16 and "--batch-invariant" in args
+    ]
+    assert tiled, "no T148 sampled diff runs more than 16 columns a round"
+
+
+def _sort_launches_per_tile(vocab: int) -> int:
+    """sampling_sort_launch: one tile sort, then a merge per run from kSamplerSortTile doubling while run < domain;
+    then the wide kernel. kSamplerSortTile = 256 * kSamplerSortItems, read from the source."""
+    src = (ROOT / "csrc/src/serve/ops/common/sampling_workspace.h").read_text(encoding="utf-8")
+    items = int(re.search(r"kSamplerSortItems\s*=\s*(\d+)", src).group(1))
+    assert re.search(r"kSamplerSortTile\s*=\s*256\s*\*\s*kSamplerSortItems", src)
+    run, merges = 256 * items, 0
+    while run < vocab:
+        merges, run = merges + 1, run * 2
+    return 1 + merges + 1
+
+
+def test_t148_launch_counts_in_the_card_text_follow_the_vocabulary():
+    assert _sort_launches_per_tile(248_077) == 10 and _sort_launches_per_tile(128_256) == 9
+    raw = _raw_catalog()
+    llama = next(e for e in raw["experiment"] if e["id"] == "T148-sampled-llama-u{u}")
+    # Llama-3 8B, V = 128,256, 32 columns at T = 16: one more tile.
+    assert f"+{_sort_launches_per_tile(128_256)} 次" in llama["pass"]
+    perf = (ROOT / "fork/docs/performance.md").read_text(encoding="utf-8")
+    # 27B, V = 248,077, B = 128 at T = 16: 8 tiles against upstream's one call.
+    per = _sort_launches_per_tile(248_077)
+    assert f"{8 * per} 次启动，上游 {per} 次，多 {7 * per} 次" in perf
+
+
 EVAL_KEYS = ("eval_steps", "validation_datasets", "validation_split_ratio")
 
 

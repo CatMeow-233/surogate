@@ -3359,7 +3359,7 @@ T 至少是 16：推测验证（`speculative_round.cu`）按每个 batch 行复�
 
 ### 时间（估计）
 
-排序与归并的总字节不变，只是分成 ceil(B / T) 次。代价是启动：每个 tile 一次排序、log2(V / 1024) 次归并（V = 248,077 时 8 次）、一次宽 kernel，B = 128、T = 16 时每次采样调用 80 次启动，上游 10 次，多 70 次。这些启动在 graph 里，每个 B > T 的轮都要付，与这一轮有没有宽行无关（分析包里“只在超过 T 个宽行的轮”的说法不对）：没有宽行的 tile，排序与归并的常驻网格读完 config 就返回，上游的注释估计这样的启动是一个 wave；宽 kernel 的 block 立即返回。按每次 2–5 µs 估计每轮多 0.15–0.35 ms：27B 128 lane 一轮约 40–50 ms（已发表的 2,345 tok/s），约 0.4–0.8%；35B 一轮更短，比例更大。T = 32、64 时多 30、10 次。每个 b > T 的 graph 多 70 个节点，executable 稍大，仍由每 lane 的图预留计入；启动时的显存检查超出时会拒绝。都没有在卡上量过，所以默认关闭。
+排序与归并的总字节不变，只是分成 ceil(B / T) 次。代价是启动：每个 tile 一次排序、log2(V / 1024) 次归并（V = 248,077 时 8 次）、一次宽 kernel（V = 128,256 的 Llama-3 是 7 次归并，一个 tile 9 次启动），B = 128、T = 16 时每次采样调用 80 次启动，上游 10 次，多 70 次。这些启动在 graph 里，每个 B > T 的轮都要付，与这一轮有没有宽行无关（分析包里“只在超过 T 个宽行的轮”的说法不对）：没有宽行的 tile，排序与归并的常驻网格读完 config 就返回，上游的注释估计这样的启动是一个 wave；宽 kernel 的 block 立即返回。按每次 2–5 µs 估计每轮多 0.15–0.35 ms：27B 128 lane 一轮约 40–50 ms（已发表的 2,345 tok/s），约 0.4–0.8%；35B 一轮更短，比例更大。T = 32、64 时多 30、10 次。每个 b > T 的 graph 多 70 个节点，executable 稍大，仍由每 lane 的图预留计入；启动时的显存检查超出时会拒绝。都没有在卡上量过，所以默认关闭。
 
 ### 与已有开关的组合
 
@@ -3390,6 +3390,12 @@ SUROGATE_FORK_SERVE_SORT_TILE=<不设|16> surogate serve <Llama-3-8B> --served-m
 python fork/patches/bench/serve_sampling_http.py --url http://127.0.0.1:8080 --model bench --concurrency 32 \
   --temperature 1.0 --top-p 0.95 --top-k 64 --max-tokens 256 --seconds 60
 python3 -I fork/patches/bench/serve_sampled_diff.py run --url http://127.0.0.1:8080 --model bench --out <0|16>.jsonl
+# 上面的 diff 一次一个请求，每次采样只有 1 列，不经过 tile。tile 的端到端输出：BF16 模型加 --batch-invariant，并发 32。
+SUROGATE_FORK_SERVE_SORT_TILE=<不设|16> surogate serve <Qwen3-8B BF16> --served-model-name bench --no-prefix-reuse \
+  --max-num-seqs 32 --batch-invariant --no-thinking
+python3 -I fork/patches/bench/serve_sampled_diff.py run --url http://127.0.0.1:8080 --model bench --out bi-<0|16>.jsonl \
+  --concurrency 32
+python3 -I fork/patches/bench/serve_sampled_diff.py diff bi-0.jsonl bi-16.jsonl
 ```
 
-确认：ctest 通过，两种 diff 都为 0；分块 2048 时 `runtime=` 下降、`resolved=` 增加（估计 0.06–0.22 GiB，FP8 KV 约 +2k–7k token），分块 4096 时变化接近 0（预期）；100 个用户的生成 tok/s 下降不超过 1%，带温度的采样 tok/s 在 2% 以内。卡片实验 `T148-s27b-c2048`、`T148-s27b-c4096`、`T148-sampled-llama-u32`。否定：分块 2048 时 `runtime=` 不变（工作区的最大值不是采样器定的，这个模型上开关没有用）、tok/s 下降超过 1%（空启动比估计贵，改用 T = 32 或 64，或不用）、任何 diff 或 ctest 不同（缺陷）。35B 没有卡片输入；有这个模型时用同样的命令，那里预计省得最多。
+确认：ctest 通过，两种 diff 都为 0；分块 2048 时 `runtime=` 下降、`resolved=` 增加（估计 0.06–0.22 GiB，FP8 KV 约 +2k–7k token），分块 4096 时变化接近 0（预期）；100 个用户的生成 tok/s 下降不超过 1%，带温度的采样 tok/s 在 2% 以内。卡片实验 `T148-s27b-c2048`、`T148-s27b-c4096`、`T148-sampled-llama-u32`、`T148-sampled-q8b-bi`。Llama 的 sampled diff 在 B = 1 下跑，不能否定 tile；tile 的正确性由 ctest 与 `--batch-invariant` 并发 32 的 diff（一轮 17–32 列，估计，没有按轮列数的日志）检查。否定：分块 2048 时 `runtime=` 不变（工作区的最大值不是采样器定的，这个模型上开关没有用）、tok/s 下降超过 1%（空启动比估计贵，改用 T = 32 或 64，或不用）、任何 diff 或 ctest 不同（缺陷）。35B 没有卡片输入；有这个模型时用同样的命令，那里预计省得最多。
