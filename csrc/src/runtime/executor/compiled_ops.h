@@ -223,6 +223,7 @@ public:
     void set_recompute_enabled(bool enabled);
     // fork ledger T130: plan and slots before a forward, outside any capture (fork/native/src/keep_gemm_dispatch.cpp)
     void fork_keep_gemm_prepare(const CompiledGraph& graph, long T);
+    bool fork_keep_gemm_recapture(const CompiledGraph& graph, long T, bool split, bool full_replays);
     void set_recompute_use_graphs(bool enabled) {
         mRecomputeUseGraphs = enabled;
     }

@@ -23,6 +23,10 @@ The probe compiles the header (with T117's Book, which keeps the slots) and chec
   with the prepare step's rearm every later restore hits and reads that step's block, without it none does (the
   eval's or the scoring pass's invalidation stuck); a training replay of segments an evaluation captured restores
   nothing (without the rearm: the previous step's block);
+- GraphExecutor's shared graphs (mGraphB's first reset, capture only when absent) with evaluations: when an
+  evaluation captures the graphs a training forward would replay, fork_keep_gemm_recapture has them captured again
+  (without it every later restore misses), never restores a stale block, and resets at most once per evaluation
+  capture (random orders);
 - a scoring pass of the base model in a LoRA run (LoRA state detached) leaves prepare before its "no LoRA" line.
 Pins: the prepare call in GraphExecutor::execute_forward (outside capture, after the eager priming, before the ops
 run), record/restore keyed by the op's own slot, T121's free-memory note naming T130's slots.
@@ -53,6 +57,7 @@ MLP_PY = REPO / "surogate/dsl/modules/mlp.py"
 PROBE = r"""
 #include <cstdio>
 #include <stdexcept>
+#include <string>
 #include <vector>
 #include "surogate_fork/keep_attention.h"
 #include "surogate_fork/keep_gemm.h"
@@ -502,6 +507,136 @@ int main() {
             c.note(3, kg::kSegments, false);
             EXPECT(c.of(3, kg::kSegments) == kg::Replay::Skips);
         }
+        // GraphExecutor's ownership of the shared graphs, in the real order of a packed split-attention run with
+        // periodic evaluations: the segment graphs and the full-forward graph are shared by training and
+        // evaluation and only captured when absent; mGraphB starts at 0, so the first forward of a row without
+        // document boundaries resets every graph once (reset_cuda_graphs); before a training forward,
+        // fork_keep_gemm_recapture (with_fix) may reset them too, before that mGraphB check and before prepare.
+        // Sequences are pairs: T/E = training/evaluation forward, d/n = row with/without document boundaries.
+        {
+            std::vector<int> kept;
+            for (std::size_t i = 0; i < ops.size(); ++i) if (p35.keeps_slot(slots[i])) kept.push_back(slots[i]);
+            struct Run { int train = 0, full_train = 0, hits = 0, stale = 0, resets = 0, eval_caps = 0; };
+            auto simulate = [&](const std::string& seq, bool with_fix) {
+                Run run;
+                ka::Book bk;
+                kg::Captures caps;
+                bool exists[kg::kCaches] = {false, false};
+                std::vector<char> writes[kg::kCaches] = {std::vector<char>(ops.size(), 0), std::vector<char>(ops.size(), 0)};
+                bool graph_b_set = false;
+                auto reset_all = [&]() { exists[0] = exists[1] = false; };
+                char tag = 0;
+                for (std::size_t q = 0; q + 1 < seq.size(); q += 3) {
+                    const bool train = seq[q] == 'T';
+                    const bool doc = seq[q + 1] == 'd';
+                    const int cache = doc ? kg::kSegments : kg::kFullForward;
+                    ++tag;
+                    if (train && with_fix && (doc || exists[kg::kFullForward]) && kg::wants_recapture(caps, cache, kept)) {
+                        caps.forget();
+                        reset_all();
+                        ++run.resets;
+                    }
+                    if (!doc && !graph_b_set) { reset_all(); graph_b_set = true; }
+                    if (train) {  // prepare, with the rearm (keep_gemm_dispatch.cpp)
+                        for (std::size_t i = 0; i < ops.size(); ++i) {
+                            if (!p35.keeps_slot(slots[i])) continue;
+                            auto slot_of = [&]() -> const ka::Slot* {
+                                return static_cast<std::size_t>(slots[i]) < bk.slots().size() ? &bk.slots()[static_cast<std::size_t>(slots[i])] : nullptr;
+                            };
+                            if (kg::prepare_needs_block(slot_of(), ops[i].bytes)) {
+                                bk.slot_for_record(slots[i], ops[i].bytes, 0, false, alloc_tag);
+                                continue;
+                            }
+                            switch (kg::rearm(slot_of(), caps.of(slots[i], cache), ops[i].bytes)) {
+                                case kg::Rearm::Valid:
+                                    if (ka::Slot* w = bk.slot_for_record(slots[i], ops[i].bytes, 0, false, [](std::size_t) -> void* { return nullptr; }))
+                                        bk.mark_recorded(*w, ops[i].bytes, 0);
+                                    break;
+                                case kg::Rearm::Invalid: bk.invalidate(slots[i]); break;
+                                case kg::Rearm::Keep: break;
+                            }
+                        }
+                    }
+                    if (exists[cache]) {  // replay: the device copies the capture recorded, no host code
+                        for (std::size_t i = 0; i < ops.size(); ++i)
+                            if (writes[cache][i]) *static_cast<char*>(bk.slots()[static_cast<std::size_t>(slots[i])].att) = static_cast<char>(ops[i].tag + tag);
+                    } else {  // capture: the host code runs (fork_keep_gemm_record)
+                        exists[cache] = true;
+                        if (!train) ++run.eval_caps;
+                        for (std::size_t i = 0; i < ops.size(); ++i) {
+                            writes[cache][i] = 0;
+                            if (slots[i] < 0) continue;
+                            caps.note(slots[i], cache, false);
+                            if (!train) {
+                                caps.note_foreign(cache);
+                                bk.eval_forward(slots[i]);
+                                continue;
+                            }
+                            if (!p35.keeps_slot(slots[i])) continue;
+                            ka::Slot* s = bk.slot_for_record(slots[i], ops[i].bytes, 0, true, alloc_tag);
+                            if (!s) continue;
+                            *static_cast<char*>(s->att) = static_cast<char>(ops[i].tag + tag);
+                            bk.mark_recorded(*s, ops[i].bytes, 0);
+                            if (!s->poisoned) { caps.note(slots[i], cache, true); writes[cache][i] = 1; }
+                        }
+                    }
+                    if (!train) continue;
+                    ++run.train;
+                    int hit = 0;
+                    for (std::size_t i = ops.size(); i-- > 0;) {  // the backward's eager replay
+                        if (slots[i] < 0) continue;
+                        const ka::Slot* s = bk.slot_for_restore(slots[i], ops[i].bytes, 0, false);
+                        if (!s) continue;
+                        ++hit;
+                        if (*static_cast<const char*>(s->att) != static_cast<char>(ops[i].tag + tag)) ++run.stale;
+                    }
+                    run.hits += hit;
+                    if (hit == static_cast<int>(kept.size())) ++run.full_train;
+                }
+                EXPECT(bk.poisoned_layers() == 0);
+                return run;
+            };
+            const std::string evals_first = "Td Td Td Ed En Ed Td Td Td Td Td Td";
+            const std::string train_first = "Td Td Td Ed En Td Td Td Ed Td Td Td";
+            for (int with_fix = 0; with_fix < 2; ++with_fix) {
+                const Run a = simulate(evals_first, with_fix != 0);
+                const Run b = simulate(train_first, with_fix != 0);
+                EXPECT(a.stale == 0 && b.stale == 0);
+                std::printf("recapture fix=%d evals_first full=%d/%d resets=%d train_first full=%d/%d resets=%d\n",
+                            with_fix, a.full_train, a.train, a.resets, b.full_train, b.train, b.resets);
+            }
+            // Random orders: never a stale block; with the fix every training forward restores every kept output,
+            // and each reset answers an evaluation capture (no recapture loop).
+            unsigned rng = 12345u;
+            int bad_orders = 0, fixed_orders = 0;
+            for (int n = 0; n < 4000; ++n) {
+                std::string seq;
+                for (int k = 0; k < 24; ++k) {
+                    rng = rng * 1103515245u + 12345u;
+                    const unsigned r = (rng >> 16) & 7u;
+                    seq += (r < 5 ? 'T' : 'E');
+                    seq += ((r & 1u) ? 'd' : 'n');
+                    seq += ' ';
+                }
+                const Run plain = simulate(seq, false), fixed = simulate(seq, true);
+                EXPECT(plain.stale == 0 && fixed.stale == 0);
+                EXPECT(fixed.full_train == fixed.train);
+                EXPECT(fixed.resets <= fixed.eval_caps);
+                if (plain.full_train < plain.train) ++bad_orders;
+                if (fixed.full_train == fixed.train) ++fixed_orders;
+            }
+            std::printf("recapture random bad_without=%d full_with=%d of 4000\n", bad_orders, fixed_orders);
+            kg::Captures c;
+            c.note(1, kg::kSegments, false);
+            EXPECT(!kg::wants_recapture(c, kg::kSegments, std::vector<int>{1}));  // a training capture is not foreign
+            c.note_foreign(kg::kSegments); c.note_foreign(-1); c.note_foreign(kg::kCaches);
+            EXPECT(c.foreign(kg::kSegments) && !c.foreign(kg::kFullForward) && !c.foreign(-1));
+            EXPECT(kg::wants_recapture(c, kg::kSegments, std::vector<int>{1}));
+            EXPECT(!kg::wants_recapture(c, kg::kSegments, std::vector<int>{2}));  // not a kept slot
+            EXPECT(!kg::wants_recapture(c, kg::kFullForward, std::vector<int>{1}));
+            c.forget();
+            EXPECT(!c.foreign(kg::kSegments) && c.of(1, kg::kSegments) == kg::Replay::Unknown);
+        }
         std::printf("qwen35 slots=%d kept=%d\n", distinct, p35.count());
     }
 
@@ -616,6 +751,37 @@ def test_eval_and_scoring_between_replayed_training_forwards(probe):
     out = run(probe).stdout
     assert "evalorder rearm=0 after_eval=0 after_score=0 stale=9" in out, out  # the order without the rearm
     assert "evalorder rearm=1 after_eval=27 after_score=27 stale=0" in out, out
+
+
+def test_evaluation_captured_graphs_are_captured_again_by_training(probe):
+    # An evaluation reaching the first row without document boundaries before training resets every graph
+    # (GraphExecutor's mGraphB starts at 0) and captures them without records; without the recapture every later
+    # training replay recomputes the kept outputs for the rest of the run.
+    out = run(probe).stdout
+    assert "recapture fix=0 evals_first full=3/9 resets=0 train_first full=9/9 resets=0" in out, out
+    assert "recapture fix=1 evals_first full=9/9 resets=1 train_first full=9/9 resets=0" in out, out
+    m = re.search(r"recapture random bad_without=(\d+) full_with=(\d+) of 4000", out)
+    assert m and int(m.group(1)) > 0 and int(m.group(2)) == 4000, out
+    ge = (REPO / "csrc/src/runtime/executor/graph_executor.cpp").read_text(encoding="utf-8")
+    body = ge.split("void GraphExecutor::execute_forward(long B,", 1)[1].split("void GraphExecutor::execute_backward(", 1)[0]
+    hook = ("if (!in_capture && mCompiledExecutor->fork_keep_gemm_recapture(*mCompiledForward, T, use_split_attention,\n"
+            "                                                                   use_graphs && mForwardGraph != nullptr)) {\n"
+            "        reset_cuda_graphs();\n    }")
+    assert body.count(hook) == 1
+    i = body.index(hook)
+    # after both path decisions, before the B/T reset, the capture decision and prepare
+    assert body.index("const bool use_graphs = save_forward") < i < body.index("if (use_graphs && (mGraphB != B")
+    assert i < body.index("const bool capturing = use_graphs && mForwardGraph == nullptr;")
+    assert i < body.index("fork_keep_gemm_prepare(*mCompiledForward, T)")
+    assert "bool fork_keep_gemm_recapture(const CompiledGraph& graph, long T, bool split, bool full_replays);" in \
+        COMPILED_OPS_H.read_text(encoding="utf-8")
+    d = DISPATCH.read_text(encoding="utf-8")
+    fn = d.split("bool CompiledExecutor::fork_keep_gemm_recapture(", 1)[1].split("void CompiledExecutor::fork_keep_gemm_record(", 1)[0]
+    # off: no store exists, the switch is not parsed here (prepare throws on a wrong value)
+    assert fn.index("if (!mForkKeepGemm || !kg::enabled()") < fn.index("kg::wants_recapture(store.captures, cache, kept)")
+    assert "!ka::is_training_forward(" in fn and "!= ka::Route::Record" in fn and "store.captures.forget();" in fn
+    assert "const int cache = split ? kg::kSegments : full_replays ? kg::kFullForward : -1;" in fn
+    assert "if (mForkKeepGemm && idx >= 0 && r != ka::Route::Record) mForkKeepGemm->captures.note_foreign(cap_cache);" in d
 
 
 def test_qwen35_projections_keep_their_own_slots(probe):

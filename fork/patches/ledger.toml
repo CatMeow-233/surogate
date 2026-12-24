@@ -3768,6 +3768,14 @@ switch = "SUROGATE_FORK_KEEP_GEMM=1|on (default unset, 0 or off: upstream; read 
 # Skips one (a training replay of segments an eval captured would otherwise restore the previous step's block);
 # one log line for Skips. Prepare returns for a request that is not a training forward before its LoRA check, so a
 # base-model scoring pass in a LoRA run (LoRA state detached) does not print the "no LoRA" line.
+# Skips does not go away by itself: the graphs are shared and GraphExecutor resets them only when B or T change
+# (mGraphB starts at 0), so an evaluation reaching the first row without document boundaries before training
+# destroys the training segments and captures the graphs without records, and every later training replay missed.
+# Before a training forward, ahead of the B/T reset check and the capture decision, fork_keep_gemm_recapture
+# returns true when the cache that forward would replay was captured by an evaluation (Captures' foreign flag, set
+# only by a capture that is not a training record) and a kept slot there is Skips (wants_recapture); GraphExecutor
+# then calls reset_cuda_graphs() and the forward captures anew with its records (one log line; one recapture per
+# evaluation capture, never a loop).
 # Not done from the package: N2's per-layer lean save set for fp8-hybrid (needs the norm and SwiGLU rebuild in the
 # backward, a layer-dependent share policy in the buffer plan before capture, and FP8 recipes; see performance.md).
 # The forward-side copy stays (writing the GEMM straight into the slot needs that share policy). GPU-unverified.
@@ -3775,8 +3783,8 @@ files = [
     "csrc/src/runtime/ops/matmul.cpp",                   # the record call after the LoRA slices (shared with T4, T34-T37, T113, T114)
     "csrc/src/runtime/ops/matmul_swiglu.cpp",            # the record call at the end (shared with T27)
     "csrc/src/runtime/executor/compiled_ops_execute.cpp", # the restore call in the replay loop and the persist skip (shared with T31)
-    "csrc/src/runtime/executor/compiled_ops.h",          # a forward declaration, the store member and four members (shared with T34, T36, T37, T102, T117)
-    "csrc/src/runtime/executor/graph_executor.cpp",      # the prepare call before the forward runs (shared with T1, T17, T18, T35, T113, T117)
+    "csrc/src/runtime/executor/compiled_ops.h",          # a forward declaration, the store member and five members (shared with T34, T36, T37, T102, T117)
+    "csrc/src/runtime/executor/graph_executor.cpp",      # the recapture and prepare calls before the forward runs (shared with T1, T17, T18, T35, T113, T117)
 ]
 fork_files = [
     "fork/native/cmake/fork_native.cmake",

@@ -1701,6 +1701,11 @@ void GraphExecutor::execute_forward(long B,
     // would replay whatever the slots held at capture time.
     const bool streamed_blocks = mWeightManager && mWeightManager->needs_block_gather();
     const bool use_graphs = save_forward && mGraphsEnabled && !in_capture && !needs_split && !streamed_blocks;
+    // fork ledger T130: graphs an evaluation captured are captured again by the training forward that would replay them
+    if (!in_capture && mCompiledExecutor->fork_keep_gemm_recapture(*mCompiledForward, T, use_split_attention,
+                                                                   use_graphs && mForwardGraph != nullptr)) {
+        reset_cuda_graphs();
+    }
     if (use_graphs && (mGraphB != B || mGraphT != T)) {
         reset_cuda_graphs();
         mGraphB = B;

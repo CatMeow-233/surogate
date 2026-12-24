@@ -37,6 +37,8 @@
 // A training forward whose matmuls replay a captured graph runs no host record, so the prepare step sets `valid`
 // for it from what that graph's capture did (Captures, rearm): an evaluation between two replayed training forwards
 // does not leave the slots invalid, and a replay of a graph an evaluation captured does not restore a stale block.
+// Such a graph is dropped once before the next training forward that would replay it (wants_recapture), so that
+// forward captures it again with its records instead of recomputing those outputs for the rest of the run.
 #pragma once
 
 #include <algorithm>
@@ -286,10 +288,39 @@ public:
         return static_cast<std::size_t>(idx) < v.size() ? static_cast<Replay>(v[static_cast<std::size_t>(idx)])
                                                         : Replay::Unknown;
     }
+    /// A forward that is not a training record (an evaluation) captured a keyed op into `cache`.
+    void note_foreign(int cache) {
+        if (cache >= 0 && cache < kCaches) foreign_[cache] = true;
+    }
+    bool foreign(int cache) const { return cache >= 0 && cache < kCaches && foreign_[cache]; }
+    /// Every graph cache was destroyed (GraphExecutor::reset_cuda_graphs): no capture is known any more.
+    void forget() {
+        for (int c = 0; c < kCaches; ++c) {
+            by_cache_[c].clear();
+            foreign_[c] = false;
+        }
+    }
 
 private:
     std::vector<signed char> by_cache_[kCaches];
+    bool foreign_[kCaches] = {false, false};
 };
+
+/// Before a training forward whose matmuls replay `cache`: whether its graphs should be dropped so that this
+/// forward captures them again with its records. True when an evaluation captured that cache (foreign) and a kept
+/// slot's op there skips the copy (Skips): the graphs are shared and only recaptured after a reset, and GraphExecutor
+/// resets them only when B or T change, so without this every later training replay of the evaluation's graph
+/// recomputes those outputs for the rest of the run (rearm invalidates them). A training capture never sets
+/// foreign, so a slot whose own record does not copy cannot make every forward recapture; each recapture answers
+/// one evaluation capture. `kept` lists the slot indices the plan keeps.
+template <class Slots>
+inline bool wants_recapture(const Captures& c, int cache, const Slots& kept) {
+    if (!c.foreign(cache)) return false;
+    for (int idx : kept) {
+        if (c.of(idx, cache) == Replay::Skips) return true;
+    }
+    return false;
+}
 
 /// What the prepare step before a training forward does to slot `s` (nullptr = none) when that forward's matmuls
 /// take `cache`'s path and the latest capture there did `r`. A forward that runs the host record (eager, or a new

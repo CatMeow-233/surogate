@@ -302,7 +302,7 @@ void CompiledExecutor::fork_keep_gemm_prepare(const CompiledGraph& graph, long T
                     std::fprintf(stderr,
                                  "[fork T130] keep GEMM: layer %d %s: the forward graph this training forward replays "
                                  "was captured by a forward that does not record (an evaluation); such outputs are "
-                                 "recomputed until that graph is captured again (logged once)\n",
+                                 "recomputed in this forward (logged once)\n",
                                  layer, kg::kind_name(kind));
                 }
                 break;
@@ -310,6 +310,47 @@ void CompiledExecutor::fork_keep_gemm_prepare(const CompiledGraph& graph, long T
             case kg::Rearm::Keep: break;
         }
     }
+}
+
+// Before a training forward, outside any capture and before GraphExecutor decides whether it captures
+// (GraphExecutor::execute_forward): true when the graph cache this forward would replay (`split`: the segments,
+// else `full_replays`: the full-forward graph exists) was captured by an evaluation and a kept slot's op there skips
+// the copy (keep_gemm.h, wants_recapture). The caller then resets its CUDA graphs, as it does when B or T change,
+// and this forward captures them anew with its records; the notes of the destroyed graphs are forgotten.
+bool CompiledExecutor::fork_keep_gemm_recapture(const CompiledGraph& graph, long T, bool split, bool full_replays) {
+    // No store before the first prepare (which parses the switch and throws on a wrong value) or with the switch off.
+    if (!mForkKeepGemm || !kg::enabled() || mInReplay || mForceLinear || capturing(mRunState.MainStream)) return false;
+    if (mExecutionRequest == nullptr ||
+        !ka::is_training_forward(mExecutionRequest->mode == ExecutionMode::Forward,
+                                 mExecutionRequest->disable_forward_saves,
+                                 mExecutionRequest->reduce_loss_on_completion, false, false)) {
+        return false;
+    }
+    const int cache = split ? kg::kSegments : full_replays ? kg::kFullForward : -1;
+    kg::Store& store = *mForkKeepGemm;
+    if (cache < 0 || mLoRAConfig == nullptr || !store.plan.planned() || !store.captures.foreign(cache)) return false;
+    if (fork_keep_gemm_route(mOptions, mExecutionRequest, mRecipe, mRunState, mWeightManager, &graph,
+                             mLoRAConfig != nullptr, mLoRARunState != nullptr, mRecomputeEnabled, mInReplay,
+                             sequence_chunk_active(), T) != ka::Route::Record) {
+        return false;
+    }
+    std::vector<int> kept;
+    for (const CompiledOp& op : graph.ops) {
+        const int idx = op_slot(store, &graph, op);
+        if (store.plan.keeps_slot(idx)) kept.push_back(idx);
+    }
+    if (!kg::wants_recapture(store.captures, cache, kept)) return false;
+    store.captures.forget();
+    static bool said = false;
+    if (!said) {
+        said = true;
+        std::fprintf(stderr,
+                     "[fork T130] keep GEMM: the %s graph this training forward would replay was captured by an "
+                     "evaluation, which does not record; its CUDA graphs are dropped and captured again by this "
+                     "forward (logged once)\n",
+                     cache == kg::kSegments ? "split-attention segment" : "full-forward");
+    }
+    return true;
 }
 
 void CompiledExecutor::fork_keep_gemm_record(const CompiledOp& op, const Tensor& out) {
@@ -330,6 +371,9 @@ void CompiledExecutor::fork_keep_gemm_record(const CompiledOp& op, const Tensor&
     // copies below notes Writes afterwards.
     const int cap_cache = !cap ? -1 : mSplitAttentionGraphs ? kg::kSegments : mCapturing ? kg::kFullForward : -1;
     if (mForkKeepGemm && idx >= 0) mForkKeepGemm->captures.note(idx, cap_cache, false);
+    // A capture by a forward that never records here (an evaluation): fork_keep_gemm_recapture drops it before the
+    // next training forward that would replay it.
+    if (mForkKeepGemm && idx >= 0 && r != ka::Route::Record) mForkKeepGemm->captures.note_foreign(cap_cache);
     // An op this executor cannot key (not an op of the graph it runs): no slot of its (layer, kind) holds this
     // forward any more, and inside a capture none ever will.
     auto forget_layer_kind = [&]() {

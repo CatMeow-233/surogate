@@ -4689,7 +4689,7 @@ reads = ["step_ms", "tok_s", "peak_mib", "kept_layers"]
 expect = [{ metric = "step_ms", verdict = "better" }]
 refute = [{ metric = "step_ms", verdict = "worse" }]
 pass = "30 步 loss 与梯度范数逐位相同；日志的计划行保留的输出个数大于 0，没有 '[fork T130] keep GEMM: layer N ... ran inside a CUDA graph capture' 一行；步时间在噪声之外短于只开 T117（按 FLOP 与带宽的估计 2–4%，0.07–0.10 s/行，未测量）；显存峰值多出计划行写的 MiB 而不 OOM。"
-refute_text = "loss 或梯度范数不逐位相同：回放没有重现前向的 GEMM（记下配方与 cuBLASLt 版本），T130 在这个配方上不是逐位相同类；步时间不变短或变长：前向一侧的复制（约 36 GB/行）抵掉了省下的 GEMM，否定这里的估计。日志有 captured by a forward that does not record 一行时训练前向重放了评估捕获的分段，那些输出照旧重算，结论无效而不是否定；日志有捕获那一行时有 matmul 在计划与分配之前就被捕获（准备步骤应在第一个 split-attention 分段或整步捕获之前运行），T130 在这次运行里不起作用，结论无效而不是否定，并说明准备步骤没有在前向之前运行；计划行写 0 个时空闲显存不够，降低 SUROGATE_FORK_KEEP_GEMM_MARGIN_MIB 或缩短行再测。"
+refute_text = "loss 或梯度范数不逐位相同：回放没有重现前向的 GEMM（记下配方与 cuBLASLt 版本），T130 在这个配方上不是逐位相同类；步时间不变短或变长：前向一侧的复制（约 36 GB/行）抵掉了省下的 GEMM，否定这里的估计。日志有 captured by a forward that does not record 一行时训练前向重放了评估捕获的分段而没有重新捕获（fork_keep_gemm_recapture 应已把它们丢掉），那些输出照旧重算，结论无效而不是否定；captured again by this forward 一行只表示一次重新捕获，不影响结论；日志有捕获那一行时有 matmul 在计划与分配之前就被捕获（准备步骤应在第一个 split-attention 分段或整步捕获之前运行），T130 在这次运行里不起作用，结论无效而不是否定，并说明准备步骤没有在前向之前运行；计划行写 0 个时空闲显存不够，降低 SUROGATE_FORK_KEEP_GEMM_MARGIN_MIB 或缩短行再测。"
 priority = 4
 est_s = 1500
 
