@@ -22,6 +22,15 @@ SOURCE_TEXT = {
 }
 
 
+def _recovered_text(sp: dict) -> str:
+    """The B runs of a series that failed once and were run again in their place (Session.analyse "recovered")."""
+    n = sp.get("recovered") or 0
+    if not n:
+        return ""
+    errors = "；".join(str(e) for e in sp.get("recovered_errors") or [] if e)
+    return f"；B 侧有 {n} 次运行失败，各自再跑通过，原位重跑" + (f"（{errors}）" if errors else "")
+
+
 # -- the top: a synthetic warning, then the colour field with the finding ---------------------------------
 
 
@@ -601,6 +610,7 @@ def _exp_body(x: dict, baseline_failed: bool = False) -> str:
             (
                 "运行",
                 f"{sp.get('runs', 0)} 次，失败 {sp.get('failed_runs', 0)} 次"
+                + _recovered_text(sp)
                 + (f"，{sp['contended_runs']} 次卡上有其他进程" if sp.get("contended_runs") else ""),
             )
         )
@@ -944,7 +954,7 @@ def quick_rules(res: dict) -> str:
         "要导出开关，跑一次完整会话（<code>fork/dev card run</code>）。</p>"
         "<p>二分：正确性不通过，或者主指标不是“更好”（未定、更差、否定规则成立、B 的速度运行失败）的行，"
         "把开关按 profile 文件的顺序对半拆开，每一半对同一个 A 先查正确性、（不更快时）再测速度；有问题的一半继续拆到单个开关。"
-        "两半各自通过、只有一起才不通过时，先把整组再测一次（只有一个开关的行也一样；通过时不点、不去掉开关，再测全部开关：这次又不通过是失败重现，这一行不算通过；通过时，第一次运行失败的行用这次复测，写“再测通过”，第一次输出不同的行写“B 侧输出不稳定”，不算通过、不报速度），仍不通过再找相互作用的一对："
+        "两半各自通过、只有一起才不通过时，先把整组再测一次（只有一个开关的行也一样；通过时不点、不去掉开关，再测全部开关：这次的对照又不通过是失败重现，这一行不算通过，只是速度更差不算；通过时，第一次运行失败的行用这次复测，写“再测通过”，第一次输出不同的行写“B 侧输出不稳定”，不算通过、不报速度），仍不通过再找相互作用的一对："
         "前一半加上后一半逐个增加的前缀，找出补上失败的那个开关，"
         "再用前一半的前缀找出它的搭档，最后单独查这一对。最后去掉找到的原因（一对里去掉后加上的那个）再测一次其余的开关。"
         "一组的 B 侧运行失败时先再跑一次，再跑通过就不算原因，失败的那次速度运行在原位重跑，一串照常测完（每一次失败各自这样，同一次运行失败两次才算失败）；"

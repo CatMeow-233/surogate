@@ -717,6 +717,10 @@ def test_two_different_one_off_speed_failures_in_one_series_are_each_retried(tmp
     if row == node:
         assert not b["culprits"] and x["speed"]["failed_runs"] == 0 and x["speed"]["runs"] >= 4
         assert all(n["id"] != row for n in res["not_measured"]), res["not_measured"]
+        # the row's own failed runs are not hidden by "failed 0 times"
+        assert x["speed"]["recovered"] == 2, x["speed"]
+        text = re.sub(r"<[^>]+>", "", (out / "index.html").read_text(encoding="utf-8"))
+        assert "B 侧有 2 次运行失败，各自再跑通过，原位重跑" in text
     else:
         assert b["state"] == "done" and b["culprits"] == ["SUROGATE_FORK_SERVE_DECODE_PDL"], b
         leaf = next(s for s in b["steps"] if s["id"] == node)
@@ -754,6 +758,39 @@ def test_a_failure_of_the_final_capture_is_the_second_failure_of_the_set(tmp_pat
     text = text.split(f"{row}：二分", 1)[1].split("步骤打开的开关", 1)[0]  # the row's bisection, not the rules
     assert "失败没有重现" not in text and "再测通过" not in text and "失败重现了" not in text  # named once, above
     assert "单独打开时运行失败的是 T102" in text
+
+
+@pytest.mark.parametrize("row", ["ALL-qwen35-packed", "ALL-gguf-9b-mtp1"])
+def test_a_slower_final_step_is_no_second_failure_of_a_one_off_capture_failure(tmp_path, row):
+    """The row's B capture fails once (a transient start), the repeat and the final step's own capture pass, and a
+    switch is really slower (T102 by 15 %, T89 by 5 %). The final step is bad only on speed: that is no recurrence
+    of the correctness failure. The row is measured (pass_rerun) and its speed is worse; nothing says it failed."""
+    if row == "ALL-qwen35-packed":
+        fake = planted(
+            tmp_path,
+            f'[[effect]]\nmatch = {{ CARD_RUN_KEY = "capture:{row}:B" }}\nonce = true\nfail = "run"\n'
+            'message = "fake transient: address already in use"\n'
+            '[[effect]]\nmatch = { SUROGATE_GDN_VARLEN = "1" }\nscale = { tok_s = 0.85 }\n',
+        )
+        ids = f"{row},ALL-gguf-9b-mtp1"  # two rows: the final step is tested at a level above 0
+    else:
+        fake = slow_t89(tmp_path, f"capture:{row}:B")
+        ids = row
+    out = tmp_path / "o"
+    assert quick(out, "--ids", ids, "--fake-profile", str(fake)) == 0
+    res = results(out)
+    b = next(x for x in res["bisections"] if x["row"] == row)
+    assert b["kind"] == "correctness" and b["state"] == "done", b
+    assert b["final"]["correct"]["gate"] and b["final"]["bad"] and b["final"]["reason"] == "worse", b["final"]
+    assert not b["recurred"] and b["not_reproduced"] and not b["unstable"] and not b["culprits"], b
+    x = next(x for x in res["experiments"] if x["id"] == row)
+    assert x["correctness"]["gate"] and x["correctness"]["status"] == "pass_rerun", x["correctness"]
+    assert x["speed"]["metrics"][x["primary"]]["verdict"] == "worse"
+    assert all(n["id"] != row for n in res["not_measured"]), res["not_measured"]
+    text = re.sub(r"<[^>]+>", "", (out / "index.html").read_text(encoding="utf-8"))
+    assert not re.search("行正确性未通过(?!或)", text)  # the headline's count of correctness failures
+    text = text.split("二分", 1)[1].split(f"{row}：二分", 1)[1].split("步骤打开的开关", 1)[0]  # the row's bisection
+    assert "失败重现" not in text and "不通过" not in text, text
 
 
 def test_greedy_captures_of_the_column_pool_rows_cannot_differ_by_batch_order():

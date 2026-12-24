@@ -1437,7 +1437,8 @@ def bisect_view(row: dict, inputs_file: str | None = None) -> dict | None:
         if set(s) <= set(culprits):
             continue  # a row of one switch: named above as the cause
         lines.append(
-            f"{_switch_names(row, s)} 打开时 B 侧第一次不通过，整组再对照一次通过，最后的复测又不通过：三次里失败两次，"
+            f"{_switch_names(row, s)} 打开时 B 侧第一次不通过，整组再对照一次通过，最后复测的对照又不通过"
+            f"（{(final or {}).get('correct', {}).get('why') or ''}）：三次里失败两次，"
             "失败重现了，这一行不算通过。下一步：用单项的条目分别对照几次，看是哪个开关；runs/ 下有失败那几次运行的日志。"
         )
     flaky = [s for s in b.get("steps") or [] if s.get("not_reproduced") and s.get("role") != "repeat"]

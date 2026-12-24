@@ -1584,6 +1584,10 @@ class Session:
             # failed runs of the A side (the default; a bisection node's A is its row's) and of the B side
             "failed_a": sum(1 for r in failed if r.get("side") == "A"),
             "failed_b": sum(1 for r in failed if r.get("side") != "A"),
+            # runs that failed once, passed their retry and ran again in their place (bisection.rerun_b): counted
+            # here so a failed start is not hidden by "failed 0 times"
+            "recovered": sum(1 for r in ok_runs if "redone" in r),
+            "recovered_errors": [r["redone"] for r in ok_runs if "redone" in r][:3],
             "partial_runs": partial,
             "contended_runs": contended,
             "rules": rules,
