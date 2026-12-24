@@ -4251,9 +4251,12 @@ switch = "SUROGATE_FORK_BWD_WGRAD_STREAM=1 (default unset, empty or 0: upstream,
 # reductions to the lane; both need a buffer-lifetime analysis of dY and the saved activations across layers
 # (activation-gradient buffers are reused per layer, recompute rewrites activations) and a stream-aware stack, and
 # would otherwise be silent races. Estimate (not measured; per 4096-token micro-step; CTA list-scheduling model with
-# the reviewers' 200 TF in-wave correction): 0.6B BF16 -1.5 to -3 ms, 1.7B BF16 -5 to -10 ms, 0.6B fp8 -2 to -5 ms,
-# 1.7B fp8 -6 to -14 ms (wgrad quantize-transpose overlapped too). Memory: one more cuBLASLt workspace per run state;
-# fp8-hybrid stack peak up to 2 N K bytes higher per call (1.7B gate_up about 48 MiB). Bits rest on cuBLASLt choosing
+# the reviewers' 200 TF in-wave correction, less the device latency of the two cross-stream dependencies each pair
+# adds, 112 pairs and about 224 dependencies per micro-step at an assumed, unmeasured 1-5 us each, 0.2-1.1 ms):
+# 0.6B BF16 0 to -3 ms (the latency may eat most of it), 1.7B BF16 -4 to -10 ms, 0.6B fp8 -1 to -5 ms, 1.7B fp8
+# -5 to -14 ms (wgrad quantize-transpose overlapped too). Memory: one more cuBLASLt workspace per run state;
+# fp8-hybrid stack peak higher per call by min(held, K M + N M), held = 2 N K when quantized per call, N K with an
+# (N, K) FP8 cache or an FP8 weight, 0 with a W^T cache; the largest is the fused gate_up (0.6B about 12 MiB, 1.7B about 48 MiB). Bits rest on cuBLASLt choosing
 # the algorithm from the problem and the max-workspace preference only (the fork's autotune key carries the workspace
 # MiB; it never tunes on a capturing stream and keeps only bit-identical candidates). Under a CUDA graph capture the
 # events become graph edges (the lane joins the capture at the fork and leaves it at the join).

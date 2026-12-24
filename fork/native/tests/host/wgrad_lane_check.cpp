@@ -222,7 +222,20 @@ struct IRunState {
     cudaDeviceProp DeviceProp;
     std::uintptr_t base = std::uintptr_t{1} << 36, top = std::uintptr_t{1} << 36;
     std::vector<std::byte*> live;
+    // Stack high water of one recipe call, split at the first wgrad temporary: `d_peak` the dgrad phase (from
+    // `call_base`), `w_peak` the wgrad phase (from `w_base`, the top when the first wgrad temporary is allocated).
+    std::uintptr_t call_base = 0, peak = 0, d_peak = 0, w_base = 0, w_peak = 0;
+    bool in_wgrad = false;
+    void begin_call() {
+        call_base = peak = d_peak = w_base = w_peak = top;
+        in_wgrad = false;
+    }
     Tensor temp_alloc(ETensorDType dt, const std::vector<long>& shape, const char* name) {
+        const std::string n = name;
+        if (!in_wgrad && (n == "activation_tp" || n == "act_stats" || n == "grad_tp" || n == "grad_stats")) {
+            in_wgrad = true;
+            w_base = w_peak = top;
+        }
         Tensor t;
         t.DType = dt;
         t.Rank = static_cast<int>(shape.size());
@@ -230,6 +243,8 @@ struct IRunState {
         t.Name = name;
         t.Data = reinterpret_cast<std::byte*>(top);
         top += (t.bytes() + 255) & ~std::size_t{255};
+        peak = std::max(peak, top);
+        (in_wgrad ? w_peak : d_peak) = std::max(in_wgrad ? w_peak : d_peak, top);
         live.push_back(t.Data);
         return t;
     }
@@ -314,8 +329,15 @@ struct Linear {
     int kind;  // E5M2 buffer shared per kind
 };
 
+// Stack bytes of one recipe call above the stack top at its start: the call's peak, the dgrad phase's peak, the
+// wgrad phase's peak above the top it starts from.
+struct CallMem {
+    std::size_t peak, dgrad, wgrad;
+};
+
 struct Trace {
     std::vector<Op> ops;
+    std::vector<CallMem> mem;
     int races = 0;
 };
 
@@ -332,6 +354,7 @@ static Trace run(const Config& cfg, Build build) {
     if (build == Build::ForkLane) g_lanes[cfg.lane_on_other_stream ? &other : &main] = &lane;
 
     const int B = 2, T = 32, M = B * T;
+    std::vector<CallMem> mem;
     const std::vector<Linear> lin{{"down", 96, 48, 0}, {"gate_up", 48, 192, 1}, {"o", 64, 48, 2}, {"qkv", 48, 128, 3}};
     const int layers = 2;
     std::vector<Tensor> e5m2(4);
@@ -396,11 +419,13 @@ static Trace run(const Config& cfg, Build build) {
                     ctx.dbias = &b.db;
                     ctx.bias_buffer = &b.bias_buf;
                 }
+                rs.begin_call();
                 if (!cfg.fp8) {
                     (build == Build::Upstream ? up::bf16 : fork::bf16)(ctx);
                 } else {
                     (build == Build::Upstream ? up::fp8 : fork::fp8)(ctx);
                 }
+                mem.push_back(CallMem{rs.peak - rs.call_base, rs.d_peak - rs.call_base, rs.w_peak - rs.w_base});
                 // The dispatcher reads its temp, frees it; the next op of the backward reads dX.
                 world.issue(&main, "dispatch_use", {whole(outer)}, {});
                 rs.temp_free(outer);
@@ -421,6 +446,7 @@ static Trace run(const Config& cfg, Build build) {
 
     Trace tr;
     tr.ops = world.ops;
+    tr.mem = mem;
     const auto& ops = tr.ops;
     for (std::size_t i = 0; i < ops.size(); ++i) {
         for (std::size_t j = i + 1; j < ops.size(); ++j) {
@@ -525,6 +551,24 @@ static void scenario(const char* name, const Config& cfg, bool expect_lane) {
         CHECK(lane_ops == 0, "%s: %d ops on the lane where none may run", name, lane_ops);
         CHECK(fingerprint(on_tr) == fingerprint(up_tr), "%s: an inactive pair changed the trace", name);
     }
+    // Stack peak: upstream frees the dgrad temporaries before wgrad allocates its own, so a call peaks at
+    // max(D, W); the lane holds the dgrad ones to the join, so it peaks at D + W, min(D, W) more. D is 2 N K
+    // (+ stats) quantized per call, N K with an (N, K) FP8 cache or an FP8 weight (still transposed), 0 with a W^T cache.
+    CHECK(on_tr.mem.size() == up_tr.mem.size() && off_tr.mem.size() == up_tr.mem.size(), "%s: call count", name);
+    std::size_t grown = 0;
+    for (std::size_t i = 0; i < up_tr.mem.size() && i < on_tr.mem.size() && i < off_tr.mem.size(); ++i) {
+        const CallMem& u = up_tr.mem[i];
+        CHECK(u.peak == std::max(u.dgrad, u.wgrad), "%s: call %zu upstream peak is not max(D, W)", name, i);
+        CHECK(off_tr.mem[i].peak == u.peak, "%s: call %zu without a lane the stack peak changed", name, i);
+        const std::size_t want = expect_lane ? u.dgrad + u.wgrad : u.peak;
+        CHECK(on_tr.mem[i].peak == want, "%s: call %zu stack peak %zu, expected %zu (D %zu, W %zu)", name, i,
+              on_tr.mem[i].peak, want, u.dgrad, u.wgrad);
+        grown += on_tr.mem[i].peak > u.peak;
+    }
+    const bool holds = cfg.fp8 && cfg.allow_fp8 && !cfg.skip_wgrad &&
+                       cfg.weight != WeightKind::CachedKN;
+    CHECK(grown == (holds && expect_lane ? up_tr.mem.size() : 0), "%s: the stack peak grew in %zu of %zu calls", name,
+          grown, up_tr.mem.size());
     if (g_fail == before) std::printf("ok %s\n", name);
 }
 

@@ -6,7 +6,8 @@ backward) and FP8HybridRecipe::backward_matmul (fp8_hybrid_recipe.cpp, the FP8 p
 from the sources here. It runs them in real call orders on a device model with vector-clock streams and events, a
 strict LIFO stack at fake addresses, and byte ranges for every kernel access, and checks: no unordered conflicting
 access (a race) anywhere; with a lane, wgrad is beside dgrad in every call; every read has the producer it has in
-upstream's order; with no lane, the trace is upstream's exactly. "Upstream's order" is the fork text with the T147
+upstream's order; with no lane, the trace is upstream's exactly; the stack peak of a call is max(D, W) upstream
+and D + W with a lane (D, W: the dgrad and wgrad temporaries). "Upstream's order" is the fork text with the T147
 lines stripped (strip_fork below), so the check also shows that the hunks change nothing else.
 
 Mutations of the header and of the FP8 body (no wait at the join, no wait at the fork, the lanes sharing a
@@ -251,3 +252,36 @@ def test_the_algorithm_choice_depends_on_the_workspace_size_only():
     op = flat(MATMUL_OP)
     assert "ctx.stream = mRunState.MainStream;" in op
     assert op.index("mRecipe->backward_matmul(ctx);") < op.index("modules::detail::apply_lora_slices_backward(")
+
+
+# Qwen3 shapes (config.json: hidden_size, intermediate_size, 16 query heads, 8 KV heads, head_dim 128); the
+# fused gate_up goes through matmul_swiglu with C_out = 2 * intermediate_size.
+QWEN3 = {"0.6B": (1024, 3072), "1.7B": (2048, 6144)}
+TOKENS = 4096
+
+
+def stack_extra_mib(hidden: int, inter: int) -> dict:
+    """Per-call stack bytes the lane adds when quantizing per call, min(2 N K, K M + N M) (the probe checks the
+    rule: upstream peaks at max(D, W), the lane at D + W), in MiB per linear (K = C_in, N = C_out)."""
+    qkv = 16 * 128 + 2 * 8 * 128
+    shapes = {"qkv": (hidden, qkv), "o": (16 * 128, hidden), "gate_up": (hidden, 2 * inter), "down": (inter, hidden)}
+    return {k: min(2 * n * kk, (kk + n) * TOKENS) / 2**20 for k, (kk, n) in shapes.items()}
+
+
+def test_the_stated_stack_peak_is_the_largest_call():
+    small, big = stack_extra_mib(*QWEN3["0.6B"]), stack_extra_mib(*QWEN3["1.7B"])
+    assert max(small, key=small.get) == "gate_up" and max(big, key=big.get) == "gate_up"
+    assert (small["gate_up"], small["qkv"], small["down"], big["gate_up"]) == (12, 8, 6, 48)
+    perf = (REPO / "fork/docs/performance.md").read_text(encoding="utf-8")
+    sec = perf[perf.index("## 反向的 wgrad 放到第二条流（T147）"):]
+    sec = sec[: sec.index("\n## ", 1)]
+    assert "Qwen3-0.6B 的 N=6144、K=1024，约 12 MiB；1.7B 的 N=12288、K=2048，约 48 MiB" in sec
+    assert "min(留下的, K·M+N·M)" in sec and "0.6B 约 6 MiB" not in sec
+    card = (REPO / "fork/card/experiments.toml").read_text(encoding="utf-8")
+    for exp, text in (("T147-fp8-06b", "0.6B 的 N=6144、K=1024，约 12 MiB"),
+                      ("T147-fp8-17b", "1.7B 的 N=12288、K=2048，约 48 MiB")):
+        block = card[card.index(f'id = "{exp}"'):]
+        block = block[: block.index("[[experiment]]")] if "[[experiment]]" in block else block
+        assert text in block and "min(2·N·K, K·M+N·M)" in block and "约 6 MiB" not in block, exp
+    # the estimate deducts the two cross-stream dependencies of every pair: 28 layers x 4 calls
+    assert "112 对，每个 micro-step 约 224 个依赖" in sec and "| 约 0 到 −3 ms" in sec

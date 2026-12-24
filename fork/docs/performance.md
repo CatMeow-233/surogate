@@ -2971,22 +2971,22 @@ nsys stats --report cuda_gpu_kern_sum t135.nsys-rep | grep -E 'quantize_with_abs
 
 没有做的：分析里的“整层解耦”（wgrad 落后一层、只在优化器之前 join 一次）和 rmsnorm/qk-norm 的 dweight 归约挪到 lane。两者都要知道 dY 与保存的激活在下一层里何时被覆盖（激活梯度的缓冲按层复用、重算会就地写回激活），也就是一个按缓冲的生命周期分析和支持流的栈分配器；没有它，延后 join 是静默的数据竞争。这里只做每次调用内的成对并行，收益按分析里成对的那一档估计。多卡的即时路径不受影响：每次调用返回前已经 join，`reduce_layer_grads` 读到的 dW 已经算完。
 
-内存：每个运行状态多一个 cuBLASLt 工作区（与上游的同样大：sm_120 上 128 MiB，其他 32 MiB，或 `SUROGATE_CUBLAS_WS_MB`），由运行状态的分配器分配、计入显存统计。BF16 的栈不变。fp8-hybrid 的栈峰值可能变高：wgrad 的临时张量（`activation_tp` K·M 字节、`grad_tp` N·M 字节）与 dgrad 的（逐次量化时 `weight_e4m3` 与 `weight_tp`，共 2·N·K 字节）同时存在，每次调用最多多 2·N·K 字节（Qwen3-0.6B 约 6 MiB，1.7B 的 gate_up 约 48 MiB）；栈在开着开关的预热之后按高水位收缩时会量到它。
+内存：每个运行状态多一个 cuBLASLt 工作区（与上游的同样大：sm_120 上 128 MiB，其他 32 MiB，或 `SUROGATE_CUBLAS_WS_MB`），由运行状态的分配器分配、计入显存统计。BF16 的栈不变。fp8-hybrid 的栈峰值可能变高：wgrad 的临时张量（`activation_tp` K·M 字节、`grad_tp` N·M 字节）与 dgrad 留下的临时张量同时存在。留下的是：逐次量化时 `weight_e4m3` 与 `weight_tp`，共 2·N·K 字节；用 (N, K) 的 FP8 缓存或 FP8 权重（仍要转置）时只有 `weight_tp`，N·K 字节；用 W^T 的 FP8 缓存时什么都不留，栈峰值不变。上游的峰值是 max(留下的, K·M+N·M)，lane 下是两者之和，所以每次调用多 min(留下的, K·M+N·M) 字节。4096 token、逐次量化（T135 关闭时默认的 fp8-hybrid 全参）下最大的一次是融合的 gate_up（`matmul_swiglu` 的 N 是两倍的中间维）：Qwen3-0.6B 的 N=6144、K=1024，约 12 MiB；1.7B 的 N=12288、K=2048，约 48 MiB（两者的 K·M+N·M 都更大）。0.6B 的 qkv 约 8 MiB、down 约 6 MiB。按源码的形状与分配顺序计算，未测量；栈在开着开关的预热之后按高水位收缩时会量到它。
 
-开关：`SUROGATE_FORK_BWD_WGRAD_STREAM=1`；不设、空或 `0` 为上游；其他值在第一个运行状态构造时（训练开始之前）抛出 `std::invalid_argument` 并写出变量名；每个进程读一次。打开时每个进程打印一行 `[fork T147] SUROGATE_FORK_BWD_WGRAD_STREAM=1: weight gradients of the BF16 and FP8-hybrid matmul backward on a second stream beside dgrad; second cuBLASLt workspace N MiB per run state`。关着时每次 `backward_matmul` 只多一次原子读（没有 lane），发出的工作与上游相同。默认关闭：两个共处的 GEMM 会互相抢 L2 与显存带宽，cuBLASLt 对 CTA 少的 wgrad 可能已经选了 split-K，即时运行每次调用还多四个 CUDA API 调用（约 8 µs 主机时间），所以可能不更快，要实测。
+开关：`SUROGATE_FORK_BWD_WGRAD_STREAM=1`；不设、空或 `0` 为上游；其他值在第一个运行状态构造时（训练开始之前）抛出 `std::invalid_argument` 并写出变量名；每个进程读一次。打开时每个进程打印一行 `[fork T147] SUROGATE_FORK_BWD_WGRAD_STREAM=1: weight gradients of the BF16 and FP8-hybrid matmul backward on a second stream beside dgrad; second cuBLASLt workspace N MiB per run state`。关着时每次 `backward_matmul` 只多一次原子读（没有 lane），发出的工作与上游相同。默认关闭：两个共处的 GEMM 会互相抢 L2 与显存带宽，cuBLASLt 对 CTA 少的 wgrad 可能已经选了 split-K，即时运行每次调用还多四个 CUDA API 调用（约 8 µs 主机时间），每次调用还在设备上多两个跨流依赖（见下面的估计），所以可能不更快，要实测。
 
-估计（未测量；每 4096 token 的 micro-step，按分析的 CTA 列表调度模拟，并按复核的修正：波内速率约 200 TF，176 TF 的拟合里波的损失约 12%，成对并行收回其中 31%（0.6B）或 59%（1.7B））：
+估计（未测量；每 4096 token 的 micro-step，按分析的 CTA 列表调度模拟，并按复核的修正：波内速率约 200 TF，176 TF 的拟合里波的损失约 12%，成对并行收回其中 31%（0.6B）或 59%（1.7B）；再减去跨流依赖的设备延迟）。每次调用在 fork 与 join 处各多一个跨流依赖（即时运行是事件等待，图里是每个菱形多两条边）：join 之后主流上的下一个 kernel 要等另一条流上的 kernel，而不是紧跟在同一条流上。0.6B 与 1.7B 都是 28 层 × 4 次调用（qkv、o、经过 `matmul_swiglu` 的 gate_up、down）= 112 对，每个 micro-step 约 224 个依赖；按每个约 1–5 µs（没有测量，是常见的跨流事件解析时间）算是约 0.2–1.1 ms，下表已经减去。CUDA 图默认打开（`use_cuda_graphs=True`），主机时间大多被藏住，这部分设备延迟仍在。0.6B BF16 每对只有约 13–27 µs 的收益，所以它的下限可能是零：
 
 | 负载 | 反向 GEMM 时间（176 TF） | 估计收益 |
 |---|---|---|
-| Qwen3-0.6B，BF16 | 约 41 ms | 约 −1.5 到 −3 ms（约 1–2%） |
-| Qwen3-1.7B，BF16 | 约 131 ms | 约 −5 到 −10 ms（约 2–3%） |
-| Qwen3-0.6B，fp8-hybrid | GEMM 短 2–3 倍，尾波占比更大 | 约 −2 到 −5 ms（含 wgrad 的量化转置 2–4 ms 中重叠的部分） |
-| Qwen3-1.7B，fp8-hybrid | | 约 −6 到 −14 ms（量化转置 4–7 ms 中重叠的部分） |
+| Qwen3-0.6B，BF16 | 约 41 ms | 约 0 到 −3 ms（约 0–2%；依赖延迟可能吃掉大部分） |
+| Qwen3-1.7B，BF16 | 约 131 ms | 约 −4 到 −10 ms（约 1.5–3%） |
+| Qwen3-0.6B，fp8-hybrid | GEMM 短 2–3 倍，尾波占比更大 | 约 −1 到 −5 ms（含 wgrad 的量化转置 2–4 ms 中重叠的部分） |
+| Qwen3-1.7B，fp8-hybrid | | 约 −5 到 −14 ms（量化转置 4–7 ms 中重叠的部分） |
 
 上限不可靠：模拟假定每个 SM 一个 128×128 的 CTA、CTA 时间与 K 成正比、没有 split-K，真实的 tile 形状要等卡上 `SUROGATE_DEBUG_MATMUL_HEURISTICS=1` 的日志；共处的 kernel 只会让收益更小。
 
-本机检查（没有 GPU）：`fork/patches/tests/native/test_wgrad_lane.py` 构建 `fork/native/tests/host/wgrad_lane_check.cpp`：它把真实的 `wgrad_lane.h` 与从源码截出的 `Recipe::backward_matmul`、`FP8HybridRecipe::backward_matmul` 编译成主机程序，在一个设备模型上运行：流与事件用向量时钟（`cudaEventRecord`/`cudaStreamWaitEvent` 的语义），每个 kernel 记下读写的字节范围（操作数、Stats、工作区），栈是上游的严格 LIFO 栈、放在假地址上。调用顺序是真实的：两层的 down、gate_up、o、qkv 反向，每次调用前后有分派器自己的临时张量，两个 micro-step（第二个累加进 dW），E5M2 缓冲按投影种类共用，最后一个读全部 dW 的主流 op；BF16、FP8 的四种权重来源（逐次量化、(N, K) 缓存、W^T 缓存、FP8 权重）× 有无前向 amax × 有无 bias、FP8 的 BF16 回退、LoRA 冻结权重、lane 属于别的流。检查：任何构建都没有数据竞争；有 lane 时每次调用的 wgrad GEMM（FP8 还有量化转置）都与 dgrad GEMM 不排序（重叠存在）；每次读到的生产者（kernel、张量、调用）都与上游的顺序相同；没有 lane 时整个记录（流、kernel、地址）与上游逐项相同。上游的文本由测试从 fork 的文本删去 T147 的行得到。四个植入的错误各让检查报告数据竞争：join 不等待、lane 不等 fork、两半共用工作区、dgrad 的临时张量在 join 之前释放。
+本机检查（没有 GPU）：`fork/patches/tests/native/test_wgrad_lane.py` 构建 `fork/native/tests/host/wgrad_lane_check.cpp`：它把真实的 `wgrad_lane.h` 与从源码截出的 `Recipe::backward_matmul`、`FP8HybridRecipe::backward_matmul` 编译成主机程序，在一个设备模型上运行：流与事件用向量时钟（`cudaEventRecord`/`cudaStreamWaitEvent` 的语义），每个 kernel 记下读写的字节范围（操作数、Stats、工作区），栈是上游的严格 LIFO 栈、放在假地址上。调用顺序是真实的：两层的 down、gate_up、o、qkv 反向，每次调用前后有分派器自己的临时张量，两个 micro-step（第二个累加进 dW），E5M2 缓冲按投影种类共用，最后一个读全部 dW 的主流 op；BF16、FP8 的四种权重来源（逐次量化、(N, K) 缓存、W^T 缓存、FP8 权重）× 有无前向 amax × 有无 bias、FP8 的 BF16 回退、LoRA 冻结权重、lane 属于别的流。检查：任何构建都没有数据竞争；有 lane 时每次调用的 wgrad GEMM（FP8 还有量化转置）都与 dgrad GEMM 不排序（重叠存在）；每次读到的生产者（kernel、张量、调用）都与上游的顺序相同；没有 lane 时整个记录（流、kernel、地址）与上游逐项相同；栈的峰值：上游每次调用是 max(D, W)（D、W 是 dgrad 与 wgrad 两段的临时张量），有 lane 时正好是 D + W，只在逐次量化、(N, K) 缓存与 FP8 权重下变高、W^T 缓存下不变；`test_the_stated_stack_peak_is_the_largest_call` 再按 Qwen3 的形状算出上面写的 12 MiB 与 48 MiB。上游的文本由测试从 fork 的文本删去 T147 的行得到。四个植入的错误各让检查报告数据竞争：join 不等待、lane 不等 fork、两半共用工作区、dgrad 的临时张量在 join 之前释放。
 
 在 RTX 5090 上检查（未验证；目录表 `fork/card/experiments.toml` 的 T147-*）：
 
@@ -2997,10 +2997,11 @@ csrc/build/integration-tests '[wgrad_lane]'
 fork/dev card run --ids T147-bf16-06b,T147-bf16-17b,T147-fp8-06b,T147-fp8-17b   # 50 步，每侧 3 次
 # 手动看重叠：
 SUROGATE_FORK_BWD_WGRAD_STREAM=1 nsys profile --cuda-graph-trace=node -o t147 surogate sft <配置>
+# 同时读 dgrad 或 wgrad 结束（取较晚的）到主流上下一个 kernel 开始的间隔，与 A 里 wgrad 结束到下一个 kernel 的间隔比较
 SUROGATE_DEBUG_MATMUL_HEURISTICS=1 surogate sft <配置> 2>&1 | grep MATMUL-HEUR   # 真实的 tile 与 split-K
 ```
 
-确认：`[wgrad_lane]` 通过；两次 A 自己逐位相同，B 每步的 loss 与梯度范数与 A 逐位相同；B 的日志有上面那一行；nsys 里同一层的 dgrad 与 wgrad 在时间上重叠；第 6 步起的步时间中位数短于 A；显存峰值多出一个工作区（fp8-hybrid 再加上面的栈增量），不更多。否定：B 与 A 有一位不同（先用 `SUROGATE_DEBUG_MATMUL_HEURISTICS=1` 比较两侧 wgrad 的算法与 split-K 数；不同就说明工作区大小以外还有东西影响算法选择）；步时间不变短或变长（共处的 GEMM 互相减速，或 split-K 已经填满了尾波），否定这里的估计；fp8-hybrid 下 B 栈不够而 A 不会。
+确认：`[wgrad_lane]` 通过；两次 A 自己逐位相同，B 每步的 loss 与梯度范数与 A 逐位相同；B 的日志有上面那一行；nsys 里同一层的 dgrad 与 wgrad 在时间上重叠，join 之后主流上下一个 kernel 的等待比 A 多出的部分（跨流依赖的延迟，乘以每步约 224 个依赖）小于重叠收回的时间；第 6 步起的步时间中位数短于 A；显存峰值多出一个工作区（fp8-hybrid 再加上面的栈增量），不更多。否定：B 与 A 有一位不同（先用 `SUROGATE_DEBUG_MATMUL_HEURISTICS=1` 比较两侧 wgrad 的算法与 split-K 数；不同就说明工作区大小以外还有东西影响算法选择）；步时间不变短或变长（共处的 GEMM 互相减速，或 split-K 已经填满了尾波），否定这里的估计；fp8-hybrid 下 B 栈不够而 A 不会。
 
 ## 长行与打包行上的训练注意力（ledger T115、T116、T117）
 
