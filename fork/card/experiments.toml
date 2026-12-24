@@ -1912,7 +1912,7 @@ source = "fork/docs/performance.md#服务端-gqa-形状注册"
 workload = "attention-bench"
 class = "different"
 needs = ["csrc/build-serve/serve_bench/sinfer_causal_softmax_attention_bench"]
-checks = [{ name = "ctest", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_gqa_(attention|fork_shapes)", "--output-on-failure"], reject = 'No tests were found|\*\*\*Skipped|The following tests did not run' }]
+checks = [{ name = "ctest", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_gqa_(attention|attention_fork_shapes_on|fork_shapes|fork_shapes_on)_test$", "--output-on-failure"], reject = 'No tests were found|\*\*\*Skipped|The following tests did not run' }]
 b = { env = { SUROGATE_SERVE_GQA_FORK_SHAPES = "1" } }
 compare = false
 primary = "wall_s"
@@ -1987,7 +1987,7 @@ title = "GGUF K-quant 多列解码：正确性与列数扩展表"
 source = "fork/docs/performance.md#gguf-k-quant-多列解码ledger-t58"
 mode = "record"
 workload = "ggml-columns"
-checks = [{ name = "ctest", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_linear_ggml_k", "--output-on-failure"], reject = 'Only built-in zero-weight cases ran|No tests were found|\*\*\*Skipped|The following tests did not run' }]
+checks = [{ name = "ctest", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_linear_ggml_k(_columns_.*)?_test$", "--output-on-failure"], reject = 'Only built-in zero-weight cases ran|No tests were found|\*\*\*Skipped|The following tests did not run' }]
 reads = ["rows"]
 pass = "四个 ctest 条目都通过（fixture 先用 gen_fixture.py 生成）；columns.csv 的 bitwise 列每行为 1，lean/plain 在 down 与 head 上 T=2 不超过 T=1 的约 1.1 倍。"
 reads_text = "columns.csv（运行目录下的 ggml-columns/）与 NCU=1 的 ncu.csv：人工读。"
@@ -4750,7 +4750,7 @@ primary = "tok_s"
 reads = ["tok_s", "step_ms", "peak_mib"]
 expect = [{ metric = "tok_s", min_ratio = 1.015 }]
 refute = [{ metric = "tok_s", verdict = "worse" }]
-pass = "loss 在 1% 内；tok/s 至少快 1.5%（路线图 #5 的 2k 目标；去掉 4 份 dQ 副本的清零与转换读取，python-rl R24 估计约 −5% 步时间，扣去 cap-and-pad 下空的线程块；未测量）。"
+pass = "loss 在 1% 内；tok/s 至少快 1.5%（路线图 #5 的 2k 目标；按字节数估计只省约 0.05–2%：4 份 dQ 副本共 138 MB 的清零与转换读取，扣去整数网格的一份、预处理与 cap-and-pad 下空的线程块；未测量）。"
 refute_text = "变慢：短文档时整数网格的空线程块（cap × T/64 × Hq）比省下的清零更贵；这个负载用 auto（不选它）。"
 priority = 3
 est_s = 400

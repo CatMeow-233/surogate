@@ -585,7 +585,7 @@ std::string plan_checks() {
     for (const auto& c : f8)
         total += c.bytes;
     const auto p = ff::plan_tiers(f8, f8, std::size_t{10} << 30);
-    if (p.forward_bytes != total) return "8B: 10 GiB does not hold the 6.6 GiB forward images";
+    if (p.forward_bytes != total) return "8B: 10 GiB does not hold the 6.5 GiB forward images";
     if (p.forward_bytes + p.transposed_bytes > (std::size_t{10} << 30)) return "8B: budget";
     std::printf("info plan_8b: forward images %zu MiB of %zu MiB, W^T %zu MiB, at a 10 GiB budget\n",
                 p.forward_bytes >> 20,

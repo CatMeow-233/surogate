@@ -1613,9 +1613,10 @@ switch = "SUROGATE_FORK_GGML_FUSED_PROJECTIONS=1 (default off, read once per pro
 # same floating-point instruction counts as dense_decode_kernel<Codec> (test). Launches removed per attention layer:
 # 2 (q, k, v) or 3 (q, k, gate, v); 1 per MLP on the unfused SwiGLU route. The kernel is templated on the set of
 # formats a launch holds: one format keeps that format's register class (Q4_K 51 against 45 registers, Q6_K 80
-# against 74, the same blocks per SM); a Q4_K + Q6_K launch runs at 80 registers, so its Q4_K rows have 25 resident
-# warps per SM instead of 32 -- the reason the switch is off until measured. The admission, the launch table and
-# each block's row -> range selection are in surogate_fork/ggml_decode_ranges.h, which the kernel and the host check
+# against 74, the same blocks per SM); a Q4_K + Q6_K launch runs at 80 registers. Blocks are one warp and sm_120 holds
+# at most 24 blocks per SM, so the mixed launch and upstream's 45-register Q4_K kernel both keep 24 warps per SM (with
+# T82 off): residency is the same, and the switch is off only because its speed is unmeasured. The admission, the
+# launch table and each block's row -> range selection are in surogate_fork/ggml_decode_ranges.h, which the kernel and the host check
 # both compile; the K-quant dot products and the call-site wiring are checked only by the GPU test. Bits, speed and
 # launch counts are GPU-unverified; the 5090 measurement is in fork/docs/performance.md ("GGUF 解码的融合启动").
 files = ["csrc/src/serve/ops/linear/ggml/ggml_dispatch.cpp"]   # shared with T63
@@ -1878,7 +1879,7 @@ switch = "SUROGATE_FORK_CPU_ADAMW_8BIT=1 (default off, read once per process): r
 # FP16 ulp, masters within 1e-4 of the update after one step, within 1% of the largest total update after 200
 # steps), and the same source built with SUROGATE_FORK_FLASH8_EXACT_DIVISION (the kernel's divisions; test builds
 # only) bit for bit, including 50 steps at lr 1e-2, weight decay 0.5 and group absmaxes below the 1e-12 floor, so
-# that a change of formula or order on either side fails (the GPU build uses --use_fast_math and __powf, so the
+# that a change of formula or order on either side fails (the GPU kernel contracts multiply-adds and uses __powf, so the
 # GPU's own bits are not reproduced). Checkpoints: format v2 (cpu_adamw8.m/m_scales/v/v_scales.<param>
 # and cpu_adamw.format = 2 in adam.m/adam.v); a v1 file under the switch, or a v2 file without it, is refused with a
 # message naming the switch whatever SUROGATE_FORK_CPU_ADAMW_ALLOW_MISSING_STATE says; no conversion. Measured on
@@ -2895,8 +2896,8 @@ title = "native GRPO: share of tokens with importance ratio > 2 in the native me
 commits = ["cd6bdcf9"]
 switch = "always on, results identical: the native dloss kernel counts loss tokens with ratio > 2 in a twelfth metric slot (GRPO_METRIC_RATIO_GT2; dloss and every other metric unchanged; 4 bytes more per packed sample slot of grpo_sample_metrics, 8 KiB at 2048 tokens), get_grpo_native_metrics returns ratio_gt2 and the metrics row gets train/ratio_gt2 in co-located runs; native_colocate installs a [grpo mismatch] log line (mismatch_kl to 4 significant digits, ratio_gt2, is_masked, T118's unrouted count, policy, KV storage) printed on logged steps of every co-located run so both sides of an A/B print it"
 # The measure the R13/R17/train-native #3 A/Bs read. fused_classifier.cu: enum slot, a per-thread count, its
-# reduction row and one atomicAdd of the per-sample mean; grpo_custom_dloss_kernel 1298 -> 1378 SASS instructions,
-# 40 registers before and after, no local memory, shared 12288 -> 13312 B (nvcc 13.5, sm_120a); the other 40
+# reduction row and one atomicAdd of the per-sample mean; grpo_custom_dloss_kernel 648 -> 688 SASS instructions
+# (NOP padding included), 40 registers before and after, no local memory, shared 12288 -> 13312 B (nvcc 13.5, sm_120a); the other 40
 # kernels of the file are instruction-identical. The slot count is spelled in the executor's enum, the three metric
 # buffer allocations (dsl_run_state.cpp), the run-state comment, the struct, the binding and the CUDA test's mirror
 # (test-grpo-dloss.cu, whose fp64 reference counts it too); test_grpo_mismatch.py reads them all. trainer.py keeps
@@ -3107,7 +3108,7 @@ conflict_history = [
 id = "T108"
 title = "LM head: no temperature passes for all-ones inverse temperatures, no accuracy argmax in training forwards"
 commits = ["bc6a2d90"]
-switch = "SUROGATE_FORK_LMHEAD_SKIP_NOOP=1 or unset (default: both parts) | 0 (upstream: three scale_logits_rows passes per chunk whenever temperatures are uploaded, and the accuracy argmax in every forward); any other value throws std::invalid_argument naming the variable; read once per process. Bit-identical: the CUDA build is --use_fast_math (flush to zero), so x * 1.0f is x for normal floats and +-0 for subnormal ones, and the BF16 round trip of a BF16 value is exact; skipping the pass leaves BF16-subnormal logits that upstream flushed, and every reader of the buffer (cross-entropy forward and backward, logprob extraction) is FTZ arithmetic that flushes the same inputs, while the cross-entropy backward writes no subnormal, so a null inverse temperature changes no result while there is no softcap (the subnormal case is to be confirmed by the card's bitwise comparison; the host model does not flush) (with a softcap a null temperature would fuse the softcap into the cross-entropy, so the pass stays); CorrectCount reaches the host only in execute_eval's loss reduction, so training forwards (requests without reduce_loss_on_completion: SFT, GRPO, DPO) skip the argmax and evaluation keeps it; losses, gradients, logprobs and the evaluation accuracy are unchanged"
+switch = "SUROGATE_FORK_LMHEAD_SKIP_NOOP=1 or unset (default: both parts) | 0 (upstream: three scale_logits_rows passes per chunk whenever temperatures are uploaded, and the accuracy argmax in every forward); any other value throws std::invalid_argument naming the variable; read once per process. Bit-identical: surogate-common is built without --use_fast_math (no FTZ), so x * 1.0f is exactly x for every finite x, subnormals included, and the BF16 round trip of a BF16 value is exact; a null inverse temperature therefore changes no result while there is no softcap (only a NaN payload could differ) (with a softcap a null temperature would fuse the softcap into the cross-entropy, so the pass stays); CorrectCount reaches the host only in execute_eval's loss reduction, so training forwards (requests without reduce_loss_on_completion: SFT, GRPO, DPO) skip the argmax and evaluation keeps it; losses, gradients, logprobs and the evaluation accuracy are unchanged"
 # train-native #19, python-rl KL3. Rollouts default to T = 1 and the trainer uploads 1/t per token whenever the
 # rollouts carry temperatures (upload_inv_temperature_scratch and grpo_native_upload_full in
 # dsl_model_execution.cpp); each upload now records on the host (note_inv_temperature, one line after each

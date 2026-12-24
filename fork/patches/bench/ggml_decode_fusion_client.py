@@ -7,7 +7,9 @@
 `run` keeps exactly one request in flight against a running `surogate serve` for `--seconds` (greedy,
 logprobs and token ids requested, thinking off), cycling through a fixed list of prompts, and writes every
 response's choices with its wall time. Start the server with SUROGATE_SERVE_ROUND_TIMING=1: its stderr then
-prints `decode <ms>/<rounds>` every 5 s, and ms per decode round at one lane is the per-token time to compare.
+prints `decode <ms>/<rounds>` every 5 s. At one lane a round is a chained burst of up to 8 tokens
+(SUROGATE_SERVE_BURST_CAP, default 8), so ms per round compares settings but is not the per-token time;
+`run` prints completion_tokens, and --seconds over it bounds the per-token time from above.
 `compare` checks that two runs produced the same choices (text, token ids, logprobs) for every prompt they
 both answered, which is the bit-identity claim of both switches, and exits 1 on the first difference.
 Standard library only.

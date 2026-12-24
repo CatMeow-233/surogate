@@ -27,8 +27,8 @@
 // by a multiplication with its reciprocal, computed once. That leaves three divisions per element (the inverse
 // softsign of the decode, the Adam update, the softsign of the encode) instead of nine; the replaced quotients can
 // differ from the IEEE quotient in the last bit, and so can a code at a rounding boundary. The GPU build is not IEEE
-// either: nvcc runs with --use_fast_math (approximate division and square root, flush to zero), contracts
-// multiply-adds, and the kernel computes the bias corrections with __powf. CPU and GPU states therefore agree within
+// either: nvcc contracts multiply-adds, and the kernel computes the bias corrections with __powf (surogate-common
+// has no --use_fast_math, so division and square root are IEEE). CPU and GPU states therefore agree within
 // those approximations only, and a state moved from one to the other is not bit-identical.
 //
 // Bits: each element is computed by one thread in a fixed order of IEEE operations, so the result does not depend

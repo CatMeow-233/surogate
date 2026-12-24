@@ -14,7 +14,7 @@ Two kinds of tests:
   decay before the Adam term changes a master by about lr * wd of its update), so the same probe is also linked
   against the port built with SUROGATE_FORK_FLASH8_EXACT_DIVISION, which divides as the kernel does, and that build
   must give the kernel's bits exactly, including cases with a large lr * wd and group absmaxes below the 1e-12
-  floor. The GPU build itself is not IEEE (--use_fast_math, contraction, __powf), so this is a check of the port's
+  floor. The GPU build itself is not IEEE (contraction, __powf), so this is a check of the port's
   formulas, not of the GPU's bits. It needs a C++20 compiler with OpenMP; without one it is skipped.
 - Source pins of the upstream call site in step_cpu_streaming and of the CMake wiring.
 

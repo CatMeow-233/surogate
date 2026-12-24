@@ -204,6 +204,15 @@ def test_host_check(host_checks, name):
     assert checks[name].startswith("ok "), checks[name]
 
 
+def test_the_8b_plan_message_states_the_summed_images():
+    """plan_8b's failure message and performance.md name the 36-layer Qwen3-8B forward images: 6.47 GiB."""
+    total = 36 * (6144 * 4096 + 4096 * 4096 + 24576 * 4096 + 4096 * 12288 + 4 * 32)
+    stated = f"{total / 2**30:.1f} GiB"
+    assert stated == "6.5 GiB"
+    assert f"does not hold the {stated} forward images" in HOST_CHECK.read_text(encoding="utf-8")
+    assert f"T35 全部前向图像（约 {stated}）" in (NATIVE.parent / "docs/performance.md").read_text(encoding="utf-8")
+
+
 # ===================================================================================== source pins
 def test_the_arith_header_copies_the_upstream_expressions():
     """fp8_frozen_arith.h restates five upstream expressions; each must still be in the upstream kernel it names."""
