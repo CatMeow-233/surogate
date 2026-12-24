@@ -345,10 +345,32 @@ def test_kept_attention_keeps_the_split(monkeypatch):
         decision, fake, *_ = plan(config(sequence_len=seq, trainer_seq_len=seq), table, monkeypatch,
                                   SUROGATE_FORK_KEEP_ATTENTION=value)
         assert decision.candidate.k == 1 and "SUROGATE_FORK_KEEP_ATTENTION" in decision.reason and fake.built == []
-    # inert: off, rows shorter than the switch's length, recompute off
-    for value, seq, recompute in (("0", 8192, True), ("", 8192, True), ("auto", 4096, True), ("auto", 8192, False)):
-        cfg = config(sequence_len=seq, trainer_seq_len=seq, recompute=recompute)
+    # inert: off, rows shorter than the switch's length, recompute off, a full fine-tune (T117 keeps nothing there)
+    for value, seq, recompute, lora in (("0", 8192, True, True), ("", 8192, True, True), ("auto", 4096, True, True),
+                                        ("auto", 8192, False, True), ("auto", 8192, True, False)):
+        cfg = config(sequence_len=seq, trainer_seq_len=seq, recompute=recompute, lora=lora)
         assert not any("KEEP_ATTENTION" in r for r in mba.blockers(cfg, {"SUROGATE_FORK_KEEP_ATTENTION": value}))
+
+
+def test_an_explicit_document_cap_keeps_the_split_of_a_packed_graph_run(monkeypatch):
+    # A k-fold micro-batch carries k times the documents of a packed micro-step; the probes' rows carry none, so
+    # they cannot see train_step_graphed refuse an explicit SUROGATE_OUTER_CAPTURE_MAX_DOCS at the first step.
+    table = {(b, True): (1.0 / b, 20 * GIB) for b in (2, 4, 8, 16)}
+    for packing in (dict(sample_packing=True), dict(row_packing=True)):
+        decision, fake, *_ = plan(config(use_cuda_graphs=True, **packing), table, monkeypatch,
+                                  SUROGATE_OUTER_CAPTURE_MAX_DOCS="64")
+        assert decision.candidate.k == 1 and "SUROGATE_OUTER_CAPTURE_MAX_DOCS" in decision.reason and fake.built == []
+    # inert: no explicit cap, graphs off, no packing, doc_masking off
+    for env, overrides in (({}, dict(use_cuda_graphs=True, sample_packing=True)),
+                           ({"SUROGATE_OUTER_CAPTURE_MAX_DOCS": "64"}, dict(use_cuda_graphs=False, sample_packing=True)),
+                           ({"SUROGATE_OUTER_CAPTURE_MAX_DOCS": "64"}, dict(use_cuda_graphs=True, sample_packing=False,
+                                                                           row_packing=False)),
+                           ({"SUROGATE_OUTER_CAPTURE_MAX_DOCS": "64"},
+                            dict(use_cuda_graphs=True, sample_packing=True, doc_masking=False))):
+        doc_masking = overrides.pop("doc_masking", True)
+        cfg = config(**overrides)
+        cfg.runtime_config.doc_masking = doc_masking
+        assert not any("MAX_DOCS" in r for r in mba.blockers(cfg, env)), (env, overrides)
 
 
 def test_kept_projections_keep_the_split(monkeypatch):
@@ -882,6 +904,16 @@ def test_the_warning_never_recommends_a_planner_that_would_not_run():
         warned = mba.warn_cpu_training_accumulation(SimpleNamespace(config=cfg, trainer=trainer), Log(), env=env)
         cpu_reasons = [r for r in mba.blockers(cfg, env) if "cpu_training" in r]
         assert warned != bool(cpu_reasons), env
+
+
+def test_the_warning_survives_an_explicit_document_cap():
+    # the T100 document-cap blocker belongs to blockers() alone; the warning once carried a copy that raised NameError
+    cfg = config(cpu_training=True, gradient_accumulation_steps=2, use_cuda_graphs=True, sample_packing=True)
+    cfg.runtime_config.doc_masking = True
+    trainer = SimpleNamespace(get_gpu_info=lambda: [SimpleNamespace(mem_free=20 * GIB, mem_total=CARD)])
+    env = {"SUROGATE_OUTER_CAPTURE_MAX_DOCS": "8"}
+    assert mba.warn_cpu_training_accumulation(SimpleNamespace(config=cfg, trainer=trainer), Log(), env=env)
+    assert any("SUROGATE_OUTER_CAPTURE_MAX_DOCS" in r for r in mba.blockers(cfg, env))
 
 
 def test_the_warning_never_stops_training():

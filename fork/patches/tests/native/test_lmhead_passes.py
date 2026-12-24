@@ -1152,6 +1152,18 @@ static void plan_checks() {  // run with SUROGATE_FORK_LMHEAD_COMPACT=graph_safe
     CHECK(lh::stack_margin_bytes(s2, 2, 24, 16, true) == 7u * 112u);      // largest valid count 17 of 24
     CHECK(lh::stack_margin_bytes(s2, 2, 24, 16, false) == 0);             // compaction off
     CHECK(lh::stack_margin_bytes_tensors(ts, 2, 24, 16, true) == 14u * 112u);
+    // V-sized temporaries of one chunk (softcap copy, FP8 dlogits) count the chunk rows that can still grow
+    CHECK(lh::stack_margin_for(10, 24, 16, 300, 8) == 14u * 112u);            // the warmup's chunk was already full
+    CHECK(lh::stack_margin_for(2, 24, 16, 300, 8) == 22u * 112u + 6u * 300u);
+    CHECK(lh::stack_margin_for(2, 24, 16, 300, 0) == 22u * 112u);
+    int logits_key = 0;
+    lh::note_row_temporary(&logits_key, lh::RowTemporary::Fp8Dlogits, 50, 20);
+    lh::note_row_temporary(&logits_key, lh::RowTemporary::SoftcapLogits, 100, 20);
+    lh::note_row_temporary(&logits_key, lh::RowTemporary::Fp8Dlogits, 40, 20);  // the largest of a kind is kept
+    CHECK(lh::stack_margin_bytes(s2, 2, 24, 16, true, &logits_key) == 7u * 112u + 3u * 150u);  // 20 - 17 rows
+    CHECK(lh::stack_margin_bytes(s2, 2, 24, 16, true, nullptr) == 7u * 112u);
+    lh::release(&logits_key);  // a trainer's teardown forgets them
+    CHECK(lh::stack_margin_bytes(s2, 2, 24, 16, true, &logits_key) == 7u * 112u);
 }
 
 static void plan_off_checks() {  // run without SUROGATE_FORK_LMHEAD_COMPACT: nothing plans, nothing pads
@@ -1587,6 +1599,13 @@ HOOK_CALLS = [
      "static_cast<int>(BT), static_cast<int>(fork_rows.rows), fork_rows.overflow_device, mRunState.MainStream);", 1),
     ("surogate_fork::lmhead::zero_pad_rows_bf16(xF_compact.Data, mLmheadCompactNValidDev, n_valid, C, "
      "mRunState.MainStream);", 2),
+    # T109's stack margin: the compacted backward's V-sized chunk temporaries, as it takes them
+    ("surogate_fork::lmhead::note_row_temporary( mRunState.non_block_activations().output.Data, "
+     "surogate_fork::lmhead::RowTemporary::SoftcapLogits, static_cast<std::size_t>(V) * get_dtype_size(logits.DType), "
+     "max_nano);", 1),
+    ("} else { // fork ledger T109: the FP8 head's E5M2 dlogits {nano, V}; the stack margin counts it "
+     "surogate_fork::lmhead::note_row_temporary(mRunState.non_block_activations().output.Data, "
+     "surogate_fork::lmhead::RowTemporary::Fp8Dlogits, static_cast<std::size_t>(V), max_nano); }", 1),
 ]
 
 
@@ -1621,19 +1640,28 @@ def test_hooks_in_the_upstream_files():
     assert pt.count(flat("ctx.FullStepGraph = std::make_unique<sFullStepGraphState>(); "
                          "surogate_fork::lmhead::reset_plan(&rs);")) == 1
     assert pt.count(flat("surogate_fork::lmhead::stack_margin_bytes_tensors(gs.targets, micro_steps, B * T_step, "
-                         "mConfig->HiddenSize, mOptions.SkipIgnoredLMHeadRows)")) == 1
+                         "mConfig->HiddenSize, mOptions.SkipIgnoredLMHeadRows, "
+                         "dsl_rs->non_block_activations().output.Data)")) == 1
     assert pt.count(flat("shrink_stack_to_high_water_mark(safety_mb * 1024 * 1024 + fork_margin,")) == 1
-    # the worker thread that owns ctx.Model frees the forward_grad buffers on its normal exit, after the device
-    # sync and the full-step graph, right before the model (and with it the run state and the logits) goes; the
-    # destructor must not read ctx.Model, which that thread resets concurrently
+    # the worker thread that owns ctx.Model frees the forward_grad buffers on every exit of main_loop, right before
+    # the model (and with it the run state and the logits) goes: the normal exit (after the device sync and the
+    # full-step graph), a peer's crash, and its own work item's exception before the rethrow (an OOM'd probe trainer
+    # of T93/T100); the destructor must not read ctx.Model, which that thread resets concurrently
     dtor = flat(definition(PY_TRAIN, r"MultiGPUPyTrainer::~MultiGPUPyTrainer\(\)"))
-    rel = flat("surogate_fork::lmhead::release(fork_rs->non_block_activations().output.Data);")
+    helper = flat(definition(PY_TRAIN, r"static void fork_release_lmhead_buffers\(Ctx& ctx\) noexcept"))
+    assert flat("surogate_fork::lmhead::release(rs->non_block_activations().output.Data);") in helper
+    assert "catch(...){}" in helper
+    rel = "fork_release_lmhead_buffers(ctx);"
     assert rel not in dtor and "ctx.Model" not in dtor
     loop = flat(definition(PY_TRAIN, r"void MultiGPUPyTrainer::main_loop\(NCCLCommunicator& comm\)"))
-    assert loop.count(rel) == 1
+    assert loop.count(rel) == 3
     tail = loop[loop.index("comm.barrier();"):]
-    assert rel in tail
     assert tail.index("ctx.FullStepGraph.reset();") < tail.index(rel) < tail.index("ctx.Model.reset();")
+    head = loop[:loop.index("comm.barrier();")]
+    crashed = head[head.rindex(flat("if (mHasCrashed.load()) {")):]
+    assert crashed.index("ctx.FullStepGraph.reset();") < crashed.index(rel) < crashed.index("ctx.Model.reset();")
+    work = loop[loop.index(flat("work(ctx); } catch (const std::exception& e) {")):]
+    assert work.index(rel) < work.index("throw;")
     sc = SFT_CONFIG.read_text(encoding="utf-8")
     assert "and not graphs_stay_on(logger):" in sc
     cm = CMAKE.read_text(encoding="utf-8")

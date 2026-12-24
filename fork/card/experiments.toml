@@ -3384,7 +3384,7 @@ reads = ["cycle_s", "pack_s", "publish_s", "peak_mib"]
 expect = [{ metric = "cycle_s", verdict = "better" }]
 refute = [{ metric = "cycle_s", verdict = "worse" }]
 pass = "周期变短并接近 R6-seqs 扫描里最好的一档（估计快 13–20%），50 步内没有 OOM 与 wake 失败。infer.yaml 里写了 max_num_seqs 时开关不起作用（显式值优先）。"
-refute_text = "比 16 个 lane 慢，或训练阶段之后服务唤醒失败：提高 SUROGATE_FORK_COLOCATE_RESERVE_MIB。T117 不是唤醒失败的原因：日志里有 [fork T117] ... is turned off 时它在这次运行里已经关掉，没有这一行时它本来就没有打开（或是 training 路径，那里不睡）；只有将来 serve 路径重新允许 T117 时才需要查 SUROGATE_FORK_KEEP_ATTENTION。"
+refute_text = "比 16 个 lane 慢，或训练阶段之后服务唤醒失败：提高 SUROGATE_FORK_COLOCATE_RESERVE_MIB。T117 不是唤醒失败的原因：日志里有 [fork T117] ... is turned off 时它在这次运行里已经关掉（serve 与 training 两条路径都关），没有这一行时它本来就没有打开；只有将来重新允许 T117 时才需要查 SUROGATE_FORK_KEEP_ATTENTION。"
 reads_text = "[colocate concurrency] 一行的 lane 数、预留与每 lane 字节，以及 cancelled_rollouts_count：人工。"
 priority = 5
 est_s = 2400

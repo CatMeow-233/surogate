@@ -1,9 +1,10 @@
 """Ledger topic T130 under native co-located GRPO, without CUDA.
 
 On the serve path the trainer's first training forward runs while the SharedServer sleeps with its KV released;
-fork_keep_gemm_prepare would plan and allocate its projection slots from that free memory down to its margin (no
-row-length floor), and the next wake could not map the KV again. surogate/_fork/keep_gemm.py turns the switch off
-there, before the trainer is built, with one log line (T117's twin, keep_attention.disable_under_sleeping_server).
+on the training path it runs after begin_training has trimmed the decode page pool. fork_keep_gemm_prepare would plan
+and allocate its projection slots from that free memory down to its margin (no row-length floor), and the next wake
+or rollout phase could not map the memory again. surogate/_fork/keep_gemm.py turns the switch off on both paths,
+before the trainer is built, with one log line (T117's twin, keep_attention.disable_under_sleeping_server).
 The tests check the switch's reading against the native parser, which paths turn it off, and the hook's place.
 """
 
@@ -33,18 +34,33 @@ def test_reads_the_switch_as_the_native_side_does(value, on):
     assert 'kSwitch = "SUROGATE_FORK_KEEP_GEMM"' in header and kg.ENV == "SUROGATE_FORK_KEEP_GEMM"
 
 
+@pytest.mark.parametrize("execution, what", [("serve", "KV memory the sleeping SharedServer released"),
+                                             ("training", "decode pages every training phase frees")])
 @pytest.mark.parametrize("value", ["1", "on"])
-def test_the_serve_path_turns_it_off(value, caplog):
+def test_both_paths_turn_it_off(execution, what, value, caplog):
     env = {kg.ENV: value, "SUROGATE_FORK_KEEP_ATTENTION": "auto"}
     with caplog.at_level(logging.WARNING, logger="t130-colocate"):
-        assert kg.turn_off_under_sleeping_server("serve", LOG, env)
+        assert kg.turn_off_under_sleeping_server(execution, LOG, env)
     assert env == {"SUROGATE_FORK_KEEP_ATTENTION": "auto"}  # T117's variable is keep_attention.py's business
     assert len(caplog.records) == 1
-    assert f"[fork T130] SUROGATE_FORK_KEEP_GEMM={value} is turned off" in caplog.text
+    assert (f"[fork T130] SUROGATE_FORK_KEEP_GEMM={value} is turned off for native co-located GRPO on the "
+            f"{execution} path") in caplog.text
+    assert what in caplog.text
 
 
-@pytest.mark.parametrize("execution, value", [("training", "1"), ("serve", "0"), ("serve", "off"), ("serve", None),
-                                              ("serve", ""), ("serve", "yes")])
+def test_the_training_path_trims_the_decode_pool_before_each_training_phase():
+    """The premise of the training-path turn-off: begin_training frees the decode pages before the training forward."""
+    shared = read("surogate/grpo/shared_model.py")
+    begin = shared[shared.index("def begin_training("):]
+    begin = begin[: begin.index("\n    def ", 1)]
+    assert "reset_decode_state()" in begin
+    native = read("csrc/src/runtime/dsl/dsl_model_execution.cpp")
+    reset = native[native.index("::reset_decode_state("):]
+    assert "mDecodePagePool->trim()" in reset[: reset.index("\n}\n")]
+
+
+@pytest.mark.parametrize("execution, value", [("training", "0"), ("serve", "0"), ("serve", "off"), ("serve", None),
+                                              ("serve", ""), ("serve", "yes"), ("training", "yes")])
 def test_other_cases_keep_the_environment(execution, value, caplog):
     # "yes" stays for the native side to refuse at the first forward, naming the variable
     env = {} if value is None else {kg.ENV: value}

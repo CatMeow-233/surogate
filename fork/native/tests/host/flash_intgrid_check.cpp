@@ -17,6 +17,11 @@
 //      from a slightly wrong one); and how often the bf16 dQ is more than one ulp from bf16 of the exact
 //      partial sum (the grid is absolute, so small elements of a row with large |K| outliers are coarser)
 //   6. special rows: dO = 0, NaN/Inf in dO, K or V, NaN in Q, bounds beyond 2^156
+//   7. long documents (measured, not a pass/fail check; the test reads the lines): the mean error against fp64 of
+//      the last rows of 4k-64k-token documents (head dims 128 and 256) with diffuse heads and two K channels 20x the others (RoPE/bias
+//      channels of Qwen-style K), at the kernel's kBlockN for the head dim (64 for 128, 32 for 256). The grid
+//      step follows max|K| over the whole document and all head dims, not the row's dQ, so its rounding over
+//      C = L / kBlockN adds becomes the larger error there (ratio to the in-order fp32 sum several times 1)
 // Exit status 0 when every check passes; the summary lines are read by the test.
 #include <algorithm>
 #include <cmath>
@@ -402,6 +407,112 @@ static void exponent_helpers(std::mt19937& rng) {
     }
 }
 
+// Section 7: one document of L tokens, head dim D, keys in blocks of bn; channels 3 and D/2+3 of K scaled by kout.
+// FA2's decomposition as emulate() (fp32 LSE and P, D_i from bf16 O, bf16 dS, fp32 partials per key block), for the
+// last `rows` rows; the integer path is rint(partial * 2^e) summed exactly, then convert_value; the comparison is
+// the in-order fp32 sum of the same partials; both against the fp64 gradient.
+static void long_document(int L, int D, int bn, float kout, int rows) {
+    std::mt19937 rng(1234u);
+    std::normal_distribution<float> n01(0.0f, 1.0f);
+    std::vector<float> K(static_cast<std::size_t>(L) * D), V(static_cast<std::size_t>(L) * D);
+    for (std::size_t i = 0; i < K.size(); ++i) {
+        const int d = static_cast<int>(i % static_cast<std::size_t>(D));
+        float y = n01(rng);
+        if (d == 3 || d == D / 2 + 3) y *= kout;
+        K[i] = bf16_round(y);
+    }
+    for (float& x : V) x = bf16_round(n01(rng));
+    float k_abs = 0.0f, v_sq = 0.0f;
+    for (float x : K) k_abs = std::max(k_abs, std::fabs(x));
+    for (int j = 0; j < L; ++j) {
+        float acc = 0.0f;
+        for (int d = 0; d < D; ++d) acc = std::fmaf(V[static_cast<std::size_t>(j) * D + d], V[static_cast<std::size_t>(j) * D + d], acc);
+        v_sq = std::max(v_sq, acc);
+    }
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    double err_int = 0.0, err_f32 = 0.0, mag = 0.0;
+    long elems = 0;
+    std::int64_t acc_max = 0;  // the largest |int sum| of the row (int64 here; the kernel keeps int32)
+    for (int r = 0; r < rows; ++r) {
+        const int i = L - 1 - r * 37;
+        const int blocks = (i + 1 + bn - 1) / bn;
+        std::vector<float> q(D), go(D);
+        for (int d = 0; d < D; ++d) {
+            q[static_cast<std::size_t>(d)] = bf16_round(n01(rng) * 0.3f);
+            go[static_cast<std::size_t>(d)] = bf16_round(n01(rng) * 1e-6f);
+        }
+        std::vector<double> s(static_cast<std::size_t>(i) + 1), P(s.size()), dP(s.size());
+        double mx = -1e300;
+        for (int j = 0; j <= i; ++j) {
+            double a = 0.0;
+            for (int d = 0; d < D; ++d) a += static_cast<double>(q[d]) * K[static_cast<std::size_t>(j) * D + d];
+            s[static_cast<std::size_t>(j)] = a * scale;
+            mx = std::max(mx, s[static_cast<std::size_t>(j)]);
+        }
+        double l = 0.0, Dd = 0.0;
+        for (int j = 0; j <= i; ++j) l += std::exp(s[static_cast<std::size_t>(j)] - mx);
+        std::vector<double> O(static_cast<std::size_t>(D), 0.0), ref(static_cast<std::size_t>(D), 0.0);
+        for (int j = 0; j <= i; ++j) {
+            const std::size_t u = static_cast<std::size_t>(j);
+            P[u] = std::exp(s[u] - mx) / l;
+            double a = 0.0;
+            for (int d = 0; d < D; ++d) {
+                a += static_cast<double>(go[d]) * V[u * D + d];
+                O[static_cast<std::size_t>(d)] += P[u] * V[u * D + d];
+            }
+            dP[u] = a;
+            Dd += P[u] * a;
+        }
+        for (int j = 0; j <= i; ++j) {
+            const std::size_t u = static_cast<std::size_t>(j);
+            const double ds = P[u] * (dP[u] - Dd);
+            for (int d = 0; d < D; ++d) ref[static_cast<std::size_t>(d)] += ds * K[u * D + d];
+        }
+        const float lse = static_cast<float>(mx + std::log(l));
+        float Df = 0.0f, do_sq = 0.0f;
+        for (int d = 0; d < D; ++d) {
+            Df = std::fmaf(go[d], bf16_round(static_cast<float>(O[static_cast<std::size_t>(d)])), Df);
+            do_sq = std::fmaf(go[d], go[d], do_sq);
+        }
+        int e = 0;
+        if (!fi::row_exponent(do_sq, v_sq, k_abs, &e)) continue;
+        const float sc = fi::pow2(e);
+        std::vector<std::int64_t> acc(static_cast<std::size_t>(D), 0);
+        std::vector<float> f32(static_cast<std::size_t>(D), 0.0f);
+        for (int cb = 0; cb < blocks; ++cb) {
+            std::vector<float> x(static_cast<std::size_t>(D), 0.0f);
+            for (int j = cb * bn; j < std::min(i + 1, (cb + 1) * bn); ++j) {
+                const std::size_t u = static_cast<std::size_t>(j);
+                float sf = 0.0f, dp = 0.0f;
+                for (int d = 0; d < D; ++d) sf = std::fmaf(q[d], K[u * D + d], sf);
+                const float p = std::exp2f(sf * scale * 1.4426950408889634f - lse * 1.4426950408889634f);
+                for (int d = 0; d < D; ++d) dp = std::fmaf(go[d], V[u * D + d], dp);
+                const float ds = bf16_round(p * (dp - Df));
+                for (int d = 0; d < D; ++d) x[static_cast<std::size_t>(d)] = std::fmaf(ds, K[u * D + d], x[static_cast<std::size_t>(d)]);
+            }
+            for (int d = 0; d < D; ++d) {
+                acc[static_cast<std::size_t>(d)] += rn_int(x[static_cast<std::size_t>(d)] * sc);
+                f32[static_cast<std::size_t>(d)] += x[static_cast<std::size_t>(d)];
+            }
+        }
+        for (int d = 0; d < D; ++d) {
+            const std::size_t u = static_cast<std::size_t>(d);
+            acc_max = std::max(acc_max, acc[u] < 0 ? -acc[u] : acc[u]);
+            const float vi = bf16_round(fi::convert_value(static_cast<std::int32_t>(acc[u]), fi::inverse_scale(sc), scale));
+            const float vf = bf16_round(f32[u] * scale);
+            const double exact = ref[u] * scale;
+            err_int += std::fabs(vi - exact);
+            err_f32 += std::fabs(vf - exact);
+            mag += std::fabs(exact);
+            ++elems;
+        }
+    }
+    std::printf("long document L=%d D=%d kBlockN=%d K channels x%.0f: mean |dQ - oracle| intgrid %.4g, fp32 in order "
+                "%.4g (ratio %.2f); %.2f%% and %.2f%% of mean |dQ|; largest |int sum| %.4g of 2^31\n",
+                L, D, bn, kout, err_int / elems, err_f32 / elems, err_int / err_f32, 100.0 * err_int / mag,
+                100.0 * err_f32 / mag, static_cast<double>(acc_max) / 2147483648.0);
+}
+
 int main() {
     std::mt19937 rng(115);
     exponent_helpers(rng);
@@ -457,6 +568,14 @@ int main() {
     std::printf("fp64: mean |dQ - oracle| over all elements: intgrid %.4g, fp32 in order %.4g (ratio %.4f)\n",
                 st.sum_err_int / st.elems, st.sum_err_f32 / st.elems, st.sum_err_int / st.sum_err_f32);
     std::printf("bf16 outputs: max |dQ_intgrid - dQ_fp32| / a*b*c %.3g\n", st.diff_int_f32);
+    long_document(4096, 128, 64, 20.0f, 4);
+    long_document(16384, 128, 64, 20.0f, 4);
+    long_document(32768, 128, 64, 20.0f, 4);
+    long_document(65536, 128, 64, 20.0f, 4);
+    long_document(32768, 128, 64, 1.0f, 4);
+    long_document(16384, 256, 32, 20.0f, 4);
+    long_document(32768, 256, 32, 20.0f, 4);
+    long_document(65536, 256, 32, 20.0f, 4);
     std::printf("%s (%d failures)\n", g_fail ? "FAILED" : "ALL CHECKS PASSED", g_fail);
     return g_fail ? 1 : 0;
 }

@@ -178,7 +178,10 @@ bool CompiledExecutor::fork_gdn_varlen_plan(
     if (d.route == gv::Route::Varlen) return true;
     if (d.route == gv::Route::Refuse)
         throw std::runtime_error("SUROGATE_GDN_VARLEN=1 inside a CUDA graph capture: " + d.reason +
-                                 " (lower SUROGATE_OUTER_CAPTURE_MAX_DOCS or raise SUROGATE_MIN_STACK_MB)");
+                                 " (lower SUROGATE_OUTER_CAPTURE_MAX_DOCS, or keep more stack after the full-step "
+                                 "warmup's shrink: raise SUROGATE_FULLSTEP_STACK_SHRINK_SAFETY_MB or set "
+                                 "SUROGATE_DISABLE_STACK_SHRINK=1; SUROGATE_MIN_STACK_MB only sizes the stack before "
+                                 "that shrink)");
     // Eager: upstream's per-document loops run this call; same bits, one launch per document and stage.
     static std::once_flag warned;
     std::call_once(warned, [&] {

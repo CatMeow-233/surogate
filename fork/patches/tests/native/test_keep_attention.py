@@ -270,6 +270,20 @@ def test_dispatch_inputs_pinned():
     assert "~Store() { kept_bytes_total() -= bytes;" in flat
 
 
+def test_a_full_fine_tune_keeps_no_slots():
+    """Its optimizer state is allocated at the first optimizer step, after the first forward's slots took free memory
+    down to the margin: without LoRA the record returns before any Store exists (no slot, so no restore), once said."""
+    text = DISPATCH.read_text(encoding="utf-8")
+    flat = " ".join(text.split())
+    record = flat[flat.index("void CompiledExecutor::fork_keep_attention_record("):]
+    gate = record.index("if (!ka::run_allows_slots(mLoRAConfig != nullptr)) {")
+    assert gate < record.index("if (!mForkKeepAttention) mForkKeepAttention = std::make_shared<ka::Store>(); "
+                               "ka::Store& store = *mForkKeepAttention;")
+    assert "off in this run: no LoRA" in record[gate:gate + 600]
+    header = (INCLUDE / "surogate_fork/keep_attention.h").read_text(encoding="utf-8")
+    assert "inline bool run_allows_slots(bool lora_configured) { return lora_configured; }" in header
+
+
 def test_eval_request_shape_the_predicate_reads():
     # make_eval_request sets reduce_loss_on_completion; execute_eval forwards a copy with mode Forward, so the mode
     # alone does not tell the evaluation apart. Every other Forward builder leaves the flag false.

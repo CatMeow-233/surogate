@@ -45,6 +45,8 @@
 #include <string>
 #include <string_view>
 
+#include "surogate_fork/switch_value.h"
+
 #if defined(__CUDACC__)
 #define SUROGATE_FORK_SR_HD __host__ __device__ __forceinline__
 #else
@@ -141,18 +143,11 @@ inline bool sr_master_enabled() {
     return enabled;
 }
 
-/// SUROGATE_FORK_ADAMW8_SR_SEED: a uint32 (decimal or 0x hex), default 0. Read once per process.
+/// SUROGATE_FORK_ADAMW8_SR_SEED: a uint32 (decimal or 0x hex), default 0. Read once per process; switch_value.h's
+/// uint32 rule (no sign, no spaces, no octal), which surogate/_fork/switch_values.py checks at start-up.
 inline uint32_t sr_master_seed() {
-    static const uint32_t seed = [] {
-        const char* v = std::getenv("SUROGATE_FORK_ADAMW8_SR_SEED");
-        if (!v || !*v) return uint32_t{0};
-        char* end = nullptr;
-        const unsigned long long parsed = std::strtoull(v, &end, 0);
-        if (end == v || *end != '\0' || parsed > 0xFFFFFFFFull || v[0] == '-') {
-            throw std::invalid_argument(std::string("SUROGATE_FORK_ADAMW8_SR_SEED must be a uint32, got '") + v + "'");
-        }
-        return static_cast<uint32_t>(parsed);
-    }();
+    static const uint32_t seed =
+        switch_value::uint32("SUROGATE_FORK_ADAMW8_SR_SEED", std::getenv("SUROGATE_FORK_ADAMW8_SR_SEED"), 0);
     return seed;
 }
 

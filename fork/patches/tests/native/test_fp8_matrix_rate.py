@@ -292,20 +292,51 @@ def test_the_launchers_check_the_loaded_image_first():
     dense = collapse((NATIVE / "src/fp8_bs_gemm.cu").read_text(encoding="utf-8"))
     assert '#include "surogate_fork/fp8_bs_arch.cuh"' in dense
     body = dense[dense.index("bool runnable_on_current_device() {") :]
-    assert "return kernel::device_is_sm12x(device) && arch::loaded_image_has_kernels(device);" in body
+    assert ('return arch::device_is_sm12x(device, "[fp8 gemm] SUROGATE_FORK_FP8_GEMM=cutlass_bs", "cuBLASLt") && '
+            'arch::loaded_image_has_kernels(device, "[fp8 gemm] SUROGATE_FORK_FP8_GEMM=cutlass_bs", "cuBLASLt");') in body
     gemm = dense[dense.index("bool gemm(const Problem& problem,") :]
     assert gemm.index("if (!runnable_on_current_device()) {") < gemm.index("kernel::DenseGemm<")
     dispatch = collapse((NATIVE / "src/fp8_bs_dispatch.cpp").read_text(encoding="utf-8"))
     assert dispatch.index("if (!runnable_on_current_device()) {") < dispatch.index("const bool ran = gemm(")
     moe = collapse((NATIVE / "src/moe_fp8_bs_gemm.cu").read_text(encoding="utf-8"))
     assert '#include "surogate_fork/fp8_bs_arch.cuh"' in moe
-    assert "return major == 12 && fp8_bs::arch::loaded_image_has_kernels(device);" in moe
+    assert ('return fp8_bs::arch::device_is_sm12x(device, "[moe fp8] SUROGATE_FORK_MOE_EXPERT_GEMM=fp8_bs", '
+            '"BF16 experts") && fp8_bs::arch::loaded_image_has_kernels(device, "[moe fp8] '
+            'SUROGATE_FORK_MOE_EXPERT_GEMM=fp8_bs", "BF16 experts");') in moe
     scratch = moe[moe.index("std::size_t grouped_scratch_bytes(int num_experts) {") :]
     assert scratch.index("if (!runnable_on(device)) { return 0;") < scratch.index("grouped_workspace_bytes(")
     fwd = moe[moe.index("bool grouped_forward(") :]
     assert fwd.index("if (!runnable_on(device)) { return false; }") < fwd.index("kernel::run_grouped<true>(")
     entry = collapse((NATIVE / "src/moe_fp8_bs_dispatch.cpp").read_text(encoding="utf-8"))
     assert entry.index("if (scratch_bytes == 0) {") < entry.index("fill_image(ctx, rs);")
+
+
+def test_the_image_answer_is_said_once_and_only_a_definite_one_is_kept():
+    """A failed query that is not a missing image (an out-of-memory error while a T93/T100 probe near the margin loads
+    the module lazily) is not cached, so the real trainer asks again; every answer is said on stderr without TRACE,
+    so the start-up line does not claim more than the build knows."""
+    arch = collapse((INCLUDE / "surogate_fork/fp8_bs_arch.cuh").read_text(encoding="utf-8"))
+    body = arch[arch.index("bool loaded_image_has_kernels(int device, const char* what, const char* fallback) {"):]
+    transient = body[body.index("if (!permanent_query_error(e)) {"):body.index("known.emplace(device, false);")]
+    assert "return false;" in transient and "known.emplace" not in transient.split("return false;")[0]
+    assert body.index("known.emplace(device, false);") < body.index("const bool ok = marker.sharedSizeBytes")
+    assert "known.emplace(device, ok);" in body
+    for text in ("runs the sm_120 kernels", "no sm_120a/sm_120f image of the kernels for device",
+                 "no loadable image of the kernels for device", "stays for this call, asked again at the "):
+        assert text in body, text
+    permanent = arch[arch.index("inline bool permanent_query_error(cudaError_t e) {"):]
+    permanent = permanent[:permanent.index("}")]
+    assert "cudaErrorNoKernelImageForDevice" in permanent and "cudaErrorMemoryAllocation" not in permanent
+    for src, flag in (("src/fp8_bs_gemm.cu", "kernels_built()"), ("src/moe_fp8_bs_gemm.cu", "SUROGATE_FORK_MOE_FP8_KERNELS")):
+        text = collapse((NATIVE / src).read_text(encoding="utf-8"))
+        assert '"built"' not in text, src
+        assert f"{flag} ? \"where the device's image has it: the first" in text, src
+    # a device that is not 12.x never reaches the image query; the line the start-up line points to comes from here
+    sm = arch[arch.index("bool device_is_sm12x(int device, const char* what, const char* fallback) {"):]
+    sm = sm[:sm.index("bool loaded_image_has_kernels(")]
+    assert "not 12.x; %s stays for this process" in sm and "const bool ok = major == 12;" in sm
+    assert sm.index("if (!ok) {") < sm.index("known.emplace(device, ok);")
+    assert "known.emplace" not in sm[sm.index("if (e != cudaSuccess) {"):sm.index("const bool ok = major == 12;")]
 
 
 _MARKER_TERMS = {

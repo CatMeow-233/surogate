@@ -168,8 +168,10 @@ def blockers(config, env: dict | None = None) -> list[str]:
     # Fork ledger T117: with recompute on, its slots take free memory down to its own margin (the default is T100's)
     # wherever attention runs eagerly; the probes' rows carry no document boundaries, so under graphs their forward is
     # one capture and keeps nothing, while a packed run keeps slots: either way the probes do not measure the run.
+    # A full fine-tune keeps no slots (keep_attention.h run_allows_slots: its optimizer state comes after them).
     keep = min_row_len(env.get("SUROGATE_FORK_KEEP_ATTENTION"))
-    if keep > 0 and getattr(config, "recompute", True) is not False and int(config.sequence_len or 0) >= keep:
+    if (keep > 0 and getattr(config, "lora", False) and getattr(config, "recompute", True) is not False
+            and int(config.sequence_len or 0) >= keep):
         reasons.append(f"SUROGATE_FORK_KEEP_ATTENTION with rows of {keep} tokens or more and recompute on (T117 keeps "
                        "attention slots down to its margin where the probes' forward would keep none or the same)")
     # Fork ledger T130: before the first training forward, the probes' warmup included, its slots take free memory
@@ -178,6 +180,16 @@ def blockers(config, env: dict | None = None) -> list[str]:
     if keep_gemm.applies(config, env):
         reasons.append("SUROGATE_FORK_KEEP_GEMM with LoRA, a BF16 forward and recompute on (T130 keeps projection "
                        "outputs down to its margin before the first forward, so every probe would measure that margin)")
+    # A packed micro-step of a k-fold micro-batch carries about k times the documents; the probes' rows carry none,
+    # so they cannot see train_step_graphed refuse an explicit document cap ("outer capture doc cap exceeded", not an
+    # OOM) at the real run's first step. Without the variable the cap rises to the next power of two by itself, a
+    # larger pad-to-max capture the probes do not measure either (fork/docs/performance.md, T100).
+    runtime = getattr(config, "runtime_config", None)
+    if (env.get("SUROGATE_OUTER_CAPTURE_MAX_DOCS", "").strip() and getattr(config, "use_cuda_graphs", False)
+            and (getattr(config, "sample_packing", False) or getattr(config, "row_packing", False))
+            and getattr(runtime, "doc_masking", True)):
+        reasons.append("SUROGATE_OUTER_CAPTURE_MAX_DOCS with packed rows and CUDA graphs (a k-fold micro-batch "
+                       "carries k times the documents per micro-step, which the explicit cap would refuse)")
     if cpu_grad_resident(config, env):
         reasons.append("cpu_training with SUROGATE_FORK_CPU_GRAD_RESIDENT (T121 sizes its device accumulators from "
                        "the free memory the probes would measure)")

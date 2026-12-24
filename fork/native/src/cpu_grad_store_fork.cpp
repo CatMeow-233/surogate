@@ -22,6 +22,7 @@
 #include "surogate_fork/host_grad_overwrites.h"
 #include "surogate_fork/keep_attention.h"
 #include "surogate_fork/keep_gemm.h"
+#include "surogate_fork/nonblock_reuse.h"
 #include "surogate_fork/omp_team.h"
 #include "utilities/utils.h"
 
@@ -72,6 +73,7 @@ struct CudaOps {
 void DslGradStore::fork_init_streaming() {
     // T137: a wrong value fails here, before the first step; on without T122 it says so once.
     surogate_fork::cpu_embed_split::announce_setup(surogate_fork::cpu_step_pipeline::enabled());
+    (void)surogate_fork::nonblock_reuse::mode();  // T92: a wrong value fails here too, on any number of GPUs
     // Both need one GPU: the per-layer NCCL reduce (reduce_layer_grads) and ZeRO keep upstream's path.
     if (mConfig.num_shards != 1) return;
     if (surogate_fork::cpu_norm_partials::enabled() && !mForkNormPartials) {

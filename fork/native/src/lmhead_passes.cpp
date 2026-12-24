@@ -71,6 +71,12 @@ struct Registry {
         bool pending_backward = false;
     };
     std::unordered_map<const void*, EarlyStart> early;
+
+    struct RowTemporaries {  // T109: V-sized per-row stack temporaries of the compacted backward, by kind
+        std::size_t bytes[kRowTemporaryKinds] = {};
+        long max_nano = 0;
+    };
+    std::unordered_map<const void*, RowTemporaries> row_temporaries;
 };
 
 Registry& registry() {
@@ -182,6 +188,7 @@ void release(const void* logits) {
     if (!logits) return;
     auto& r = registry();
     std::lock_guard<std::mutex> lock(r.mu);
+    r.row_temporaries.erase(logits);
     auto it = r.buffers.find(logits);
     if (it == r.buffers.end()) return;
     if (it->second.buffer) (void)cudaFree(it->second.buffer);
@@ -387,13 +394,34 @@ void reset_plan(const void* run_state) {
     if (it->second.rows.overflow_host) *it->second.rows.overflow_host = 0;
 }
 
+void note_row_temporary(const void* logits, RowTemporary kind, std::size_t bytes_per_row, long max_nano) {
+    if (!logits || !graph_safe_compaction()) return;
+    auto& r = registry();
+    std::lock_guard<std::mutex> lock(r.mu);
+    auto& t = r.row_temporaries[logits];
+    auto& b = t.bytes[static_cast<int>(kind)];
+    b = std::max(b, bytes_per_row);
+    t.max_nano = std::max(t.max_nano, max_nano);
+}
+
 std::size_t stack_margin_bytes(const std::int32_t* const* targets, int micro_steps, long rows, long hidden,
-                               bool compaction) {
+                               bool compaction, const void* logits) {
     if (!graph_safe_compaction() || !compaction) return 0;
     long needed = 0;
     for (int j = 0; j < micro_steps; ++j)
         if (targets[j]) needed = std::max(needed, count_valid(targets[j], rows));
-    const std::size_t margin = stack_margin_for(needed, rows, hidden);
+    std::size_t chunk_row_bytes = 0;
+    long max_nano = 0;
+    if (logits) {
+        auto& r = registry();
+        std::lock_guard<std::mutex> lock(r.mu);
+        auto it = r.row_temporaries.find(logits);
+        if (it != r.row_temporaries.end()) {
+            for (std::size_t b : it->second.bytes) chunk_row_bytes += b;
+            max_nano = it->second.max_nano;
+        }
+    }
+    const std::size_t margin = stack_margin_for(needed, rows, hidden, chunk_row_bytes, max_nano);
     if (margin > 0) {
         std::fprintf(stderr,
                      "[fork lmhead] SUROGATE_FORK_LMHEAD_COMPACT=graph_safe: the stack keeps %zu MiB more after the "

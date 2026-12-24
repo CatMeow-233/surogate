@@ -20,13 +20,12 @@
 
 #include "surogate_fork/host_grad_overwrites.h"
 #include "surogate_fork/omp_team.h"
+#include "surogate_fork/switch_value.h"
 
 namespace surogate_fork::cpu_step_pipeline {
 
 bool parse_enabled(const char* value) {
-    if (value == nullptr || value[0] == '\0' || std::strcmp(value, "0") == 0) return false;
-    if (std::strcmp(value, "1") == 0) return true;
-    throw std::invalid_argument(std::string(kEnv) + "=" + value + ": expected 0 or 1");
+    return switch_value::flag(kEnv, value);  // unset, "" or "0" off, "1" on, else throws (switch_values.py too)
 }
 
 bool enabled() {

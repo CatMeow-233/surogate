@@ -31,7 +31,8 @@ ExpertGemm selected() {
             std::fprintf(stderr,
                          "[moe fp8] SUROGATE_FORK_MOE_EXPERT_GEMM=fp8_bs: frozen expert forwards run the unit-scale "
                          "FP8 grouped GEMM (%s)\n",
-                         SUROGATE_FORK_MOE_FP8_KERNELS ? "built" : "not built for this architecture: BF16 stays");
+                         SUROGATE_FORK_MOE_FP8_KERNELS ? "where the device's image has it: the first expert forward says"
+                                                       : "not built for this architecture: BF16 stays");
         }
         return b;
     }();
@@ -43,13 +44,11 @@ namespace {
 
 /// Compute capability 12.x and an image with the real sm_120 grouped kernel (fp8_bs_arch.cuh): a build that only
 /// carries older PTX would JIT CUTLASS's trapping stub.
+/// Both checks say once per device what they found (the word the start-up line points to).
 bool runnable_on(int device) {
-    int major = 0;
-    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess) {
-        cudaGetLastError();
-        return false;
-    }
-    return major == 12 && fp8_bs::arch::loaded_image_has_kernels(device);
+    return fp8_bs::arch::device_is_sm12x(device, "[moe fp8] SUROGATE_FORK_MOE_EXPERT_GEMM=fp8_bs", "BF16 experts") &&
+           fp8_bs::arch::loaded_image_has_kernels(device, "[moe fp8] SUROGATE_FORK_MOE_EXPERT_GEMM=fp8_bs",
+                                                  "BF16 experts");
 }
 
 }  // namespace

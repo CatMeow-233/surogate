@@ -1364,6 +1364,10 @@ void CompiledExecutor::dispatch_fused_lm_head_loss_backward_compact(const Compil
         if ((op.attrs.softcap > 0.0f) && !fuse_softcap_backward) {
             capped_logits_for_softcap_backward =
                 mRunState.temp_alloc(logits.DType, {nano, static_cast<long>(V)}, "lmhead_bwd_softcap_logits");
+            // fork ledger T109: the stack margin counts this {nano, V} copy
+            surogate_fork::lmhead::note_row_temporary(
+                mRunState.non_block_activations().output.Data, surogate_fork::lmhead::RowTemporary::SoftcapLogits,
+                static_cast<std::size_t>(V) * get_dtype_size(logits.DType), max_nano);
             const std::size_t bytes =
                 static_cast<std::size_t>(nano) * static_cast<std::size_t>(V) * get_dtype_size(logits.DType);
             CUDA_CHECK(cudaMemcpyAsync(capped_logits_for_softcap_backward.Data,
@@ -1465,6 +1469,10 @@ void CompiledExecutor::dispatch_fused_lm_head_loss_backward_compact(const Compil
                        swap_transpose(EMMTranspose::NN),
                        false,
                        mRunState.MainStream);
+            } else {  // fork ledger T109: the FP8 head's E5M2 dlogits {nano, V}; the stack margin counts it
+                surogate_fork::lmhead::note_row_temporary(mRunState.non_block_activations().output.Data,
+                                                          surogate_fork::lmhead::RowTemporary::Fp8Dlogits,
+                                                          static_cast<std::size_t>(V), max_nano);
             }
         }
     }

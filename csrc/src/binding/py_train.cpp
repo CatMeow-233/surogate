@@ -1536,7 +1536,8 @@ std::pair<float, float> MultiGPUPyTrainer::train_step_graphed(const std::int32_t
                     const long old_size = static_cast<long>(dsl_rs->Stack.capacity());
                     // fork T109: graph_safe captures may later run more LM-head rows than this warmup did.
                     const long fork_margin = static_cast<long>(surogate_fork::lmhead::stack_margin_bytes_tensors(
-                        gs.targets, micro_steps, B * T_step, mConfig->HiddenSize, mOptions.SkipIgnoredLMHeadRows));
+                        gs.targets, micro_steps, B * T_step, mConfig->HiddenSize, mOptions.SkipIgnoredLMHeadRows,
+                        dsl_rs->non_block_activations().output.Data));
                     const long new_size = dsl_rs->shrink_stack_to_high_water_mark(
                         safety_mb * 1024 * 1024 + fork_margin, min_savings_mb * 1024 * 1024);
                     if (new_size > 0) {
@@ -2101,6 +2102,19 @@ void MultiGPUPyTrainer::run_work(std::function<void(sThreadContext& ctx)> work, 
     }
 }
 
+// fork ledger T107: frees the forward-gradient buffers kept for this context's logits (lmhead_passes.h release), on
+// every exit of main_loop: the clean one, a peer's crash and this thread's own exception (an OOM'd T93/T100 probe
+// trainer). Best effort: release ignores CUDA errors, and the last error is cleared so it is not reported later.
+template <class Ctx>
+static void fork_release_lmhead_buffers(Ctx& ctx) noexcept {
+    try {
+        if (auto* rs = ctx.Model ? dynamic_cast<dsl::DslRunState*>(&ctx.Model->get_run_state()) : nullptr)
+            surogate_fork::lmhead::release(rs->non_block_activations().output.Data);
+    } catch (...) {
+    }
+    (void)cudaGetLastError();
+}
+
 /**
  * @brief Worker thread entry point for a given NCCL communicator rank.
  *
@@ -2253,6 +2267,7 @@ void MultiGPUPyTrainer::main_loop(NCCLCommunicator& comm) {
                 work(ctx);
             } catch (const std::exception& e) {
                 std::cerr << "work threw exception: " << e.what() << std::endl;
+                fork_release_lmhead_buffers(ctx);  // fork ledger T107: an OOM'd probe must not keep them
                 throw;
             }
             mWorkDone.fetch_add(1);
@@ -2271,6 +2286,7 @@ void MultiGPUPyTrainer::main_loop(NCCLCommunicator& comm) {
                 ctx.FullStepGraph->reset_capture();
                 ctx.FullStepGraph.reset();
             }
+            fork_release_lmhead_buffers(ctx);  // fork ledger T107
             ctx.Model.reset();
             ctx.GPUUtil.reset();
         } catch (...) {
@@ -2290,8 +2306,7 @@ void MultiGPUPyTrainer::main_loop(NCCLCommunicator& comm) {
     // fork T107: free the forward-gradient buffers kept for this trainer's logits. This
     // thread owns ctx.Model; the run state and its logits are still alive and no graph
     // can launch again.
-    if (auto* fork_rs = ctx.Model ? dynamic_cast<dsl::DslRunState*>(&ctx.Model->get_run_state()) : nullptr)
-        surogate_fork::lmhead::release(fork_rs->non_block_activations().output.Data);
+    fork_release_lmhead_buffers(ctx);
     ctx.Model.reset();
     ctx.GPUUtil.reset();
     CUDA_CHECK(cudaDeviceSynchronize());
