@@ -368,3 +368,67 @@ def test_no_speculative_round_verifies_more_than_the_minimum_tile():
     assert lookup and int(lookup.group(1)) + 1 <= int(tile.group(1))
     parse_values = re.findall(r'if \(text == "(\d+)"\) \{ return \d+; \}', FORK_H.read_text(encoding="utf-8"))
     assert parse_values == ["16", "32", "64"]
+
+
+def _extra_launches_per_round(columns, tile, vocab):
+    """Extra sort, merge and wide launches of one tiled sampling call over upstream's single call.
+
+    Counted the way sampling_sort_launch issues them: one sort, one merge per doubling of the run from
+    kSamplerSortTile while it is below the domain, one wide kernel; one such set per tile instead of one per call.
+    """
+    header = WORKSPACE_H.read_text(encoding="utf-8")
+    items = int(re.search(r"kSamplerSortItems\s*=\s*(\d+);", header).group(1))
+    assert re.search(r"kSamplerSortTile\s*=\s*256\s*\*\s*kSamplerSortItems;", header)
+    source = (KERNEL / "sampling_sorted.cuh").read_text(encoding="utf-8")
+    assert "for (int64_t run = kSamplerSortTile; run < domain; run *= 2)" in source
+    merges, run = 0, 256 * items
+    while run < vocab:
+        merges, run = merges + 1, run * 2
+    tiles = -(-columns // tile)
+    return (tiles - 1) * (2 + merges), merges
+
+
+def test_the_card_launch_estimate_uses_the_round_width():
+    # Ordinary rounds pick the graph of exactly lanes.size() columns, so a closed loop of U users never samples
+    # more than min(U, lanes) columns: the card's 100-user experiments may not quote the 128-column figure.
+    program = (SERVE / "family/impl/runtime/program_impl.h").read_text(encoding="utf-8")
+    assert "return profile.batch_size == batch_size &&" in program
+    assert re.search(r"select_graph_profile\(graphs, static_cast<std::uint32_t>\(lanes\.size\(\)\)", program)
+    tomllib = pytest.importorskip("tomllib")
+    card = tomllib.loads((REPO / "fork/card/experiments.toml").read_text(encoding="utf-8"))
+    found = 0
+    for experiment in card["experiment"]:
+        if not experiment["id"].startswith("T148-s27b-"):
+            continue
+        found += 1
+        columns = min(int(experiment["vars"]["users"]), int(experiment["vars"]["lanes"]))
+        tile = int(experiment["b"]["env"]["SUROGATE_FORK_SERVE_SORT_TILE"])
+        extra, merges = _extra_launches_per_round(columns, tile, 248_077)
+        assert merges == 8
+        assert f"最多 {-(-columns // tile)} 个 tile" in experiment["pass"], experiment["id"]
+        assert f"每轮最多多 {extra} 次空启动" in experiment["pass"], experiment["id"]
+        # 2-5 us a launch.
+        assert f"约 {extra * 2 / 1000:.2f}–{extra * 5 / 1000:.2f} ms" in experiment["pass"], experiment["id"]
+    assert found == 2
+    doc = (REPO / "fork/docs/performance.md").read_text(encoding="utf-8")
+    assert _extra_launches_per_round(128, 16, 248_077)[0] == 70
+    assert "每次采样调用 80 次启动，上游 10 次，多 70 次" in doc
+    assert _extra_launches_per_round(100, 16, 248_077)[0] == 60
+    assert "即最多多 60 次（V = 248,077），约 0.12–0.30 ms" in doc
+    assert _extra_launches_per_round(128, 16, 128_256)[1] == 7
+
+
+def test_the_wide_cost_is_given_per_model():
+    # Wide-kernel serialization: ceil(B / T) row latencies instead of one. Llama-3 8B's 0.67 ms row (T42's estimate)
+    # gives about 4.7 ms more at B = 128, T = 16; the 27B's vocabulary about doubles the row (about 9 ms), which is
+    # 9/55 to 9/40 of a 40-55 ms 27B round. The 27B's share may not be quoted from Llama's 4.7 ms.
+    row, tiles = 0.67, 128 // 16
+    assert round((tiles - 1) * row, 1) == 4.7
+    low, high = 9 / 55, 9 / 40
+    assert (int(low * 100), -int(-high * 100 // 1)) == (16, 23)  # 16.4% and 22.5%, rounded outward
+    doc = (REPO / "fork/docs/performance.md").read_text(encoding="utf-8")
+    assert "多约 9 ms，相对 27B 128 lane 一轮约 40–55 ms 约慢 16–23%" in doc
+    assert "9–17%" not in doc
+    ledger = (REPO / "fork/patches/ledger.toml").read_text(encoding="utf-8")
+    assert "the 27B, V = 248,077, about +9 ms, about 16-23% of a 40-55 ms round" in ledger
+    assert "9-17%" not in ledger
