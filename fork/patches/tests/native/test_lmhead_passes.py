@@ -1552,7 +1552,10 @@ HOOK_CALLS = [
     ("fork_res.shape = {mRunState.non_block_activations().output.Data, targets.Data, BT, n_valid, max_nano, V, C, "
      "op.attrs.softcap, mInvTemperatureGpu};", 1),
     ("fork_grad = surogate_fork::lmhead::forward_gradient_buffer(f, fork_res, BT, C, mCapturing, "
-     "mRunState.MainStream);", 2),
+     "mRunState.MainStream);", 1),
+    # T134 (uncompacted only): the head's gradient, the store and the micro-step for the head's dW in the forward
+    ("fork_grad = surogate_fork::lmhead::forward_gradient_buffer(f, fork_res, BT, C, mCapturing, "
+     "mRunState.MainStream, fork_head_grad, &mGrads, mExecutionRequest ? mExecutionRequest->micro_step : -1);", 1),
     # forward_grad: the chunk's backward with the softcap the chunk's cross-entropy forward was given
     ("surogate_fork::lmhead::forward_grad_chunk(logits, logsumexp, tgt_slice, nano_batch_size, V, "
      "fuse_softcap_forward ? op.attrs.softcap : 0.0f, weight, fork_grad, token_offset, C, mRunState.CublasLtHandle, "
@@ -1564,7 +1567,7 @@ HOOK_CALLS = [
     ("surogate_fork::lmhead::backward_plan_for({mRunState.non_block_activations().output.Data, targets.Data, BT, -1, "
      "BT / static_cast<long>(std::max(1, mOptions.LMHeadChunks)), V, C, op.attrs.softcap, mInvTemperatureGpu}, "
      "kd_active() || mKdCandidateOnly, d_weight_ptr != nullptr, d_loss_seeded && !mCustomDLossGpu, d_xF_ptr, "
-     "mRunState.MainStream);", 1),
+     "mRunState.MainStream, nullptr, d_weight_ptr ? d_weight_ptr->Data : nullptr, d_weight_accumulate);", 1),
     ("if (fork_plan.copy_gradient) return;", 1),
     ("surogate_fork::lmhead::backward_plan_for({mRunState.non_block_activations().output.Data, targets.Data, BT, "
      "n_valid, fork_max_nano, V, C, op.attrs.softcap, mInvTemperatureGpu}, kd_active(), d_weight_ptr != nullptr, "

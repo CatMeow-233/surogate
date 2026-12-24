@@ -663,6 +663,13 @@ git log --oneline HEAD..MERGE_HEAD -- <文件>                # 上游改了什�
 - 解决：以上游为准，再放回这几处。kernel 中除了那两行不得再读 `blockIdx.x`/`blockIdx.y`（`test_prompt_tile_order.py` 检查）：上游新增读它们的地方时，改成读 `q_block`/`q_head`；上游新增 bf16 kernel 的启动点时，也传 `tile_order()`；上游改变 grid 的维度含义（例如把头放到 x）时，相应修改 `tile_of()`。上游自己改了启动顺序时，删去 T129。
 - 测试：`fork/patches/tests/native/test_prompt_tile_order.py`（`fork/dev test patches`，不需要 GPU）；GPU 上的 `ctest -R '^sinfer_gqa_attention(_prompt_lpt)?_test$'`。
 
+### T134 可训练 LM 头的权重梯度在前向里算（`SUROGATE_FORK_LMHEAD_HEAD_DW=1` 加 T107 的 `forward_grad`，默认关闭）
+
+- 文件：`csrc/src/runtime/ops/fused_lm_head_loss.cpp`（与 T71、T107、T108、T109 共用）：未压缩前向的 T107 块把 head 的梯度留在 `fork_head_grad` 里，并把它、`&mGrads` 与请求的 `micro_step` 传给 `forward_gradient_buffer`；每块 `forward_grad_chunk` 之后的 `forward_weight_grad_chunk`；反向的 `backward_plan_for` 多传 `d_weight_ptr->Data` 与 `d_weight_accumulate`。`csrc/src/runtime/executor/graph_executor.cpp`：一行 include（`surogate_fork/lmhead_passes.h`）；`execute_forward(const ExecutionRequest&)` 中 `begin_step()` 之后的 `start_micro_step_early`；`execute_backward(const ExecutionRequest&)` 中上游 micro-step 开始之前的 `micro_step_started_early` 分支。原因与 5090 检查见 [performance.md](performance.md#可训练-lm-头的权重梯度也在前向里算t134)。
+- 反向回放：还没有做；照“测量依据”的方法补上，记进 T134 的 `conflict_history`。
+- 解决：以上游为准，再放回这几处。前提由 `test_lmhead_head_dw.py` 的 pin 检查：反向对可训练的 head 按 0..n−1 走块（`chunk_order` 不复用）、累加规则 `d_weight_accumulate || (nano_step != 0)` 与 dW 的 `matmul` 调用（`forward_weight_grad_chunk` 发出同样的调用）、`d_weight_accumulate` 来自 `mAccumulateTensors`，而它由 `bind_param_gradient_tensors_for_backward` 按 `mAccumulate` 填、`mAccumulate = micro_step > 0` 且 micro-step 0 时 `zero_all`；`execute_backward` 里只有那一处开始 micro-step。上游改了其中任何一项（例如反向改变块顺序、在前向与反向之间写梯度、换了累加标志的来源、把清零挪到别处）时，先确认前向的 dW 仍与反向的调用序列相同，再改 `forward_dw_accumulate` 或提前开始的条件；做不到就删去 T134。上游自己让可训练的 head 不再重算 logits 时，比较两种做法，再决定是否删去 T134。
+- 测试：`fork/patches/tests/native/test_lmhead_head_dw.py`、`test_lmhead_passes.py`（`fork/dev test patches`，不需要 GPU）。
+
 ### 移动过的上游笔记与删除的文件
 
 - 上游修改已移动的笔记：没有冲突，修改合入 `docs/upstream-notes/` 中的文件。

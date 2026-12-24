@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Work the fused LM head (csrc/src/runtime/ops/fused_lm_head_loss.cpp) does in training that changes no result
-// (fork ledger T107, T108, T109). The planning below is host C++ without CUDA headers, so the host checks compile it
-// as it is; the device parts are in fork/native/src/lmhead_passes.{cpp,cu}.
+// (fork ledger T107, T108, T109, T134). The planning below is host C++ without CUDA headers, so the host checks
+// compile it as it is; the device parts are in fork/native/src/lmhead_passes.{cpp,cu}.
 //
 // T107, SUROGATE_FORK_LMHEAD_GRAD (train-native #17). Upstream's backward recomputes the logits GEMM of every chunk
 // (lm_head_logits_matmul, 2 rows C V flops a chunk), although the forward leaves the last chunk's logits in the
@@ -31,6 +31,23 @@
 //                 runs none of this host code, so it repeats whatever its capture decided; an eager forward always
 //                 leaves the last chunk's logits, which is what such a replay of reuse or recompute expects. Every
 //                 other forward therefore gets reuse. The buffer is allocated by an eager backward only.
+//
+// T134, SUROGATE_FORK_LMHEAD_HEAD_DW=1 (default off; needs SUROGATE_FORK_LMHEAD_GRAD=forward_grad). forward_grad for a
+// trainable head (full fine-tuning, T10's tied head): the forward also issues the head's weight-gradient GEMM of every
+// chunk, in the forward's chunk order 0..n-1 with upstream's accumulate rule (d_weight_accumulate || chunk != 0), and
+// the backward copies d_xF and runs no head GEMM at all (one of the head's four GEMM passes, the logits recompute, is
+// gone). Upstream's backward walks the same chunks in the same order with the same calls, so dW gets the same
+// sequence of accumulations; the head gradient's next writer is the embedding scatter at the end of the backward
+// (tied head), after both. Two upstream facts would break it and are moved: GraphExecutor::execute_backward starts
+// the micro-step (DslGradStore::start_micro_step: zero_all on micro-step 0) after the forward, and the backward's
+// accumulate flag comes from that call. Under the switch the full-step capture starts micro-step 0 at the forward's
+// entry instead (and the backward does not start it again); the forward takes the flag from the request's
+// micro_step (non-streamed, non-block gradient: micro_step > 0, what the backward derives). Only where that is the
+// whole story: train_step_graphed's full-step capture (forward_grad's condition), one GPU, gradients neither
+// streamed nor offloaded (no cpu_training), not LoRA, not the forward-only debug capture. Once the forward has added
+// its dW nothing can undo it, so every mismatch afterwards (another LM-head forward before the backward, a backward
+// with another weight-gradient buffer, accumulate flag, capture or shape) throws std::logic_error instead of falling
+// back to a recompute that would add dW twice.
 //
 // T108, SUROGATE_FORK_LMHEAD_SKIP_NOOP (train-native #19, default on). Two passes whose result nothing reads:
 //   - temperature 1: the trainer uploads 1/t per token whenever rollouts carry temperatures, and every value is
@@ -118,6 +135,8 @@ struct Resident {
     void* gradient = nullptr;  ///< Held::Gradient: the forward's input gradient, [rows or compact_rows, hidden]
     int gradient_dtype = -1;   ///< its dtype tag (ETensorDType value)
     unsigned long long capture_id = 0;  ///< Held::Gradient: the capture the forward ran in (never 0 then)
+    const void* weight_grad = nullptr;  ///< T134: the head gradient the forward added this micro-step's dW to
+    bool weight_grad_accumulate = false;  ///< T134: the accumulate flag of the forward's chunk-0 dW GEMM
 };
 
 /// Process-wide record of what each logits buffer holds (one entry per buffer: one per trainer context).
@@ -157,6 +176,7 @@ struct ForwardFacts {
     bool head_trainable = false;    ///< the head's weight has a gradient buffer
     bool dx_dtype_known = false;    ///< a backward of this buffer has run, so the gradient dtype is known
     bool outer_capture = false;     ///< the stream captures, and not into one of the executor's own graphs
+    bool head_dw_ready = false;     ///< T134: a trainable head may take its dW in this forward (head_dw_ready())
 };
 
 enum class ForwardAction : int { Nothing = 0, HoldLogits = 1, ForwardGrad = 2 };
@@ -165,8 +185,8 @@ inline ForwardAction forward_action(const ForwardFacts& f) {
     if (f.mode == GradMode::Recompute || !f.training_forward || f.logprobs || f.distillation)
         return ForwardAction::Nothing;
     if (f.softcap && f.temperature) return ForwardAction::Nothing;  // the backward needs the capped, unscaled logits
-    if (f.mode == GradMode::ForwardGrad && !f.temperature && !f.fp8_head && !f.head_trainable && f.dx_dtype_known &&
-        f.outer_capture)
+    if (f.mode == GradMode::ForwardGrad && !f.temperature && !f.fp8_head && (!f.head_trainable || f.head_dw_ready) &&
+        f.dx_dtype_known && f.outer_capture)
         return ForwardAction::ForwardGrad;
     return ForwardAction::HoldLogits;
 }
@@ -178,18 +198,37 @@ struct BackwardFacts {
     bool has_dx = false;         ///< the op writes d_xF
     int dx_dtype = -1;
     unsigned long long capture_id = 0;  ///< the capture the backward runs in (0: none)
+    const void* d_weight = nullptr;     ///< T134: the head-gradient buffer the op writes (null: none)
+    bool d_weight_accumulate = false;   ///< T134: upstream's d_weight_accumulate for this micro-step
 };
 
 struct BackwardPlan {
     bool copy_gradient = false;  ///< d_xF = the forward's gradient; no GEMM, no cross-entropy backward
     bool reuse_last = false;     ///< chunks last first, the last one without its logits GEMM
     const char* reason = "";     ///< why neither applies (for the one-time note)
+    const char* fatal = nullptr;  ///< T134: the forward added dW and this backward cannot pair with it (throw)
 };
 
 inline BackwardPlan backward_plan(const BackwardFacts& f, const Resident& r) {
     BackwardPlan p;
     if (r.held == Held::Nothing) {
         p.reason = "the logits buffer holds nothing of this forward";
+        return p;
+    }
+    if (r.weight_grad) {  // T134: the forward already added this micro-step's dW; a recompute would add it twice
+        if (r.held != Held::Gradient || f.distillation || !f.head_gradient || !f.dloss_is_one)
+            p.fatal = "the backward is not the plain SFT backward of a trainable head";
+        else if (f.d_weight != r.weight_grad)
+            p.fatal = "the backward writes another head-gradient buffer than the forward added dW to";
+        else if (f.d_weight_accumulate != r.weight_grad_accumulate)
+            p.fatal = "the backward's accumulate flag differs from the one the forward's dW used";
+        else if (r.capture_id == 0 || f.capture_id != r.capture_id)
+            p.fatal = "the backward runs in another capture than the forward that added dW";
+        else if (f.has_dx && f.dx_dtype != r.gradient_dtype)
+            p.fatal = "d_xF has another dtype than the forward's gradient";
+        else
+            p.copy_gradient = true;
+        if (p.fatal) p.reason = p.fatal;
         return p;
     }
     if (f.distillation) {
@@ -249,6 +288,69 @@ inline bool reused_compact_chunk(const BackwardPlan& p, long start, long rows, l
 /// One-time stderr notes, one per kind: the first reuse, the first forward-gradient copy (usually after a reuse on
 /// the eager warmup step), the first fallback and its reason.
 void note_backward(const BackwardPlan& plan, const Resident& held);
+
+// =====================================================================================================================
+// T134: the trainable head's dW in the forward
+// =====================================================================================================================
+
+/// SUROGATE_FORK_LMHEAD_HEAD_DW: unset or "0" -> false (upstream order); "1" -> true. Any other value throws
+/// std::invalid_argument naming the variable; "1" also throws unless SUROGATE_FORK_LMHEAD_GRAD=forward_grad, and when
+/// SUROGATE_FULLSTEP_GRAPH_MODE=fwd (a capture without the backward that would pair with the forward's dW). Read
+/// once per process.
+bool head_dw_in_forward();
+bool parse_head_dw(const char* value, GradMode mode, const char* fullstep_graph_mode);
+
+/// GraphExecutor::execute_forward: whether micro-step 0's DslGradStore::start_micro_step (zero_all) runs at the
+/// forward's entry instead of the backward's.
+struct EarlyStartFacts {
+    bool enabled = false;          ///< head_dw_in_forward()
+    bool outer_capture = false;    ///< the stream captures at the request level (train_step_graphed's full step)
+    int micro_step = -1;
+    bool training_forward = false;  ///< no evaluation loss reduction
+    bool streaming_grads = false;   ///< DslGradStore::is_streaming_grads() (cpu_training)
+    bool offloading_grads = false;  ///< DslGradStore::is_offloading()
+    int world_size = 1;
+    bool lora_only = false;         ///< the base weights (and the head) are frozen
+};
+
+inline bool start_micro_step_in_forward(const EarlyStartFacts& f) {
+    return f.enabled && f.outer_capture && f.micro_step == 0 && f.training_forward && !f.streaming_grads &&
+           !f.offloading_grads && f.world_size == 1 && !f.lora_only;
+}
+
+/// The record of early starts, keyed by the gradient store: micro-step 0 of `capture` was started by its forward.
+void note_early_start(const void* grads, unsigned long long capture);
+/// Any forward of that capture may add its head dW (micro-step 0 zeroed before it, later ones accumulate).
+bool early_started(const void* grads, unsigned long long capture);
+/// The backward of micro-step 0: true once per early start of `capture` (the caller then skips start_micro_step).
+bool take_early_start(const void* grads, unsigned long long capture);
+
+/// The forward's decision (pure): the head's dW joins forward_grad only with the switch, a trainable head, a known
+/// micro-step and an early start of this capture.
+inline bool head_dw_ready(bool enabled, bool head_trainable, int micro_step, bool started_early) {
+    return enabled && head_trainable && micro_step >= 0 && started_early;
+}
+/// The accumulate flag of chunk `chunk`'s dW GEMM: upstream's d_weight_accumulate || chunk != 0, with the
+/// micro-step's flag taken from the request (micro_step > 0) instead of the backward's mAccumulateTensors.
+inline bool forward_dw_accumulate(int micro_step, int chunk) { return micro_step > 0 || chunk != 0; }
+
+/// One-time note when the first forward adds a head dW.
+void note_head_dw();
+
+/// GraphExecutor::execute_forward (every forward request): true when micro-step 0's start_micro_step must run now,
+/// at the forward's entry (the caller runs it there and nothing else); records it for the capture `stream` records
+/// into. Reads the switch, so a bad value throws at the first forward. Defined in lmhead_dispatch.cpp.
+bool start_micro_step_early(const void* grads,
+                            int micro_step,
+                            bool training_forward,
+                            bool streaming_grads,
+                            bool offloading_grads,
+                            int world_size,
+                            bool lora_only,
+                            CUstream_st* stream);
+/// GraphExecutor::execute_backward: true when this backward's micro-step was started by its forward (the caller
+/// skips start_micro_step). Defined in lmhead_dispatch.cpp.
+bool micro_step_started_early(const void* grads, int micro_step, CUstream_st* stream);
 
 // =====================================================================================================================
 // T108: passes that do nothing

@@ -412,6 +412,7 @@ void CompiledExecutor::dispatch_fused_lm_head_loss(const CompiledOp& op) {
     fork_res.shape = {mRunState.non_block_activations().output.Data, targets.Data, BT, -1, nano_batch_size,
                       V, C, op.attrs.softcap, mInvTemperatureGpu};
     Tensor fork_grad{};
+    const Tensor* fork_head_grad = nullptr;  // fork T134
     {
         surogate_fork::lmhead::ForwardFacts f;
         f.mode = surogate_fork::lmhead::grad_mode();
@@ -421,10 +422,13 @@ void CompiledExecutor::dispatch_fused_lm_head_loss(const CompiledOp& op) {
         f.softcap = op.attrs.softcap > 0.0f;
         f.fp8_head = fp8_lm_head_enabled(mRecipe);
         bool accum = false;
-        const Tensor* head_grad = mGrads.get_param_grad(weight_name, accum);
-        f.head_trainable = head_grad && head_grad->Data;
+        fork_head_grad = mGrads.get_param_grad(weight_name, accum);
+        f.head_trainable = fork_head_grad && fork_head_grad->Data;
+        // fork T134: with the head's gradient, the store and the request's micro-step, its dW can join forward_grad
         fork_grad = surogate_fork::lmhead::forward_gradient_buffer(f, fork_res, BT, C, mCapturing,
-                                                                   mRunState.MainStream);
+                                                                   mRunState.MainStream, fork_head_grad, &mGrads,
+                                                                   mExecutionRequest ? mExecutionRequest->micro_step
+                                                                                     : -1);
     }
 
     for (int nano_step = 0; nano_step < lmhead_chunks; ++nano_step) {
@@ -535,6 +539,11 @@ void CompiledExecutor::dispatch_fused_lm_head_loss(const CompiledOp& op) {
                                                       fuse_softcap_forward ? op.attrs.softcap : 0.0f, weight,
                                                       fork_grad, token_offset, C, mRunState.CublasLtHandle,
                                                       mRunState.CuBlasWorkspace, mRunState.MainStream);
+            if (fork_res.weight_grad) {  // fork ledger T134: this chunk's head dW, in the backward's chunk order
+                surogate_fork::lmhead::forward_weight_grad_chunk(fork_res, *fork_head_grad, xF_slice, logits, nano_step,
+                                                                 nano_batch_size, V, C, mRunState.CublasLtHandle,
+                                                                 mRunState.CuBlasWorkspace, mRunState.MainStream);
+            }
         }
     }
 
@@ -623,7 +632,7 @@ void CompiledExecutor::dispatch_fused_lm_head_loss_backward(const CompiledOp& op
         {mRunState.non_block_activations().output.Data, targets.Data, BT, -1,
          BT / static_cast<long>(std::max(1, mOptions.LMHeadChunks)), V, C, op.attrs.softcap, mInvTemperatureGpu},
         kd_active() || mKdCandidateOnly, d_weight_ptr != nullptr, d_loss_seeded && !mCustomDLossGpu, d_xF_ptr,
-        mRunState.MainStream);
+        mRunState.MainStream, nullptr, d_weight_ptr ? d_weight_ptr->Data : nullptr, d_weight_accumulate);  // fork T134
     if (fork_plan.copy_gradient) return;
 
     // Knowledge distillation: renormalize the teacher top-K logprobs into a

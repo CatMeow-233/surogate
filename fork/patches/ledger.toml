@@ -3729,3 +3729,52 @@ fork_files = [
 ]
 tests = ["fork/patches/tests/native/test_prompt_tile_order.py"]
 conflict_history = []
+
+[[topic]]
+id = "T134"
+title = "LM head: a trainable head's weight gradient in the forward chunk loop too (extends T107 forward_grad)"
+commits = []
+switch = "SUROGATE_FORK_LMHEAD_HEAD_DW=1 (default unset or 0: a trainable head keeps upstream's recomputing backward); needs SUROGATE_FORK_LMHEAD_GRAD=forward_grad and throws std::invalid_argument without it, with SUROGATE_FULLSTEP_GRAPH_MODE=fwd or with any value but 0 and 1; read once per process, at the first forward request. Applies where T107 forward_grad applies (train_step_graphed's full-step capture, SFT's constant d_loss, no per-token temperatures, no FP8 LM head, one eager backward before) and in addition only on one GPU with gradients neither streamed nor offloaded (no cpu_training) and not LoRA-only. Bit-identical by construction (the same dW calls in the same order on the same buffer), on the GEMM-reproducibility premise of T107; not confirmed on a GPU; off by default until the owner has measured it, because it moves upstream's micro-step-0 zeroing"
+# Roadmap gap item (full fine-tuning, T10's tied head): T107 refused forward_grad and reuse for a trainable head, so
+# its backward recomputed every chunk's logits GEMM (2 V C T flops). Under the switch the forward also issues each
+# chunk's dW GEMM after forward_grad_chunk (dlogits in place), in the forward's order 0..n-1, with
+# accumulate = micro_step > 0 || chunk != 0 (forward_weight_grad_chunk: the same matmul call as the backward's loop);
+# the backward copies d_xF and returns before any head GEMM. Upstream's backward makes the same calls in the same
+# order (chunk_order without reuse, d_weight_accumulate || nano_step != 0), and the head gradient's next writer is the
+# embedding scatter at the end of the backward (tied head), so dW sees the same accumulation sequence. Two upstream
+# facts are moved under the switch. (1) GraphExecutor::execute_backward started the micro-step
+# (DslGradStore::start_micro_step: zero_all on micro-step 0) after the forward; execute_forward now starts micro-step
+# 0 at its entry inside the full-step capture (start_micro_step_early, recorded per gradient store and capture id),
+# and execute_backward skips it there (micro_step_started_early). Nothing between the two points reads or writes the
+# base gradients (forward ops only resolve gradient tensors; mAccumulate, mMicroStep and the block states are read in
+# the backward), so the zeroing changes no bit. (2) The backward's flag comes from mAccumulateTensors, which
+# bind_param_gradient_tensors_for_backward fills from mAccumulate after the forward; the forward takes it from the
+# request's micro_step instead (micro_step > 0 is mAccumulate for a gradient that is neither streamed nor a block
+# gradient). Once the forward has added dW nothing can undo it: backward_plan returns `fatal` (thrown as
+# std::logic_error) for another head-gradient buffer, accumulate flag, capture or d_xF dtype, KD or a custom d_loss,
+# take() throws on another shape and forget() when another LM-head forward comes first, instead of a recompute that
+# would add dW twice. One stderr line the first time a forward adds dW. Hooks: fused_lm_head_loss.cpp (the T107 block
+# keeps the head gradient in fork_head_grad and passes it, &mGrads and the request's micro_step to
+# forward_gradient_buffer; forward_weight_grad_chunk after forward_grad_chunk; backward_plan_for gets d_weight and
+# d_weight_accumulate), graph_executor.cpp (include; the early start after begin_step; the skip before the micro-step
+# start of execute_backward). Not done: the cpu_training eager gate of the analysis (streamed gradients keep upstream).
+# Estimate, unmeasured: one of four BF16 head passes, -7.2 ms (0.6B) and -14.5 ms (1.7B) per 4096 tokens at 176
+# TF/s, about 5% of the step; memory: T107's B*T x C buffer only. CPU proof: test_lmhead_head_dw.py compiles the real
+# lmhead_passes.cpp and lmhead_dispatch.cpp and compares an upstream-order model against the switch for 1-4 chunks,
+# GA 1-3, fused and chunked cross-entropy (same head-gradient and d_xF bits, the same logged dW call sequence);
+# fused_lm_head_loss.cpp, graph_executor.cpp and both fork TUs compile with the build's commands
+# (fork/docs/performance.md "可训练 LM 头的权重梯度也在前向里算（T134）").
+files = [
+    "csrc/src/runtime/ops/fused_lm_head_loss.cpp",        # shared with T71, T107, T108, T109
+    "csrc/src/runtime/executor/graph_executor.cpp",       # shared with T17, T18, T35, T113, T117 and others
+]
+fork_files = [
+    "fork/native/include/surogate_fork/lmhead_passes.h",    # shared with T107, T108, T109
+    "fork/native/include/surogate_fork/lmhead_dispatch.h",  # shared with T107
+    "fork/native/src/lmhead_passes.cpp",                    # shared with T107, T108, T109
+    "fork/native/src/lmhead_dispatch.cpp",                  # shared with T107
+    "fork/patches/tests/native/test_lmhead_head_dw.py",
+    "fork/patches/tests/native/test_lmhead_passes.py",      # the hook pins (shared with T107, T108, T109)
+]
+tests = ["fork/patches/tests/native/test_lmhead_head_dw.py", "fork/patches/tests/native/test_lmhead_passes.py"]
+conflict_history = []

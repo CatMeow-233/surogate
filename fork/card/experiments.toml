@@ -5385,3 +5385,57 @@ pass = "贪心输出逐字相同；TTFT p50 低于开关 0（估计 prefill −0
 refute_text = "TTFT 不变或变差：尾部不是 prefill 的瓶颈，开关保持关闭。"
 priority = 4
 est_s = 420
+
+# T134：可训练 LM 头的权重梯度也在前向里算（全参 SFT，examples/training/full-finetune.yaml，GA=4，整步捕获） ---
+
+[[experiment]]
+id = "T134-fft-06b"
+topic = "T134"
+title = "可训练 LM 头的 dW 在前向里算，反向不再重算 logits（Qwen3-0.6B 全参，tied head，GA=4，对照 T107 forward_grad）"
+source = "fork/docs/performance.md#可训练-lm-头的权重梯度也在前向里算t134"
+workload = "sft"
+model = "qwen3-0_6b"
+class = "identical"
+vars = { base_yaml = "examples/training/full-finetune.yaml", steps = "50" }
+a = { env = { SUROGATE_FORK_LMHEAD_GRAD = "forward_grad" } }
+b = { env = { SUROGATE_FORK_LMHEAD_GRAD = "forward_grad", SUROGATE_FORK_LMHEAD_HEAD_DW = "1" } }
+b_expect = [
+    "\\[fork lmhead\\] SUROGATE_FORK_LMHEAD_HEAD_DW=1: the forward adds the trainable head's weight gradient",
+    "\\[fork lmhead\\] SUROGATE_FORK_LMHEAD_GRAD=forward_grad: the backward copies the input gradient the forward computed",
+]
+b_reject = ["SUROGATE_FORK_LMHEAD_HEAD_DW=1: (the backward|another LM-head forward|the LM-head backward)"]
+primary = "step_ms"
+reads = ["step_ms", "tok_s", "peak_mib"]
+expect = [{ metric = "step_ms", verdict = "better" }]
+refute = [{ metric = "step_ms", verdict = "worse" }]
+pass = "每步 loss 与梯度范数逐位相同（tied embedding 的梯度在 GA=4 下与重算模式相同）；预热步（eager）照常打印一次 the backward recomputes (the head is trainable ...)，之后捕获的步才拷贝；步时间短于 A（估计 约 5%，每 4096 token 约 7.2 ms，未测量）；显存峰值不变（只有 T107 已有的 B·T×C×2 字节缓冲）。"
+refute_text = "loss 或范数有一位不同（设 SUROGATE_DEBUG_MATMUL_HEURISTICS=1 看前向与反向的 dW GEMM 是否选了不同的算法；不同就固定算法，否则关掉开关），出现 std::logic_error，或步时间不变短。"
+reads_text = "nsys stats --report cuda_gpu_kern_sum：反向中 LM 头的 GEMM 数为 0，前向每块多一次 dW GEMM：人工。"
+priority = 4
+est_s = 1200
+
+[[experiment]]
+id = "T134-fft-17b"
+topic = "T134"
+title = "可训练 LM 头的 dW 在前向里算，反向不再重算 logits（Qwen3-1.7B 全参，tied head，GA=4，对照 T107 forward_grad）"
+source = "fork/docs/performance.md#可训练-lm-头的权重梯度也在前向里算t134"
+workload = "sft"
+model = "qwen3-1_7b"
+class = "identical"
+vars = { base_yaml = "examples/training/full-finetune.yaml", steps = "50" }
+a = { env = { SUROGATE_FORK_LMHEAD_GRAD = "forward_grad" } }
+b = { env = { SUROGATE_FORK_LMHEAD_GRAD = "forward_grad", SUROGATE_FORK_LMHEAD_HEAD_DW = "1" } }
+b_expect = [
+    "\\[fork lmhead\\] SUROGATE_FORK_LMHEAD_HEAD_DW=1: the forward adds the trainable head's weight gradient",
+    "\\[fork lmhead\\] SUROGATE_FORK_LMHEAD_GRAD=forward_grad: the backward copies the input gradient the forward computed",
+]
+b_reject = ["SUROGATE_FORK_LMHEAD_HEAD_DW=1: (the backward|another LM-head forward|the LM-head backward)"]
+primary = "step_ms"
+reads = ["step_ms", "tok_s", "peak_mib"]
+expect = [{ metric = "step_ms", verdict = "better" }]
+refute = [{ metric = "step_ms", verdict = "worse" }]
+pass = "每步 loss 与梯度范数逐位相同；步时间短于 A（估计 约 4.6%，每 4096 token 约 14.5 ms，未测量）；显存峰值不变（只有 T107 已有的 B·T×C×2 字节缓冲）。"
+refute_text = "loss 或范数有一位不同（设 SUROGATE_DEBUG_MATMUL_HEURISTICS=1 看前向与反向的 dW GEMM 是否选了不同的算法），出现 std::logic_error，或步时间不变短。"
+reads_text = "nsys stats --report cuda_gpu_kern_sum：反向中 LM 头的 GEMM 数为 0，前向每块多一次 dW GEMM：人工。"
+priority = 4
+est_s = 1500
