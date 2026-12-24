@@ -88,6 +88,13 @@ void declare(const void* master) {
     r.declared.insert(master);
 }
 
+void undeclare(const void* master) {
+    if (master == nullptr) return;
+    Registry& r = registry();
+    std::lock_guard<std::mutex> lk(r.mu);
+    r.declared.erase(master);
+}
+
 bool declared(const void* master) {
     Registry& r = registry();
     std::lock_guard<std::mutex> lk(r.mu);

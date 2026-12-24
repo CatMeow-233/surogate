@@ -200,6 +200,28 @@ def test_every_ctest_check_rejects_skipped_and_missing_tests():
     assert n
 
 
+def test_every_ctest_check_expects_what_ctest_prints_for_a_pass():
+    """Without -V, ctest shows a test's own output only when it fails: an expect must match ctest's own summary."""
+    cat = C.load(CARD / "experiments.toml")
+    n = 0
+    passing = (
+        "Test project /x/csrc/build-serve\n"
+        "    Start 1: sinfer_x_test\n"
+        "1/1 Test #1: sinfer_x_test ....................   Passed    0.10 sec\n\n"
+        "100% tests passed, 0 tests failed out of 1\n"
+    )
+    for e in cat.experiments:
+        for chk in e.checks:
+            if "{tool.ctest}" not in chk["cmd"] or "-V" in chk["cmd"] or "--verbose" in chk["cmd"]:
+                continue
+            expect = chk.get("expect")
+            if not expect:  # the exit code alone decides
+                continue
+            n += 1
+            assert re.search(expect, passing, re.MULTILINE), f"{e.id}: check {chk['name']} expects {expect!r}"
+    assert n
+
+
 EVAL_KEYS = ("eval_steps", "validation_datasets", "validation_split_ratio")
 
 

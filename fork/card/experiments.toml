@@ -744,7 +744,7 @@ excluded = [
     "T46、T16、T68：目录归为结果不同类，不放进逐位相同的一行（T46 也只作用于 NVFP4）",
     "T95（细分解码分区）：ledger 与目录都是结果不同类（另一种合并顺序），单独测在 T95-*",
     "T96（BF16 KV 解码注意力的双槽环）：只作用于 BF16 KV 缓存；这一行的 KV 精度是 auto，它在 sm_120 上给 GDN 混合模型选 FP8（serve_options 的说明），所以不起作用；它在 ALL-ring-06b 一行",
-    "T98（SM 12.0 的 2–63 token NVFP4 tile 表）：只作用于 NVFP4 权重，这个模型是 GGUF；ledger 与目录都是结果不同类",
+    "T98（SM 12.0 的 NVFP4 tile 表，table 2–63 token、table255 2–255 token）：只作用于 NVFP4 权重，这个模型是 GGUF；ledger 与目录都是结果不同类",
     "T124（同一 prompt 同时到达的请求只 prefill 一次，容差类）：要前缀复用，serve-board 用 --no-prefix-reuse，一个用户也没有同时到达的请求",
     "T125（同一轮结束的 prompt 一起采样首个 token，容差类）：一个用户时一轮最多结束一个 prompt；带草稿头的引擎也不走它",
     "T126（混合轮的 prompt 窗口按积压定，容差类）：一个用户时没有既有解码行又有待算 prompt 的轮",
@@ -780,7 +780,7 @@ excluded = [
     "T46、T16、T68：目录归为结果不同类",
     "T95（细分解码分区）：ledger 与目录都是结果不同类（另一种合并顺序），单独测在 T95-*",
     "T96（BF16 KV 解码注意力的双槽环）：只作用于 BF16 KV 缓存；这一行的 KV 精度是 auto，它在 sm_120 上给 GDN 混合模型选 FP8（serve_options 的说明），所以不起作用；它在 ALL-ring-06b 一行",
-    "T98（SM 12.0 的 2–63 token NVFP4 tile 表）：只作用于 NVFP4 权重，这个模型是 GGUF；ledger 与目录都是结果不同类",
+    "T98（SM 12.0 的 NVFP4 tile 表，table 2–63 token、table255 2–255 token）：只作用于 NVFP4 权重，这个模型是 GGUF；ledger 与目录都是结果不同类",
     "T124（同一 prompt 同时到达的请求只 prefill 一次，容差类）：要前缀复用，serve-board 用 --no-prefix-reuse，一个用户也没有同时到达的请求",
     "T125（同一轮结束的 prompt 一起采样首个 token，容差类）：一个用户时一轮最多结束一个 prompt；带草稿头的引擎也不走它",
     "T126（混合轮的 prompt 窗口按积压定，容差类）：一个用户时没有既有解码行又有待算 prompt 的轮",
@@ -818,7 +818,7 @@ excluded = [
     "T16、T68：目录归为结果不同类",
     "T95（细分解码分区）：ledger 与目录都是结果不同类（另一种合并顺序），单独测在 T95-*",
     "T96（BF16 KV 解码注意力的双槽环）：只作用于 BF16 KV 缓存，这一行用 --kv-cache-dtype fp8；它在 ALL-ring-06b 一行",
-    "T98（SM 12.0 的 2–63 token NVFP4 tile 表）：作用于这一行 MTP 验证轮的 NVFP4 GEMM，但 ledger 与目录都是结果不同类（另一个 tile、另一种累加顺序），单独测在 T98-*",
+    "T98（SM 12.0 的 NVFP4 tile 表，table 2–63 token、table255 2–255 token）：作用于这一行 MTP 验证轮的 NVFP4 GEMM，但 ledger 与目录都是结果不同类（另一个 tile、另一种累加顺序），单独测在 T98-*",
     "T124（同一 prompt 同时到达的请求只 prefill 一次，容差类）：要前缀复用，serve-board 用 --no-prefix-reuse，一个用户也没有同时到达的请求",
     "T125（同一轮结束的 prompt 一起采样首个 token，容差类）：一个用户时一轮最多结束一个 prompt；带草稿头的引擎也不走它",
     "T126（混合轮的 prompt 窗口按积压定，容差类）：一个用户时没有既有解码行又有待算 prompt 的轮",
@@ -888,6 +888,7 @@ excluded = [
     "T100（SUROGATE_FORK_MICRO_BATCH=auto）：结果不同类（micro-batch 的切分改变求和顺序、dropout 与评估）；T101 只多一行日志，没有开关",
     "T50（评估打包）：packed 与默认相比是结果不同类（按 token 加权的 loss）",
     "T121（块梯度在卡上累加）：结果逐位相同，但 auto 在第一个 GA>1 的步占去当时的空闲显存、只留 2 GiB 余量，直到进程结束，之后的评估与晚分配的缓冲只剩余量；估计在 65 GB/s 的主机 DRAM 上只快 0.3%。它有自己的 T121 行",
+    "T137（embedding 更新拆成两半）：逐位相同，作用于这个配置未绑定的 embedding，但余下的任务与反向的梯度 D2H、T123 的范数争主机 DRAM，默认关闭、未测；基线 ISA 带 FMA 的构建上它不起作用。单独测在 T137-ga1",
 ]
 priority = 5
 est_s = 600
@@ -906,7 +907,7 @@ primary = "step_ms"
 reads = ["step_ms", "tok_s", "peak_mib"]
 expect = [{ metric = "step_ms", verdict = "better" }]
 refute = [{ metric = "step_ms", verdict = "worse" }]
-pass = "30 步 loss 与梯度范数逐位相同；步时间在噪声之外短于默认（估计：每 micro-step 至少 −50 ms，来自 T113，见 T113-fp8-8b，未测量）。profile 打开了 T113：它在第一次编译时给全部合格的冻结块权重建好两份 FP8 图像并释放 BF16，T34、T35 在这些权重上不再做事（图像已在，T35 的计划跳过已释放的权重），只作用于保留 BF16 的权重；显存峰值应与默认相差约 1 GiB 以内（8B 的图像与 BF16 一样大）。"
+pass = "30 步 loss 与梯度范数逐位相同；步时间在噪声之外短于默认（估计：每 micro-step 至少 −50 ms，来自 T113，见 T113-fp8-8b，未测量）。profile 打开了 T113：合格的冻结块权重的 BF16 副本从存储建成起就不分配，import_weights 经一块临时 BF16 缓冲直接建好两份 FP8 图像（第一次编译不再建图像），T34、T35 在这些权重上不做事，只作用于保留 BF16 的权重；显存峰值应与默认相差约 1 GiB 以内（8B 的图像与 BF16 一样大）。"
 excluded = [
     "T36、T37（QLoRA 跳过反量化、直接转 E4M3）：只作用于 QLoRA 的存储格式，这个配方是 LoRA",
     "T31（回放跳过不读的 op）：fp8-hybrid 总是建 FP8 delayed scaling 的状态，T31 在这个配方下一个 op 也不跳（只在 bf16 与 nvfp4 下生效，见 T31-0.6b-bf16 与 T31-0.6b-fp4）",
@@ -2376,7 +2377,8 @@ b = { env = { SUROGATE_SERVE_GDN_PREFILL = "fused" } }
 primary = "ttft_p50_ms"
 reads = ["ttft_p50_ms", "decode_tok_s"]
 pass = "TTFT（prefill）对比；greedy 比较记录。"
-priority = 6
+# 与 T144-bench-h* 同一层，并排在它前面：T144 只作用于融合路线，先看融合是否比 staged 快
+priority = 3
 
 [[experiment]]
 id = "R18-kv-fp8"
@@ -3578,7 +3580,7 @@ excluded = [
     "T42（容差类）与 T43：这里是贪心、不受约束的请求",
     "T16、T46、T68、T85：目录归为结果不同类",
     "T86（MTP 打包 prefill，容差类）：只作用于带草稿头的引擎，这里没有草稿头",
-    "T98（SM 12.0 的 2–63 token NVFP4 tile 表）：只作用于 NVFP4 权重；ledger 与目录都是结果不同类",
+    "T98（SM 12.0 的 NVFP4 tile 表，table 2–63 token、table255 2–255 token）：只作用于 NVFP4 权重；ledger 与目录都是结果不同类",
     "T124（同一 prompt 同时到达的请求只 prefill 一次，容差类）：要前缀复用，serve-board 用 --no-prefix-reuse，一个用户也没有同时到达的请求",
     "T125（同一轮结束的 prompt 一起采样首个 token，容差类）：一个用户时一轮最多结束一个 prompt",
     "T126（混合轮的 prompt 窗口按积压定，容差类）：一个用户时没有既有解码行又有待算 prompt 的轮",
@@ -3589,7 +3591,7 @@ excluded = [
 priority = 8
 est_s = 240
 
-# -- T97：训练 SM120 NVFP4 GEMM 的按形状 stream-K；T98：服务端 SM 12.0 的 2–63 token NVFP4 tile 表 ----------------
+# -- T97：训练 SM120 NVFP4 GEMM 的按形状 stream-K；T98：服务端 SM 12.0 的 NVFP4 tile 表（2–63 或 table255 的 2–255 token） --
 [tool.fp4_streamk_run]
 candidates = [["fork/native/bench/fp4-streamk/run.sh"]]
 [tool.nvfp4_route_bench]
@@ -5341,7 +5343,7 @@ class = "identical"
 matrix = { m = ["gemma3-12b", "llama3-8b-fp8"], u = [1, 8, 32] }
 id_format = "T127-{m}-u{u}"
 vars = { users = "{u}" }
-checks = [{ name = "ctest-t127", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_sampler_bounded(_fp32|_on)?_test$", "--output-on-failure"], expect = 'OK T127/T128 cases', reject = 'No tests were found|\*\*\*Skipped|The following tests did not run' }]
+checks = [{ name = "ctest-t127", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_sampler_bounded(_fp32|_on)?_test$", "--output-on-failure"], expect = '100% tests passed', reject = 'No tests were found|\*\*\*Skipped|The following tests did not run' }]
 b = { env = { SUROGATE_SERVE_SAMPLER_BOUNDED = "1" } }
 primary = "output_tok_s"
 reads = ["output_tok_s", "tpot_p50_ms", "tpot_p99_ms", "requests_failed", "peak_mib"]
@@ -5432,7 +5434,7 @@ class = "identical"
 matrix = { m = ["q35-08b-q4km", "q8b-bf16"], u = [8, 64, 128] }
 id_format = "T128-{m}-u{u}"
 vars = { users = "{u}", lanes = "128", temperature = "1.0", top_p = "1.0", top_k = "-1" }
-checks = [{ name = "ctest-t128", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_sampler_bounded(_fp32|_on)?_test$", "--output-on-failure"], expect = 'OK T127/T128 cases', reject = 'No tests were found|\*\*\*Skipped|The following tests did not run' }]
+checks = [{ name = "ctest-t128", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_sampler_bounded(_fp32|_on)?_test$", "--output-on-failure"], expect = '100% tests passed', reject = 'No tests were found|\*\*\*Skipped|The following tests did not run' }]
 b = { env = { SUROGATE_SERVE_SAMPLER_SPLIT_ROW = "1" } }
 primary = "output_tok_s"
 reads = ["output_tok_s", "tpot_p50_ms", "tpot_p99_ms", "requests_failed", "peak_mib"]
@@ -5533,7 +5535,7 @@ matrix = { h = [16, 32, 48] }
 id_format = "T144-bench-h{h}"
 needs = ["csrc/build-serve/serve_bench/sinfer_gated_delta_net_bench"]
 vars = { value_heads = "{h}" }
-checks = [{ name = "ctest-t144", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_(gdn_fused_strips|gated_delta_net_fused_strips_on)_test$", "--output-on-failure"], expect = 'OK T144 cases', reject = 'No tests were found|\*\*\*Skipped|The following tests did not run' }]
+checks = [{ name = "ctest-t144", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_(gdn_fused_strips|gated_delta_net_fused_strips_on)_test$", "--output-on-failure"], expect = '100% tests passed', reject = 'No tests were found|\*\*\*Skipped|The following tests did not run' }]
 a = { env = { SUROGATE_SERVE_GDN_PREFILL = "fused" } }
 b = { env = { SUROGATE_SERVE_GDN_PREFILL = "fused", SUROGATE_FORK_SERVE_GDN_FUSED_STRIPS = "2" } }
 b_expect = ['gdn fused strips \(ledger T144\): on, 2 CTAs']
@@ -5565,7 +5567,7 @@ primary = "ttft_p50_ms"
 reads = ["ttft_p50_ms", "ttft_p99_ms", "decode_tok_s", "peak_mib"]
 expect = [{ metric = "ttft_p50_ms", verdict = "better" }]
 refute = [{ metric = "ttft_p50_ms", verdict = "worse" }, { metric = "peak_mib", verdict = "worse" }]
-pass = "贪心输出逐字相同；TTFT p50 低于 A。估计（不是测量）：8K 少 4–13 ms，32K 少 17–52 ms（每 token 0.5–1.6 µs）；显存不变。"
+pass = "贪心输出逐字相同；TTFT p50 低于 A。估计（不是测量）：8K 少 4–15 ms，32K 少 16–60 ms（每 token 0.5–1.8 µs）；显存不变。"
 refute_text = "TTFT 不变或变差：融合 kernel 不受每个 SM 的吞吐限制，开关保持关闭。"
 priority = 4
 est_s = 600
@@ -5643,9 +5645,9 @@ b_reject = ["CUDA Graph preparation consumed"]
 primary = "kv_tokens"
 reads = ["kv_tokens", "runtime_mib", "decode_tok_s", "ttft_p99_ms", "latency_p50_ms", "peak_mib"]
 expect = [{ metric = "kv_tokens", verdict = "better" }]
-refute = [{ metric = "decode_tok_s", verdict = "worse" }]
-pass = "两侧都能启动；resolved= 增加约 1.125 GiB 的 KV（计算，FP8 KV 每 token 32 KiB 约 36k token），graphs= 的实测不超过 B 侧的预留；greedy 对照逐字相同；生成 tok/s 不低于 A 侧超出噪声。"
-refute_text = "B 侧拒绝启动（CUDA Graph preparation consumed …）：每 lane 预留里有大块不随 executable 个数变化，K 个条目的界不够；或 tok/s 变差：未命中太贵，K 调大或不用。greedy 不同是缺陷。"
+refute = [{ metric = "decode_tok_s", max_ratio = 0.99 }]
+pass = "两侧都能启动；resolved= 增加约 1.125 GiB 的 KV（计算，FP8 KV 每 token 32 KiB 约 36k token），graphs= 的实测不超过 B 侧的预留；greedy 对照逐字相同；生成 tok/s 的中位数比 A 侧下降不超过 1%（与 performance.md 第 4 步相同）。"
+refute_text = "B 侧拒绝启动（CUDA Graph preparation consumed …）：每 lane 预留里有大块不随 executable 个数变化，K 个条目的界不够；或 tok/s 下降 1% 以上：未命中太贵，K 调大或不用。greedy 不同是缺陷。"
 reads_text = "未命中的次数与每次的 ms 由 T136-misses-s27b 记录。"
 priority = 2
 est_s = 600

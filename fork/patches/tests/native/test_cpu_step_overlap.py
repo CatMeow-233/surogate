@@ -95,6 +95,7 @@ HOST_CHECK_NAMES = [
     "split_embedding_refuses_a_post_after_its_rest",
     "split_embedding_with_a_failing_later_slot_updates_upstreams_prefix",
     "only_declared_masters_are_split",
+    "an_undeclared_master_is_not_split",
 ]
 
 #: Compiled as the production library compiles them (surogate-common: -O3 -fopenmp, default contraction).
@@ -708,6 +709,16 @@ def test_the_row_gather_hook_sits_before_t122s_wait():
     wait = "capturing ? surogate_fork::cpu_step_pipeline::drain_all()"
     # after T92's skip (which only hits a full gather of this version), before T122's wait and every conversion
     assert gnb.index("return; }", gnb.index("mForkStaging->holding(")) < gnb.index(hook) < gnb.index(wait)
+
+
+def test_the_weight_manager_takes_its_declaration_back():
+    """A probe trainer's (T93, T100) declared embedding address must not split a later trainer's master there."""
+    dtor = body(WM, r"DslWeightManager::~DslWeightManager\(")
+    hook = (
+        "if (const auto* e = find_entry_by_name(mEmbeddingName)) "
+        "surogate_fork::cpu_embed_split::undeclare(e->master.Data);"
+    )
+    assert hook in dtor and dtor.index(hook) < dtor.index("release_cuda_resources();")
 
 
 def test_the_forward_names_its_token_ids_around_the_gathers():

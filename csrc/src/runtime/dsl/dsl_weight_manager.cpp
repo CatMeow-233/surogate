@@ -278,6 +278,8 @@ DslWeightManager::DslWeightManager(const Module& module,
 }
 
 DslWeightManager::~DslWeightManager() {
+    // Fork ledger T137: a later trainer's master may get this embedding's address; only a live owner declares it.
+    if (const auto* e = find_entry_by_name(mEmbeddingName)) surogate_fork::cpu_embed_split::undeclare(e->master.Data);
     release_cuda_resources();
 }
 

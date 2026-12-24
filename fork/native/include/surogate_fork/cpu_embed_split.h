@@ -84,8 +84,11 @@ bool enabled();
 // Whether this build's AdamW loops give an element the same bits wherever a call starts (see step 1 above).
 bool loops_qualify();
 
-// The weight manager names the master it gathers row by row; start_step splits only declared masters.
+// The weight manager names the master it gathers row by row; start_step splits only declared masters. Its destructor
+// takes the name back (undeclare), so a master of a later trainer in this process that is allocated at the same
+// address (T93's and T100's probe trainers) is not split.
 void declare(const void* master);
+void undeclare(const void* master);
 [[nodiscard]] bool declared(const void* master);
 [[nodiscard]] bool any_declared();
 

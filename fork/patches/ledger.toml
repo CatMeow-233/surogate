@@ -3820,14 +3820,17 @@ switch = "SUROGATE_FORK_CPU_EMBED_SPLIT=1 (default unset or 0: T122 unchanged); 
 # Everything else waits for both jobs as T122 does. The rest job leaves the worker's OpenMP serial group while it runs
 # (it may run beside T123's host functions). Host gradient writers wait for it: offload_non_block_grads and
 # wait_all_offloads start with drain_all; start_micro_step(0) keeps it running unless T13's upstream memset is on;
-# later micro-steps wait. Hooks: dsl_weight_manager.cpp (include; gather_non_block, before T122's wait),
+# later micro-steps wait. The declaration lives as long as its weight manager: ~DslWeightManager undeclares the
+# embedding master, so a later trainer in the process (T93's and T100's probes come first) whose master gets the freed
+# pinned address is not split (it would stay correct, but its rest job would wait for an on-demand job nothing posts,
+# and the update would stall the forward). Hooks: dsl_weight_manager.cpp (include; gather_non_block, before T122's wait; the destructor),
 # dsl_grad_store.cpp (T122's start_micro_step line now calls drain_for_micro_step; drain_all at the top of
 # offload_non_block_grads and wait_all_offloads), compiled_ops_execute_forward.cpp (include; the ForwardIds scope).
 # Estimate (model.py, not measured): Qwen3-8B GA=1 16384 tokens FP32 moments -0.21 s a step (8.34 -> 8.13 s at 150 TF,
 # 7.47 -> 7.27 s at 180 TF; -0.18..-0.25 s for DRAM 75..55 GB/s; 2-11% of the rows read); the tied 4B and the 8-bit
 # state gain nothing. Memory: host one byte per embedding row; no second gradient buffer; no device memory. CPU proof:
-# test_cpu_step_overlap.py, 13 host checks (12 against upstream's loop, one of the lines that say why nothing was split; the host program's stderr is checked too) (BF16/FP32 masters, 1-4 threads, posts before and
-# after the rows ran, no forward, an error in a later slot, only declared masters) plus pins of the hooks. GPU test
+# test_cpu_step_overlap.py, 14 host checks (13 against upstream's loop, one of the lines that say why nothing was split; the host program's stderr is checked too) (BF16/FP32 masters, 1-4 threads, posts before and
+# after the rows ran, no forward, an error in a later slot, only declared masters, an undeclared master) plus pins of the hooks. GPU test
 # test-fork-embed-split.cu ([embed-split]) compiled for sm_120a, not run. GPU-unverified. Not built from the same
 # package: T138 (GPU-resident optimizer state for the first blocks) and T139 (speculative unclipped update into a second
 # state set), see fork/docs/performance.md "cpu_training 的 embedding 更新拆成两半（T137）".

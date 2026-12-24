@@ -3105,7 +3105,7 @@ T38 的 8-bit 状态（10.25 B/参数）时：8B GA=4 基线 8.61 s，T121+T122+
 
 ### 做了什么
 
-1. 权重管理器第一次为主 embedding（不 tied、`cpu_training`、不分片、不在捕获中）走 `gather_non_block` 时，把它的 master 登记为“可按行收集”（`cpu_embed_split::declare`）。之后每一步 `start_step` 遇到这个槽，若是 FP32 矩（T38 的 8-bit 状态按组量化，组会跨行，不拆）、二维、且循环满足上面的 ISA 条件，就做两个任务，调用的仍是上游为这个槽选的那个函数（`prepare_fp32_range`：同样的 dtype 分支，只是带元素偏移）：
+1. 权重管理器第一次为主 embedding（不 tied、`cpu_training`、不分片、不在捕获中）走 `gather_non_block` 时，把它的 master 登记为“可按行收集”（`cpu_embed_split::declare`）；权重管理器析构时撤回登记（`undeclare`），所以同一进程里后来的训练器（T93、T100 先建的探测训练器之后）分到同一个 pinned 地址的 master 不会被拆。之后每一步 `start_step` 遇到这个槽，若是 FP32 矩（T38 的 8-bit 状态按组量化，组会跨行，不拆）、二维、且循环满足上面的 ISA 条件，就做两个任务，调用的仍是上游为这个槽选的那个函数（`prepare_fp32_range`：同样的 dtype 分支，只是带元素偏移）：
    - 行任务：不在默认顺序里，只有读者等它时才运行；
    - 余下任务：标为“推迟”，排在默认顺序的最后，而且行任务没跑之前不会被默认顺序选中（除非有读者等它）。
 2. 前向的 `gather_forward_non_block_weights` 从请求的 `token_ids` 拷贝（主机 → 设备、int32、大小相同）取出这一步前向的主机 id 与设备 id，在它的 gather 期间放在本线程上（`ForwardIds`）。embedding 的 gather 先把主机 id 交给拆分（`post_ids`）：行任务还没开始时这些 id 并入行集合 S 并被接受；之后只有全部 id 都已在 S 中才接受。接受后只等行任务（`wait_master_but_deferred`），行任务按升序更新 S 的每一行；然后一个 kernel 按设备 id 从映射的 pinned master 读这些行写进 work 缓冲（dtype 转换与 `convert_dtype` 是同一个表达式 `static_cast<Dst>(src)`）。被拒的 id、没有主机 id 的前向（例如 decode）、master 不是映射内存，以及其他读者（`get_master`、checkpoint、tied head、导出），都走原来的路：等两个任务都做完再整表转换。

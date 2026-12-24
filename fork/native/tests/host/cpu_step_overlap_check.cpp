@@ -1213,6 +1213,29 @@ int run_checks() {
         if (split) return std::string("an undeclared embedding was split");
         return jobs == r.checkpoint.slots().size() ? std::string() : std::string("job count");
     });
+    check("an_undeclared_master_is_not_split", [] {
+        // The weight manager's destructor undeclares its embedding: a later trainer's master at that address stays whole
+        Model base(2, 64, ETensorDType::BF16, ETensorDType::BF16, false, 6);
+        Run r{base.clone(), {}, {}};
+        r.checkpoint.initialize(r.state, r.model->params(), ck::Codec::kFp32);
+        const void* emb = r.model->master_of("embedding").Data;
+        es::declare(emb);
+        if (!es::declared(emb)) return std::string("not declared");
+        es::undeclare(emb);
+        es::undeclare(nullptr);
+        if (es::declared(emb)) return std::string("still declared");
+        pl::UpdatePipeline p(&r);
+        pl::start_step(
+            p,
+            r.checkpoint,
+            r.state,
+            [&](const std::string& n) -> Tensor& { return r.model->master_of(n); },
+            [&](const std::string& n) -> const Tensor& { return r.model->grad_of(n); },
+            hyper_for(1));
+        const bool split = es::registered(emb) != nullptr;
+        p.drain();
+        return split ? std::string("an undeclared master was split") : std::string();
+    });
 
     return g_failures;
 }
