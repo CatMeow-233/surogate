@@ -3733,7 +3733,7 @@ conflict_history = []
 [[topic]]
 id = "T134"
 title = "LM head: a trainable head's weight gradient in the forward chunk loop too (extends T107 forward_grad)"
-commits = ["ade425d4"]
+commits = ["ade425d4", "17c38d74"]
 switch = "SUROGATE_FORK_LMHEAD_HEAD_DW=1 (default unset or 0: a trainable head keeps upstream's recomputing backward); needs SUROGATE_FORK_LMHEAD_GRAD=forward_grad and throws std::invalid_argument without it, with SUROGATE_FULLSTEP_GRAPH_MODE=fwd or with any value but 0 and 1; read once per process, at the first forward request. Applies where T107 forward_grad applies (train_step_graphed's full-step capture, SFT's constant d_loss, no per-token temperatures, no FP8 LM head: never under fp8-hybrid unless SUROGATE_DISABLE_FP8_LMHEAD=1, one eager backward before) and in addition only on one GPU with gradients neither streamed nor offloaded (no cpu_training) and not LoRA-only. Bit-identical by construction (the same dW calls in the same order on the same buffer), on the GEMM-reproducibility premise of T107; not confirmed on a GPU; off by default until the owner has measured it, because it moves upstream's micro-step-0 zeroing"
 # Roadmap gap item (full fine-tuning, T10's tied head): T107 refused forward_grad and reuse for a trainable head, so
 # its backward recomputed every chunk's logits GEMM (2 V C T flops). Under the switch the forward also issues each
