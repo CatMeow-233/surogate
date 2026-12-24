@@ -5,8 +5,10 @@
 // width - 1 of Qwen3-8B's query group (128 wide, 32 query heads over 8) or Qwen3.5-9B's (256 wide, 16 over 4), first
 // with the split off (upstream's launch, surogate_fork::prompt_kv_split::set_mode_for_tests(kOff)), then with the
 // wave rule, eagerly and as a CUDA graph captured at a short history and replayed at the case's:
-//   - the census (split_launches) moves by one for every split call where the rule takes the shape on this card and
-//     by none where it does not, so a split that silently declined cannot pass as upstream's bits;
+//   - the census (split_launches) moves by exactly the count the wave rule gives the shape on this card (choose_splits
+//     on ceil(width / 64) x heads tiles and SM count x 2 slots: one eager and one captured split call where it splits,
+//     none where it does not), so a split that silently declined (workspace, residency, attributes: the declines
+//     census names the reason) fails instead of passing as upstream's bits;
 //   - a history the device rule does not split (below max(4096, 4 x width) keys) gives upstream's bits exactly: the
 //     last piece walks the whole range and writes the output, the other pieces and the combine return;
 //   - a history it splits stays within the bound against attention in float64 over the cache's own keys and values
@@ -62,7 +64,18 @@ struct Errors {
     double rms() const { return count ? std::sqrt(sum2 / count) : 0.0; }
 };
 
-int run_case(const Case& c, bool bench) {
+// CTAs a SM of the e4m3 Q K^T prompt kernel at head dim 128 and 256 (ptxas: at most 254 registers under
+// __launch_bounds__(128, 2), at most 49,408 B of dynamic shared memory with the carveout at its maximum).
+constexpr int kCtasPerSm = 2;
+constexpr int kQueryTile = 64;  // kGqaPrefillBr
+
+std::uint64_t declined() {
+    std::uint64_t n = 0;
+    for (const auto& d : ks::declines) n += d.load();
+    return n;
+}
+
+int run_case(const Case& c, int sms, cudaStream_t stream, bool bench) {
     const int keys = c.history + c.width;
     const int pages = (keys + kPagedKVPageSize - 1) / kPagedKVPageSize;
     DeviceArena arena(std::size_t{1} << 30);
@@ -107,8 +120,6 @@ int run_case(const Case& c, bool bench) {
     WorkspaceArena scratch(std::max<std::size_t>(256, ops::gqa_attention_history_workspace_capacity_bytes(
                                                           c.dim, c.heads, c.kv_heads, cache.dtype, envelope, 1,
                                                           c.width, c.width)));
-    cudaStream_t stream;
-    CUDA_CHECK(cudaStreamCreate(&stream));
     const auto set_positions = [&](int base) {
         std::vector<int> pos(c.width);
         for (int i = 0; i < c.width; ++i) pos[i] = base + i;
@@ -126,6 +137,14 @@ int run_case(const Case& c, bool bench) {
 
     int failures = 0;
     const bool splits_here = c.history >= std::max(ks::kMinHistoryKeys, ks::kHistoryPerWidth * c.width);
+    // What the host rule takes for this shape on this card: one split call eager and one in the graph, or none.
+    const long long tiles = static_cast<long long>((c.width + kQueryTile - 1) / kQueryTile) * c.heads;
+    const long long slots = static_cast<long long>(sms) * kCtasPerSm;
+    const int pieces = ks::choose_splits(ks::kAuto, tiles, slots, c.width, c.heads, c.dim);
+    const std::uint64_t expected = pieces > 1 ? 1 : 0;
+    // On the RTX 5090 (170 SMs) both models' 512-wide chunks behind 32K keys split: the cases the card measures.
+    failures += sms == 170 && c.history == 32768 && c.width == 512 && expected != 1;
+    const std::uint64_t declined_before = declined();
     set_positions(c.history);
     ks::set_mode_for_tests(ks::kOff);
     const std::uint64_t before_off = ks::split_launches.load();
@@ -150,8 +169,11 @@ int run_case(const Case& c, bool bench) {
     CUDA_CHECK(cudaGraphLaunch(exec, stream));
     const auto replay = fetch();
     const std::uint64_t captured_launches = ks::split_launches.load() - before_on - eager_launches;
+    const std::uint64_t declines_here = declined() - declined_before;
     failures += replay != split;
-    failures += captured_launches != eager_launches;
+    failures += eager_launches != expected;
+    failures += captured_launches != expected;
+    failures += declines_here != 0;
 
     // Errors against float64 over the cache's keys, on sampled (token, head) rows.
     Errors up, sp;
@@ -202,16 +224,18 @@ int run_case(const Case& c, bool bench) {
         }
     }
     bool ok_bits = true, ok_bound = true;
-    if (!splits_here || eager_launches == 0) {
+    if (!splits_here || expected == 0) {
         ok_bits = split == upstream;
     } else {
         ok_bound = sp.max <= 1.5 * up.max + 4e-3 && sp.rms() <= 1.1 * up.rms() + 1e-3;
     }
     failures += !ok_bits + !ok_bound;
-    std::printf("%s history=%d width=%d split_calls eager=%llu captured=%llu device_split=%d bits_equal=%d "
-                "max_err off=%.3e on=%.3e rms off=%.3e on=%.3e replay_equal=%d %s\n",
-                c.name, c.history, c.width, static_cast<unsigned long long>(eager_launches),
-                static_cast<unsigned long long>(captured_launches), splits_here ? 1 : 0, split == upstream ? 1 : 0,
+    std::printf("%s history=%d width=%d pieces=%d (tiles=%lld slots=%lld) split_calls expected=%llu eager=%llu "
+                "captured=%llu declines=%llu device_split=%d bits_equal=%d max_err off=%.3e on=%.3e rms off=%.3e "
+                "on=%.3e replay_equal=%d %s\n",
+                c.name, c.history, c.width, pieces, tiles, slots, static_cast<unsigned long long>(expected),
+                static_cast<unsigned long long>(eager_launches), static_cast<unsigned long long>(captured_launches),
+                static_cast<unsigned long long>(declines_here), splits_here ? 1 : 0, split == upstream ? 1 : 0,
                 up.max, sp.max, up.rms(), sp.rms(), replay == split ? 1 : 0, failures ? "FAIL" : "ok");
 
     if (bench) {
@@ -238,7 +262,6 @@ int run_case(const Case& c, bool bench) {
     ks::set_mode_for_tests(ks::kInvalid - 1);
     CUDA_CHECK(cudaGraphExecDestroy(exec));
     CUDA_CHECK(cudaGraphDestroy(graph));
-    CUDA_CHECK(cudaStreamDestroy(stream));
     return failures;
 }
 
@@ -252,6 +275,13 @@ int main(int argc, char** argv) {
     try {
         // Parse the environment once (an invalid value throws, an on value prints the log line) before the hook.
         (void)ks::mode();
+        int device = 0, sms = 0;
+        CUDA_CHECK(cudaGetDevice(&device));
+        CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
+        // One stream for every case: the split keeps a workspace a stream for at most kMaxStreams streams, so a
+        // stream a case would stop splitting past that count.
+        cudaStream_t stream;
+        CUDA_CHECK(cudaStreamCreate(&stream));
         int failures = 0;
         const Case cases[] = {
             {"qwen3-8b", 128, 32, 8, 1000, 512},    // short history: not split on the device, upstream's bits
@@ -263,7 +293,8 @@ int main(int argc, char** argv) {
             {"qwen3.5-9b", 256, 16, 4, 32768, 512},
             {"qwen3.5-9b", 256, 16, 4, 2048, 512},
         };
-        for (const Case& c : cases) failures += run_case(c, bench);
+        for (const Case& c : cases) failures += run_case(c, sms, stream, bench);
+        CUDA_CHECK(cudaStreamDestroy(stream));
         std::printf("prompt KV split: %s\n", failures ? "FAIL" : "PASS");
         return failures != 0;
     } catch (const std::exception& error) {

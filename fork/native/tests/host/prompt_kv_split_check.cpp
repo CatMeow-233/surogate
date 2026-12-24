@@ -4,6 +4,7 @@
 // Host check of the prompt attention KV split (ledger T142), compiled from the real header
 // (fork/native/include/surogate_fork/prompt_kv_split.h) by fork/patches/tests/native/test_prompt_kv_split.py.
 //
+//   * the decline and launch notes (counted, printed once each to stderr);
 //   * the switch parser and the wave rule on the Qwen3-8B and Qwen3.5-9B shapes (fixtures printed as `rule ...`);
 //   * piece_of: the pieces of every CTA cover the unsplit range exactly, in order, none empty, each starting with a
 //     block all of whose keys every query of the chunk sees; a history that does not split leaves the last piece the
@@ -107,6 +108,26 @@ void check_mode(const char* value) {
     ks::set_mode_for_tests(4);
     expect(ks::mode() == 4, "the test hook overrides");
     ks::set_mode_for_tests(ks::kInvalid - 1);
+}
+
+// The log lines that tell a split that ran from one that declined: each decline reason counted every time and printed
+// once, the first split grid printed once (the test reads stderr for the counts of lines).
+void check_notes() {
+    for (int why = 0; why < ks::kDeclineCount; ++why) {
+        for (int other = why + 1; other < ks::kDeclineCount; ++other) {
+            expect(std::string(ks::decline_reason(why)) != ks::decline_reason(other), "the reasons differ");
+        }
+    }
+    ks::note_decline(ks::kDeclineAlloc);
+    ks::note_decline(ks::kDeclineAlloc);
+    ks::note_decline(ks::kDeclineResidency);
+    ks::note_decline(ks::kDeclineCount);  // out of range: ignored
+    ks::note_decline(-1);
+    expect(ks::declines[ks::kDeclineAlloc].load() == 2, "every decline is counted");
+    expect(ks::declines[ks::kDeclineResidency].load() == 1, "a decline counts under its reason");
+    expect(ks::declines[ks::kDeclineCapture].load() == 0, "other reasons stay at zero");
+    ks::note_launched(5, 256, 340);
+    ks::note_launched(3, 512, 340);
 }
 
 void check_rule() {
@@ -260,6 +281,7 @@ void check_empty_pieces() {
 int main(int argc, char** argv) {
     check_mode(argc > 1 ? argv[1] : nullptr);
     check_parser();
+    check_notes();
     check_rule();
     check_pieces();
     check_empty_pieces();

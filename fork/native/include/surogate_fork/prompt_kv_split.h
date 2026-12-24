@@ -33,7 +33,15 @@
 //
 // Switch SUROGATE_FORK_SERVE_GQA_PROMPT_KV_SPLIT: unset, empty or 0 off (upstream's kernel and launch, unchanged);
 // 1 the wave rule above; 2..8 that many pieces whenever the workspace holds them (for A/B runs on the card); anything
-// else throws std::invalid_argument naming the variable at the first prompt launch over an e4m3 or bf16 cache.
+// else throws std::invalid_argument naming the variable. mode() parses it; the serve engine calls it in its
+// constructor (csrc/src/serve/runtime/engine/engine.cpp, before any weights load), so a bad value stops the engine
+// whatever its cache dtype or prompt route; outside an engine (op tests) the first dense e4m3 Q K^T prompt launch
+// parses it.
+//
+// Log lines (stderr, each once per process): kLogFormat when the switch parses on; kLaunchedFormat at the first split
+// grid actually launched (the card's b_expect reads this one: a switch that is on but never splits proves nothing);
+// kDeclineFormat once per reason (Decline) when an eligible launch falls back to upstream's for a reason other than
+// the shape (no workspace, the attribute call, the residency check).
 
 #pragma once
 
@@ -66,6 +74,55 @@ inline constexpr int kHistoryPerWidth = 4;
 inline constexpr int kMaxCostTenths = 9;
 inline constexpr std::size_t kWorkspaceBytes = std::size_t{64} << 20;
 inline constexpr int kMaxStreams = 8;
+
+inline constexpr const char* kLaunchedFormat =
+    "gqa prompt KV split (ledger T142): first split grid launched (%d pieces, %lld tiles on %lld slots)\n";
+inline constexpr const char* kDeclineFormat =
+    "gqa prompt KV split (ledger T142): an eligible launch runs unsplit: %s (printed once)\n";
+
+/// Why an eligible launch fell back to upstream's, other than the wave rule keeping one piece.
+enum Decline : int {
+    kDeclineCapture = 0,  // captured on a stream that has had no eager eligible launch (no workspace yet)
+    kDeclineStreams,      // kMaxStreams streams already hold a workspace
+    kDeclineAlloc,        // the workspace allocation failed (the stream stays without one)
+    kDeclineAttribute,    // setting the split kernel's shared-memory attributes failed
+    kDeclineResidency,    // the split instance's CTAs a SM differ from the unsplit one's, or cannot be queried
+    kDeclineCount
+};
+
+inline const char* decline_reason(int why) {
+    switch (why) {
+        case kDeclineCapture: return "captured on a stream with no workspace (no eager eligible launch on it before)";
+        case kDeclineStreams: return "every one of the streams a process may give a workspace already has one";
+        case kDeclineAlloc: return "the 64 MiB workspace allocation failed";
+        case kDeclineAttribute: return "setting the split kernel's shared-memory attributes failed";
+        case kDeclineResidency: return "the split kernel's CTAs a SM differ from the unsplit kernel's";
+        default: return "unknown";
+    }
+}
+
+/// Census of declines by reason (every occurrence), read by the GPU test for its diagnosis.
+inline std::atomic<std::uint64_t> declines[kDeclineCount] = {};
+
+/// Counts a decline and prints kDeclineFormat the first time `why` occurs in the process.
+inline void note_decline(int why) {
+    static std::atomic<bool> printed[kDeclineCount] = {};
+    if (why < 0 || why >= kDeclineCount) {
+        return;
+    }
+    declines[why].fetch_add(1, std::memory_order_relaxed);
+    if (!printed[why].exchange(true, std::memory_order_relaxed)) {
+        std::fprintf(stderr, kDeclineFormat, decline_reason(why));
+    }
+}
+
+/// Prints kLaunchedFormat at the first split grid launched in the process.
+inline void note_launched(int splits, long long tiles, long long slots) {
+    static std::atomic<bool> printed{false};
+    if (!printed.exchange(true, std::memory_order_relaxed)) {
+        std::fprintf(stderr, kLaunchedFormat, splits, tiles, slots);
+    }
+}
 
 /// The switch as parsed: kOff, kAuto, a fixed piece count 2..kMaxSplits, or kInvalid.
 inline constexpr int kOff = 0;

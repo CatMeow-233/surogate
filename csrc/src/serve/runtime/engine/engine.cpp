@@ -15,6 +15,7 @@
 #include "core/unified_memory.h"
 #include "runtime/engine/concurrent_executor.h"
 #include "targets/registry.h"
+#include "surogate_fork/prompt_kv_split.h" // fork ledger T142
 
 #include <cstdio>
 #include <cstdlib>
@@ -196,6 +197,7 @@ public:
     explicit Impl(EngineOptions engine_options)
         : options(with_memory_limit(normalized_device(std::move(engine_options)))),
           device(options.device) {
+        (void)surogate_fork::prompt_kv_split::mode(); // fork ledger T142: a bad value throws here, before any load
         if (!options.borrowed_weights.empty() && !options.devices.empty()) {
             throw std::invalid_argument("borrowed weights currently require a single device");
         }

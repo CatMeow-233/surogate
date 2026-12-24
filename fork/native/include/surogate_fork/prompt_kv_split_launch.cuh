@@ -47,18 +47,26 @@ inline bool capturing(cudaStream_t stream) {
 }
 
 /// `stream`'s workspace, allocated at its first call outside a capture; under a capture only an existing one.
-inline float* stream_workspace(cudaStream_t stream) {
+/// nullptr with `why` (a Decline) when there is none.
+inline float* stream_workspace(cudaStream_t stream, int& why) {
     auto& state = sinfer::ops::engine_slot<sinfer::ops::detail::DevicePlaneStates<Workspaces>>().current();
     const std::lock_guard<std::mutex> lock(state.mutex);
     const auto found = state.by_stream.find(stream);
     if (found != state.by_stream.end()) {
+        why = kDeclineAlloc;
         return found->second ? static_cast<float*>(found->second->base()) : nullptr;
     }
-    if (capturing(stream) || static_cast<int>(state.by_stream.size()) >= kMaxStreams) {
+    if (capturing(stream)) {
+        why = kDeclineCapture;
+        return nullptr;
+    }
+    if (static_cast<int>(state.by_stream.size()) >= kMaxStreams) {
+        why = kDeclineStreams;
         return nullptr;
     }
     auto& buffer = state.by_stream[stream];
     buffer = sinfer::ops::detail::try_plane_storage(kWorkspaceBytes);
+    why = kDeclineAlloc;
     return buffer ? static_cast<float*>(buffer->base()) : nullptr;
 }
 
@@ -126,7 +134,9 @@ __global__ void __launch_bounds__(HeadDim / 2) combine_kernel(Args args, const s
 /// kernel arguments `kernel_args...` and the workspace appended, then the combine. False, launching nothing, when the
 /// switch is off, the launch is not `eligible` (the caller's sliding window or image block), the stream holds no
 /// workspace, the split kernel's residency differs from `unsplit_kernel`'s (the
-/// wave rule assumes one), or the rule keeps one piece. The caller passes only dense (not QSA) launches.
+/// wave rule assumes one), or the rule keeps one piece. The caller passes only dense (not QSA) launches. Each decline
+/// other than the switch, the eligibility and the rule is counted and printed once by reason (note_decline); the
+/// first split grid prints kLaunchedFormat.
 template <int HeadDim, int BlockKeys, typename Metadata, typename SplitKernel, typename UnsplitKernel,
           typename... KernelArgs>
 bool try_launch(SplitKernel* split_kernel, UnsplitKernel* unsplit_kernel, dim3 grid, int threads, int bytes,
@@ -138,8 +148,10 @@ bool try_launch(SplitKernel* split_kernel, UnsplitKernel* unsplit_kernel, dim3 g
     }
     // Every eligible eager launch makes sure its stream holds the workspace, whatever its shape, so a graph captured
     // after an eager chunk on the stream (the serve engine's warm-up) splits the shapes the rule splits.
-    float* base = detail::stream_workspace(stream);
+    int why = kDeclineCount;
+    float* base = detail::stream_workspace(stream, why);
     if (base == nullptr) {
+        note_decline(why);
         return false;
     }
     const int q_heads = static_cast<int>(grid.y);
@@ -148,17 +160,19 @@ bool try_launch(SplitKernel* split_kernel, UnsplitKernel* unsplit_kernel, dim3 g
         sinfer::ops::set_func_attribute_per_device(split_kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
                                                    cudaSharedmemCarveoutMaxShared) != cudaSuccess) {
         (void)cudaGetLastError();
+        note_decline(kDeclineAttribute);
         return false;
     }
     const auto [split_per_sm, sms] = detail::residency(split_kernel, threads, bytes);
     const auto [unsplit_per_sm, unused] = detail::residency(unsplit_kernel, threads, bytes);
     (void)unused;
     if (split_per_sm <= 0 || split_per_sm != unsplit_per_sm) {
+        note_decline(kDeclineResidency);
         return false;
     }
     const long long tiles = static_cast<long long>(grid.x) * grid.y;
-    const int splits = choose_splits(requested, tiles, static_cast<long long>(split_per_sm) * sms, width, q_heads,
-                                     HeadDim);
+    const long long slots = static_cast<long long>(split_per_sm) * sms;
+    const int splits = choose_splits(requested, tiles, slots, width, q_heads, HeadDim);
     if (splits < 2) {
         return false;
     }
@@ -172,6 +186,7 @@ bool try_launch(SplitKernel* split_kernel, UnsplitKernel* unsplit_kernel, dim3 g
         <<<dim3(static_cast<unsigned>(width), grid.y), HeadDim / 2, 0, stream>>>(args, positions, metadata, width,
                                                                                  BlockKeys, out);
     split_launches.fetch_add(1, std::memory_order_relaxed);
+    note_launched(splits, tiles, slots);
     return true;
 }
 

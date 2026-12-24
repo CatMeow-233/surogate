@@ -28,6 +28,7 @@ LAUNCH = INCLUDE / "surogate_fork/prompt_kv_split_launch.cuh"
 CHECK = REPO / "fork/native/tests/host/prompt_kv_split_check.cpp"
 KERNEL = REPO / "csrc/src/serve/ops/kernel/gqa_attention_prefill_bf16.cuh"
 LAUNCHER = REPO / "csrc/src/serve/ops/launcher/gqa_attention_prefill.cu"
+ENGINE = REPO / "csrc/src/serve/runtime/engine/engine.cpp"
 GPU_TEST = REPO / "fork/native/tests/test-fork-prompt-kv-split.cpp"
 CMAKE = REPO / "fork/native/cmake/fork_native.cmake"
 CATALOG = REPO / "fork/card/experiments.toml"
@@ -73,6 +74,16 @@ def test_the_switch_is_read_once_and_bad_values_throw(probe, value):
     run = run_probe(probe, value)
     logged = "gqa prompt KV split (ledger T142): on" in run.stderr
     assert logged == (value in ("1", "5")), run.stderr
+
+
+def test_declines_and_the_first_split_are_logged_once(probe):
+    err = run_probe(probe).stderr.splitlines()
+    declined = [line for line in err if line.startswith("gqa prompt KV split (ledger T142): an eligible launch runs unsplit: ")]
+    assert len(declined) == 2, err
+    assert "workspace allocation failed" in declined[0] and "residency" not in declined[0]
+    assert "CTAs a SM differ" in declined[1]
+    launched = [line for line in err if line.startswith("gqa prompt KV split (ledger T142): first split grid launched")]
+    assert launched == ["gqa prompt KV split (ledger T142): first split grid launched (5 pieces, 256 tiles on 340 slots)"]
 
 
 def test_the_wave_rule_fixtures(probe):
@@ -133,10 +144,20 @@ def test_the_combine_and_launch_follow_the_device_rule():
     text = collapse(LAUNCH.read_text(encoding="utf-8"))
     assert "if (!live(positions[0], width, args.splits, block_keys) || token >= metadata.valid_tokens(width)) { return; }" in text
     assert "if (requested == kOff || !eligible || grid.z != 1 || width <= 0) { return false; }" in text
-    assert "split_per_sm <= 0 || split_per_sm != unsplit_per_sm" in text
+    assert "split_per_sm <= 0 || split_per_sm != unsplit_per_sm) { note_decline(kDeclineResidency); return false; }" in text
+    # every fallback other than the switch, the eligibility and the rule is counted and logged by reason
+    assert "if (base == nullptr) { note_decline(why); return false; }" in text
+    assert "(void)cudaGetLastError(); note_decline(kDeclineAttribute); return false; }" in text
+    for why in ("kDeclineCapture", "kDeclineStreams", "kDeclineAlloc"):
+        assert f"why = {why};" in text, why
+    # the launched line follows the census, only after both kernels are launched
+    assert text.index("combine_kernel<HeadDim, Metadata> <<<") < text.index("split_launches.fetch_add(1") < text.index(
+        "note_launched(splits, tiles, slots); return true;"
+    )
     # the workspace is asked before the shape rule, so an eager chunk allocates it for later captures
-    assert text.index("detail::stream_workspace(stream)") < text.index("choose_splits(")
-    assert "if (capturing(stream) || static_cast<int>(state.by_stream.size()) >= kMaxStreams) { return nullptr; }" in text
+    assert text.index("detail::stream_workspace(stream, why)") < text.index("choose_splits(")
+    assert "if (capturing(stream)) { why = kDeclineCapture; return nullptr; }" in text
+    assert "if (static_cast<int>(state.by_stream.size()) >= kMaxStreams) { why = kDeclineStreams; return nullptr; }" in text
     header = collapse(HEADER.read_text(encoding="utf-8"))
     assert 'kSwitch = "SUROGATE_FORK_SERVE_GQA_PROMPT_KV_SPLIT"' in header
 
@@ -148,7 +169,37 @@ def test_the_gpu_test_is_built_and_checks_the_census():
     gpu = collapse(GPU_TEST.read_text(encoding="utf-8"))
     assert "ks::split_launches.load()" in gpu
     assert "failures += replay != split;" in gpu
-    assert "ok_bits = split == upstream;" in gpu
+    # the census is held to what the wave rule takes for the shape on this card, eager and captured, with no decline
+    assert (
+        "const long long tiles = static_cast<long long>((c.width + kQueryTile - 1) / kQueryTile) * c.heads; "
+        "const long long slots = static_cast<long long>(sms) * kCtasPerSm; "
+        "const int pieces = ks::choose_splits(ks::kAuto, tiles, slots, c.width, c.heads, c.dim); "
+        "const std::uint64_t expected = pieces > 1 ? 1 : 0;"
+    ) in gpu
+    assert "failures += eager_launches != expected; failures += captured_launches != expected;" in gpu
+    assert "failures += declines_here != 0;" in gpu
+    assert "failures += sms == 170 && c.history == 32768 && c.width == 512 && expected != 1;" in gpu
+    assert "CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));" in gpu
+    # upstream's bits only where the device or the host rule does not split, never because the split declined
+    assert "if (!splits_here || expected == 0) { ok_bits = split == upstream; }" in gpu
+    assert "eager_launches == 0" not in gpu
+    # one stream for all cases (the workspace serves at most kMaxStreams streams)
+    assert gpu.count("cudaStreamCreate(") == 1
+    assert "run_case(c, sms, stream, bench)" in gpu
+    assert "constexpr int kQueryTile = 64;" in gpu
+
+
+def test_the_engine_refuses_a_bad_value_at_construction():
+    engine = ENGINE.read_text(encoding="utf-8")
+    assert '#include "surogate_fork/prompt_kv_split.h" // fork ledger T142' in engine
+    ctor = engine[engine.index("explicit Impl(EngineOptions engine_options)") :]
+    ctor = ctor[: ctor.index("options.ops_context = &ops_context;")]
+    assert ctor.index("(void)surogate_fork::prompt_kv_split::mode(); // fork ledger T142") < ctor.index(
+        "borrowed weights currently require a single device"
+    )
+    # the Q-tile height the GPU test assumes is upstream's
+    common = (REPO / "csrc/src/serve/ops/kernel/gqa_attention_prefill_common.cuh").read_text(encoding="utf-8")
+    assert re.search(r"inline constexpr int kGqaPrefillBr\s*=\s*64;", common)
 
 
 def test_docs_ledger_and_card():
@@ -160,6 +211,7 @@ def test_docs_ledger_and_card():
     assert set(topic["files"]) == {
         "csrc/src/serve/ops/kernel/gqa_attention_prefill_bf16.cuh",
         "csrc/src/serve/ops/launcher/gqa_attention_prefill.cu",
+        "csrc/src/serve/runtime/engine/engine.cpp",
     }
     for path in topic["fork_files"] + topic["tests"]:
         assert (REPO / path).exists(), path
@@ -170,3 +222,5 @@ def test_docs_ledger_and_card():
     assert experiments
     for experiment in experiments:
         assert experiment.get("b_expect") and experiment.get("refute"), experiment["id"]
+        # the card counts a run only when a split grid was launched, not when the switch merely parsed on
+        assert any("first split grid launched" in pattern for pattern in experiment["b_expect"]), experiment["id"]
