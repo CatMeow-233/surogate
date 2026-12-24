@@ -768,7 +768,7 @@ excluded = [
     "T126（混合轮的 prompt 窗口按积压定，容差类）：一个用户时没有既有解码行又有待算 prompt 的轮",
     "T127（有界 top-128 采样）与 T128（不截断的整词表一行拆给几个 CTA）：逐位相同，但只作用于温度 > 0 的宽采样行与不截断的行；这里的客户端是贪心的，开着只多几次 launch",
     "T144（GDN 融合 prefill 按 value 行分成两条）：逐位相同，但只作用于融合路线；5090 上默认走 staged 路线，SUROGATE_SERVE_GDN_PREFILL=fused 与 staged 结果不同，不放进 profile，所以开关在这一行没有作用；单独测在 T144-*",
-    "T141（FP8 块缩放 GEMM 的 stream-K）：结果不同类（被切开的 tile 的 FP32 和分段相加，BF16 可能差最后一位），不放进逐位相同的一行；只作用于 sm_12x 上块缩放 FP8 权重的 512 token 以上 prompt 轮；单独测在 T141-*",
+    "T141（FP8 块缩放 GEMM 的 stream-K）：结果不同类（被切开的 tile 的 FP32 和分段相加，BF16 多数差一个 ulp，抵消的输出可差很多 ulp，在 FP32 重新结合的上界之内），不放进逐位相同的一行；只作用于 sm_12x 上块缩放 FP8 权重的 512 token 以上 prompt 轮；单独测在 T141-*",
     "T136（decode 图 executable 的 LRU）：只作用于没有草稿头的引擎，这一行是 MTP",
 ]
 priority = 1
@@ -805,7 +805,7 @@ excluded = [
     "T126（混合轮的 prompt 窗口按积压定，容差类）：一个用户时没有既有解码行又有待算 prompt 的轮",
     "T127（有界 top-128 采样）与 T128（不截断的整词表一行拆给几个 CTA）：逐位相同，但只作用于温度 > 0 的宽采样行与不截断的行；这里的客户端是贪心的，开着只多几次 launch",
     "T144（GDN 融合 prefill 按 value 行分成两条）：逐位相同，但只作用于融合路线；5090 上默认走 staged 路线，SUROGATE_SERVE_GDN_PREFILL=fused 与 staged 结果不同，不放进 profile，所以开关在这一行没有作用；单独测在 T144-*",
-    "T141（FP8 块缩放 GEMM 的 stream-K）：结果不同类（被切开的 tile 的 FP32 和分段相加，BF16 可能差最后一位），不放进逐位相同的一行；只作用于 sm_12x 上块缩放 FP8 权重的 512 token 以上 prompt 轮；单独测在 T141-*",
+    "T141（FP8 块缩放 GEMM 的 stream-K）：结果不同类（被切开的 tile 的 FP32 和分段相加，BF16 多数差一个 ulp，抵消的输出可差很多 ulp，在 FP32 重新结合的上界之内），不放进逐位相同的一行；只作用于 sm_12x 上块缩放 FP8 权重的 512 token 以上 prompt 轮；单独测在 T141-*",
     "T136（decode 图 executable 的 LRU）：只作用于没有草稿头的引擎，这一行是 MTP",
 ]
 priority = 2
@@ -844,7 +844,7 @@ excluded = [
     "T126（混合轮的 prompt 窗口按积压定，容差类）：一个用户时没有既有解码行又有待算 prompt 的轮",
     "T127（有界 top-128 采样）与 T128（不截断的整词表一行拆给几个 CTA）：逐位相同，但只作用于温度 > 0 的宽采样行与不截断的行；这里的客户端是贪心的，开着只多几次 launch",
     "T144（GDN 融合 prefill 按 value 行分成两条）：逐位相同，但只作用于融合路线；5090 上默认走 staged 路线，SUROGATE_SERVE_GDN_PREFILL=fused 与 staged 结果不同，不放进 profile，所以开关在这一行没有作用；单独测在 T144-*",
-    "T141（FP8 块缩放 GEMM 的 stream-K）：结果不同类（被切开的 tile 的 FP32 和分段相加，BF16 可能差最后一位），不放进逐位相同的一行；只作用于 sm_12x 上块缩放 FP8 权重的 512 token 以上 prompt 轮；单独测在 T141-*",
+    "T141（FP8 块缩放 GEMM 的 stream-K）：结果不同类（被切开的 tile 的 FP32 和分段相加，BF16 多数差一个 ulp，抵消的输出可差很多 ulp，在 FP32 重新结合的上界之内），不放进逐位相同的一行；只作用于 sm_12x 上块缩放 FP8 权重的 512 token 以上 prompt 轮；单独测在 T141-*",
     "T136（decode 图 executable 的 LRU）：只作用于没有草稿头的引擎，这一行是 MTP",
 ]
 priority = 3
@@ -880,7 +880,7 @@ excluded = [
     "T124（同一 prompt 同时到达的请求只 prefill 一次，容差类）：要前缀复用，serve-board 用 --no-prefix-reuse",
     "T125、T126（容差类：同一轮结束的 prompt 一起采样、混合轮的 prompt 窗口）：32 个用户时会起作用（prompt 的切块、首个 token 的 head 计算），但不改变启动时的显存规划；不是逐位相同，不放进这一行",
     "T144（GDN 融合 prefill 按 value 行分成两条）：逐位相同，但只作用于融合路线；5090 上默认走 staged 路线，SUROGATE_SERVE_GDN_PREFILL=fused 与 staged 结果不同，不放进 profile，所以开关在这一行没有作用；单独测在 T144-*",
-    "T141（FP8 块缩放 GEMM 的 stream-K）：结果不同类（被切开的 tile 的 FP32 和分段相加，BF16 可能差最后一位），不放进逐位相同的一行；只作用于 sm_12x 上块缩放 FP8 权重的 512 token 以上 prompt 轮；单独测在 T141-*",
+    "T141（FP8 块缩放 GEMM 的 stream-K）：结果不同类（被切开的 tile 的 FP32 和分段相加，BF16 多数差一个 ulp，抵消的输出可差很多 ulp，在 FP32 重新结合的上界之内），不放进逐位相同的一行；只作用于 sm_12x 上块缩放 FP8 权重的 512 token 以上 prompt 轮；单独测在 T141-*",
     "T136（decode 图 executable 的 LRU）：输出逐位相同，但未命中把实例化与上传放进轮里，时间代价没有量过，先单独测在 T136-k32-s27b 与 T136-misses-s27b",
 ]
 priority = 4
@@ -3636,7 +3636,7 @@ excluded = [
     "T126（混合轮的 prompt 窗口按积压定，容差类）：一个用户时没有既有解码行又有待算 prompt 的轮",
     "T127（有界 top-128 采样）与 T128（不截断的整词表一行拆给几个 CTA）：逐位相同，但只作用于温度 > 0 的宽采样行与不截断的行；这里的客户端是贪心的，开着只多几次 launch",
     "T144（GDN 融合 prefill 按 value 行分成两条）：逐位相同，但只作用于融合路线；5090 上默认走 staged 路线，SUROGATE_SERVE_GDN_PREFILL=fused 与 staged 结果不同，不放进 profile，所以开关在这一行没有作用；单独测在 T144-*",
-    "T141（FP8 块缩放 GEMM 的 stream-K）：结果不同类（被切开的 tile 的 FP32 和分段相加，BF16 可能差最后一位），不放进逐位相同的一行；只作用于 sm_12x 上块缩放 FP8 权重的 512 token 以上 prompt 轮；单独测在 T141-*",
+    "T141（FP8 块缩放 GEMM 的 stream-K）：结果不同类（被切开的 tile 的 FP32 和分段相加，BF16 多数差一个 ulp，抵消的输出可差很多 ulp，在 FP32 重新结合的上界之内），不放进逐位相同的一行；只作用于 sm_12x 上块缩放 FP8 权重的 512 token 以上 prompt 轮；单独测在 T141-*",
     "T136（decode 图 executable 的 LRU）：1 个 lane 时批容量是 1，K 不小于它，开关不起作用",
 ]
 priority = 8
@@ -5665,7 +5665,7 @@ wall_s = { reader = "run", field = "wall_s", better = "none", kind = "info", uni
 [[experiment]]
 id = "T141-gemm-{m}"
 topic = "T141"
-title = "FP8 块缩放 GEMM 的 stream-K：8B prompt GEMM 的 eager 时间（A 是上游的持久 kernel，B 是 stream-K 孪生），结果在被切的 tile 里可能差最后一位"
+title = "FP8 块缩放 GEMM 的 stream-K：8B prompt GEMM 的 eager 时间（A 是上游的持久 kernel，B 是 stream-K 孪生），被切的 tile 多数差一个 BF16 ulp，抵消的输出可差很多 ulp"
 source = "fork/docs/performance.md#fp8-块缩放-gemm-的-stream-kledger-t141"
 workload = "fp8bs-streamk-bench"
 class = "different"
@@ -5680,8 +5680,8 @@ compare = false
 primary = "wall_s"
 reads = ["wall_s"]
 refute = [{ metric = "wall_s", verdict = "worse" }]
-pass = "三个 ctest 条目通过（两次 eager 与同一 stream 上的 graph 逐位相同；对上游的 kernel，不切的形状逐位相同，被切的形状差在 FP32 重新结合的上界之内（多数差一个 BF16 ulp，抵消的输出可差很多 ulp），对 float64 的误差不变）；B 侧 split=1 的形状 eager_us 至少少 4%，o 与 down 在 2048 token 估计少 20% 以上（k-block 模型 1.28–1.32 倍，不是测量）；split=0 的形状不变。"
-refute_text = "split=1 的形状 eager_us 没有变少或变多（fixup 与 memset 吃掉了收益），开关保持关闭；ctest 不通过（超出重新结合的上界、不确定、graph 与 eager 不同）：孪生有缺陷，不能用。超过两个 ulp 但在上界之内的差别不算否定。"
+pass = "三个 ctest 条目通过（每行的 twin ran 计数与 want 相同：被切的形状 eager 4 次、同一 stream 的 graph 2 次、参考 stream 0 次，其他形状全是 0；两次 eager 与同一 stream 上的 graph 逐位相同；对上游的 kernel，不切的形状逐位相同，被切的形状差在 FP32 重新结合的上界之内（多数差一个 BF16 ulp，抵消的输出可差很多 ulp），对 float64 的误差不变）；B 侧 split=1 的形状 eager_us 至少少 4%，o 与 down 在 2048 token 估计少 20% 以上（k-block 模型 1.28–1.32 倍，不是测量）；split=0 的形状不变。"
+refute_text = "split=1 的形状 eager_us 没有变少或变多（fixup 与 memset 吃掉了收益），开关保持关闭；ctest 不通过（超出重新结合的上界、不确定、graph 与 eager 不同、被切的形状 twin ran 为 0 即孪生没有运行）：孪生有缺陷或没有接上，不能用。超过两个 ulp 但在上界之内的差别不算否定。"
 reads_text = "stdout 的 BENCH 行（每个形状一行 eager_us）：人工比较两侧；wall_s 只是整个测试的墙钟。"
 priority = 3
 est_s = 300

@@ -3659,6 +3659,7 @@ graph capture：每个 stream 在它第一次在 capture 之外、以至少 512 
 ```bash
 make serve-test-build
 # eager（开关打开时走孪生）对同一 stream 上的 graph（必须逐位相同）、对另一个没有工作区的 stream 上的 graph（上游的 kernel）与 float64 参考；0 时全部逐位相同。
+# 每行还打印孪生的启动计数（twin ran … want …）：被切的形状必须 eager 4 次、graph 2 次、参考 0 次，否则失败（孪生被拒绝时位检查本身发现不了）。
 cd csrc/build-serve && ctest -R '^sinfer_fp8bs_streamk_(0|1|force)_test$' --output-on-failure && cd -
 # kernel 时间：同一个二进制，开关 0 对 1（再对 force），比较每个形状的 eager_us。
 for s in 0 1 force; do
@@ -3667,7 +3668,7 @@ done
 # 端到端：Qwen3-8B-FP8 8K 与 32K 冷 prompt 的 TTFT（card T141-ttft-p*，默认 prefill 图开着），贪心输出允许个别 token 不同。
 ```
 
-确认：三个 ctest 条目通过；`split=1` 的形状 eager_us 在 B 侧至少少 4%（o 与 down 在 chunk 2048 时估计少 20% 以上），`split=0` 的形状不变；8B 的 TTFT 下降。否定：`split=1` 的形状没有变快或变慢（fixup 与 memset 吃掉了收益），或 TTFT 不降，开关保持关闭；ctest 不通过（差别超出重新结合的上界、两次 eager 不同、同一 stream 的 graph 与 eager 不同、误差变大）则孪生有缺陷，不能用。ctest 输出里超过两个 ulp 的差别本身不是缺陷，只要在上界之内。卡上实验见 `fork/card/experiments.toml` 的 `T141-*`。
+确认：三个 ctest 条目通过；`split=1` 的形状 eager_us 在 B 侧至少少 4%（o 与 down 在 chunk 2048 时估计少 20% 以上），`split=0` 的形状不变；8B 的 TTFT 下降。否定：`split=1` 的形状没有变快或变慢（fixup 与 memset 吃掉了收益），或 TTFT 不降，开关保持关闭；ctest 不通过（差别超出重新结合的上界、两次 eager 不同、同一 stream 的 graph 与 eager 不同、误差变大、被切的形状孪生启动计数不对）则孪生有缺陷或没有接上，不能用。ctest 输出里超过两个 ulp 的差别本身不是缺陷，只要在上界之内。卡上实验见 `fork/card/experiments.toml` 的 `T141-*`。
 
 ## decode 图的 executable 只留 K 个批大小（ledger T136）
 

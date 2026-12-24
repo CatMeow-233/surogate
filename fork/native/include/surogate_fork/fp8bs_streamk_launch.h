@@ -15,7 +15,9 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstddef>
+#include <cstdint>
 
 namespace surogate_fork::fp8bs_streamk {
 
@@ -32,5 +34,10 @@ bool takes(int tokens, int n, int k, int sm_count, cudaStream_t stream);
 /// nullptr: `bytes` exceeds it, the allocation failed, `stream` is capturing and holds none, or kMaxStreams streams
 /// of the device already hold one.
 void* workspace(std::size_t bytes, cudaStream_t stream);
+
+/// Census of the twin: calls of sm120::launch_wide_streamk that CUTLASS accepted (eager or captured). Touched only
+/// when the twin runs; the GPU test (fork/native/tests/test-fork-fp8bs-streamk.cpp) reads it to tell a split shape
+/// that ran upstream's kernel (the twin declined: can_implement, no workspace) from one whose bits happen to agree.
+inline std::atomic<std::uint64_t> twin_launches{0};
 
 }  // namespace surogate_fork::fp8bs_streamk

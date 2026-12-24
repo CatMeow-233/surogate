@@ -287,6 +287,60 @@ def test_twin_definition_and_run_sequence():
     assert "std::fprintf(stderr, kLogFormat, name(m), kWorkspaceBytes >> 20);" in twin
 
 
+def _upstream_picks_wide(tokens, n, sms):
+    """choose_tile in fp8_block_sm120_gemm.cu without a forced tile: the Wide (128-token) family or not."""
+    if tokens <= 64:
+        return False
+    row_tiles = (n + 127) // 128
+    waves = lambda tiles: (tiles + sms - 1) // sms
+    grid = lambda height: row_tiles * ((tokens + height - 1) // height)
+    return not (10 * waves(grid(64)) < 14 * waves(grid(128)))
+
+
+def test_gpu_test_checks_the_twin_census():
+    # Without the census a twin that declines a split shape (can_implement, no workspace) passes the GPU test: eager,
+    # the work stream's graph and the reference graph would all be upstream's bits.
+    launch = code(_read(LAUNCH_H))
+    assert "inline std::atomic<std::uint64_t> twin_launches{0};" in launch
+    twin = code(_read(TWIN_CU))
+    body = block(twin, "bool launch_wide_streamk(const Operands& o, bool residual, bool force) {", "return ran; }")
+    assert body.count("twin_launches.fetch_add(1, std::memory_order_relaxed);") == 1
+    assert body.index("if (ran) {") < body.index("twin_launches.fetch_add")
+    assert twin.count("twin_launches") == 1  # counted only where CUTLASS accepted the twin
+    test = code(_read(GPU_TEST))
+    assert '#include "surogate_fork/fp8bs_streamk_launch.h"' in test
+    run = block(test, "int run(const Case& c,", "return ok ? 0 : 1; }")
+    order = [
+        "const std::uint64_t census0 = census();",
+        "linear();",
+        "const std::uint64_t census_eager = census();",
+        "graph_run(stream, false);",
+        "const std::uint64_t census_graph = census();",
+        "graph_run(reference, false);",
+        "const std::uint64_t census_reference = census();",
+        "const bool twin = split && upstream_picks_wide(c.tokens, c.rows, sms);",
+        "const bool census_ok = ran_eager == (twin ? 4u : 0u) && ran_graph == (twin ? 2u : 0u) && ran_reference == 0;",
+        "bool ok = census_ok &&",
+    ]
+    positions = [run.index(step) for step in order]
+    assert positions == sorted(positions)
+    # The test's copy of choose_tile is upstream's formula.
+    upstream = code(block(_read(GEMM_CU), "TileChoice choose_tile(std::int32_t tokens, std::int32_t n, int sms) {", "\n}\n"))
+    for line in (
+        "if (tokens <= 64) { return {Family::Mid, 64}; }",
+        "const std::int64_t row_tiles = (n + 127) / 128;",
+        "return 10 * waves(grid(64)) < 14 * waves(grid(128)) ? TileChoice{Family::Mid, 64} : TileChoice{Family::Wide, 128};",
+    ):
+        assert line in upstream, line
+    assert "10 * waves(grid(64)) < 14 * waves(grid(128))" in block(test, "bool upstream_picks_wide(", "int run(")
+    # On the RTX 5090's 170 SMs every case of at least 512 tokens takes the Wide tile, so a split case must count.
+    cases = re.findall(r'\{"([^"]+)", (\d+), (\d+), (\d+)\}', _read(GPU_TEST))
+    assert len(cases) == 10
+    for name, rows, _k, tokens in cases:
+        if int(tokens) >= 512:
+            assert _upstream_picks_wide(int(tokens), int(rows), 170), name
+
+
 def test_serve_warms_up_eagerly_before_capturing_prefill_graphs():
     # What makes captured prompt chunks run the twin: upstream's prefill graphs (on by default) run one eager chunk
     # on device.stream before they capture every bucket on device_.stream, and replay on the same stream.

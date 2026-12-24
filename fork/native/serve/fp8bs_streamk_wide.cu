@@ -101,10 +101,16 @@ void* workspace(std::size_t bytes, cudaStream_t stream) {
 namespace sinfer::ops::detail::fp8_block::sm120 {
 
 bool launch_wide_streamk(const Operands& o, bool residual, bool force) {
+    bool ran = false;
     if (force) {
-        return residual ? launch_blockwise<WideStreamK<true, true>>(o) : launch_blockwise<WideStreamK<false, true>>(o);
+        ran = residual ? launch_blockwise<WideStreamK<true, true>>(o) : launch_blockwise<WideStreamK<false, true>>(o);
+    } else {
+        ran = residual ? launch_blockwise<WideStreamK<true, false>>(o) : launch_blockwise<WideStreamK<false, false>>(o);
     }
-    return residual ? launch_blockwise<WideStreamK<true, false>>(o) : launch_blockwise<WideStreamK<false, false>>(o);
+    if (ran) {
+        surogate_fork::fp8bs_streamk::twin_launches.fetch_add(1, std::memory_order_relaxed);
+    }
+    return ran;
 }
 
 }  // namespace sinfer::ops::detail::fp8_block::sm120

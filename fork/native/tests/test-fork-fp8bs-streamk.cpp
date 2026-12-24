@@ -15,7 +15,11 @@
 //     float64 reference (Higham's bound for two orders of one FP32 sum, so a correct twin never exceeds it; an
 //     output that cancels to far below its partials can differ by many BF16 ulps), and the error against a float64
 //     reference on 4096 sampled outputs (the activations quantised per token per 128 as the engine does) within
-//     upstream's test tolerance and at most 1% above upstream's.
+//     upstream's test tolerance and at most 1% above upstream's;
+//   - the twin's census (twin_launches) says the twin ran exactly where it should: four eager launches and two
+//     captured ones on the work stream for a shape it takes, none on the reference stream, none at all otherwise.
+//     Without it a twin that declines a split shape (can_implement, no workspace) would pass every bit check above,
+//     since all four results would then be upstream's.
 // Prints the mismatch count, the largest difference in BF16 ulps and the count beyond two ulps per case. Exit 77
 // without a CUDA device or the sm_12x kernel.
 //
@@ -29,6 +33,7 @@
 #include "ops/linear/fp8_block/fp8_block.h"
 #include "ops/linear/fp8_block/fp8_block_sm120_gemm.h"
 #include "surogate_fork/fp8bs_streamk.h"
+#include "surogate_fork/fp8bs_streamk_launch.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -113,6 +118,16 @@ Outcome compare(const std::vector<std::uint16_t>& got, const std::vector<std::ui
     return o;
 }
 
+// Whether upstream's choose_tile (csrc/src/serve/ops/linear/fp8_block/fp8_block_sm120_gemm.cu) takes the 128-token
+// Wide tile, the only one the twin replaces; without a forced tile (SUROGATE_SERVE_FP8_BLOCK_SM120_TILE unset).
+bool upstream_picks_wide(std::int64_t tokens, std::int64_t n, int sms) {
+    if (tokens <= 64) { return false; }
+    const std::int64_t row_tiles = (n + 127) / 128;
+    const auto waves = [sms](std::int64_t tiles) { return (tiles + sms - 1) / sms; };
+    const auto grid = [&](std::int64_t height) { return row_tiles * ((tokens + height - 1) / height); };
+    return !(10 * waves(grid(64)) < 14 * waves(grid(128)));
+}
+
 // One stream for every case: the twin keeps one workspace a stream (at most kMaxStreams of them).
 int run(const Case& c, sk::Mode mode, int sms, bool bench, cudaStream_t stream, cudaStream_t reference) {
     std::mt19937 rng(static_cast<unsigned>(4321 + c.rows + 7 * c.k + 13 * c.tokens));
@@ -165,6 +180,8 @@ int run(const Case& c, sk::Mode mode, int sms, bool bench, cudaStream_t stream, 
 
     // Eager twice, then the graphs: the work stream's (the twin, its workspace allocated by the eager calls) and the
     // reference stream's (upstream's kernel: a capturing stream without a workspace keeps it).
+    const auto census = [] { return sk::twin_launches.load(std::memory_order_relaxed); };
+    const std::uint64_t census0 = census();
     linear();
     const std::vector<std::uint16_t> eager1 = download(d_out);
     linear();
@@ -196,12 +213,19 @@ int run(const Case& c, sk::Mode mode, int sms, bool bench, cudaStream_t stream, 
         CHECK_CUDA(cudaGraphDestroy(graph));
         return v;
     };
+    const std::uint64_t census_eager = census();
     const std::vector<std::uint16_t> graph_out = graph_run(stream, false);
     const std::vector<std::uint16_t> graph_add = graph_run(stream, true);
+    const std::uint64_t census_graph = census();
     const std::vector<std::uint16_t> up_out = graph_run(reference, false);
     const std::vector<std::uint16_t> up_add = graph_run(reference, true);
+    const std::uint64_t census_reference = census();
 
     const bool split = sk::takes_shape(mode, c.tokens, c.rows, c.k, sms);
+    const bool twin = split && upstream_picks_wide(c.tokens, c.rows, sms);
+    const std::uint64_t ran_eager = census_eager - census0, ran_graph = census_graph - census_eager,
+                        ran_reference = census_reference - census_graph;
+    const bool census_ok = ran_eager == (twin ? 4u : 0u) && ran_graph == (twin ? 2u : 0u) && ran_reference == 0;
     if (bench) {
         for (int i = 0; i < 3; ++i) { linear(); }
         cudaEvent_t start, stop;
@@ -259,7 +283,7 @@ int run(const Case& c, sk::Mode mode, int sms, bool bench, cudaStream_t stream, 
         return s;
     };
 
-    bool ok = eager1 == eager2 && add1 == add2 && eager1 == graph_out && add1 == graph_add;
+    bool ok = census_ok && eager1 == eager2 && add1 == add2 && eager1 == graph_out && add1 == graph_add;
     const Outcome o_out = compare(eager1, up_out, split, kb, partials);
     const Outcome o_add = compare(add1, up_add, split, kb, partials);
     ok &= o_out.ok && o_add.ok;
@@ -280,12 +304,15 @@ int run(const Case& c, sk::Mode mode, int sms, bool bench, cudaStream_t stream, 
     ok &= rel_eager <= 6e-3 && rel_eager <= 1.01 * rel_graph + 1e-9;
 
     std::printf("  %-14s [%5d, %5d] T=%-5d %-5s tiles=%-6lld vs upstream: out %zu (%.4f%%) add %zu differ, worst %.1f "
-                "ulp, %zu beyond 2 ulp (in the reassociation bound)  graph %s  rel_l2 eager %.3e upstream %.3e  %s\n",
+                "ulp, %zu beyond 2 ulp (in the reassociation bound)  graph %s  twin ran %llu eager %llu graph %llu reference "
+                "(want %d/%d/0)  rel_l2 eager %.3e upstream %.3e  %s\n",
                 c.name, c.rows, c.k, c.tokens, split ? "split" : "dp",
                 static_cast<long long>(sk::wide_tiles(c.tokens, c.rows)), o_out.mismatches,
                 100.0 * static_cast<double>(o_out.mismatches) / static_cast<double>(out_elems), o_add.mismatches,
                 std::max(o_out.worst_ulps, o_add.worst_ulps), o_out.beyond_two_ulps + o_add.beyond_two_ulps,
-                eager1 == graph_out && add1 == graph_add ? "=eager" : "!=eager", rel_eager, rel_graph,
+                eager1 == graph_out && add1 == graph_add ? "=eager" : "!=eager",
+                static_cast<unsigned long long>(ran_eager), static_cast<unsigned long long>(ran_graph),
+                static_cast<unsigned long long>(ran_reference), twin ? 4 : 0, twin ? 2 : 0, rel_eager, rel_graph,
                 ok ? "ok" : "FAIL");
     CHECK_CUDA(cudaFree(d_payload));
     CHECK_CUDA(cudaFree(d_x));
