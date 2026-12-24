@@ -4085,7 +4085,7 @@ switch = "SUROGATE_FORK_KEEP_GEMM=1|on (default unset, 0 or off: upstream; read 
 # GraphExecutor::execute_forward calls fork_keep_gemm_prepare outside any capture before the first training forward
 # runs; it plans the kept set (surogate_fork/keep_gemm.h: greedy by FLOP per byte = 2 x
 # in_features / element size, ties by layer then projection; budget = free - margin - T117's slots when T117 can
-# keep them - T133's GDN slots when T133 can keep this forward, gdn_keep::slot_bytes per layer at its document count): for Qwen3-0.6B at 16.75 GiB, att_out on all 28 layers and qkv + gate/up on layers 0-23, 88% of the
+# keep them - T133's GDN slots when T133 can keep this forward, gdn_keep::slot_bytes per layer at its document count, the layer from op_layer_idx as the GDN op finds it, since the compiler leaves attrs.layer_idx at -1 for GDN ops; checked against the source only, not verified on an RTX 5090): for Qwen3-0.6B at 16.75 GiB, att_out on all 28 layers and qkv + gate/up on layers 0-23, 88% of the
 # replay GEMM FLOP, and allocates every planned slot there, so that matmuls running inside a capture (the captured
 # split-attention segments of a document-masked packed row under train_step_graphed's warmup, the full-step capture)
 # record into existing blocks (planning at the first record left every output poisoned in that configuration).

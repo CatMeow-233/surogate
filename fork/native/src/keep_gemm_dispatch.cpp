@@ -8,6 +8,7 @@
 // gathers the executor's inputs and moves the bytes.
 
 #include "runtime/executor/compiled_ops.h"
+#include "runtime/executor/compiled_ops_helpers.h"
 
 #include <cstdio>
 #include <memory>
@@ -198,9 +199,11 @@ static int gdn_plan_docs(bool lora, bool doc_masking, int num_docs) {
 }
 
 // The slot T133 keeps for a GDN forward op of the graph (gdn_keep::slot_bytes of its shape), or 0. `gdn_docs` is the
-// forward's document count when T133 can keep it (0 otherwise); an op with an initial state is never kept.
+// forward's document count when T133 can keep it (0 otherwise); an op with an initial state is never kept. The
+// layer comes from op_layer_idx, as the GDN op itself finds it: the graph compiler sets attrs.layer_idx only for
+// matmuls, so a ChunkGatedDeltaRule op keeps -1 there and its layer is in its input refs and their names.
 static std::size_t gdn_keep_reserve(const CompiledOp& op, int gdn_docs, bool recompute) {
-    if (gdn_docs <= 0 || op.type != CompiledOpType::ChunkGatedDeltaRule || op.attrs.layer_idx < 0) return 0;
+    if (gdn_docs <= 0 || op.type != CompiledOpType::ChunkGatedDeltaRule || op_layer_idx(op) < 0) return 0;
     if (op.inputs.size() > 5 && !op.inputs[5].name.empty()) return 0;
     // [B, T, H, V]: the output's pre-computed shape, else v's (the op's third input has the output's shape)
     const std::vector<long>* o = nullptr;

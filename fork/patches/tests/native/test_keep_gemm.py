@@ -856,6 +856,20 @@ def test_the_plan_reserves_t133s_gdn_slots_as_it_does_t117s():
     assert "kg::budget(free_b, margin, reserved + reserved_gdn)" in plan and "for T133 %zu MiB" in plan
     reserve = d[d.index("static std::size_t gdn_keep_reserve("):d.index("static void fork_keep_gemm_make_plan(")]
     assert "op.type != CompiledOpType::ChunkGatedDeltaRule" in reserve
+    # the compiler never sets attrs.layer_idx for a GDN op (only for matmuls): the layer is found as the GDN op finds
+    # it, from its input refs and their blocks.N.* names; gating on attrs.layer_idx would reserve nothing
+    assert "op_layer_idx(op) < 0" in reserve and "attrs.layer_idx" not in reserve
+    assert '#include "runtime/executor/compiled_ops_helpers.h"' in d
+    helpers = (REPO / "csrc/src/runtime/executor/compiled_ops_helpers.h").read_text(encoding="utf-8")
+    lidx = helpers[helpers.index("inline int op_layer_idx(const CompiledOp& op) {"):]
+    lidx = lidx[:lidx.index("\n}\n")]
+    assert "for (const auto& t : op.inputs) try_name(t.name);" in lidx and "parse_block_param(v, idx, field)" in lidx
+    comp = (REPO / "csrc/src/runtime/dsl/graph_compiler.cpp").read_text(encoding="utf-8")
+    gdn_attrs = comp[comp.index("if (type == CompiledOpType::ChunkGatedDeltaRule || type == CompiledOpType::ChunkGatedDeltaRuleBackward) {"):]
+    gdn_attrs = gdn_attrs[:gdn_attrs.index("// Pre-resolve tensor IDs")]
+    assert "layer_idx" not in gdn_attrs
+    op_gdn = (REPO / "csrc/src/runtime/ops/gated_delta_rule.cpp").read_text(encoding="utf-8")
+    assert "op_layer_idx(op)" in op_gdn
     assert "gk::slot_bytes((*o)[0], (*o)[1], (*o)[2], K, (*o)[3], gdn_docs, recompute)" in reserve
     # the documents as fork_gdn_keep_restore decides T133's route: the switch, LoRA, T102's document masking
     docs = d[d.index("static int gdn_plan_docs("):d.index("static std::size_t gdn_keep_reserve(")]
