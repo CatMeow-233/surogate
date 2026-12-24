@@ -40,6 +40,7 @@
 | [失配度量](#失配度量ledger-t120) | T120 |
 | [cpu_training 的 CPU 步与下一步重叠（T121–T123）](#cpu_training-的-cpu-步与下一步重叠t121t123) | T121、T122、T123 |
 | [cpu_training 的 embedding 更新拆成两半（T137）](#cpu_training-的-embedding-更新拆成两半t137) | T137 |
+| [cpu_training 前几块的 AdamW 矩留在卡上（T138）](#cpu_training-前几块的-adamw-矩留在卡上t138) | T138 |
 | [服务调度：成组 prompt 只 prefill 一次、批量收尾、按积压决定轮次窗口](#服务调度成组-prompt-只-prefill-一次批量收尾按积压决定轮次窗口ledger-t124t126) | T124、T125、T126 |
 | [宽采样行的有界 top-128 与证书](#宽采样行的有界-top-128-与证书ledger-t127) | T127 |
 | [不截断采样行拆到多个 CTA](#不截断采样行拆到多个-ctaledger-t128) | T128 |
@@ -3496,7 +3497,7 @@ T38 的 8-bit 状态（10.25 B/参数）时：8B GA=4 基线 8.61 s，T121+T122+
 
 ### 同一工作包中没有实现的两项
 
-- T138（前几块的优化器状态常驻显存、在卡上做逐位相同的 AdamW）：要把这些块的 master 放到卡上（`gather_block` 跳过）、保留到裁剪为止的设备梯度（12 B/参数，8B 约 16.8 GB）、写一个按 `cpu_step_kernels.cpp` 的运算顺序逐位对齐的设备 kernel，再让 checkpoint 与 T21 的容器把常驻的矩拷回主机。它要改的读写路径（`DslWeightManager` 的 master 放置、`DslGradStore` 的 D2H、T21、T122 的槽表）比本项多得多，这一轮没有做。
+- T138（前几块的优化器状态常驻显存、在卡上做逐位相同的 AdamW）：后来做了，做法与这里原先设想的不同：只把矩放到卡上（8 B/参数），master 与梯度留在主机、由 kernel 经映射指针读写，见 [T138](#cpu_training-前几块的-adamw-矩留在卡上t138)。
 - T139（预期不裁剪时在反向中先做更新，写进第二套状态，范数确定不裁剪再切换）：需要每个推测的张量多一套 master 与矩（10 B/参数，8B 全部推测时约 +76 GB 主机内存），并且在提交时原子地切换所有读者用的指针：T122 的登记表与预取源以 `master.Data` 为键，`gather_block`、`gather_non_block`、`iterate_tensors`、T21 与 checkpoint 都直接持有这些指针。不裁剪的步占多少（p）也还没从日志里量过。这一轮没有做。
 
 ### 在 RTX 5090 上检查（未验证）
@@ -3511,6 +3512,66 @@ T38 的 8-bit 状态（10.25 B/参数）时：8B GA=4 基线 8.61 s，T121+T122+
 ### 复现（本机）
 
 `fork/patches/tests/native/test_cpu_step_overlap.py`：主机程序加了 12 项（开关解析、按需与推迟任务的等待语义、拆分接受 id 的规则、BF16/FP32 master 与 1–4 个线程下拆分与上游循环逐位相同、没有前向时等两个任务、余下任务之后的 id 被拒、后一个槽出错时的上游前缀、只拆登记过的 master），另有 pin 检查上游的四处 hook 与 `gather_rows` 的顺序。三个改动的上游编译单元（`dsl_grad_store.cpp`、`dsl_weight_manager.cpp`、`compiled_ops_execute_forward.cpp`）与 fork 的 `cpu_embed_split.cpp`、`cpu_step_slot.cpp`、`cpu_step_pipeline.cpp` 用 `surogate-common` 的编译命令编译通过，`cpu_embed_split.cu` 用 nvcc 13.5 按 sm_120a 编译并读过 SASS；GPU 上没有运行过。
+
+## cpu_training 前几块的 AdamW 矩留在卡上（T138）
+
+建立在 T122 之上。T122 让 worker 按下一步前向的读取顺序（embedding、`blocks[0]`、`blocks[1]`、……）在主机上逐张量做 AdamW，`gather_block(l)` 等块 l 的更新做完。每个块参数要 22 B 主机 DRAM 流量（BF16 master 读写 4 B、FP32 m 与 v 读写 16 B、BF16 梯度读 2 B）。卡的等待是 max_l（块 0..l 的主机更新时间之和 − l × 每层前向时间）：队列最前面的块决定它。把前 k 块的更新从主机队列里拿掉，后面每一块的累计时间都少 k 块的更新时间。
+
+| 开关 | ledger | 作用 | 默认关闭的原因 |
+|---|---|---|---|
+| `SUROGATE_FORK_CPU_RESIDENT_STATE=auto` 或 `=<N>`（要与 `SUROGATE_FORK_CPU_STEP_PIPELINE=1` 一起）；`SUROGATE_FORK_CPU_RESIDENT_STATE_MARGIN_MIB`（默认 2048） | T138 | 块 0、1、2、…… 的 FP32 矩放在显存里（每参数 8 B），由一个设备 kernel 按上游的表达式逐位相同地更新；梯度与 master 仍在主机的 pinned 内存里，kernel 经映射指针读写 | 占去第一步之后的空闲显存（只留余量）；kernel 读写映射主机内存的速率、它们在优化器步与下一步前向之间单独占用的时间都没有在卡上测过 |
+
+只读一次。空、`0` 关闭；`auto` 能放下的块都放；正整数 N 最多放 N 块；其他值（`-1`、`1x`、`00`、`on`）抛出 `std::invalid_argument` 并写出变量名。cpu_training 下 grad store 建流式缓冲时就读两个变量，`SFTConfig` 建配置时 `surogate/_fork/switch_values.py` 也按同样的规则拒绝错值，都在第一步之前。打开时第一步打印一行 `[surogate fork T138] AdamW moments of blocks 0-<k-1> resident on the card: <k> of <L> blocks, ...`（显存、空闲、余量和选择在哪里停下）。开着却什么也不做时打印一行说明原因（每个原因一次）：T122 没打开或不止一张卡（建缓冲时）；T38 的 8-bit 状态；构建的基线 ISA 带 FMA；空闲显存不超过余量、块 0 的某个张量 dtype 组合不受支持、某个 master 没有映射指针；以及后来某个槽与计划不符、矩已交还主机（见下）。
+
+### 做了什么
+
+1. 计划：第一个流水的优化器步（`step_cpu_streaming` 的 T122 分支，此时已经跑过一次前向与反向，`cudaMemGetInfo` 看得到各 arena）里，`plan_layers` 从块 0 开始依次取块，条件是块的每个张量都是受支持的 dtype 组合（FP32 master + FP32 或 BF16 梯度、BF16 master + BF16 梯度，即上游三个 FP32 矩分支），矩（每张量两个 FP32 数组，各按 256 B 对齐）放得进“空闲 − 余量”，且没超过 N。第一个不满足的块结束选择：只有前向顺序的前缀能缩短主机队列的前端。选中的块的矩先从主机数组拷上卡（第一步是零，续训时是读进来的值），之后卡上的副本是最新的。
+2. 每一步：`step_resident`（`cpu_step_slot.cpp`）在 `start_step` 之前运行。它先按 `start_step` 的检查核对每个槽（大小、dtype 组合）；然后在 MainStream 上记一个事件，在自己的 stream 上等它，按块的顺序（块 0、1、2、……；不是 T21 的槽顺序，那是排序后的名字，`blocks[10]` 排在 `blocks[1]` 之前）给每个常驻张量发一个 kernel，每块之后记一个事件。kernel 的网格最多 32 个块、每块 256 线程（RTX 5090 有 170 个 SM）。kernel 经 `cudaHostAllocMapped` 的映射指针读主机的梯度与 master（cpu_training 的 master 与主机梯度都是这样分配的），读写卡上的矩，把新 master 写回主机的 pinned master。之后 `start_step` 跳过这些槽（`owns_slot`，按优化器的 checkpoint 对象区分，避免同名的探测训练器混淆），其余照 T122 进 worker。这些 kernel 不与下一步前向重叠：`MultiGPUPyTrainer::update_with_config`（`py_train.cpp`，trainer 与 distributed 的每条路径都走它；cpu_training 下 `UseCudaGraphs` 被强制关闭，没有别的路径）在优化器之后调用 `cudaDeviceSynchronize`，它也等 T138 的 non-blocking stream，所以 rank 线程要等所有常驻块的 kernel 做完才返回、才开始排下一步的前向。kernel 在优化器步与第一个前向 kernel 之间单独在卡上运行，不与前向的 GEMM 共用 SM；T122 的 worker 在这段时间里照旧在主机上更新块 k 及以后的块，收益来自这条主机队列变短。
+3. 读者：主机上的 master 仍是所有人读的那一份。`gather_block` 的 T122 那一行改调 `wait_master_for_copy(master, stream)`：T122 的任务照旧在主机上等，常驻块只让拷贝的 stream 等这块的事件（rank 线程不阻塞；stream 正在被捕获时改为主机等）。其他主机读者（`get_master`、权重的 `iterate_tensors`、`synchronize_master`……）经 `wait_master` 在主机上等这块的事件；每个 drain（`start_micro_step`、`offload_non_block_grads`、`wait_all_offloads`、T21 的容器）等 T138 的 stream。这些都是 T122 已经调用的入口，T138 只是在 `cpu_step_pipeline` 里登记了外部等待（`set_external_waits`）。下一步反向里块 l 梯度的 D2H 排在块 l 的前向之后，而前向等过 kernel。
+4. checkpoint：T21 的 `MomentContainer::iterate_tensors` 在交出张量之前先把常驻槽的矩从卡上拷回它的主机数组（`moments_to_host`）；`begin_load`/`finish_load` 先拷回、再把主机数组标成较新的一份，下一步重新上传。一个槽后来与计划不符（大小或 dtype 变了）时，矩先拷回主机、释放显存，这个优化器之后全部走主机，`start_step` 抛出上游的错误、留下上游的前缀。
+
+### 数值：逐位相同（FP32 结果为 NaN 时 payload 可能不同）
+
+kernel 对每个元素做 `adamw_elem`：上游 `cpu_adamw.cpp` 三个循环的循环体，一个运算一个运算地照抄，每个运算单独舍入一次（`__fmul_rn`、`__fadd_rn`、`__fsub_rn`、`__fdiv_rn`、`__fsqrt_rn`，nvcc 不会把它们合成 FMA；surogate-common 的 CUDA 选项没有 `--use_fast_math`、没有 `-ftz`，所以不清零次正规数）。标量（`std::pow` 的偏差校正、weight decay 系数）在主机上用 `cpu_adamw.cpp` 自己的表达式算。BF16 转换是整数运算，与 `cuda_bf16.hpp` 的主机路径相同：展宽是移位，收窄是就近舍入到偶数、所有 NaN 映成 `0x7fff`。上游主机循环只在构建的基线 ISA 没有 FMA 时（上游的 x86-64 wheel）给出这些位（T15 的循环在那里也一样）；带 FMA 时 T138 不起作用并说明原因。剩下一个差别，与 T14、T121 对 FP32 路径说的相同：结果是 NaN 的 FP32 值（m、v 或 FP32 master）的 payload 可能不同，因为设备返回规范 NaN，x86 传播一个操作数的 payload。BF16 master 完全相同。PTX 里只有 `mul.rn`、`add.rn`、`sub.rn`、`div.rn`、`sqrt.rn`（f32），没有 `fma`、`.ftz`、近似运算（`test_the_kernel_rounds_every_operation_and_fuses_none` 用 nvcc 检查）。
+
+### 内存与流量
+
+显存：常驻块每参数 8 B（Qwen3-8B 一块 1.93 亿参数，1.55 GB；Qwen3-4B 一块 1.01 亿参数，0.81 GB），另加每块一个事件与一条 stream。没有梯度的设备副本：kernel 读主机的梯度（工作包原计划每参数 12 B，含保留到裁剪为止的 BF16 梯度与设备 master；这里梯度与 master 留在主机，所以每参数只要 8 B，同样的显存能放更多块，也不用改 `DslWeightManager` 的 master 放置与 `DslGradStore` 的 D2H）。主机内存不减少（T21 的布局不变，主机数组仍在）。主机 DRAM：每个常驻参数每步 6 B（梯度与 master 读 4 B、master 写 2 B，全部经 PCIe），原来是 22 B；PCIe 上每个常驻参数多 4 B H2D 与 2 B D2H（`gather_block` 的 2 B H2D 不变）。
+
+### 与其他开关
+
+- T122：必需（只在它的分支里运行）。T123（反向中求范数）：不变，范数仍由主机的梯度求，kernel 在范数之后运行。T137（embedding 拆分）：不同的张量，互不影响；它余下的任务在 drain 时也照旧。T121（块梯度在卡上累加，GA>1）：它在第一个 GA>1 步的 micro-step 1 先按空闲显存分配，T138 在之后的第一个优化器步再从剩下的空闲里取；两者都留各自的余量。主机梯度在 `wait_all_offloads` 之后完整，T138 读的就是它。T38：8-bit 状态时 T138 不起作用。T13（主机梯度清零）：`zero_rest` 与 memset 之前的 drain 等 T138 的 stream。T92：只涉及非块张量。
+- 显存：T117、T130、T133 的槽在第一个前向之前或之中按空闲显存分配，T138 在它们之后取剩下的（T117、T130、T133 只在 LoRA 下留槽，全参的 cpu_training 本来就不留）；T132 在不重算的 MoE 上省显存，同样在 T138 计划之前。T113、T114 只作用于 LoRA 的冻结权重；T135 不作用于流式的权重，而 cpu_training 的块权重是流式的。T131 只省回放的计算，T136 只在服务里，都与 T138 无关。T93（recompute: auto）与 T100（micro-batch auto）的探测会在探测步里看到 T138 占去的显存，所以设了 T138 的 cpu_training 运行两者都不探测（`recompute_auto.blockers`、`micro_batch_auto.blockers` 各加一条原因）。T107、T134 只涉及 LM 头的计算。co-located GRPO 要求 LoRA 且不允许 cpu_training（`native_colocate.py`），所以与 T138 不会同时出现。
+- 没有做的同一工作包中的 T139（推测的不裁剪更新）与 T138 可以分开：T138 常驻前几块，T139 推测最后几块。
+
+### 估计（不是测量）
+
+`fork/native/bench/cpu-step-overlap/model.py` 加了策略“T122+T123+T137+T138”：块 0..k−1 的更新在范数之后变成两段 PCIe 流（4 B/参数 H2D，2 B/参数 D2H，经主机 DRAM），下一步 `gather_block(l)` 等块 l 的写回；rank 线程的 `cudaDeviceSynchronize` 也在模型里：下一步的前向在所有常驻块的写回之后才开始。k 取 hardware-limit 研究假设的一步之后的空闲显存（8B 16.8 GB、4B 22 GB，未测）减去 2 GiB 余量：8B 9 块、4B 24 块。GA=1、16384 token、FP32 矩、PCIe 45 GB/s：
+
+| 配置 | T122+T123+T137 | 加上 T138 |
+|---|---:|---:|
+| 8B，GEMM 180 TF，DRAM 65 GB/s（9 块） | 7.27 s | 6.84 s（−0.43 s，−5.9%） |
+| 8B，150 TF，65 GB/s | 8.13 s | 7.71 s（−0.42 s） |
+| 8B，180 TF，DRAM 55 / 75 GB/s | 7.79 / 6.88 s | 7.28 / 6.51 s（−0.51 / −0.37 s） |
+| 8B，180 TF，65 GB/s，PCIe 30 GB/s | 7.30 s | 6.87 s（−0.43 s） |
+| 4B（tied），180 TF，65 GB/s（24 块） | 3.92 s | 3.52 s（−0.40 s，−10%） |
+| 4B，150 TF，65 GB/s | 4.40 s | 4.14 s（−0.26 s） |
+| 4B，180 TF，DRAM 55 / 75 GB/s | 4.19 / 3.72 s | 3.60 / 3.46 s（−0.59 / −0.26 s） |
+
+GA=4（C8，150 TF）：8B 9.63 → 9.20 s，4B 5.07 → 4.48 s。工作包的估计是 8B −0.34 s、4B −0.57 s（12 B/参数，放得下的参数少些）。8-bit 状态（T38）没有收益（不起作用）。“反向之后的等待”（最后一个反向 kernel 到下一步第一个前向 kernel）在 B 侧比 A 长（8B GA=1、180 TF：0.25 → 0.39 s；4B：0.25 → 0.44 s），因为前向要等 `cudaDeviceSynchronize` 等到的全部常驻 kernel；步时间仍短，因为之后的前向第 k 层起等主机队列的时间少了。没有 SM 的代价：kernel 运行时卡上没有别的工作。模型没有计入：kernel 读映射主机内存能达到的速率（模型按 PCIe 的满速算，这段时间直接加在下一步前向之前）、实际的空闲显存（决定 k）。
+
+### 在 RTX 5090 上检查（未验证）
+
+目录表中的行是 `T138-ga1-8b` 与 `T138-ga1-4b`（`fork/card/experiments.toml`）：与 `T137-ga1` 相同的配置（`examples/training/cpu-offload.yaml`，`per_device_train_batch_size: 8`、`gradient_accumulation_steps: 1`，20 步），A 侧 `SUROGATE_FORK_CPU_STEP_PIPELINE=1 SUROGATE_FORK_CPU_NORM_IN_BACKWARD=1 SUROGATE_FORK_CPU_EMBED_SPLIT=1`，B 侧再加 `SUROGATE_FORK_CPU_RESIDENT_STATE=auto`。
+
+1. 正确性：`csrc/build/integration-tests '[resident-state]'`（设备 kernel 对映射的 pinned master 与梯度、三种 dtype 组合、向量与逐元素两条路径、三步，与上游 CPU 循环逐位相同；另一条 stream 经 `wait_layer_on` 之后的拷贝看到更新过的 master）。再跑 A、B 两侧各 20 步，每步 loss 与梯度范数应逐位相同；加 `save_steps: 10` 时第 10 步 checkpoint 中权重与矩分片的 sha256 应相同，从它续训的第 11–12 步也应逐位相同。有一位不同（FP32 NaN 的 payload 除外）就否定 T138。
+2. 时间：每侧 3 次，第 6–20 步 `step_ms` 的中位数。估计 8B 的 B 比 A 短约 0.4 s（约 6%），4B 短约 0.3–0.4 s；B 不更快就否定（用 nsys 量 T138 的 stream 上全部 kernel 的总时长、最后一个 T138 kernel 结束到下一步第一个前向 kernel 的间隔（应只有 `cudaDeviceSynchronize` 返回与排队的主机开销，约 1 ms 以内），T138 kernel 的总时长在模型里（GA=1、180 TF、65 GB/s、PCIe 45 GB/s）从范数结束算起 8B 9 块约 0.27 s、4B 24 块约 0.38 s，明显更长就说明映射访问慢于 PCIe 满速；用实测的主机 DRAM 与 PCIe 带宽重跑 model.py）。
+3. B 侧日志里应有 `[surogate fork T138] AdamW moments of blocks 0-`；没有就说明没有常驻，这一行不算数，另一行 `[surogate fork T138] ...` 写出原因。记下行里的块数与空闲显存，用它们重跑 model.py。
+4. 显存：B 的最小空闲应约为余量（2 GiB）；评估或 checkpoint 时 OOM 就把 `SUROGATE_FORK_CPU_RESIDENT_STATE_MARGIN_MIB` 调大再测。
+
+### 复现（本机）
+
+`fork/patches/tests/native/test_cpu_resident_state.py`：主机程序 `fork/native/tests/host/cpu_resident_state_check.cpp` 14 项（开关、计划、元素函数与上游三个循环在随机与特殊值上逐位相同、BF16/FP32 master 下 5 块中 2 块常驻与全部常驻时连续三步与上游串行循环逐位相同（每个 master 在等待之后立即比较，checkpoint 保存的矩也比较）、24 块按排序后的名字排列（`blocks[10]` 在 `blocks[1]` 之前）时 12 块与 24 块常驻、每个常驻槽每步恰好发一次 kernel 且与上游串行循环逐位相同、续训、放不下、只有所属优化器跳过槽、槽不再匹配时交还矩并抛出上游的错误、8-bit 状态、等待只到达常驻 master），模拟设备的工作只在被等待时才执行，所以漏掉的上传、等待或拷回会让某一位不同；10 个植入变异（不上传、不拷回、续训后不重新上传、常驻槽又按槽顺序排序、槽被更新两次、拷贝不等 kernel、主机读者不等、两处结合顺序、BF16 截断）各编译一次，都必须失败；nvcc 生成 kernel 的 PTX 检查运算；Python 的开关检查与本机读取逐值一致；另有 pin 检查上游的 hook，以及 `update_with_config` 在优化器之后的 `cudaDeviceSynchronize` 与 model.py 里同一个屏障（`test_the_kernels_finish_before_the_next_forward`：每步第一个前向 kernel 在全部常驻块的写回之后开始）。改动的上游编译单元（`adamw_8bit_optimizer.cpp`、`dsl_weight_manager.cpp`）与 fork 的 `cpu_resident_state.cpp`、`cpu_step_slot.cpp`、`cpu_step_pipeline.cpp`、`cpu_adamw_checkpoint.cpp`、`cpu_grad_store_fork.cpp` 用 surogate-common 的编译命令编译通过，`cpu_resident_state.cu` 与 `test-fork-resident-state.cu` 用 nvcc 13.5 按 sm_120a 编译通过；`cuobjdump -sass` 中 kernel 的 FFMA 与 MUFU.RCP/RSQ 只出现在 `div.rn`、`sqrt.rn` 的展开里（带 FCHK 与慢路径调用的正确舍入序列），每个 kernel 至多 64 个寄存器、没有栈与溢出；GPU 上没有运行过。
 
 ## 服务调度：成组 prompt 只 prefill 一次、批量收尾、按积压决定轮次窗口（ledger T124–T126）
 

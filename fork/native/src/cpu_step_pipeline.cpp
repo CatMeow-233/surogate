@@ -307,12 +307,31 @@ UpdatePipeline::Stats UpdatePipeline::stats() const {
     return mState->stats;
 }
 
+namespace {
+// Ledger T138: the external owner's waits, or nullptr.
+std::atomic<const ExternalWaits*> g_external{nullptr};
+const ExternalWaits* external() {
+    return g_external.load(std::memory_order_acquire);
+}
+}  // namespace
+
+void set_external_waits(const ExternalWaits* waits) {
+    g_external.store(waits, std::memory_order_release);
+}
+
 void wait_master(const void* master) {
     if (auto st = pending_state(master)) wait_on(*st, master);
+    if (const ExternalWaits* x = external()) x->wait_master(master);  // T138
+}
+
+void wait_master_for_copy(const void* master, void* stream) {
+    if (auto st = pending_state(master)) wait_on(*st, master);
+    if (const ExternalWaits* x = external()) (void)x->wait_master_on(master, stream);  // T138: no host wait
 }
 
 void wait_master_but_deferred(const void* master) {
     if (auto st = pending_state(master)) wait_on(*st, master, /*with_deferred=*/false);
+    if (const ExternalWaits* x = external()) x->wait_master(master);  // T138
 }
 
 bool is_pending(const void* master) {
@@ -322,11 +341,13 @@ bool is_pending(const void* master) {
 void drain_all() {
     for (const auto& st : pending_states())
         wait_on(*st, nullptr);
+    if (const ExternalWaits* x = external()) x->drain();  // T138
 }
 
 void drain_all_but_deferred() {
     for (const auto& st : pending_states())
         wait_on(*st, nullptr, /*with_deferred=*/false);
+    if (const ExternalWaits* x = external()) x->drain();  // T138
 }
 
 void drain_for_micro_step(int micro_step) {

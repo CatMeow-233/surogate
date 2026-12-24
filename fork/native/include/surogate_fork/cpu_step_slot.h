@@ -16,10 +16,12 @@
 
 #include <cstddef>
 #include <functional>
+#include <memory>
 #include <string>
 
 #include "runtime/optimizers/cpu_adamw.h"
 #include "surogate_fork/cpu_adamw_checkpoint.h"
+#include "surogate_fork/cpu_resident_state.h"
 #include "surogate_fork/cpu_step_pipeline.h"
 #include "utilities/tensor.h"
 
@@ -57,6 +59,18 @@ std::function<void()> prepare_fp32(const std::string& name,
                                    float* v,
                                    std::size_t n,
                                    const Hyper& h);
+
+// Ledger T138 (surogate_fork/cpu_resident_state.h): before start_step(), the resident blocks' kernels. Reads the slots
+// of `checkpoint`, the moments of `state` and the two lookups; `make_device` is cpu_resident_state::make_cuda_device in
+// production. start_step() then leaves the slots cpu_resident_state::owns_slot() names out of the jobs.
+void step_resident(cpu_resident_state::Holder& holder,
+                   const cpu_adamw_checkpoint::CpuAdamWCheckpoint& checkpoint,
+                   optimizers::CPUAdamWState& state,
+                   const std::function<Tensor&(const std::string&)>& master_of,
+                   const std::function<const Tensor&(const std::string&)>& grad_of,
+                   const Hyper& h,
+                   const std::function<std::unique_ptr<cpu_resident_state::Device>()>& make_device,
+                   void* main_stream);
 
 void start_step(UpdatePipeline& pipeline,
                 cpu_adamw_checkpoint::CpuAdamWCheckpoint& checkpoint,

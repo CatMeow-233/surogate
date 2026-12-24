@@ -5,6 +5,8 @@
 #include "surogate_fork/cpu_step_slot.h"
 
 #include "surogate_fork/cpu_embed_split.h"
+#include "surogate_fork/cpu_resident_state.h"
+#include "surogate_fork/cpu_step_kernels.h"
 
 #include <cstddef>
 #include <cstdio>
@@ -107,6 +109,44 @@ bool split_slot(const cpu_adamw_checkpoint::CpuAdamWCheckpoint& checkpoint, cons
 
 }  // namespace
 
+void step_resident(cpu_resident_state::Holder& holder,
+                   const cpu_adamw_checkpoint::CpuAdamWCheckpoint& checkpoint,
+                   optimizers::CPUAdamWState& state,
+                   const std::function<Tensor&(const std::string&)>& master_of,
+                   const std::function<const Tensor&(const std::string&)>& grad_of,
+                   const Hyper& h,
+                   const std::function<std::unique_ptr<cpu_resident_state::Device>()>& make_device,
+                   void* main_stream) {
+    namespace rs = cpu_resident_state;
+    if (!rs::mode().enabled) return;
+    std::vector<rs::StepSlot> slots;
+    slots.reserve(checkpoint.slots().size());
+    for (const auto& slot : checkpoint.slots())
+        slots.push_back({slot.name, slot.offset, slot.n});
+    const auto ref = [](const Tensor& t) {
+        return rs::TensorRef{t.Data, static_cast<int>(t.DType), static_cast<std::size_t>(t.nelem())};
+    };
+    rs::StepInputs in;
+    in.owner = &checkpoint;
+    in.eight_bit = checkpoint.eight_bit();
+    in.loops_qualify = cpu_adamw_simd_supported();
+    in.slots = &slots;
+    in.m = &state.m;
+    in.v = &state.v;
+    in.master_of = [&](const std::string& name) { return ref(master_of(name)); };
+    in.grad_of = [&](const std::string& name) { return ref(grad_of(name)); };
+    in.fp32_code = static_cast<int>(ETensorDType::FP32);
+    in.bf16_code = static_cast<int>(ETensorDType::BF16);
+    in.lr = h.learning_rate;
+    in.beta1 = h.beta1;
+    in.beta2 = h.beta2;
+    in.step = h.t;
+    in.eps = h.epsilon;
+    in.weight_decay = h.weight_decay;
+    in.grad_scale = h.grad_scale;
+    rs::step(holder, in, make_device, main_stream);
+}
+
 void start_step(UpdatePipeline& pipeline,
                 cpu_adamw_checkpoint::CpuAdamWCheckpoint& checkpoint,
                 optimizers::CPUAdamWState& state,
@@ -122,6 +162,8 @@ void start_step(UpdatePipeline& pipeline,
         for (const auto& slot : checkpoint.slots()) {
             const std::string& name = slot.name;
             const std::size_t offset = slot.offset;
+            // Ledger T138: a device kernel updates this slot (step_resident validated every slot first).
+            if (cpu_resident_state::owns_slot(&checkpoint, name)) continue;
             Tensor& master = master_of(name);
             const Tensor& grad = grad_of(name);
             const auto n = static_cast<std::size_t>(master.nelem());

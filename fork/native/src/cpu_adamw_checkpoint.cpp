@@ -5,6 +5,7 @@
 // those moments (fork ledger T38); see the header.
 
 #include "surogate_fork/cpu_adamw_checkpoint.h"
+#include "surogate_fork/cpu_resident_state.h"
 #include "surogate_fork/cpu_step_pipeline.h"
 
 #include <array>
@@ -130,6 +131,8 @@ void MomentContainer::iterate_tensors(const std::function<void(std::string, cons
     cpu_step_pipeline::drain_all();
     if (mSlots == nullptr || (mData == nullptr && mCodes == nullptr)) return;
     if (!mLoading && !save_state_enabled()) return;
+    // T138: the device copies of resident slots are the current ones; this array gets them back first.
+    if (mBoundFormat == kFormatVersion) cpu_resident_state::moments_to_host(mData);
     callback(kFormatTensor,
              TensorShard(Tensor::from_pointer(reinterpret_cast<std::byte*>(&mFormat),
                                               /*device=*/-1,
@@ -289,11 +292,13 @@ void CpuAdamWCheckpoint::begin_load() {
     mMomentum.set_checked(false);
     mVariance.set_checked(false);
     mLoadPending = true;
+    cpu_resident_state::host_moments_changed();  // T138: the load writes the host arrays; the next step uploads them
 }
 
 void CpuAdamWCheckpoint::finish_load() {
     if (!mLoadPending) return;
     mLoadPending = false;
+    cpu_resident_state::host_moments_changed();  // T138, as in begin_load
     mMomentum.set_loading(false);
     mVariance.set_loading(false);
     const std::int32_t m_format = mMomentum.format();

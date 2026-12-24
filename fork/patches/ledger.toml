@@ -3945,8 +3945,8 @@ switch = "SUROGATE_FORK_CPU_EMBED_SPLIT=1 (default unset or 0: T122 unchanged); 
 # test_cpu_step_overlap.py, 14 host checks (13 against upstream's loop, one of the lines that say why nothing was split; the host program's stderr is checked too) (BF16/FP32 masters, 1-4 threads, posts before and
 # after the rows ran, no forward, an error in a later slot, only declared masters, an undeclared master) plus pins of the hooks. GPU test
 # test-fork-embed-split.cu ([embed-split]) compiled for sm_120a, not run. GPU-unverified. Not built from the same
-# package: T138 (GPU-resident optimizer state for the first blocks) and T139 (speculative unclipped update into a second
-# state set), see fork/docs/performance.md "cpu_training 的 embedding 更新拆成两半（T137）".
+# package: T138 (GPU-resident optimizer state for the first blocks; built later, see its topic) and T139 (speculative
+# unclipped update into a second state set), see fork/docs/performance.md "cpu_training 的 embedding 更新拆成两半（T137）".
 files = [
     "csrc/src/runtime/dsl/dsl_weight_manager.cpp",   # shared with T92, T122 and others
     "csrc/src/runtime/dsl/dsl_grad_store.cpp",       # shared with T13, T92, T121-T123
@@ -3968,6 +3968,79 @@ fork_files = [
     "fork/native/bench/cpu-step-overlap/model.py",             # shared with T121-T123
 ]
 tests = ["fork/patches/tests/native/test_cpu_step_overlap.py"]
+conflict_history = []
+
+[[topic]]
+id = "T138"
+title = "cpu_training: opt-in device-resident FP32 AdamW moments of the first blocks, stepped by a device kernel with upstream's per-element expression while T122's worker steps the rest"
+commits = ["5902360c"]
+switch = "SUROGATE_FORK_CPU_RESIDENT_STATE=auto|<N> (default unset, empty or 0: T122 unchanged; auto: every block from block 0 on whose moments fit under the free device memory minus SUROGATE_FORK_CPU_RESIDENT_STATE_MARGIN_MIB, default 2048; N: at most N blocks); any other value of either throws std::invalid_argument naming the variable, at the grad store's streaming set-up (cpu_training, before the first step, any number of GPUs) and in surogate/_fork/switch_values.py when SFTConfig is built; read once per process. Acts only inside T122's pipelined step (SUROGATE_FORK_CPU_STEP_PIPELINE=1, one GPU, not capturing), with FP32 moments (not T38's 8-bit state) and a build whose baseline ISA has no fused multiply-add (cpu_adamw_simd_supported()). One stderr line [surogate fork T138] AdamW moments of blocks 0-<k-1> resident on the card at the first step; one line, once per reason, when it is on and nothing is resident (T122 off, several GPUs, 8-bit state, FMA ISA, nothing fits above the margin, an unsupported dtype pair in block 0, no mapped pointer) or when a slot stops matching its plan and the moments go back to the host. Bit-identical to the serial step (masters, moments, norm, checkpoints) except NaN payloads of FP32 results; off by default because it takes the free device memory down to the margin; unmeasured"
+# Package P09 of the 2026-12 hardware-limit study (idea N4i-2). T122's worker updates every master on the host in the
+# next forward's order and gather_block(l) waits for block l, so the first blocks' 22 B/param of host DRAM traffic sit
+# in front of the forward. Mechanism (surogate_fork/cpu_resident_state.h): at the first pipelined step plan_layers()
+# takes blocks 0, 1, ... while all their slots have a dtype pair of upstream's FP32-moment branches and their moments
+# (8 B/param, two FP32 arrays a slot) fit under cudaMemGetInfo's free bytes minus the margin; the first block that does
+# not qualify ends the plan. The device copies of those moments are uploaded once (zeros, or what a resume loaded) and
+# are the current ones from then on. Every step step_resident (cpu_step_slot.cpp, before start_step) validates every
+# slot as start_step does (a mismatch gives the moments back to the host and stops T138 for that optimizer, so
+# start_step throws upstream's error after upstream's prefix), records an event on the main stream, and on its own
+# stream launches one kernel per resident slot, block by block, with one event per block. The kernel reads the host
+# gradient and master through their mapped pinned pointers, reads and writes the device moments and writes the master
+# back to the pinned host master, which stays the master everybody reads; start_step leaves the resident slots out of
+# T122's jobs (owns_slot, keyed by the optimizer's checkpoint object). Readers: gather_block's T122 line becomes
+# wait_master_for_copy(master, stream), which waits for T122's jobs on the host and makes the copy stream wait for the
+# block's event (a host wait while the stream is capturing); wait_master and every drain reach T138 through
+# cpu_step_pipeline::set_external_waits; T21's MomentContainer::iterate_tensors copies the device moments of its array
+# back first (moments_to_host), begin_load/finish_load mark the host arrays as the newer ones (host_moments_changed).
+# Numerics: adamw_elem is cpu_adamw.cpp's loop body with every operation an IEEE single operation rounded once
+# (__fmul_rn, __fadd_rn, __fsub_rn, __fdiv_rn, __fsqrt_rn; nvcc never contracts them; no --use_fast_math or -ftz in
+# surogate-common's CUDA flags), the scalars from cpu_adamw.cpp's own expressions on the host, BF16 conversions as
+# integer operations equal to cuda_bf16.hpp's host path; upstream's host loop gives those bits only where the baseline
+# ISA has no FMA, where T138 refuses. The PTX has only mul/add/sub/div/sqrt.rn.f32 (pinned with nvcc). Not done as the
+# package planned: no device master and no device gradient (12 B/param), so DslWeightManager's master placement and
+# DslGradStore's D2H stay upstream's and the same memory holds 1.5x the parameters; the kernel's host traffic is 6 B/param
+# (gradient and master read, master write, over PCIe) instead of the worker's 22 B. Estimate (model.py, not measured;
+# k from the study's assumed free memory, 16.8 GB for 8B and 22 GB for 4B, minus 2 GiB): GA=1, 16384 tokens, FP32
+# moments, 180 TF, DRAM 65 GB/s, PCIe 45 GB/s: Qwen3-8B 7.27 -> 6.84 s (9 blocks, -0.43 s), Qwen3-4B 3.92 -> 3.52 s (24
+# blocks, -0.40 s); -0.37..-0.51 s (8B) and -0.26..-0.59 s (4B) for DRAM 75..55 GB/s; the model takes the PCIe rate for
+# the kernel's mapped accesses. The kernels do not overlap the next forward: update_with_config (py_train.cpp) ends
+# with cudaDeviceSynchronize, which waits for T138's stream, so they run alone between the optimizer and the first
+# forward kernel (modelled) and share no SMs with the forward; the gain is the shorter host queue of blocks k.. Memory: device 8 B/param of the resident blocks (1.55 GB a Qwen3-8B block), host
+# unchanged. Combinations: needs T122; T123, T137, T92, T13 unchanged (different tensors, or the drains wait for T138's
+# stream); T121 plans first (micro-step 1 of the first GA>1 step) and T138 takes what is left; T117, T130, T133 keep
+# slots only with LoRA and T135 skips streamed weights, so none of them meets a cpu_training full fine-tune; T93's and
+# T100's probes would measure T138's margin, so both refuse to probe when it is set (recompute_auto.blockers,
+# micro_batch_auto.blockers); co-located GRPO requires LoRA and refuses cpu_training (native_colocate.py), so T138 never
+# runs there. CPU proof: test_cpu_resident_state.py, 14 host checks against upstream's serial loop with an emulated
+# device whose work runs only when waited for, 10 planted mutants that must fail, the PTX check, the switch values against
+# the Python rules and pins of the hooks. GPU test test-fork-resident-state.cu ([resident-state]) compiled for sm_120a,
+# not run. GPU-unverified.
+files = [
+    "csrc/src/runtime/optimizers/adamw_8bit_optimizer.cpp",   # the Impl member and the call in T122's branch (shared with T21, T122, T123 and others)
+    "csrc/src/runtime/dsl/dsl_weight_manager.cpp",            # gather_block's T122 line (shared with T92, T122, T137 and others)
+]
+fork_files = [
+    "fork/native/include/surogate_fork/cpu_resident_state.h",
+    "fork/native/src/cpu_resident_state.cpp",
+    "fork/native/src/cpu_resident_state.cu",
+    "fork/native/include/surogate_fork/cpu_step_pipeline.h",    # external waits, wait_master_for_copy (shared with T122, T137)
+    "fork/native/src/cpu_step_pipeline.cpp",                    # shared with T122, T137
+    "fork/native/include/surogate_fork/cpu_step_slot.h",        # step_resident (shared with T122, T137)
+    "fork/native/src/cpu_step_slot.cpp",                        # shared with T122, T137
+    "fork/native/src/cpu_adamw_checkpoint.cpp",                 # the containers' hooks (shared with T21, T38, T122)
+    "fork/native/src/cpu_grad_store_fork.cpp",                  # the switch is read at the streaming set-up (shared with T121, T123, T137)
+    "fork/native/cmake/fork_native.cmake",
+    "fork/native/tests/host/cpu_resident_state_check.cpp",
+    "fork/native/tests/test-fork-resident-state.cu",
+    "fork/native/bench/cpu-step-overlap/model.py",              # shared with T121-T123, T137
+    "fork/patches/tests/native/test_cpu_resident_state.py",
+    "fork/patches/tests/native/test_cpu_step_overlap.py",       # gather_block's pin, the source list (shared with T121-T123, T137)
+    "fork/patches/tests/native/test_cpu_adamw_checkpoint.py",   # the source list (shared with T21)
+    "surogate/_fork/switch_values.py",                          # shared with T34-T37, T70, T92, T117, T122
+    "surogate/_fork/recompute_auto.py",                         # the T138 blocker (shared with T93, T121, T133)
+    "surogate/_fork/micro_batch_auto.py",                       # the T138 blocker (shared with T100, T117, T121, T130, T133)
+]
+tests = ["fork/patches/tests/native/test_cpu_resident_state.py"]
 conflict_history = []
 
 [[topic]]

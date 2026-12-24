@@ -118,6 +118,7 @@ SOURCES = [
     SLOT_SRC,
     FORK_NATIVE / "src/cpu_norm_partials.cpp",
     FORK_NATIVE / "src/cpu_embed_split.cpp",
+    FORK_NATIVE / "src/cpu_resident_state.cpp",  # T138: start_step's skip and the containers' hooks
 ]
 #: With cpu_step_kernels.cmake's per-file options.
 KERNEL_SOURCES = [FORK_NATIVE / "src/cpu_step_kernels.cpp", FORK_NATIVE / "src/cpu_adamw8bit.cpp"]
@@ -461,14 +462,15 @@ def test_every_master_access_of_the_weight_manager_waits():
         r"void DslWeightManager::synchronize_master\(": "wait_master(entry.master.Data)",
         r"void DslWeightManager::sync_work_from_master\(": "wait_master(entry.master.Data)",
         r"Tensor DslWeightManager::gather_full_master\(": "wait_master(entry.master.Data)",
-        r"void DslWeightManager::gather_block\(": "wait_master(entry.master.Data)",
+        # T138: the copy waits on the host for T122's jobs and on its stream for a device-resident update
+        r"void DslWeightManager::gather_block\(": "wait_master_for_copy(entry.master.Data, stream)",
         r"void DslWeightManager::iterate_tensors\(": "wait_master(it->second.master.Data)",
     }
     for signature, call in waits.items():
         assert call in body(WM, signature), signature
     gb = body(WM, r"void DslWeightManager::gather_block\(")
     # before the entry's conversion, on every path (sharded, EP slice, plain)
-    assert gb.index("wait_master(entry.master.Data)") < gb.index("if (entry.master_sharded) {")
+    assert gb.index("wait_master_for_copy(entry.master.Data, stream)") < gb.index("if (entry.master_sharded) {")
     gnb = body(WM, r"void DslWeightManager::gather_non_block\(")
     wait = "capturing ? surogate_fork::cpu_step_pipeline::drain_all() : surogate_fork::cpu_step_pipeline::wait_master(entry->master.Data);"
     assert wait in gnb

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026, Invergent SA
 # SPDX-License-Identifier: Apache-2.0
-"""Discrete-event model of one cpu_training optimizer step (full fine-tune, CPU AdamW), ledger T121-T123.
+"""Discrete-event model of one cpu_training optimizer step (full fine-tune, CPU AdamW), ledger T121-T123, T137, T138.
 
 It answers one question with the byte and time figures the repository already states: which part of the time the
 card waits for the host disappears when (a) block gradients accumulate on the card (T121), (b) the per-tensor gradient
@@ -20,6 +20,10 @@ CPU 步与下一步重叠（T121–T123）"):
     the D2H (or, with T121, the device addition) of layer l+2 (prepare_layer_grads, d2h_done).
   * Host DRAM is one shared resource (max-min fair, progressive filling); each PCIe direction is another one (copy
     engines, asyncEngineCount = 2); CPU loops are capped at the DRAM rate (T14/T15 are memory bound with a team).
+  * T138's device kernels (lanes `t138_r` and `t138_w`): block l reads 4 B/param from host memory (H2D) and writes 2
+    B/param back (D2H) after the norm; gather_block(l) of the next forward waits for block l's write. The rank
+    thread's cudaDeviceSynchronize at the end of update_with_config waits for all of them, so they run before the
+    next forward is enqueued and never share the SMs with it (T122's worker keeps running on the host meanwhile).
   * T122's host wait: gather_block(l+1) is called at handle_layer_start(l) before compute(l) is enqueued, and it now
     waits on the rank thread for layer l+1's update, so compute(l) of the first forward after a step also depends on
     the update of layer l+1 (one layer of lag). Non-block weights: embedding first, lm_head before the head.
@@ -103,6 +107,10 @@ class Policy:
     # are updated first and gathered row by row, the rest is updated after every other tensor and may run into the
     # next backward (it must finish before that backward's non-block gradient D2H). 0: no split.
     embed_split_rows: float = 0.0
+    # T138 (with T122, FP32 moments): blocks 0..k-1 keep m and v on the card; their update is a device kernel that
+    # reads the BF16 gradient and master from host memory (4 B/param over PCIe H2D) and writes the master back
+    # (2 B/param D2H), instead of the worker's 22 B/param of host DRAM traffic. 0: none.
+    state_resident_layers: int = 0
 
 
 @dataclass
@@ -256,12 +264,16 @@ def build(model: Model, pol: Policy, rates: Rates, tokens: int, ga: int, steps: 
             tag="norm",
         )
         emb_first = model.emb_params * (pol.embed_split_rows if split else 1.0)
-        groups = [("emb", emb_first)] + [(f"L{l}", Pl) for l in range(L)]
+        on_card = min(pol.state_resident_layers, L) if pol.pipelined_update and pol.adam_bytes == 22.0 else 0
+        groups = [("emb", emb_first)] + [(f"L{l}", Pl) for l in range(on_card, L)]
         if not model.tied:
             groups.append(("head", model.head_params))
         if pol.pipelined_update:
             prev = norm
             upd_done = {}
+            for l in range(on_card):  # T138: the device kernel of block l, after the norm, in block order
+                rd = p.add("t138_r", [norm], host_bytes=4.0 * Pl, pcie="h2d", cap=pc, tag="t138")
+                upd_done[f"L{l}"] = p.add("t138_w", [rd], host_bytes=2.0 * Pl, pcie="d2h", cap=pc, tag="t138")
             for name, n in groups:
                 prev = p.add("upd", [prev], host_bytes=pol.adam_bytes * n, cap=cpu, tag="adam")
                 upd_done[name] = prev
@@ -271,8 +283,11 @@ def build(model: Model, pol: Policy, rates: Rates, tokens: int, ga: int, steps: 
                 )
             if model.tied:
                 upd_done["head"] = upd_done["emb"]
-            # the rank thread returns at once; the next forward only waits per tensor
-            serial_opt_done = norm
+            # the rank thread returns at once; the next forward only waits per tensor. With T138 it does not:
+            # update_with_config (py_train.cpp) ends with cudaDeviceSynchronize, which also waits for T138's
+            # non-blocking stream, so the next forward is enqueued only after every resident block's kernel.
+            t138 = [upd_done[f"L{l}"] for l in range(on_card)]
+            serial_opt_done = p.add("rank", [norm] + t138, dur=0.0, tag="sync") if t138 else norm
         else:
             serial_opt_done = p.add("rank", [norm], host_bytes=pol.adam_bytes * model.total_params, cap=cpu, tag="adam")
             upd_done = {}
@@ -381,9 +396,23 @@ POLICIES = [
     Policy("T122 pipelined update", pipelined_update=True),
     Policy("T122+T123", norm_in_backward=True, pipelined_update=True),
     Policy("T122+T123+T137 (5% rows)", norm_in_backward=True, pipelined_update=True, embed_split_rows=0.05),
+    # T138: as many blocks as fit in the free memory the hardware-limit study assumed (t138_layers)
+    Policy("T122+T123+T137+T138", norm_in_backward=True, pipelined_update=True, embed_split_rows=0.05,
+           state_resident_layers=-1),
     Policy("T121 resident (all layers)", resident_layers=10**6),
     Policy("T121+T122+T123", resident_layers=10**6, norm_in_backward=True, pipelined_update=True),
 ]
+
+
+# T138's device memory: the free memory the 2026-12 hardware-limit study assumed left after one cpu_training step at
+# GA=1 and 16384 tokens (16.8 GB for Qwen3-8B, 22 GB for Qwen3-4B; estimates, not measured), minus the 2 GiB default
+# margin, at 8 B/param (two FP32 moments).
+T138_FREE_GB = {"Qwen3-8B": 16.8, "Qwen3-4B": 22.0}
+
+
+def t138_layers(model: Model, free_gb: float | None = None, margin_gb: float = 2.147) -> int:
+    free = T138_FREE_GB.get(model.name, 0.0) if free_gb is None else free_gb
+    return max(0, min(model.layers, int((free - margin_gb) * GB // (8 * model.layer_params))))
 
 
 def run(rates: Rates, as_json: bool, sweep: bool):
@@ -400,6 +429,7 @@ def run(rates: Rates, as_json: bool, sweep: bool):
             for pol in POLICIES:
                 if ga == 1 and pol.resident_layers:
                     continue  # T121 has nothing to accumulate at GA=1
+                k = t138_layers(model) if pol.state_resident_layers < 0 else pol.state_resident_layers
                 pol2 = Policy(
                     pol.name,
                     pol.resident_layers,
@@ -407,9 +437,11 @@ def run(rates: Rates, as_json: bool, sweep: bool):
                     pol.pipelined_update,
                     adam_bytes,
                     pol.embed_split_rows,
+                    k,
                 )
                 r = step_time(model, pol2, rates, tokens, ga)
-                rows.append((pol.name, r))
+                name = f"{pol.name} ({k} blocks)" if k and adam_bytes == 22.0 else pol.name
+                rows.append((name, r))
             # lower bound: the card alone (no host work, same transfers)
             gpu_only = rows[0][1]["gpu_busy_s"]
             out.append(

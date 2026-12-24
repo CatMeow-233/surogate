@@ -130,6 +130,11 @@ def blockers(config, env: dict | None = None) -> list[str]:
     if getattr(config, "cpu_training", False) and resident not in ("", "0"):
         reasons.append("cpu_training with SUROGATE_FORK_CPU_GRAD_RESIDENT (T121 sizes its device accumulators from "
                        "the free memory the probe would measure)")
+    # Fork ledger T138: its device moments take the free memory down to their own margin at the first pipelined
+    # optimizer step, the probe's included, so the probe would measure that margin.
+    if getattr(config, "cpu_training", False) and env.get("SUROGATE_FORK_CPU_RESIDENT_STATE", "") not in ("", "0"):
+        reasons.append("cpu_training with SUROGATE_FORK_CPU_RESIDENT_STATE (T138 sizes its device AdamW moments from "
+                       "the free memory the probe would measure)")
     # Fork ledger T133: its GDN slots (on with recompute=false, o left out) take free memory down to their own margin
     # at the probe's first training forward; the switch is read once per process, so the probe cannot drop it.
     if (env.get("SUROGATE_FORK_GDN_KEEP", "") in ("1", "on") and env.get("SUROGATE_GDN_VARLEN", "") == "1"

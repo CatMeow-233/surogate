@@ -978,7 +978,8 @@ void DslWeightManager::gather_block(int layer_idx, NCCLCommunicator& comm, cudaS
         }
 
         Tensor& work = buf_it->second;
-        surogate_fork::cpu_step_pipeline::wait_master(entry.master.Data);  // its CPU update first (fork ledger T122)
+        // Its CPU update first (fork ledger T122); a device-resident update orders the stream only (fork ledger T138).
+        surogate_fork::cpu_step_pipeline::wait_master_for_copy(entry.master.Data, stream);
 
         if (entry.master_sharded) {
             // Sharded: copy/convert local shard into staging buffer, then all-gather into full work tensor.

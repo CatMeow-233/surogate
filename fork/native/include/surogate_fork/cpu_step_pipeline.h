@@ -143,6 +143,20 @@ void drain_all_but_deferred();
 // (SUROGATE_FORK_HOST_GRAD_MEMSET=1) zeroes every host gradient next; later micro-steps wait for all (there is no
 // pending job then unless a deferred one is still running).
 void drain_for_micro_step(int micro_step);
+// Ledger T138 (surogate_fork/cpu_resident_state.h): masters another module updates outside the jobs (a device
+// kernel). Once installed, wait_master() and wait_master_but_deferred() also call wait_master(master), and every drain
+// calls drain(); wait_master_for_copy() calls wait_master_on(master, stream) instead of a host wait. nullptr (the
+// default) adds nothing. The functions are called on the rank thread.
+struct ExternalWaits {
+    void (*wait_master)(const void* master);              // the host waits for the master's update
+    bool (*wait_master_on)(const void* master, void* stream);  // `stream` waits for it; false: not one of these
+    void (*drain)();                                       // the host waits for every update in flight
+};
+void set_external_waits(const ExternalWaits* waits);
+// What gather_block calls before it copies a master (ledger T122, T138): waits for the master's jobs on the host, as
+// wait_master(); a master an external owner updates is waited for on `stream` (a cudaStream_t) only, so the rank thread
+// keeps enqueueing.
+void wait_master_for_copy(const void* master, void* stream);
 // Whether a job writing `master` is pending.
 [[nodiscard]] bool is_pending(const void* master);
 // Masters with a pending job (tests and logs).
