@@ -1807,7 +1807,11 @@ void GraphExecutor::execute_forward(long B,
     // fork ledger T152: T130 plans under fp8-hybrid next; the backward's W^T images are primed first, so it sees them
     if (!in_capture && mCompiledExecutor->fork_keep_gemm_fp8_primes(*mCompiledForward, T) &&
         surogate_fork::keep_gemm_fp8::primes_transposed_before_forward(
-            true, fp8_weight_cache_enabled(), use_graphs, surogate_fork::fp8_frozen::captures_follow_decision()))
+            true, fp8_weight_cache_enabled(),
+            surogate_fork::keep_gemm_fp8::backward_captures(
+                mBackwardGraphsEnabled, mBackwardGraphCapturable, doc_masking_active, has_capture_unsafe_ops,
+                mCompiledBackward && !mCompiledBackward->mlp_tile_groups.empty()),
+            surogate_fork::fp8_frozen::captures_follow_decision()))
         prime_fp8_weight_cache_transposed({});
     if (!in_capture) mCompiledExecutor->fork_keep_gemm_prepare(*mCompiledForward, T);  // fork ledger T130
 

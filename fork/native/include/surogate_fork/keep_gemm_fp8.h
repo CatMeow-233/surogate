@@ -33,7 +33,8 @@
 // Memory: the FP8 W^T images the backward caches (fp8_weight_cache) are primed at the first backward upstream,
 // after T130's slots took the free memory down to the margin. Where T152 makes T130 plan, GraphExecutor primes
 // them before the forward (primes_transposed_before_forward), under the same condition the backward primes them
-// with, so the plan sees them (T117 does the same for its slots).
+// with (backward_captures decides capture as execute_backward does), so the plan sees them (T117 does the same for
+// its slots).
 #pragma once
 
 #include <cstdlib>
@@ -77,6 +78,12 @@ inline const char* idle_reason(bool on, bool t130_on, bool fp8_hybrid_recipe, bo
     return nullptr;
 }
 
+/// Why the switch, lifting T130's conditions, still cannot act once T130 planned (nullptr: the plan keeps outputs,
+/// and the "acts" line is printed instead).
+inline const char* plan_idle_reason(int kept_outputs) {
+    return kept_outputs > 0 ? nullptr : "T130's plan keeps no output (free memory below the margin)";
+}
+
 /// Whether a restored matmul consumes the FP8 pre-quantized-input flag dispatch_matmul would have consumed (T31's
 /// rule for a skipped matmul): under an FP8 forward, for every matmul but a separate gate projection (which only
 /// peeks at the LN2 flag; T130 never keeps it).
@@ -84,12 +91,21 @@ inline bool restore_consumes_ready_flag(bool fp8_forward, bool gate_weight) {
     return fp8_forward && !gate_weight;
 }
 
+/// Whether the next backward runs captured: execute_backward's use_graphs outside a capture
+/// (mBackwardGraphsEnabled && mBackwardGraphCapturable && !needs_split_bwd, where needs_split_bwd is doc masking,
+/// capture-unsafe ops or a tiled MLP in the compiled backward). The forward's own use_graphs is not this: a
+/// backward with a non-capturable op (embedding_backward, ...) runs eagerly after a captured forward.
+inline bool backward_captures(bool bwd_graphs_enabled, bool bwd_capturable, bool doc_masking, bool capture_unsafe,
+                              bool tiled_mlp_bwd) {
+    return bwd_graphs_enabled && bwd_capturable && !(doc_masking || capture_unsafe || tiled_mlp_bwd);
+}
+
 /// Whether GraphExecutor primes the backward's FP8 W^T images before this forward: T152 makes T130 plan slots now
-/// (`acts`), and the backward would build them (the weight cache is on, or a captured backward primes them because
-/// T35's captures_follow_decision is off, upstream's rule in execute_backward).
-inline bool primes_transposed_before_forward(bool acts, bool cache_enabled, bool graphs,
+/// (`acts`), and the backward would build them (upstream's rule in execute_backward: the weight cache is on, or the
+/// backward captures (backward_captures) and T35's captures_follow_decision is off).
+inline bool primes_transposed_before_forward(bool acts, bool cache_enabled, bool backward_captures,
                                              bool captures_follow_decision) {
-    return acts && (cache_enabled || (graphs && !captures_follow_decision));
+    return acts && (cache_enabled || (backward_captures && !captures_follow_decision));
 }
 
 }  // namespace surogate_fork::keep_gemm_fp8

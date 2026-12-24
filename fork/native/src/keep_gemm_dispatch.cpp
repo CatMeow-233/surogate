@@ -290,8 +290,13 @@ static void fork_keep_gemm_make_plan(kg::Store& store, const CompiledGraph& grap
                  reserved >> 20, reserved_gdn >> 20, row_len);
 }
 
-// Ledger T152: the one line when the switch acts, printed with the plan of an fp8-hybrid run.
+// Ledger T152: the one line when the switch acts, printed with the plan of an fp8-hybrid run; a plan that keeps
+// nothing gets the "on but cannot act" line instead.
 static void note_keep_gemm_fp8_acts(const kg::Store& store) {
+    if (const char* why = kf::plan_idle_reason(store.plan.count())) {
+        std::fprintf(stderr, "[fork T152] keep GEMM FP8: on but cannot act: %s\n", why);
+        return;
+    }
     std::fprintf(stderr,
                  "[fork T152] keep GEMM FP8: T130 keeps %d projection outputs (%zu MiB) under the fp8-hybrid recipe; "
                  "their replay skips the FP8 GEMM, its input quantization and the LoRA forward\n",

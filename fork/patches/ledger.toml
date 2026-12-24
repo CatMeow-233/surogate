@@ -4424,7 +4424,9 @@ switch = "SUROGATE_FORK_KEEP_GEMM_FP8=1|on (default unset, empty, 0 or off: T130
 # backward's FP8 W^T images at the first backward, after the slots took the free memory down to the margin; where
 # T152 makes T130 plan, GraphExecutor::execute_forward primes them first (fork_keep_gemm_fp8_primes, under the
 # condition execute_backward primes them with: the cache is on, or a GraphExecutor-captured backward with T35's
-# captures_follow_decision off), as T117 does for its slots. T100's planner keeps the split while it applies
+# captures_follow_decision off; whether the backward captures is decided by backward_captures from the backward's own
+# terms, mBackwardGraphsEnabled, mBackwardGraphCapturable and needs_split_bwd, never from the forward's use_graphs),
+# as T117 does for its slots. A plan that keeps nothing prints the "on but cannot act" line, not the acts line. T100's planner keeps the split while it applies
 # (keep_gemm.applies). Combinations: T113/T114 change the GEMM's weight path, not the outputs (the plan sees the
 # memory their images leave); T117 and T133 slots are reserved first by T130's plan; T131 still drops the dead down
 # GEMM (its record index FWD_SWIGLU is untouched); T93's auto choosing false leaves no replay (idle line); a weight

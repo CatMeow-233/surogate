@@ -3936,9 +3936,9 @@ fp8-hybrid、LoRA、重计算开启时，每层反向之前的回放要重跑 qk
 
 Qwen3-8B 在 B=2、T=2048（每个 micro-step 4096 个 token）时，每层保留 qkv 输出 48 MiB、注意力输出投影 32 MiB、gate/up 192 MiB，共 272 MiB；36 层共 9.56 GiB。三种投影的输入都是 4096 维，每字节省下的 FLOP 一样多，所以 T130 的贪心计划按层顺序保留整层，剩下的预算放不下整层时再放更小的投影（预算 8 GiB 时保留 30 整层，再加第 30 层的注意力输出）。T117 与 T133 的槽仍然先预留。
 
-和 BF16 路径相比多做两件事。（1）恢复的 matmul 会消费 `dispatch_matmul` 本来要消费的 FP8 预量化输入标志（与 T31 跳过 matmul 时的规则相同，`restore_consumes_ready_flag`）。否则在 JIT scaling 下，后面一个前面是普通 RMSNorm 的 qkv 会把另一层量化好的 ln1 当成自己已经准备好的输入。fp8-hybrid 总是建 delayed scaling 的状态，所以这个配方下根本不设标志，这一步只是防御。（2）上游在第一次反向时才预热反向用的 FP8 W^T 图像，那时 T130 的槽已经把空闲显存占到余量。所以 T152 让 T130 定计划之前，`GraphExecutor::execute_forward` 先预热这些图像（`fork_keep_gemm_fp8_primes`，条件与 `execute_backward` 预热它们的条件相同：权重缓存打开，或者 GraphExecutor 自己捕获反向且 T35 的 `captures_follow_decision` 关着）。T117 对它的槽也是这样做的。
+和 BF16 路径相比多做两件事。（1）恢复的 matmul 会消费 `dispatch_matmul` 本来要消费的 FP8 预量化输入标志（与 T31 跳过 matmul 时的规则相同，`restore_consumes_ready_flag`）。否则在 JIT scaling 下，后面一个前面是普通 RMSNorm 的 qkv 会把另一层量化好的 ln1 当成自己已经准备好的输入。fp8-hybrid 总是建 delayed scaling 的状态，所以这个配方下根本不设标志，这一步只是防御。（2）上游在第一次反向时才预热反向用的 FP8 W^T 图像，那时 T130 的槽已经把空闲显存占到余量。所以 T152 让 T130 定计划之前，`GraphExecutor::execute_forward` 先预热这些图像（`fork_keep_gemm_fp8_primes`，条件与 `execute_backward` 预热它们的条件相同：权重缓存打开，或者 GraphExecutor 自己捕获反向且 T35 的 `captures_follow_decision` 关着。反向捕不捕获由 `backward_captures` 按反向自己的条件判断：`mBackwardGraphsEnabled`、`mBackwardGraphCapturable`（反向图里有 `embedding_backward` 这类不能捕获的算子时为假）和 `needs_split_bwd`；不用前向的 `use_graphs`，因为前向捕获时反向可能照样即时执行，上游那时从不建 W^T 图像）。T117 对它的槽也是这样做的。
 
-日志：开关起作用时，和 T130 的计划行一起打印一行 `[fork T152] keep GEMM FP8: T130 keeps N projection outputs (X MiB) under the fp8-hybrid recipe; …`。开关开着却不起作用时，打印一次 `[fork T152] keep GEMM FP8: on but cannot act: <原因>`，原因有：T130 关着、NVFP4、配方不是 fp8-hybrid（BF16 下 T130 自己就会保留）、重计算关着。T130 自己的其他条件（权重管理器、tiled MLP 等）照旧打印 T130 的 `off in this run` 一行。
+日志：开关起作用时，和 T130 的计划行一起打印一行 `[fork T152] keep GEMM FP8: T130 keeps N projection outputs (X MiB) under the fp8-hybrid recipe; …`。开关开着却不起作用时，打印一次 `[fork T152] keep GEMM FP8: on but cannot act: <原因>`，原因有：T130 关着、NVFP4、配方不是 fp8-hybrid（BF16 下 T130 自己就会保留）、重计算关着、T130 的计划一个输出也没保留（空闲显存减去余量放不下一个槽；这时不打印起作用的那一行）。T130 自己的其他条件（权重管理器、tiled MLP 等）照旧打印 T130 的 `off in this run` 一行。
 
 ### 结果是否相同
 

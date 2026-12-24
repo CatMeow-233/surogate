@@ -117,6 +117,24 @@ int main(int argc, char** argv) {
     EXPECT(!kf::primes_transposed_before_forward(true, false, true, true));
     EXPECT(!kf::primes_transposed_before_forward(true, false, false, false));
     EXPECT(!kf::primes_transposed_before_forward(false, true, true, false));
+    // execute_backward's capture decision, not the forward's: a backward with a non-capturable op, doc masking,
+    // capture-unsafe ops or a tiled MLP runs eagerly and (cache off) never builds W^T images
+    for (int m = 0; m < 32; ++m) {
+        const bool en = m & 1, cap = m & 2, doc = m & 4, unsafe = m & 8, tiled = m & 16;
+        EXPECT(kf::backward_captures(en, cap, doc, unsafe, tiled) == (en && cap && !doc && !unsafe && !tiled));
+    }
+    // upstream's two priming branches of execute_backward, over every input: capturing primes W^T when
+    // !captures_follow_decision || cache; otherwise only when the cache is on
+    for (int m = 0; m < 128; ++m) {
+        const bool cache = m & 1, cfd = m & 2, en = m & 4, cap = m & 8, doc = m & 16, unsafe = m & 32, tiled = m & 64;
+        const bool use_graphs_bwd = en && cap && !doc && !unsafe && !tiled;
+        const bool upstream = use_graphs_bwd ? (!cfd || cache) : cache;
+        EXPECT(kf::primes_transposed_before_forward(true, cache, kf::backward_captures(en, cap, doc, unsafe, tiled),
+                                                    cfd) == upstream);
+    }
+    // the plan keeps nothing: the "on but cannot act" line, not the acts line
+    EXPECT(str(kf::plan_idle_reason(0)) == "T130's plan keeps no output (free memory below the margin)");
+    EXPECT(kf::plan_idle_reason(1) == nullptr);
 
     // Qwen3-8B, 4096 tokens per micro-step.
     const std::size_t M = std::size_t(1) << 20, G = std::size_t(1) << 30;
@@ -354,6 +372,9 @@ def test_dispatch_contract():
         "if (flag != DslRunState::FP8Ready_None) mRunState.consume_fp8_buffer_ready(flag);",
         "bool CompiledExecutor::fork_keep_gemm_fp8_primes(const CompiledGraph& graph, long T) {",
         "[fork T152] keep GEMM FP8: on but cannot act: %s",
+        "static void note_keep_gemm_fp8_acts(const kg::Store& store) { "
+        "if (const char* why = kf::plan_idle_reason(store.plan.count())) { "
+        'std::fprintf(stderr, "[fork T152] keep GEMM FP8: on but cannot act: %s\\n", why); return; }',
         "[fork T152] keep GEMM FP8: T130 keeps %d projection outputs",
     ):
         assert line in text, line
@@ -368,7 +389,9 @@ def test_graph_executor_primes_the_transposed_images_before_t130_plans():
     hunk = ("// fork ledger T152: T130 plans under fp8-hybrid next; the backward's W^T images are primed first, so it "
             "sees them if (!in_capture && mCompiledExecutor->fork_keep_gemm_fp8_primes(*mCompiledForward, T) && "
             "surogate_fork::keep_gemm_fp8::primes_transposed_before_forward( true, fp8_weight_cache_enabled(), "
-            "use_graphs, surogate_fork::fp8_frozen::captures_follow_decision())) "
+            "surogate_fork::keep_gemm_fp8::backward_captures( mBackwardGraphsEnabled, mBackwardGraphCapturable, "
+            "doc_masking_active, has_capture_unsafe_ops, mCompiledBackward && !mCompiledBackward->mlp_tile_groups.empty()), "
+            "surogate_fork::fp8_frozen::captures_follow_decision())) "
             "prime_fp8_weight_cache_transposed({}); "
             "if (!in_capture) mCompiledExecutor->fork_keep_gemm_prepare(*mCompiledForward, T); // fork ledger T130")
     assert hunk in text
@@ -377,6 +400,19 @@ def test_graph_executor_primes_the_transposed_images_before_t130_plans():
     assert ("if (!surogate_fork::fp8_frozen::captures_follow_decision() || fp8_weight_cache_enabled()) { "
             "prime_fp8_weight_cache({}); prime_fp8_weight_cache_transposed({}); }") in text
     assert "} else if (!in_capture) { if (fp8_weight_cache_enabled()) { prime_fp8_weight_cache_transposed({}); }" in text
+    # ... and the backward's capture decision is the one backward_captures mirrors: the same terms, and the
+    # doc-masking and capture-unsafe terms equal the forward's ones the hunk passes
+    assert ("const bool needs_split_bwd = doc_masking_active_bwd || has_capture_unsafe_bwd || has_tiled_mlp_bwd;"
+            in text)
+    assert ("const bool use_graphs = mBackwardGraphsEnabled && mBackwardGraphCapturable && !in_capture && "
+            "!needs_split_bwd;") in text
+    assert "const bool has_tiled_mlp_bwd = mCompiledBackward && !mCompiledBackward->mlp_tile_groups.empty();" in text
+    assert ("const bool doc_masking_active_bwd = (mDocMaskingNumDocs > 0) && !force_full_capture_bwd;" in text and
+            "const bool doc_masking_active = doc_masking_active_raw && !force_full_capture;" in text and
+            "const bool doc_masking_active_raw = (mDocMaskingNumDocs > 0);" in text)
+    assert ("graph_has_capture_unsafe_ops(mCompiledForward ? mCompiledForward.get() : mCompiledBackward.get());"
+            in text)
+    assert "const bool has_capture_unsafe_ops = graph_has_capture_unsafe_ops(mCompiledForward.get());" in text
     assert "bool fork_keep_gemm_fp8_primes(const CompiledGraph& graph, long T); // fork ledger T152" in flat(COMPILED_OPS_H)
 
 
