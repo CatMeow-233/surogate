@@ -1,7 +1,7 @@
 # Checks shared by the fork's release gates. Source it from the repository root; it defines
 # functions and one variable and runs nothing. Its users:
 #   fork/native/release/plan.sh          may this run of native-release.yml publish native-v<VERSION>?
-#   fork/native/release/build-wheel.sh   the version it writes into the native wheel
+#   fork/native/release/build-wheel.sh   the version it writes into the native wheel, its cubin check
 #   fork/experimental/release_plan.sh    may this tag push run of experimental-release.yml publish?
 # Tested through those scripts by `fork/dev test release`.
 #
@@ -19,6 +19,15 @@ RELEASE_VERSION_PATTERN='^(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*))*((a|b|rc)(0|[1-9][0
 
 release_version_ok() { # version
     [[ $1 =~ $RELEASE_VERSION_PATTERN ]]
+}
+
+# release_cubins_cover CUBINS ARCH: CUBINS is `cuobjdump -lelf <lib> | grep -oE 'sm_[0-9]+a?' | sort |
+# uniq -c`; succeeds when it holds a cubin for the CUDA architecture ARCH as ARCHS spells it (89, 120a,
+# 120f). nvcc names the cubin of a family target (120f) plain sm_120 -- only its PTX keeps the f --
+# so a trailing f is dropped; the whole name is matched, so sm_120 is not satisfied by sm_120a.
+release_cubins_cover() {
+    local want=sm_${2%f}
+    grep -qE "(^|[[:space:]])${want}\$" <<<"$1"
 }
 
 say() { # level message

@@ -378,6 +378,7 @@ ConstructedTarget construct_registered(const EngineOptions& options, DeviceConte
         }
         ~ContextBinding() { ops::bind_ops_context(previous); }
     } context_binding(options.ops_context);
+    surogate_fork::mtp_graph_allowance::validate(); // ledger T85: a malformed value refuses before the load
     const auto& identity                          = reader.identity();
     const auto weights_profile                    = Target::resolve_weights(identity);
     // The dimensions to plan and bind against: this target's compiled config with whatever

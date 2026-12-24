@@ -303,10 +303,15 @@ def test_program_hooks():
         'static const bool hold_trace = std::getenv("SUROGATE_SERVE_SHARED_PREFIX_TRACE") != nullptr;',
         "if (hold_trace && !prefix_hold_reservations.empty()) {",
         "reserved += prefix_hold_reservations.protects(hash, entry->hits, now, hold_ms) ? 1U : 0U;",
-        "shared_prefixes.clear(); shared_prefix_storage.reset();",
+        "shared_prefixes.clear(); prefix_hold_reservations.entries_dropped([&](std::uint64_t h) { // ledger T124",
+        "if (const auto capture = hold_lane_capture(lane); capture && capture->hash == h) { return true; }",
+        # The trace's count is the program's own (several engines in one process), not a shared static.
+        "prefix_hold_reserved_dropped += reserved;",
     ):
         assert piece in drop, piece
+    assert "static std::uint64_t" not in drop
     assert drop.index("if (hold_trace") < drop.index("shared_prefixes.clear();")
+    assert drop.index("entries_dropped(") < drop.index("shared_prefix_storage.reset(); // its memory")
     # capture_shared_prefix: the eviction order with the reservations, and the capture noted.
     capture = text[text.index("void ProgramImplCore::capture_shared_prefix("):]
     capture = capture[: capture.index("void ProgramImplCore::restore_shared_prefix(")]
@@ -341,6 +346,7 @@ def test_program_hooks():
     assert "impl_->shared_prefix_captures_in_flight(out);" in impl
     assert "return impl_->plan_shared_prefix_leader(lane, pages, hash, followers);" in impl
     assert "surogate_fork::prefix_hold::Reservations prefix_hold_reservations;" in flat(PROGRAM_H)
+    assert "std::uint64_t prefix_hold_reserved_dropped = 0;" in flat(PROGRAM_H)
 
 
 def test_executor_hooks():

@@ -1087,7 +1087,7 @@ done
 |---|---|---|---|---|
 | T66 | `SUROGATE_FORK_SERVE_SKIP_EMBED_PROJECTION=1` | 每个请求的输出逐位相同；KV 容量、banked expert 目标的自动 expert 池大小与 `--host-moe-layers auto` 选出的层数都可能改变（投影的每个调用者都看到更小的数） | 关闭 | 按代码阅读不会多用显存，但 KV 变大以后，按需派生的平面在 5090 上是否放得下要由 owner 先测过；expert 放置的变化也要先测 |
 | T67 | `SUROGATE_FORK_SERVE_SAMPLING_ROW_POOL=K` | 每个请求的采样值逐位相同；接纳仍是先来先服务，池满时队首等列，**它后面的所有请求一起等**（包括不需要列的），批的组成与接纳时间因此不同 | 关闭（每个 lane 一列） | 池满会阻塞整个队列；服务端或 `generation_config.json` 的默认 penalty 让每个请求都需要列，并发被限制为 K |
-| T68 | `SUROGATE_FORK_SERVE_ELASTIC_CHECKPOINTS=1` | 不同：拿不到 checkpoint 的对话下一轮重新 prefill，NVFP4/FP8 上接近平局的 token 可能变化；派生平面的预留不给 checkpoint，所以 W8 GEMM 的路径不受影响（按代码，待 5090 实测） | 关闭 | 改变多轮对话的复用率与 TTFT；只适用于单 stage 引擎 |
+| T68 | `SUROGATE_FORK_SERVE_ELASTIC_CHECKPOINTS=1` | 不同：拿不到 checkpoint 的对话下一轮重新 prefill，NVFP4/FP8 上接近平局的 token 可能变化；派生平面的预留不给 checkpoint，所以一张卡上只有一个引擎时 W8 GEMM 的路径不受影响（按代码，待 5090 实测）；同卡多个引擎时预留可能不够，见下文 | 关闭 | 改变多轮对话的复用率与 TTFT；只适用于单 stage 引擎 |
 
 ### 派生平面的投影不算只做 gather 的 W8 token embedding（T66）
 
@@ -1119,6 +1119,8 @@ done
 派生平面的预留：`registry.cpp` 在确定 KV 容量之前扣掉 `projected_derived_residency_bytes`，留给从 W8 权重按需派生的 FP8/FP4 与 Marlin 平面，但这笔预留不在任何 elastic 账本里。`--enforce-eager` 时 `prepare_graphs` 直接返回，没有预热去派生平面，平面在服务中第一次用到时才分配；平面注册表发现空闲显存不到平面字节的两倍时记下一个空条目，此后整个进程都用 W8 kernel 计算这个权重（`w8fp8_plane.cu`、`marlin_plane.cu`）。如果网关只看 elastic 账本，一批对话就可能先把 checkpoint 映射进这笔预留。因此 `registry.cpp` 在投影之后、KV 曲线之前按设备记下投影（`note_derived_projection`），网关把“投影减去 `w8_derived_plane_bytes() + marlin_plane_bytes()`”（不小于 0，`derived_outstanding`）也算作已承诺。投影本身偏大（W8 字节的 1.5 倍，平面只部分采用），预热之后仍有一部分被保留：checkpoint 只能用 KV 定容没有预留出去的显存。
 
 执行器不需要改动：默认的 elastic（非 overcommit）KV 池的整段 cap 都算作已承诺，所以 checkpoint 拿不到 KV 页需要的显存。`--elastic-kv-overcommit` 配合默认的 `--kv-admission ondemand` 时，增长过程中的 `release_idle`（`release_idle_kv`）在抢占之前先驱逐保留的 lane，连同它们的 checkpoint；`--kv-admission reserve` 下它不运行，它也从不释放活跃 lane 持有的 checkpoint（上游整个进程都占着每个 slot，所以不会比上游多占）。
+
+派生平面的预留每张卡只有一份：每个设备只记最后一个确定 KV 容量的引擎的投影，而“已分配”读的是调用线程当前引擎自己的平面。所以一个进程在同一张卡上跑几个引擎（`--model` 的额外模型、副本）时，一个引擎的网关用别的引擎的投影减自己的平面，也不算其他引擎还没分配的平面，预留可能不够（最后确定的是投影为 0 的 NVFP4/FP8 引擎时就是 0），checkpoint 可能占掉按需派生的平面需要的显存，`--enforce-eager` 下那些权重就一直走 W8 kernel。同一张卡第二次确定容量时启动日志有一行 `device N was sized again`；计数从不减少，所以同一个引擎在进程里重建一次（或构造在这一步之后失败又重试）也会打印，那时只有一个引擎持有预留，预留没有问题。要保证 W8 路径不受影响，开关打开时一张卡只放一个引擎。
 
 只适用于单 stage 引擎：流水线并行时每个 stage 按自己设备的空闲显存判断，一个 stage 捕获、另一个延后时，下一轮各 stage 的计划不一致，`PipelineInstance::plan_request_for_lane` 会驱逐所有 stage 的归档前缀与这个 lane 的保留状态。单张 5090 不受影响。
 
@@ -1749,12 +1751,12 @@ python fork/patches/bench/ggml_decode_fusion_client.py compare rows_0.json rows_
 |---|---|---|
 | `SUROGATE_FORK_SERVE_LOOKUP_DRAFT` | 不设或不是 `1`：head 的草稿（上游行为，默认）；`1`：查找草稿 | 温度 0：greedy token 与关闭时相同（按构造；待 5090 确认）；温度 > 0：同一分布的另一份样本；接受率与速度不同，未测量 |
 | `..._MIN_MATCH` | 1–64，默认 3：能提出草稿的最短后缀 | 同上 |
-| `..._LONG_MATCH` | 0 或大于 `_MIN_MATCH`，至多 64，默认 8：先查的较长后缀；0 只用一张表 | 同上 |
+| `..._LONG_MATCH` | 0 或大于 `_MIN_MATCH`，至多 64，默认 8：先查的较长后缀；0 只用一张表。不大于 `_MIN_MATCH` 的值（包括 `_MIN_MATCH` 设为 8 以上而 `_LONG_MATCH` 不设时的默认 8）关掉第二张表，不回到默认值；启动日志写 `long table off (_LONG_MATCH not above _MIN_MATCH)` | 同上 |
 | `..._TABLE_LOG2` | 10–24，默认 18：每张表的槽数 | 同上 |
 | `..._LANES` | 1–1024，默认 4：同时保留索引的 lane 数；所有 lane 的表合计不超过 256 MiB，超过时自动减少 lane 数（启动日志注明）。宽轮中的 lane 多于这个数时，多出的 lane 用 head 的草稿（见“资源”） | 同上 |
 | `..._TRACE` | `1`：每 256 轮和进程退出时在 stderr 打印计数 | 不影响输出 |
 
-六个变量在进程中第一次构造 program 时读取一次；非法值回到默认值。开关打开时启动日志有一行 `lookup draft (ledger T78): on; ...`。
+六个变量在进程中第一次构造 program 时读取一次；非法值（格式错误或超出范围）回到默认值，`_LONG_MATCH` 不大于 `_MIN_MATCH` 时按上表关掉长表。开关打开时启动日志有一行 `lookup draft (ledger T78): on; ...`。
 
 ### 依据与核查
 
@@ -1860,7 +1862,7 @@ for d in 1 2 3; do python3 -I fork/patches/bench/serve_greedy_diff.py diff lk0_d
 
 `build_sequence_plan`（`family/impl/runtime/layouts_impl.h`）为 MTP 计划按每个确切批大小预留图内存：各拓扑类中最大的 profile 数，profile 的最终窗口（`profile.max + 2 × draft_window`，不超过容量）不超过 4096 时 12 MiB，超过时 82 MiB。所有目标的 `mtp_graph_profiles` 都只有类 0，所以容量超过 4096 的 MTP 计划每 lane 预留 82 MiB：32 lane、容量 8192 时 2.56 GiB，而 PATCHES.md #153 记下的实际捕获是 289–301 MiB（Qwen3.6-35B-A3B，MTP 2，32 lane，文中没写 GPU）。这笔预留计入 `device_reservation_bytes`，自动 KV 容量为它让出空间，整个进程都不归还。
 
-`SUROGATE_FORK_SERVE_MTP_GRAPH_MIB=N` 把超过 4096 的 profile 改为每 lane N MiB（`fork/native/include/surogate_fork/mtp_graph_allowance.h`）。短 profile 的 12 MiB 不变，同一类取较大者，所以 N < 12 等于 12。不是 1–65536 的整数时在建计划时抛出异常。启动时打印一行 `SUROGATE_FORK_SERVE_MTP_GRAPH_MIB=N: MTP graphs past 4096 tokens booked at N MiB …`。开关只在它确实降低预留的计划上起作用（`lowers(capacity)`：容量超过 4096，且 N < 82；所有目标的 `mtp_graph_profiles` 都以 `capacity - 1` 结束，`program_impl.h` 的 `validate_graph_profiles` 也强制这一点，所以最后一个 profile 的最终窗口就是容量）。容量不超过 4096（2304 的 board）或 N ≥ 82 时预留与上游相同或更大，下面两处耦合（无法归属时拒绝、LoRA bank 计入）都不打开，行为与上游相同。
+`SUROGATE_FORK_SERVE_MTP_GRAPH_MIB=N` 把超过 4096 的 profile 改为每 lane N MiB（`fork/native/include/surogate_fork/mtp_graph_allowance.h`）。短 profile 的 12 MiB 不变，同一类取较大者，所以 N < 12 等于 12。不是 1–65536 的整数时，第一个引擎开始构造时（`registry.cpp` 的 `construct_registered` 先调用 `validate()`，在加载权重之前，不论 `--spec` 是什么）抛出异常。启动时打印一行 `SUROGATE_FORK_SERVE_MTP_GRAPH_MIB=N: MTP graphs past 4096 tokens booked at N MiB …`。开关只在它确实降低预留的计划上起作用（`lowers(capacity)`：容量超过 4096，且 N < 82；所有目标的 `mtp_graph_profiles` 都以 `capacity - 1` 结束，`program_impl.h` 的 `validate_graph_profiles` 也强制这一点，所以最后一个 profile 的最终窗口就是容量）。容量不超过 4096（2304 的 board）或 N ≥ 82 时预留与上游相同或更大，下面两处耦合（无法归属时拒绝、LoRA bank 计入）都不打开，行为与上游相同。`lowers` 不看图开关：`--enforce-eager` 下不预留图显存，但容量超过 4096、N < 82 的 MTP 计划同样按分配 bank 之后的显存计算 KV（KV 小一些，别的不变）。
 
 N 要按权重格式分开取：开关是每个进程一个值，而 qwen3_5 的 `variant.h` 记下原生 GGUF（GroupwiseInt）路线的普通 decode 图每 lane 约 18 MiB，其他格式在 12 MiB 以内，并把 GroupwiseInt 的普通图预留提到 24 MiB。从 nvfp4-all 的扫描得到的 N 用在 GGUF 的 27B（上下文超过 4096 的 `--spec mtp`，即 T58/T62/T63/T82/T89 的解码路线）上可能不够，开关打开时就在启动时拒绝。卡上目录因此另有 `T85-graphs-gguf-d{d}-l{lanes}` 的六格，GGUF 用它们的最大值（代码阅读，未在卡上确认）。
 
@@ -2221,7 +2223,7 @@ ptxas sm_120a（nvcc 13.5，本机）：
 | 128 宽（Gqa128_16q8，2 warp） | 254 / 0 / 19,712 B | 255 / 0 / 36,096 B | 4 → 2（寄存器 64K ÷ 16K，共享内存 100 KB ÷ 37 KB） |
 | 512 宽 resident | — | 放不下（82 KB + 64 KB） | — |
 
-环的 SASS（Gqa256_8q1 W=1）：两个 `LDGDEPBAR`、`DEPBAR.LE SB0, 0x1` 与 `0x0`、96 条 HMMA（与普通 kernel 相同）、没有 local memory。3–4 列的 append 环溢出 8 字节，所以环只给 1–2 列。
+环的 SASS（Gqa256_8q1 W=1）：两个 `LDGDEPBAR`、`DEPBAR.LE SB0, 0x1` 与 `0x0`、96 条 HMMA（与普通 kernel 相同）、没有 local memory。3–4 列的 append 环溢出 8 字节（溢出在 SASS 里的位置当时没有记下，这些实例现在也不再构建），所以环只给 1–2 列。1–2 列的环也不是都不溢出：Gqa256_24q2 的 2 列 append 环（MultiBatch、resident）是 255 个寄存器、8 字节栈（不带环的同一 kernel 是 248 个、没有栈），SASS 里一条 STL 和两条 LDL，都在 key 循环（0x6170–0xa4f0）之外，循环里没有 local memory；sm_120a 构建的 `cuobjdump --dump-resource-usage` 与 `-sass`，没有在卡上测过它的代价。其余 decode 单元的 resident 环与不带环的对应 kernel 一样没有栈。这只是观察，不是规则：2 列环的溢出在 key 循环之外，3–4 列环的溢出在哪里不知道，所以不能用“key 循环里不溢出”来解释 2 列的上限；上限照旧是 2 列。
 
 启用条件是“整个网格同时驻留”：256 宽每 SM 1 个、170 个 CTA 以内；128 宽每 SM 2 个、340 个以内（估计，卡上以 `cudaOccupancyMaxActiveBlocksPerMultiprocessor` 为准）。本机 host check 的 `ring` 用例按 bench 的精确 envelope（split 数 = 该上下文的容量）打印每种几何启用环的列（`ring grids` 行），B=1：
 
@@ -3263,7 +3265,7 @@ T38 的 8-bit 状态（10.25 B/参数）时：8B GA=4 基线 8.61 s，T121+T122+
 - 迟到的 leader：一组的成员是一个个 HTTP 请求，空闲的引擎往往在其余成员排队之前就准入了第一个。准入时没有截取的 lane 在 prefill 期间保持“开放”；之后到达的请求与某个开放 lane 共有至少 `MIN_TOKENS` 的页时，对这个 lane 按它后面的队列重新做同样的决定（`elect_late`）。lane 的游标已经过了共享深度时程序拒绝，这时照上游。
 - 扣住：有截取在途时（某个 prefill lane 的游标还没到它计划的截取点，而且 `capture_shared_prefix` 到时会收下它：自己拥有的页不超过页预算，`lane_capture`；会被拒的截取不扣任何人，`Program::shared_prefix_captures_in_flight`），页哈希包含这个前缀的排队请求被准入跳过：它留在队列里、不做计划，排在它后面的请求照常准入。leader 的那一块到达边界后条目就存在，下一次准入为 follower 做计划时它 fork 这个前缀，只 prefill 剩下的部分。leader 被取消、抢占、失败或截取被拒时没有在途的截取，follower 立即按上游准入。一个 follower 总共最多被扣 `MS` 毫秒（之后照常准入），队列的超时照旧。不会死锁：扣住只等一个已经准入、正在 prefill 的 lane，它的进度不依赖任何被扣的请求，时间上限兜住其他情况。
 
-保留：T124 计划的截取得到的条目被“保留”，直到它计划的 follower 都 fork 过，或截取之后 `MS` 毫秒（`Reservations`）。保留的条目计入 leader 的槽规则，并且在 `capture_shared_prefix` 腾位置时排在所有未保留的条目之后才被逐出（`evict_first`；没有保留时与上游的顺序相同：没命中过的先走，再按最久没用）。这个顺序只管截取时的腾位置：KV 紧张时上游的 `drop_shared_prefixes`（准入时逐出保留 lane 的 `evict_retained_lane`，以及 lane 增长不了时的 `release_idle_kv`）与失效（`evict_archived_prefixes`）一次清掉全部条目，保留的也在内；此后没有在途的截取，follower 立即被准入并各自整段 prefill（输出仍然正确，只是省下的 prefill 没了）。T124 不改这条路径：留下保留条目就要让 `release_idle_kv` 在没腾出内存时报告失败，调用方随之抢占一条运行中的 lane，重新 prefill 的代价多半大于保住的那部分。`SUROGATE_SERVE_SHARED_PREFIX_TRACE=1` 时每次清除打印 `shared-prefix: dropped N entries, R reserved by the hold (累计 reserved so far)`，卡上目录的 reserved_dropped 读它。没有这一条时，缓存被已 fork 过的条目占满后，同一轮落地的两个截取中后一个会把前一个刚截下、follower 还没来得及 fork 的条目逐出：上一版只在 leader 的槽规则里数“没被 fork 过的条目”、逐出时不看它们，同一模拟里从没被命中过的条目被逐出 9 次（64 lane、8 个槽）与 26 次（32 lane、4 个槽）。从没被 fork 过、也不再保留的条目（follower 被取消或超时、follower 用了别的 lane、上游自己的截取）不计入槽规则，所以不会让扣住永久失效。执行器只从已经存在的 base plan 读排队请求的页哈希；它为最新到达的请求（每次准入最多 `SCAN` 个，不含 GPU prefix 请求，它们的 base plan 会分配状态存储）与 leader 后面的 `SCAN` 个请求做 base plan，与 backfill 扫描相同。
+保留：T124 计划的截取得到的条目被“保留”，直到它计划的 follower 都 fork 过，或截取之后 `MS` 毫秒（`Reservations`）。保留的条目计入 leader 的槽规则，并且在 `capture_shared_prefix` 腾位置时排在所有未保留的条目之后才被逐出（`evict_first`；没有保留时与上游的顺序相同：没命中过的先走，再按最久没用）。这个顺序只管截取时的腾位置：KV 紧张时上游的 `drop_shared_prefixes`（准入时逐出保留 lane 的 `evict_retained_lane`，以及 lane 增长不了时的 `release_idle_kv`）与失效（`evict_archived_prefixes`）一次清掉全部条目，保留的也在内；此后没有在途的截取，follower 立即被准入并各自整段 prefill（输出仍然正确，只是省下的 prefill 没了）。T124 不改这条路径：留下保留条目就要让 `release_idle_kv` 在没腾出内存时报告失败，调用方随之抢占一条运行中的 lane，重新 prefill 的代价多半大于保住的那部分。清除之后，已经落地的保留随条目一起结束，只有截取还在途的保留留下（`Reservations::entries_dropped`）；一个计划的截取落地后，同一哈希的第二次截取（例如清除之后上游按自己的规则重新截取）不再重新计时（`captured` 只记计划还在等的那一次），所以上游的截取不会变成保留条目。`SUROGATE_SERVE_SHARED_PREFIX_TRACE=1` 时每次清除打印 `shared-prefix: dropped N entries, R reserved by the hold (累计 reserved so far) on program P`，累计数按 program（每个引擎各自）计，卡上目录的 reserved_dropped 读它。没有这一条时，缓存被已 fork 过的条目占满后，同一轮落地的两个截取中后一个会把前一个刚截下、follower 还没来得及 fork 的条目逐出：上一版只在 leader 的槽规则里数“没被 fork 过的条目”、逐出时不看它们，同一模拟里从没被命中过的条目被逐出 9 次（64 lane、8 个槽）与 26 次（32 lane、4 个槽）。从没被 fork 过、也不再保留的条目（follower 被取消或超时、follower 用了别的 lane、上游自己的截取）不计入槽规则，所以不会让扣住永久失效。执行器只从已经存在的 base plan 读排队请求的页哈希；它为最新到达的请求（每次准入最多 `SCAN` 个，不含 GPU prefix 请求，它们的 base plan 会分配状态存储）与 leader 后面的 `SCAN` 个请求做 base plan，与 backfill 扫描相同。
 
 页预算：`SUROGATE_FORK_SERVE_SHARED_PREFIX_PAGE_FRACTION=f` 把共享前缀能占的页从上游写死的 capacity/8 改为 f × capacity（不设时与上游相同，关着 T124 时也可以用）。32 组 × 15 页（1000 token）= 480 页；Qwen3-8B 的 BF16 KV 每 token 147,456 字节，64 token 的页 9.4 MB，20 GB 的 KV 约 2,100 页，capacity/8 约 265 页，只够 17 组，所以卡上的检查用 0.5。条目在最后一个 fork 结束之后仍占着页，直到被逐出（最久没用的先走）或 KV 压力让上游释放它们。
 
@@ -3295,7 +3297,7 @@ T38 的 8-bit 状态（10.25 B/参数）时：8B GA=4 基线 8.61 s，T121+T122+
 
 ### T126：按积压决定轮次窗口
 
-上游每个混合轮都拿整个窗口（`mixed_chunk_cap` = `--max-num-batched-tokens` 减去 decode 列）。路线图 R11 的闭环恒等式：32 用户 × 2048/16 时 TTFT = L − 15 τ，L = 32 × 2048 / 52.5k = 1.248 s 由 prefill 吞吐决定，τ = 39 ms；窗口变大使每轮变长，TTFT 少 15 × Δτ，TPOT 多 Δτ，吞吐不变。开关打开后（`fork/native/include/surogate_fork/round_budget.h`），有 decode 行的轮只在暂存的 prompt 还剩至少 `BACKLOG` token 时拿整个窗口，否则最多 `BASE`。只有一个暂存 prompt 时混合轮常走 CUDA 图，图的块上限也按这一轮的窗口算（`graph_chunk_cap`，向下取整到 128）：按配置的窗口算时，`--max-num-batched-tokens 4096`、`BASE 2048`、32 行 decode、还剩 3000 token 的那一轮会跑 3000 token 而不是 2016。用法是配一个更大的 `--max-num-batched-tokens`（例如 4096，`BASE` 2048）：积压大时得到 4096 的轮（TTFT 低），积压小时保持 2048 的轮（TPOT 与固定 2048 相同）；显存代价是 4096 的 activation workspace 与混合轮图（按配置的窗口计划）。先跑零代码的扫描（目录表 `T126-sweep-3072`、`T126-sweep-4096`），再看规则是否值得。
+上游每个混合轮都拿整个窗口（`mixed_chunk_cap` = `--max-num-batched-tokens` 减去 decode 列）。路线图 R11 的闭环恒等式：32 用户 × 2048/16 时 TTFT = L − 15 τ，L = 32 × 2048 / 52.5k = 1.248 s 由 prefill 吞吐决定，τ = 39 ms；窗口变大使每轮变长，TTFT 少 15 × Δτ，TPOT 多 Δτ，吞吐不变。开关打开后（`fork/native/include/surogate_fork/round_budget.h`），有 decode 行的轮只在暂存的 prompt 还剩至少 `BACKLOG` token 时拿整个窗口，否则最多 `BASE`，但不少于这一轮的 decode 行数加 128（不超过窗口）：`BASE` 不大于 decode 行数时（例如 `BASE` 128 配 `--max-num-seqs 128`，或 `--max-num-batched-tokens 256` 用默认的 `BASE` 配 128 行 decode），否则 prompt 只剩 `launch_mixed_round` 的 1 token 兜底上限，单 prompt 的图也规划不了，一个 300 token 的 prompt 要 300 轮。所以有 decode 行时一轮是 max(`BASE`, decode 行 + 128) 个 token，TPOT 的上界也就是这个数而不总是 `BASE`；文档的 4096/2048、32 行的设置不受影响。只有一个暂存 prompt 时混合轮常走 CUDA 图，图的块上限也按这一轮的窗口算（`graph_chunk_cap`，向下取整到 128）：按配置的窗口算时，`--max-num-batched-tokens 4096`、`BASE 2048`、32 行 decode、还剩 3000 token 的那一轮会跑 3000 token 而不是 2016。用法是配一个更大的 `--max-num-batched-tokens`（例如 4096，`BASE` 2048）：积压大时得到 4096 的轮（TTFT 低），积压小时保持 2048 的轮（TPOT 与固定 2048 相同）；显存代价是 4096 的 activation workspace 与混合轮图（按配置的窗口计划）。先跑零代码的扫描（目录表 `T126-sweep-3072`、`T126-sweep-4096`），再看规则是否值得。
 
 ### R20（每行每轮的主机开销）：核对后没有改
 

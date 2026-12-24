@@ -51,6 +51,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -119,6 +120,7 @@ inline constexpr int kReserveDevices = 64;
 struct DerivedReserve {
     std::atomic<std::size_t> projected{0};
     std::atomic<AllocatedPlaneBytes> allocated{nullptr};
+    std::atomic<std::uint32_t> notes{0};  // sizings on the device so far, rebuilds included (for the warning)
 };
 inline std::array<DerivedReserve, kReserveDevices>& derived_reserves() noexcept {
     static std::array<DerivedReserve, kReserveDevices> reserves;
@@ -129,11 +131,36 @@ inline std::array<DerivedReserve, kReserveDevices>& derived_reserves() noexcept 
 /// The KV sizing of an engine on `device` left `projected` bytes free for derived planes
 /// (projected_derived_residency_bytes). The last engine sized on a device replaces the figure.
 /// Recorded with the switch on only; off, nothing reads it.
+///
+/// One engine a device: the reserve holds one projection, and `allocated` reads the planes of the
+/// engine current on the calling thread (engine_slot), so with several engines on one device (extra
+/// models, replicas) an engine's gate subtracts its own planes from the last engine's projection
+/// and never counts the other engines' outstanding planes: its reserve can fall short (with a
+/// projection of 0 from an NVFP4/FP8 engine sized last it is 0), and a checkpoint can take memory a
+/// lazily derived plane needed, whose weight then keeps the W8 kernels under --enforce-eager. The
+/// second sizing on a device prints one warning; nothing else changes. The count is never
+/// decremented (there is no teardown hook), so the same engine rebuilt in the process, or a
+/// construction retried past this call, warns too although one engine holds the reserve: the
+/// warning says the device was sized again, not that two engines are live.
 inline void note_derived_projection(int device, std::size_t projected, AllocatedPlaneBytes allocated) noexcept {
     if (!enabled() || device < 0 || device >= detail::kReserveDevices) { return; }
     auto& reserve = detail::derived_reserves()[static_cast<std::size_t>(device)];
+    if (reserve.notes.fetch_add(1, std::memory_order_relaxed) == 1) {
+        std::fprintf(stderr,
+                     "SUROGATE_FORK_SERVE_ELASTIC_CHECKPOINTS (ledger T68): device %d was sized again (a second "
+                     "engine, or a rebuild of one); the derived-plane reserve covers the last engine sized on a "
+                     "device, so if several engines are live there, checkpoints of the others may take memory "
+                     "their W8 planes need\n",
+                     device);
+    }
     reserve.allocated.store(allocated, std::memory_order_relaxed);
     reserve.projected.store(projected, std::memory_order_release);
+}
+
+/// Engines sized on `device` with the switch on so far (a reload counts again).
+inline std::uint32_t projections_noted(int device) noexcept {
+    if (device < 0 || device >= detail::kReserveDevices) { return 0; }
+    return detail::derived_reserves()[static_cast<std::size_t>(device)].notes.load(std::memory_order_relaxed);
 }
 
 /// What of the projection on `device` the registries have not allocated yet (saturating at 0).

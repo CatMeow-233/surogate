@@ -212,6 +212,14 @@ int main() {
     CHECK(!ld::parse("yes", nullptr, nullptr, nullptr, nullptr, nullptr).enabled);
     CHECK(ld::parse("1", "x", "3", "99", "0", "1").min_match == 3);      // malformed: defaults
     CHECK(ld::parse("1", "4", "3", nullptr, nullptr, nullptr).long_match == 0);  // not longer: off
+    CHECK(ld::parse("1", "4", "3", nullptr, nullptr, nullptr).long_dropped);
+    {   // _MIN_MATCH 8 with _LONG_MATCH unset (default 8): the long table goes off, said so at startup
+        const ld::Config m8 = ld::parse("1", "8", nullptr, nullptr, nullptr, nullptr);
+        CHECK(m8.min_match == 8 && m8.long_match == 0 && m8.long_dropped && ld::lane_bytes(m8) == 1u << 20);
+        const ld::Config zero = ld::parse("1", nullptr, "0", nullptr, nullptr, nullptr);
+        CHECK(zero.long_match == 0 && !zero.long_dropped);
+        CHECK(!ld::parse("1", nullptr, nullptr, nullptr, nullptr, nullptr).long_dropped);
+    }
     CHECK(ld::parse("1", nullptr, nullptr, "99", nullptr, nullptr).table_log2 == 18);
     // The pool stays within kMaxPoolBytes: lanes are lowered, never the tables.
     {
@@ -338,6 +346,30 @@ int main() {
 
 def test_choice_rates_and_rebuilds(tmp_path_factory):
     assert run(build(tmp_path_factory, "lookup_policy", POLICY_PROBE)).strip() == "OK"
+
+
+STARTUP_PROBE = r"""
+#include "surogate_fork/lookup_draft.h"
+namespace ld = surogate_fork::lookup_draft;
+int main() {
+    ld::Drafter<int> d8(ld::parse("1", nullptr, nullptr, nullptr, nullptr, nullptr));
+    ld::Drafter<int> m8(ld::parse("1", "8", nullptr, nullptr, nullptr, nullptr));
+    ld::Drafter<int> zero(ld::parse("1", nullptr, "0", nullptr, nullptr, nullptr));
+    return 0;
+}
+"""
+
+
+def test_startup_line_says_when_the_long_table_is_off(tmp_path_factory):
+    """_MIN_MATCH 8 with the default _LONG_MATCH 8 turns the long table off; the startup line says so."""
+    exe = build(tmp_path_factory, "lookup_startup", STARTUP_PROBE)
+    done = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0
+    lines = [line for line in done.stderr.splitlines() if line.startswith("lookup draft (ledger T78): on;")]
+    assert len(lines) == 3, done.stderr
+    assert "suffixes of 8 tokens, then 3;" in lines[0]
+    assert "suffixes of 8 tokens, long table off (_LONG_MATCH not above _MIN_MATCH);" in lines[1]
+    assert "suffixes of 3 tokens, long table off;" in lines[2]
 
 
 POOL_PROBE = r"""

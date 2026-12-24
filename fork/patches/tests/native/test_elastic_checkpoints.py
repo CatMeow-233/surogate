@@ -267,6 +267,7 @@ int main() {
         g_free = 3200 * MiB + headroom + projected;   // the KV sizing left exactly the projection beyond the headroom
         setenv("SUROGATE_FORK_SERVE_ELASTIC_CHECKPOINTS", "1", 1);
         ec::note_derived_projection(0, projected, []() noexcept { return planes; });
+        CHECK(ec::projections_noted(0) == 1 && ec::projections_noted(1) == 0 && ec::projections_noted(-1) == 0);
         CHECK(ec::derived_outstanding(0) == projected && ec::derived_outstanding(-1) == 0 &&
               ec::derived_outstanding(64) == 0 && ec::derived_outstanding(1) == 0);
         const auto grant_all = [&](bool with_reserve) {
@@ -296,8 +297,8 @@ int main() {
         // Planes past the projection saturate at zero; a projection of zero is no reserve at all.
         planes = projected + 64 * MiB;
         CHECK(ec::derived_outstanding(0) == 0);
-        ec::note_derived_projection(0, 0, nullptr);
-        CHECK(ec::derived_outstanding(0) == 0);
+        ec::note_derived_projection(0, 0, nullptr);  // device 0 sized again (second engine or rebuild): the warning
+        CHECK(ec::derived_outstanding(0) == 0 && ec::projections_noted(0) == 2);
         // Spare memory beyond the projection is still granted with the reserve in place.
         planes = 0;
         ec::note_derived_projection(0, projected, []() noexcept { return planes; });
@@ -325,6 +326,8 @@ def test_gate_matches_try_entitle_and_the_27b_scenario(tmp_path_factory):
     run = subprocess.run([str(work / "probe")], capture_output=True, text=True, timeout=120)
     print(run.stdout)
     assert run.returncode == 0 and run.stdout.strip().endswith("OK"), run.stdout[-3000:] + run.stderr[-2000:]
+    # A second engine sized on one device warns once that the reserve covers one engine a device.
+    assert run.stderr.count("device 0 was sized again") == 1, run.stderr[-2000:]
 
 
 def test_slot_size_of_the_27b():

@@ -319,6 +319,11 @@ def test_registry_hook():
     assert "Target::make_sequence_planner(device, effective, weights_profile, geometry," in text
     assert ".capacity = options.max_context," in flat(LAYOUTS)
     assert text.count("kv_sizing_free_bytes(") == 1
+    # The switch is read before anything heavy, whatever the backend: a typo refuses before the weights load.
+    start = text.index("ConstructedTarget construct_registered(")
+    check = text.index("surogate_fork::mtp_graph_allowance::validate(); // ledger T85", start)
+    assert check < text.index("artifact::materialize(", start)
+    assert check < text.index("const auto& identity = reader.identity();", start)
 
 
 def test_every_mtp_profile_list_is_one_topology_class():

@@ -9,8 +9,9 @@
 // The allowance is part of device_reservation_bytes, so an automatic KV capacity gives it up.
 //
 // SUROGATE_FORK_SERVE_MTP_GRAPH_MIB=N (an integer in [1, 65536]) books N MiB a lane for those
-// long-context profiles instead of 82. Unset: upstream's 82. Any other value throws at plan time.
-// Read once per process. The 12 MiB figure of the short profiles stays, and the class takes the
+// long-context profiles instead of 82. Unset: upstream's 82. Any other value throws when the first
+// engine's construction starts (validate(), called by construct_registered before the weights load,
+// whatever the backend). Read once per process. The 12 MiB figure of the short profiles stays, and the class takes the
 // larger of the two, so a value under 12 books 12.
 //
 // The switch acts on a plan only where it lowers what upstream books: an MTP plan whose capacity
@@ -35,7 +36,9 @@
 // relies on the 82 MiB slack to hold them. Where the switch lowers the allowance, registry.cpp
 // sizes the MTP plan after the banks, as upstream does for engines without a draft head
 // (kv_sizing_backend), so with --enable-lora the KV is smaller than the freed graph room alone
-// would give.
+// would give. lowers() does not look at the graph switch: with --enforce-eager no allowance is
+// booked, yet such an MTP plan with N < 82 past 4096 tokens is sized after the banks too (a smaller
+// KV, nothing else).
 #pragma once
 
 #include <cstdint>
@@ -89,6 +92,10 @@ inline const Setting& setting() {
 }
 
 inline bool overridden() { return setting().overridden; }
+
+/// Reads (and prints) the switch at the start of every engine's construction (registry.cpp), so a
+/// malformed value refuses before the weights load, also for a backend it does not act on.
+inline void validate() { (void)setting(); }
 
 /// The MiB a lane a long-context class books with the switch set: the short profiles' 12 MiB is
 /// in every class, and the class takes the larger figure.

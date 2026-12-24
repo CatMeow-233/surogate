@@ -90,6 +90,7 @@ struct Config {
     std::uint32_t lanes = 4;        // lanes whose index is kept at once
     bool trace = false;
     bool lanes_lowered = false;  // parse() lowered `lanes` to keep the pool within kMaxPoolBytes
+    bool long_dropped = false;   // parse() turned the long table off: long_match was not above min_match
 };
 
 /// Host bytes of one lane's tables under `config`.
@@ -122,8 +123,11 @@ inline Config parse(const char* enabled,
     c.enabled = enabled != nullptr && std::strcmp(enabled, "1") == 0;
     c.min_match = parse_bounded(min_match, 1, 64, c.min_match);
     c.long_match = parse_bounded(long_match, 0, 64, c.long_match);
+    // A long suffix not longer than the short one turns the second table off (whether it was given
+    // or is the default 8 with _MIN_MATCH >= 8); there is no fallback to the default here.
     if (c.long_match != 0 && c.long_match <= c.min_match) {
         c.long_match = 0;
+        c.long_dropped = true;
     }
     c.table_log2 = parse_bounded(table_log2, 10, 24, c.table_log2);
     c.lanes = parse_bounded(lanes, 1, 1024, c.lanes);
@@ -349,11 +353,17 @@ public:
     explicit Drafter(const Config& config = configured())
         : config_(config) {
         if (config_.enabled) {
+            char suffixes[96];
+            if (config_.long_match != 0) {
+                std::snprintf(suffixes, sizeof suffixes, "suffixes of %u tokens, then %u", config_.long_match,
+                              config_.min_match);
+            } else {
+                std::snprintf(suffixes, sizeof suffixes, "suffixes of %u tokens, long table off%s", config_.min_match,
+                              config_.long_dropped ? " (_LONG_MATCH not above _MIN_MATCH)" : "");
+            }
             std::fprintf(stderr,
-                         "lookup draft (ledger T78): on; suffixes of %u tokens, then %u; %u lanes "
-                         "indexed at once, %zu KiB each%s\n",
-                         config_.long_match ? config_.long_match : config_.min_match,
-                         config_.min_match,
+                         "lookup draft (ledger T78): on; %s; %u lanes indexed at once, %zu KiB each%s\n",
+                         suffixes,
                          config_.lanes,
                          lane_bytes(config_) / 1024,
                          config_.lanes_lowered ? " (lanes lowered to keep the tables within 256 MiB)" : "");
