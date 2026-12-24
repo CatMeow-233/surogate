@@ -26,13 +26,22 @@
 //   serve_facts         serve_facts(CallFacts) then served(), over the cached-image shapes, dtypes and ranks and every
 //                       flag, against the recipes' reading written out (FP8 forward: an E4M3 image; FP8 dgrad: an
 //                       E4M3 image of shape (K,N), or (N,K) which the recipe transposes; otherwise ctx.weight).
-//   convert_point       the conversion runs at the first compile exactly when both graphs are compiled, no arena
-//                       exists and the weights hold their contents; otherwise it waits for the first forward.
+//   convert_point       at the first compile, both graphs compiled and no arena yet: AtCompile when the weights are
+//                       written, ReleaseBeforeFill when not (the trainer's order); otherwise the first forward.
 //   first_step_peak     with the conversion before the arenas the first-step peak is the converted state plus the
 //                       arenas; with the arenas first it is BF16 plus arenas (the 8B numbers performance.md quotes).
 //   bytes               the byte formulas (BF16, FP8 image, NVFP4 scales and image) against direct counts.
 //   conversion_peak     conversion_totals: the device never holds more than one weight's images above the start
 //                       when every weight's images are no larger than its BF16 copy, and the net is the difference.
+//   compile_and_fill    compile_action and fill_target over every input; written values are never freed before their
+//                       images exist; transient_fill_totals keeps the images and returns the buffers.
+//   trainer_order       a device ledger driven through the trainer's order of calls (construction, the first compile
+//                       with its arenas, import, the first forward) with the policy deciding each weight: mode bf16
+//                       is upstream byte for byte; under the switch no eligible BF16 is on the card with the arenas,
+//                       the import adds at most one weight's buffer, every released weight is served; also the order
+//                       with the import first, a fill that throws in the middle and a second fill, and that every
+//                       eligible weight is deferred at construction (exhaustive). Prints the 8B numbers the
+//                       documentation quotes.
 
 #include <algorithm>
 #include <cstdio>
@@ -397,11 +406,14 @@ static void check_convert_point() {
     for (int bits = 0; bits < 16; ++bits) {
         const bool at_compile = bits & 1, graphs = bits & 2, arenas = bits & 4, contents = bits & 8;
         const fb::ConvertPoint p = fb::convert_point(at_compile, graphs, arenas, contents);
-        const fb::ConvertPoint want = !at_compile                       ? fb::ConvertPoint::AtFirstForward
-                                      : (graphs && !arenas && contents) ? fb::ConvertPoint::AtCompile
-                                                                        : fb::ConvertPoint::NotYet;
+        const fb::ConvertPoint want = !at_compile          ? fb::ConvertPoint::AtFirstForward
+                                      : (!graphs || arenas) ? fb::ConvertPoint::NotYet
+                                      : contents            ? fb::ConvertPoint::AtCompile
+                                                            : fb::ConvertPoint::ReleaseBeforeFill;
         if (p != want) why += std::to_string(bits) + " ";
     }
+    // the trainer's order: the first compile (inside the constructor) sees no contents
+    if (fb::convert_point(true, true, false, false) != fb::ConvertPoint::ReleaseBeforeFill) why += "trainer order; ";
     report("convert_point", why.empty(), why);
 }
 
@@ -543,6 +555,395 @@ static void check_conversion_peak() {
     report("conversion_peak", why.empty(), why);
 }
 
+// ---- the trainer's order of calls -----------------------------------------------------------------------------
+// A device ledger driven through the calls in the order the trainer makes them (py_train.cpp main_loop: the model
+// and its DslParamStore, then allocate_run_state, whose ensure_graphs_compiled compiles both graphs and allocates
+// the phase arenas; Python's import_weights or init_weights after the constructor; the first forward primes), with
+// the policy functions deciding each weight at each call. test_frozen_base_storage.py pins that order in the sources.
+struct Ledger {
+    long long level = 0, peak = 0;
+    void alloc(std::size_t b) {
+        level += static_cast<long long>(b);
+        peak = std::max(peak, level);
+    }
+    void free(std::size_t b) {
+        level -= static_cast<long long>(b);
+    }
+};
+
+struct SimWeight {
+    long rows = 0, cols = 0;
+    bool quant_layer = true;  // the only eligibility fact that varies here (skip_quant_last_layers)
+    bool storage = false;     // holds its BF16 storage
+    bool written = false;     // its values were written (into the storage or a transient buffer)
+    bool images = false;      // its images exist and are built from its values
+    std::size_t image_alloc = 0;  // bytes of image buffers allocated for it (reused by a second fill)
+};
+
+struct SimSetup {
+    fb::Mode mode = fb::Mode::Bf16;
+    fb::Recipe recipe = fb::Recipe::Fp8Hybrid;
+    std::size_t other = 0;       // embedding, head, norms: allocated at construction, never deferred
+    std::size_t arenas = 0;      // the phase arenas of the first compile
+    std::size_t step_extra = 0;  // what the first step allocates beyond the arenas (optimizer state, workspaces)
+    bool upstream_primes = false;  // the first forward primes the images of the quantized weights that keep BF16
+    bool import_first = false;     // another order: the weights are written before the first compile
+    int fail_at = -1;              // the fill throws at this weight (after its buffer is allocated)
+};
+
+struct SimResult {
+    long long construction = 0, after_compile = 0, import_peak = 0, after_import = 0, steady = 0, peak = 0;
+    std::size_t released = 0, transient = 0, largest_transient = 0, unserved = 0;
+    bool threw = false;
+};
+
+static std::vector<SimWeight> sim_weights(const Model& m, int skip_last) {
+    std::vector<SimWeight> ws;
+    for (long layer = 0; layer < m.layers; ++layer) {
+        for (auto [n, k] : block_shapes(m)) {
+            SimWeight w;
+            w.rows = n;
+            w.cols = k;
+            w.quant_layer = layer < m.layers - skip_last;
+            ws.push_back(w);
+        }
+    }
+    return ws;
+}
+
+static std::size_t sim_images(const SimSetup& s, const SimWeight& w) {
+    return fb::image_bytes(fb::images_for(s.mode == fb::Mode::Bf16 ? fb::Mode::QuantizedResident : s.mode,
+                                          s.recipe,
+                                          w.rows,
+                                          w.cols),
+                           w.rows,
+                           w.cols);
+}
+
+static bool sim_released(const SimSetup& s, const SimWeight& w) {
+    return s.mode != fb::Mode::Bf16 && !w.storage;
+}
+
+/// One fill (import_weights or init_weights) of every weight, the Filler's steps.
+static void sim_fill(const SimSetup& s, std::vector<SimWeight>& ws, bool converted, Ledger& d, SimResult& r) {
+    long long start = d.level;
+    for (std::size_t i = 0; i < ws.size(); ++i) {
+        SimWeight& w = ws[i];
+        switch (fb::fill_target(sim_released(s, w), converted)) {
+            case fb::FillTarget::Param: w.written = true; break;
+            case fb::FillTarget::Allocate:
+                d.alloc(fb::bf16_bytes(w.rows, w.cols));
+                w.storage = true;
+                w.written = true;
+                break;
+            case fb::FillTarget::Transient: {
+                const std::size_t buf = fb::bf16_bytes(w.rows, w.cols);
+                d.alloc(buf);
+                if (static_cast<int>(i) == s.fail_at) {
+                    d.free(buf);  // ~Filler; the weights from here on stay released without images
+                    r.threw = true;
+                    r.import_peak = d.peak - start;
+                    return;
+                }
+                w.images = false;  // fork_frozen_base_fill resets, then builds into the same buffers
+                const std::size_t img = sim_images(s, w);
+                if (w.image_alloc == 0) {
+                    d.alloc(img);
+                    w.image_alloc = img;
+                }
+                w.images = true;
+                w.written = true;
+                d.free(buf);
+                ++r.transient;
+                r.largest_transient = std::max(r.largest_transient, buf);
+                break;
+            }
+        }
+    }
+    r.import_peak = d.peak - start;
+}
+
+static SimResult simulate(const SimSetup& s, const Model& m, int skip_last, std::vector<SimWeight>* out = nullptr) {
+    SimResult r;
+    Ledger d;
+    std::vector<SimWeight> ws = sim_weights(m, skip_last);
+    // the model and its parameter store
+    d.alloc(s.other);
+    for (auto& w : ws) {
+        if (!fb::deferred_at_construction(s.mode, true, true, true, 2, true, false, false)) {
+            d.alloc(fb::bf16_bytes(w.rows, w.cols));
+            w.storage = true;
+        }
+    }
+    r.construction = d.level;
+    bool written = false;
+    if (s.import_first) {
+        sim_fill(s, ws, /*converted=*/false, d, r);
+        written = true;
+    }
+    // allocate_run_state -> ensure_graphs_compiled -> compile_graphs: the hook, then the arenas
+    bool converted = false;
+    if (s.mode != fb::Mode::Bf16) {
+        const fb::ConvertPoint at = fb::convert_point(true, true, false, written);
+        if (at == fb::ConvertPoint::AtCompile || at == fb::ConvertPoint::ReleaseBeforeFill) {
+            for (auto& w : ws) {
+                switch (fb::compile_action(w.quant_layer, w.storage, written)) {
+                    case fb::CompileAction::Keep: break;
+                    case fb::CompileAction::Allocate:
+                        d.alloc(fb::bf16_bytes(w.rows, w.cols));
+                        w.storage = true;
+                        break;
+                    case fb::CompileAction::BuildAndFree:
+                        if (w.image_alloc == 0) {
+                            w.image_alloc = sim_images(s, w);
+                            d.alloc(w.image_alloc);
+                        }
+                        w.images = true;
+                        d.free(fb::bf16_bytes(w.rows, w.cols));
+                        w.storage = false;
+                        break;
+                    case fb::CompileAction::Free:
+                        d.free(fb::bf16_bytes(w.rows, w.cols));
+                        w.storage = false;
+                        break;
+                    case fb::CompileAction::StayReleased: break;
+                }
+                if (!w.storage) ++r.released;
+            }
+            converted = true;
+        }
+    }
+    d.alloc(s.arenas);
+    r.after_compile = d.level;
+    if (!s.import_first) sim_fill(s, ws, converted, d, r);
+    r.after_import = d.level;
+    // the first forward: upstream's priming of the quantized weights that keep BF16 (released ones are skipped)
+    if (!r.threw) {
+        for (auto& w : ws) {
+            if (s.upstream_primes && w.quant_layer && w.storage && w.image_alloc == 0) {
+                w.image_alloc = sim_images(s, w);
+                d.alloc(w.image_alloc);
+                w.images = true;
+            }
+        }
+        d.alloc(s.step_extra);
+        r.steady = d.level;
+    }
+    for (const auto& w : ws) {
+        if (sim_released(s, w) && !w.images) ++r.unserved;
+    }
+    r.peak = d.peak;
+    if (out) *out = ws;
+    return r;
+}
+
+static void check_trainer_order() {
+    std::string why;
+    const Model m8{"Qwen3-8B", 4096, 12288, 36, 32, 8, 128, 151936, false};
+    const std::size_t other = 2 * fb::bf16_bytes(m8.vocab, m8.hidden);  // embedding and head, 2.49 GB
+    auto gbs = [](long long b) { return static_cast<double>(b) / 1e9; };
+
+    // Upstream written out (mode bf16): every byte at the same call as the simulation with the policy in bf16.
+    for (auto [recipe, skip, primes] : {std::tuple{fb::Recipe::Nvfp4Cutlass, 4, true},
+                                        std::tuple{fb::Recipe::Fp8Hybrid, 0, false}}) {
+        SimSetup s;
+        s.recipe = recipe;
+        s.other = other;
+        s.arenas = 11200000000ull;
+        s.step_extra = 2000000000ull;
+        s.upstream_primes = primes;
+        const SimResult r = simulate(s, m8, skip);
+        std::size_t bf16 = 0, img = 0;
+        for (const auto& w : sim_weights(m8, skip)) {
+            bf16 += fb::bf16_bytes(w.rows, w.cols);
+            if (primes && w.quant_layer) img += sim_images(s, w);
+        }
+        const long long want_peak = static_cast<long long>(other + bf16 + s.arenas + img + s.step_extra);
+        if (r.construction != static_cast<long long>(other + bf16) || r.peak != want_peak || r.released != 0 ||
+            r.transient != 0) {
+            why += "bf16 is not upstream; ";
+        }
+    }
+
+    // The trainer's order under the switch: nothing eligible holds BF16 beside the arenas; the fill adds at most
+    // one weight's buffer above the converted state.
+    struct Case {
+        const char* label;
+        fb::Mode mode;
+        fb::Recipe recipe;
+        int skip;
+        bool primes;
+        std::size_t arenas, extra;
+    };
+    const Case cases[] = {
+        {"nvfp4 skip_last=4, arenas 11.20 GB (2048 tokens, recompute off)", fb::Mode::QuantizedResident,
+         fb::Recipe::Nvfp4Cutlass, 4, true, 11200000000ull, 2000000000ull},
+        {"nvfp4 skip_last=4, arenas 1.84 GB (B=2 x 2048, recompute on)", fb::Mode::QuantizedResident,
+         fb::Recipe::Nvfp4Cutlass, 4, true, 1840000000ull, 2000000000ull},
+        {"fp8 lean, arenas 1.84 GB (B=2 x 2048, recompute on)", fb::Mode::QuantizedResidentLean,
+         fb::Recipe::Fp8Hybrid, 0, false, 1840000000ull, 2000000000ull},
+        {"fp8, arenas 1.84 GB (B=2 x 2048, recompute on)", fb::Mode::QuantizedResident, fb::Recipe::Fp8Hybrid, 0,
+         false, 1840000000ull, 2000000000ull},
+    };
+    for (const auto& c : cases) {
+        SimSetup up;
+        up.recipe = c.recipe;
+        up.other = other;
+        up.arenas = c.arenas;
+        up.step_extra = c.extra;
+        up.upstream_primes = c.primes;
+        SimSetup sw = up;
+        sw.mode = c.mode;
+        const SimResult u = simulate(up, m8, c.skip);
+        std::vector<SimWeight> ws;
+        const SimResult r = simulate(sw, m8, c.skip, &ws);
+        std::size_t released_bf16 = 0, kept_bf16 = 0, images = 0, largest = 0;
+        for (const auto& w : ws) {
+            if (w.quant_layer) {
+                released_bf16 += fb::bf16_bytes(w.rows, w.cols);
+                images += sim_images(sw, w);
+                largest = std::max(largest, fb::bf16_bytes(w.rows, w.cols));
+            } else {
+                kept_bf16 += fb::bf16_bytes(w.rows, w.cols);
+            }
+        }
+        const long long converted = static_cast<long long>(other + kept_bf16 + c.arenas + images);
+        if (r.construction != static_cast<long long>(other)) why += std::string(c.label) + ": construction; ";
+        if (r.after_compile != static_cast<long long>(other + kept_bf16 + c.arenas)) why += "after compile; ";
+        if (r.after_import != converted) why += std::string(c.label) + ": converted state; ";
+        if (r.import_peak > static_cast<long long>(images + largest)) why += "import above one buffer; ";
+        if (r.unserved != 0 || r.threw) why += "unserved weights; ";
+        if (r.largest_transient != largest) why += "largest buffer; ";
+        // the first-step saving is the released BF16 minus the images upstream did not have, as long as the step's
+        // own allocations exceed the one buffer the fill held
+        const long long upstream_images = c.primes ? static_cast<long long>(images) : 0;
+        const long long saving = u.peak - r.peak;
+        if (c.extra >= largest &&
+            saving != static_cast<long long>(released_bf16) - static_cast<long long>(images) + upstream_images) {
+            why += std::string(c.label) + ": saving; ";
+        }
+        std::printf("info trainer_order Qwen3-8B %s, step extra %.2f GB: upstream peak %.2f GB; switch: construction "
+                    "%.2f GB, after the compile %.2f GB, import +%.2f GB (largest buffer %.3f GB), peak %.2f GB, "
+                    "saving %.2f GB\n",
+                    c.label,
+                    gbs(static_cast<long long>(c.extra)),
+                    gbs(u.peak),
+                    gbs(r.construction),
+                    gbs(r.after_compile),
+                    gbs(r.import_peak),
+                    gbs(static_cast<long long>(largest)),
+                    gbs(r.peak),
+                    gbs(saving));
+    }
+
+    // Weights written before the first compile (another order): they take their storage back at the fill, and the
+    // compile builds the images from it and frees it before the arenas (AtCompile).
+    {
+        SimSetup s;
+        s.mode = fb::Mode::QuantizedResident;
+        s.recipe = fb::Recipe::Nvfp4Cutlass;
+        s.other = other;
+        s.arenas = 11200000000ull;
+        s.import_first = true;
+        std::vector<SimWeight> ws;
+        const SimResult r = simulate(s, m8, 4, &ws);
+        std::size_t images = 0, kept = 0;
+        for (const auto& w : ws) {
+            if (w.quant_layer) images += sim_images(s, w);
+            else kept += fb::bf16_bytes(w.rows, w.cols);
+        }
+        if (r.unserved != 0 || r.transient != 0) why += "import first: unserved; ";
+        if (r.after_compile != static_cast<long long>(other + kept + images + s.arenas)) why += "import first: state; ";
+    }
+
+    // A fill that throws in the middle: the buffer goes, the earlier weights keep their images, the later ones stay
+    // released without images (their GEMMs throw); a second fill completes them and allocates no image twice.
+    {
+        SimSetup s;
+        s.mode = fb::Mode::QuantizedResidentLean;
+        s.recipe = fb::Recipe::Fp8Hybrid;
+        s.other = other;
+        s.arenas = 1840000000ull;
+        s.fail_at = 70;
+        std::vector<SimWeight> ws;
+        SimResult r = simulate(s, m8, 0, &ws);
+        std::size_t built = 0;
+        for (int i = 0; i < 70; ++i)
+            built += sim_images(s, ws[static_cast<std::size_t>(i)]);
+        if (!r.threw || r.unserved != ws.size() - 70) why += "failure: unserved count; ";
+        if (r.after_import != static_cast<long long>(other + s.arenas + built)) why += "failure: leaked buffer; ";
+        Ledger d;
+        d.level = r.after_import;
+        d.peak = d.level;
+        SimResult again;
+        s.fail_at = -1;
+        sim_fill(s, ws, /*converted=*/true, d, again);
+        std::size_t all = 0;
+        for (const auto& w : ws)
+            all += sim_images(s, w);
+        std::size_t unserved = 0;
+        for (const auto& w : ws)
+            unserved += sim_released(s, w) && !w.images;
+        if (unserved != 0 || d.level != static_cast<long long>(other + s.arenas + all)) why += "second fill; ";
+    }
+
+    // deferred_at_construction covers every eligible weight (the compile can only allocate, never find an eligible
+    // weight with storage it would have to free before the arenas), and nothing in mode bf16
+    for (int bits = 0; bits < (1 << 7); ++bits) {
+        const bool frozen = bits & 1, local = bits & 2, bf16 = bits & 4, rank2 = bits & 8, block = bits & 16,
+                   router = bits & 32, shared = bits & 64;
+        fb::WeightFacts w;
+        w.trainable = !frozen;
+        w.external = !local;
+        w.bf16 = bf16;
+        w.rank = rank2 ? 2 : 3;
+        w.rows = 64;
+        w.cols = 64;
+        w.block_matmul = block;
+        w.router_gate = router;
+        w.shared_expert = shared;
+        w.quant_layer = true;
+        w.consumers = 1;
+        w.consumers_ok = true;
+        w.own_allocation = true;
+        const bool eligible = fb::ineligible_reason(w, fb::Recipe::Fp8Hybrid) == nullptr;
+        const bool deferred = fb::deferred_at_construction(fb::Mode::QuantizedResident, frozen, local, bf16,
+                                                           w.rank, block, router, shared);
+        if (eligible && !deferred) why += "eligible not deferred " + std::to_string(bits) + "; ";
+        if (fb::deferred_at_construction(fb::Mode::Bf16, frozen, local, bf16, w.rank, block, router, shared)) {
+            why += "bf16 defers; ";
+        }
+    }
+    report("trainer_order", why.empty(), why);
+}
+
+// ---- compile_action and fill_target ------------------------------------------------------------------------------
+static void check_compile_and_fill() {
+    std::string why;
+    for (int bits = 0; bits < 8; ++bits) {
+        const bool eligible = bits & 1, storage = bits & 2, written = bits & 4;
+        const fb::CompileAction a = fb::compile_action(eligible, storage, written);
+        fb::CompileAction want;
+        if (!eligible || (written && !storage)) want = storage ? fb::CompileAction::Keep : fb::CompileAction::Allocate;
+        else if (written) want = fb::CompileAction::BuildAndFree;
+        else want = storage ? fb::CompileAction::Free : fb::CompileAction::StayReleased;
+        if (a != want) why += "compile " + std::to_string(bits) + "; ";
+        // never frees values that were written without building their images first
+        if (written && a == fb::CompileAction::Free) why += "frees written values; ";
+    }
+    if (fb::fill_target(false, false) != fb::FillTarget::Param || fb::fill_target(false, true) != fb::FillTarget::Param ||
+        fb::fill_target(true, true) != fb::FillTarget::Transient ||
+        fb::fill_target(true, false) != fb::FillTarget::Allocate) {
+        why += "fill_target; ";
+    }
+    // transient_fill_totals: the images stay, the buffers go; the peak is the images so far plus one buffer and
+    // its images
+    std::vector<fb::ConversionStep> steps = {{200, 100}, {100, 50}, {300, 150}};
+    const fb::ConversionTotals t = fb::transient_fill_totals(steps);
+    if (t.net != 300 || t.allocated != 300 || t.freed != 0 || t.peak_extra != 150 + 300 + 150) why += "fill totals; ";
+    report("compile_and_fill", why.empty(), why);
+}
+
 int main() {
     check_mode_parse();
     check_run_refusal();
@@ -557,5 +958,7 @@ int main() {
     check_first_step_peak();
     check_bytes();
     check_conversion_peak();
+    check_compile_and_fill();
+    check_trainer_order();
     return g_failures;
 }

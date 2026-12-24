@@ -3,15 +3,17 @@
 
 // Fork ledger T113, T114 (roadmap train-native item 16): the runtime side of the resident quantized frozen base.
 // The decisions are the pure functions of surogate_fork/frozen_base_policy.h; this file reads their inputs from the
-// executor, the parameter store and the model, and does the work: GraphExecutor::fork_frozen_base_convert_at_compile
-// (at the first compile, before the phase arenas; GraphExecutor::fork_frozen_base_convert at the first forward when
-// the weights were loaded later) builds the images with the executor's own cache functions (the bytes upstream's
-// priming writes) and frees the BF16 storage;
-// the guards throw where a released weight's BF16 bytes would be read; the Reloader reads a released weight back
-// from the file it was imported from.
+// executor, the parameter store and the model, and does the work in the trainer's order of calls: defer_storage
+// (the store's constructor) leaves the candidates without storage; GraphExecutor::fork_frozen_base_convert_at_compile
+// (the first compile, before the phase arenas) gives the ineligible ones their storage and leaves the eligible ones
+// released; the Filler (import_weights, init_weights) writes each released weight into one transient buffer and
+// GraphExecutor::fork_frozen_base_fill builds its images with the executor's own cache functions (the bytes
+// upstream's priming writes) before the buffer is freed. The guards throw where a released weight's BF16 bytes
+// would be read; the Reloader reads a released weight back from the file it was imported from.
 
 #include "surogate_fork/frozen_base_storage.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
@@ -48,9 +50,10 @@ namespace {
 
 constexpr const char* kVar = "SUROGATE_FORK_FROZEN_BASE_STORAGE";
 
-/// Where a store's weights came from (before_fill), for the export reload. Keyed by the store's address and
-/// rewritten by every fill of that store, so an entry left by a destroyed store is replaced before a new store at
-/// the same address can be released (a store is released only after a fill).
+/// Where a store's weights came from (before_fill), for the export reload. Keyed by the store's address: the
+/// constructor of a store that defers a weight (defer_storage) erases the entry, so an entry a destroyed store left
+/// at the same address is gone before the new store has a released weight, and every fill rewrites it. A store
+/// exported before any fill then finds no source and export throws instead of reading another trainer's file.
 struct Source {
     bool from_file = false;
     std::string file;
@@ -66,6 +69,25 @@ std::mutex& sources_mutex() {
 std::unordered_map<const void*, Source>& sources() {
     static std::unordered_map<const void*, Source> s;
     return s;
+}
+
+/// Stores whose released weights have no images yet: set by the first compile when it leaves weights released before
+/// they are written, and by a fill that starts writing them; cleared when a fill completes. A forward then throws
+/// instead of letting a priming loop quantize a weight that has no storage (fill_pending).
+std::unordered_map<const void*, bool>& unfilled() {
+    static std::unordered_map<const void*, bool> u;
+    return u;
+}
+
+void set_unfilled(const dsl::DslParamStore& store, bool value) {
+    std::lock_guard<std::mutex> lock(sources_mutex());
+    unfilled()[&store] = value;
+}
+
+bool fill_pending(const dsl::DslParamStore& store) {
+    std::lock_guard<std::mutex> lock(sources_mutex());
+    auto it = unfilled().find(&store);
+    return it != unfilled().end() && it->second;
 }
 
 std::string released_message(const std::string& name, const char* reader) {
@@ -164,15 +186,8 @@ void before_fill(const dsl::DslParamStore& store,
                  bool allow_cast,
                  const std::string& adapter_path) {
     if (mode() == Mode::Bf16) return;
-    for (const auto& name : store.param_names()) {
-        if (released(store, name)) {
-            throw std::runtime_error(std::string(kVar) + "=" + mode_name(mode()) + " released the BF16 copy of '" +
-                                     name +
-                                     "'; importing or initializing weights again is not supported after the "
-                                     "first forward (set " +
-                                     kVar + "=bf16)");
-        }
-    }
+    // A released weight is written through the Filler (a transient buffer, its images built again), so a second
+    // fill of the store is supported; only the record of the source changes.
     Source s;
     s.from_file = file_name != nullptr;
     if (file_name) s.file = *file_name;
@@ -180,6 +195,134 @@ void before_fill(const dsl::DslParamStore& store,
     s.adapter_path = adapter_path;
     std::lock_guard<std::mutex> lock(sources_mutex());
     sources()[&store] = std::move(s);
+}
+
+bool defer_storage(const dsl::DslParamStore& store,
+                   const std::string& name,
+                   ETensorDType dtype,
+                   const std::vector<long>& shape,
+                   bool frozen_base,
+                   Tensor& out) {
+    if (mode() == Mode::Bf16 || !frozen_base) return false;
+    int layer = -1;
+    const auto op_kind = dsl::matmul_op_from_weight(name, layer);
+    if (!deferred_at_construction(mode(),
+                                  frozen_base,
+                                  /*local=*/true,
+                                  dtype == ETensorDType::BF16,
+                                  static_cast<int>(shape.size()),
+                                  op_kind.has_value() && layer >= 0,
+                                  dsl::is_mlp_gate_weight(name),
+                                  dsl::tensor_role_is_shared_expert_name(name))) {
+        return false;
+    }
+    {
+        // a new store at this address: what a destroyed one recorded is not where these weights come from
+        std::lock_guard<std::mutex> lock(sources_mutex());
+        sources().erase(&store);
+    }
+    out = Tensor::empty(dtype, shape);
+    int device = -1;
+    if (cudaGetDevice(&device) != cudaSuccess) {
+        (void)cudaGetLastError();
+        device = 0;
+    }
+    out.Device = device;  // as TensorAllocator::allocate would set it; Data stays empty
+    return true;
+}
+
+// ---- the fill -------------------------------------------------------------------------------------------------
+
+Filler::Filler(dsl::DslParamStore& store, dsl::GraphExecutor* executor, TensorAllocator& allocator, cudaStream_t stream)
+    : mStore(store), mExecutor(executor), mAllocator(allocator), mStream(stream) {
+    if (mode() == Mode::Bf16) return;
+    std::size_t total = 0;
+    if (sinfer::device_mem_get_info(&mFreeBefore, &total) != cudaSuccess) (void)cudaGetLastError();
+}
+
+Filler::~Filler() {
+    // An exception between target() and complete(): the buffer goes, the weight stays released without images.
+    if (mBuffer.Data) {
+        try {
+            mAllocator.free(mBuffer);
+        } catch (...) {
+        }
+    }
+}
+
+Tensor& Filler::target(const std::string& name, Tensor& param) {
+    complete();
+    if (mode() == Mode::Bf16 || !released(mStore, name)) return param;
+    const bool converted = mExecutor != nullptr && mExecutor->fork_frozen_base_converted();
+    const std::vector<long> shape(param.Sizes.begin(), param.Sizes.begin() + param.Rank);
+    switch (fill_target(/*released=*/true, converted)) {
+        case FillTarget::Transient: {
+            if (mFilled == 0 && mDeclined == 0) set_unfilled(mStore, true);  // until finish(): a fill in progress
+            mBuffer = mAllocator.allocate(param.DType,
+                                          ("fork_frozen_base_fill_" + name).c_str(),
+                                          EAllocationType::ON_DEVICE,
+                                          shape);
+            mPending = name;
+            mBufferBytes += mBuffer.bytes();
+            mLargestBuffer = std::max(mLargestBuffer, mBuffer.bytes());
+            return mBuffer;
+        }
+        case FillTarget::Allocate: {
+            // No converted executor (written before the first compile): the weight takes its storage back, and the
+            // first compile converts it from there (convert_point AtCompile).
+            float* stats = param.Stats;
+            param = mAllocator.allocate(param.DType, name.c_str(), EAllocationType::ON_DEVICE, shape);
+            param.Stats = stats;
+            ++mRestored;
+            return param;
+        }
+        case FillTarget::Param: break;
+    }
+    return param;
+}
+
+void Filler::complete() {
+    if (mPending.empty()) return;
+    const std::string name = std::move(mPending);
+    mPending.clear();
+    // the writes (loader, adapter merge, init kernels) were issued on mStream
+    CUDA_CHECK(cudaStreamSynchronize(mStream));
+    const bool ok = mExecutor->fork_frozen_base_fill(name, mBuffer, &mImageBytes);  // throws: ~Filler frees
+    if (ok) {
+        mAllocator.free(mBuffer);
+        ++mFilled;
+        return;
+    }
+    // The cache code declined an image (a shape or dtype rule of its own): the buffer is the weight's BF16 storage.
+    Tensor& param = mStore.get(name);
+    float* stats = param.Stats;
+    param = mBuffer;
+    param.Stats = stats;
+    mBuffer = Tensor{};
+    ++mDeclined;
+    std::fprintf(stderr, "[fork frozen base] %s: an image was not built, the BF16 copy stays\n", name.c_str());
+}
+
+void Filler::finish(const char* what) {
+    if (mode() == Mode::Bf16) return;
+    complete();
+    set_unfilled(mStore, false);  // every parameter was written
+    if (mFilled == 0 && mDeclined == 0 && mRestored == 0) return;
+    std::size_t free_after = 0, total = 0;
+    if (sinfer::device_mem_get_info(&free_after, &total) != cudaSuccess) (void)cudaGetLastError();
+    std::fprintf(stderr,
+                 "[fork frozen base] %s: images of %zu released weights built from one transient BF16 buffer at a "
+                 "time (largest %zu MiB, %zu MiB in all), new images %zu MiB; %zu kept their buffer as BF16 (an "
+                 "image declined), %zu took their storage back (no converted executor); device free %zu -> %zu MiB\n",
+                 what,
+                 mFilled,
+                 mLargestBuffer >> 20,
+                 mBufferBytes >> 20,
+                 mImageBytes >> 20,
+                 mDeclined,
+                 mRestored,
+                 mFreeBefore >> 20,
+                 free_after >> 20);
 }
 
 void refuse_shared_base() {
@@ -219,8 +362,8 @@ Tensor Reloader::reload_if_released(const dsl::DslParamStore& store,
         }
         if (!impl->source.from_file) {
             throw std::runtime_error(std::string(kVar) + " released the BF16 copy of '" + name +
-                                     "', and these weights were not imported from a file (init_weights), so export "
-                                     "cannot read them back; set " +
+                                     "', and these weights were not imported from a file (init_weights, or no "
+                                     "import_weights yet), so export cannot read them back; set " +
                                      kVar + "=bf16 to export them");
         }
         impl->mapping = &import_mapping;
@@ -265,6 +408,22 @@ namespace dsl {
 
 namespace fb = surogate_fork::frozen_base;
 
+namespace {
+
+/// The quantized path the run's recipe gives frozen weights (frozen_base_policy.h Recipe).
+fb::Recipe run_recipe(const recipes::Recipe* recipe, bool fp8_forward, bool fp8_hybrid_backward, bool fp4_enabled) {
+    if (recipe && recipe->uses_fp8_forward() && recipe->uses_fp8_hybrid_backward() && fp8_forward &&
+        fp8_hybrid_backward) {
+        return fb::Recipe::Fp8Hybrid;
+    }
+    if (recipe && recipe->is_nvfp4_cutlass() && recipe->uses_fp4_forward() && fp4_enabled) {
+        return fb::Recipe::Nvfp4Cutlass;
+    }
+    return fb::Recipe::Other;
+}
+
+}  // namespace
+
 void GraphExecutor::fork_frozen_base_convert_at_compile() {
     if (mForkFrozenBaseDone) return;
     if (fb::mode() == fb::Mode::Bf16) {
@@ -275,28 +434,80 @@ void GraphExecutor::fork_frozen_base_convert_at_compile() {
                                                   mCompiledForward && mCompiledBackward,
                                                   mPhaseArenas.allocated,
                                                   mWeights.contents_valid());
-    if (at != fb::ConvertPoint::AtCompile) {
-        if (!mWeights.contents_valid()) {
-            std::fprintf(stderr,
-                         "[fork frozen base] the weights are not loaded at the first compile: the conversion waits "
-                         "for the first forward, where the activation arenas already sit beside the BF16 base\n");
-        }
-        return;
-    }
+    if (at != fb::ConvertPoint::AtCompile && at != fb::ConvertPoint::ReleaseBeforeFill) return;
     cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
     const bool capturing =
         cudaStreamIsCapturing(mRunState.MainStream, &status) == cudaSuccess && status != cudaStreamCaptureStatusNone;
     fork_frozen_base_convert(capturing);
 }
 
+bool GraphExecutor::fork_frozen_base_converted() const {
+    return mForkFrozenBaseDone && fb::mode() != fb::Mode::Bf16;
+}
+
+bool GraphExecutor::fork_frozen_base_fill(const std::string& name, Tensor& bf16, std::size_t* new_image_bytes) {
+    const fb::Recipe recipe = run_recipe(mOptions.TrainingRecipe.get(),
+                                         mRunState.has_fp8_forward(),
+                                         mRunState.has_fp8_hybrid_backward(),
+                                         mOptions.fp4_enabled());
+    const long rows = bf16.Rank >= 1 ? static_cast<long>(bf16.Sizes[0]) : 0;
+    const long cols = bf16.Rank >= 2 ? static_cast<long>(bf16.Sizes[1]) : 0;
+    const fb::Images im = fb::images_for(fb::mode(), recipe, rows, cols);
+    const cudaStream_t stream = mRunState.MainStream;
+    // A second fill (another import_weights or init_weights) writes new values: the images are built again, into
+    // the buffers they already have (pointers a captured graph holds stay valid).
+    auto reset = [&] {
+        if (auto it = mFP8WeightCache.find(name); it != mFP8WeightCache.end()) it->second.initialized = false;
+        if (auto it = mFP8WeightCacheT.find(name); it != mFP8WeightCacheT.end()) it->second.initialized = false;
+        if (auto it = mFP4WeightCache.find(name); it != mFP4WeightCache.end()) it->second.initialized = false;
+        if (auto it = mFP4WeightCacheT.find(name); it != mFP4WeightCacheT.end()) it->second.initialized = false;
+    };
+    std::size_t new_bytes = 0;
+    bool ok = true;
+    reset();
+    try {
+        if (im.fp8_forward) {
+            if (!mFP8WeightCache.count(name)) new_bytes += fb::fp8_image_bytes(rows, cols);
+            ok = ok && get_fp8_cached_weight(name, bf16, stream) != nullptr;
+        }
+        if (im.fp8_transposed) {
+            if (!mFP8WeightCacheT.count(name)) new_bytes += fb::fp8_image_bytes(cols, rows);
+            ok = ok && get_fp8_cached_weight_transposed(name, bf16, stream) != nullptr;
+        }
+        if (im.fp4_forward) {
+            if (!mFP4WeightCache.count(name)) new_bytes += fb::fp4_image_bytes(rows, cols);
+            ok = ok && get_fp4_cached_weight(name, bf16, stream) != nullptr;
+        }
+        if (im.fp4_transposed) {
+            if (!mFP4WeightCacheT.count(name)) new_bytes += fb::fp4_image_bytes(cols, rows);
+            ok = ok && get_fp4_cached_weight_transposed(name, bf16, stream) != nullptr;
+        }
+        // The images are written on `stream`; the caller frees `bf16` only once they exist.
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    } catch (...) {
+        reset();  // no half-built image is read as built
+        throw;
+    }
+    if (new_image_bytes) *new_image_bytes += new_bytes;
+    return ok;
+}
+
 void GraphExecutor::fork_frozen_base_convert(bool in_capture) {
-    if (mForkFrozenBaseDone) return;
+    if (mForkFrozenBaseDone) {
+        if (fb::mode() != fb::Mode::Bf16 && fb::fill_pending(mWeights)) {
+            throw std::runtime_error(std::string("SUROGATE_FORK_FROZEN_BASE_STORAGE=") + fb::mode_name(fb::mode()) +
+                                     ": the released frozen weights have no images yet (import_weights or "
+                                     "init_weights did not run, or did not complete: run it again)");
+        }
+        return;
+    }
     const fb::Mode m = fb::mode();
     if (m == fb::Mode::Bf16) {
         mForkFrozenBaseDone = true;
         return;
     }
     const char* when = mPhaseArenas.allocated ? "first forward, beside the arenas" : "first compile, before the arenas";
+    const bool written = mWeights.contents_valid();
 
     // ---- the run's facts
     fb::RunFacts run;
@@ -305,13 +516,10 @@ void GraphExecutor::fork_frozen_base_convert(bool in_capture) {
     for (const auto& name : mWeights.param_names())
         run.qlora = run.qlora || mWeights.is_external(name);
     run.weight_manager = mWeightManager != nullptr;
-    const recipes::Recipe* recipe = mOptions.TrainingRecipe.get();
-    if (recipe && recipe->uses_fp8_forward() && recipe->uses_fp8_hybrid_backward() && mRunState.has_fp8_forward() &&
-        mRunState.has_fp8_hybrid_backward()) {
-        run.recipe = fb::Recipe::Fp8Hybrid;
-    } else if (recipe && recipe->is_nvfp4_cutlass() && recipe->uses_fp4_forward() && mOptions.fp4_enabled()) {
-        run.recipe = fb::Recipe::Nvfp4Cutlass;
-    }
+    run.recipe = run_recipe(mOptions.TrainingRecipe.get(),
+                            mRunState.has_fp8_forward(),
+                            mRunState.has_fp8_hybrid_backward(),
+                            mOptions.fp4_enabled());
     run.fp8_cache_off = mOptions.Fp8WeightCache == RuntimeOptions::Fp8WeightCacheMode::Off &&
                         std::getenv("SUROGATE_ENABLE_FP8_WEIGHT_CACHE") == nullptr;
     run.fp4_transposed_off = std::getenv("SUROGATE_DISABLE_FP4_WEIGHT_CACHE_T") != nullptr;
@@ -359,17 +567,17 @@ void GraphExecutor::fork_frozen_base_convert(bool in_capture) {
     scan(*mCompiledForward, /*backward=*/false);
     scan(*mCompiledBackward, /*backward=*/true);
 
-    // ---- the weights, in the store's (sorted) order
+    // ---- the weights, in the store's order
     const int skip_first = mOptions.RecipeOptions.skip_quant_first_layers;
     const int skip_last = mOptions.RecipeOptions.skip_quant_last_layers;
     const std::byte* arena_lo = mPhaseArenas.persistent_ptr;
     const std::byte* arena_hi = arena_lo ? arena_lo + mPhaseArenas.persistent_bytes : nullptr;
-    const cudaStream_t stream = mRunState.MainStream;
 
     std::size_t free_before = 0, total = 0, free_after = 0;
     if (sinfer::device_mem_get_info(&free_before, &total) != cudaSuccess) (void)cudaGetLastError();
 
     std::size_t n_released = 0, released_bytes = 0, image_bytes = 0, n_kept = 0, n_failed = 0;
+    std::size_t n_unwritten = 0, n_allocated = 0, allocated_bytes = 0;
     std::map<std::string, int> kept_reasons;
     for (const auto& name : mWeights.param_names()) {
         if (mWeights.is_trainable(name)) continue;  // LoRA adapters live elsewhere; a trained router stays as is
@@ -396,51 +604,57 @@ void GraphExecutor::fork_frozen_base_convert(bool in_capture) {
             w.consumers = it->second.count;
             w.consumers_ok = it->second.ok;
         }
+        const bool has_storage = t.Data != nullptr;
         const auto* p = static_cast<const std::byte*>(static_cast<const void*>(t.Data));
-        w.own_allocation = t.Data != nullptr && !(arena_lo && p >= arena_lo && p < arena_hi);
-        if (const char* why = fb::ineligible_reason(w, run.recipe)) {
-            // Only weights a quantized GEMM could have read count as kept; norms, biases, embeddings are not reported.
-            if (w.block_matmul) {
-                ++n_kept;
-                ++kept_reasons[why];
+        // storage deferred at construction is the store's own (no arena takes the parameters under the switch)
+        w.own_allocation = !has_storage || !(arena_lo && p >= arena_lo && p < arena_hi);
+        const char* why = fb::ineligible_reason(w, run.recipe);
+        switch (fb::compile_action(why == nullptr, has_storage, written)) {
+            case fb::CompileAction::Keep:
+            case fb::CompileAction::Allocate: {
+                if (!has_storage) {
+                    // deferred at construction (defer_storage) but not eligible: its storage now, before the
+                    // arenas, while no weight has been written
+                    std::vector<long> shape(t.Sizes.begin(), t.Sizes.begin() + t.Rank);
+                    float* stats = t.Stats;
+                    t = mRunState.Allocator->allocate(t.DType, name.c_str(), EAllocationType::ON_DEVICE, shape);
+                    t.Stats = stats;
+                    ++n_allocated;
+                    allocated_bytes += t.bytes();
+                }
+                // Only weights a quantized GEMM could have read count as kept; norms, biases, embeddings are not
+                // reported.
+                if (w.block_matmul) {
+                    ++n_kept;
+                    ++kept_reasons[why ? why : "written while it had no storage"];
+                }
+                continue;
             }
-            continue;
+            case fb::CompileAction::BuildAndFree: {
+                if (!fork_frozen_base_fill(name, t, &image_bytes)) {
+                    // The cache code declined an image (a shape or dtype rule of its own): the BF16 copy stays.
+                    ++n_failed;
+                    std::fprintf(stderr,
+                                 "[fork frozen base] %s: an image was not built, the BF16 copy stays\n",
+                                 name.c_str());
+                    continue;
+                }
+                released_bytes += t.bytes();
+                mRunState.Allocator->free(t);  // clears t.Data: from here on fb::released(mWeights, name) holds
+                break;
+            }
+            case fb::CompileAction::Free: {
+                released_bytes += t.bytes();
+                ++n_unwritten;
+                mRunState.Allocator->free(t);
+                break;
+            }
+            case fb::CompileAction::StayReleased: {
+                released_bytes += t.bytes();
+                ++n_unwritten;
+                break;
+            }
         }
-
-        const fb::Images im = fb::images_for(m, run.recipe, w.rows, w.cols);
-        bool ok = true;
-        std::size_t new_bytes = 0;
-        auto had = [](const auto& cache, const std::string& n) {
-            auto it = cache.find(n);
-            return it != cache.end() && it->second.initialized;
-        };
-        if (im.fp8_forward) {
-            if (!had(mFP8WeightCache, name)) new_bytes += fb::fp8_image_bytes(w.rows, w.cols);
-            ok = ok && get_fp8_cached_weight(name, t, stream) != nullptr;
-        }
-        if (im.fp8_transposed) {
-            if (!had(mFP8WeightCacheT, name)) new_bytes += fb::fp8_image_bytes(w.cols, w.rows);
-            ok = ok && get_fp8_cached_weight_transposed(name, t, stream) != nullptr;
-        }
-        if (im.fp4_forward) {
-            if (!had(mFP4WeightCache, name)) new_bytes += fb::fp4_image_bytes(w.rows, w.cols);
-            ok = ok && get_fp4_cached_weight(name, t, stream) != nullptr;
-        }
-        if (im.fp4_transposed) {
-            if (!had(mFP4WeightCacheT, name)) new_bytes += fb::fp4_image_bytes(w.cols, w.rows);
-            ok = ok && get_fp4_cached_weight_transposed(name, t, stream) != nullptr;
-        }
-        if (!ok) {
-            // The cache code declined an image (a shape or dtype rule of its own): the weight keeps its BF16 copy.
-            ++n_failed;
-            std::fprintf(stderr, "[fork frozen base] %s: an image was not built, the BF16 copy stays\n", name.c_str());
-            continue;
-        }
-        // The images are written on `stream`; the BF16 storage is freed only once they exist.
-        CUDA_CHECK(cudaStreamSynchronize(stream));
-        released_bytes += t.bytes();
-        image_bytes += new_bytes;
-        mRunState.Allocator->free(t);  // clears t.Data: from here on fb::released(mWeights, name) holds
         if (t.Data != nullptr) {
             throw std::logic_error("SUROGATE_FORK_FROZEN_BASE_STORAGE: the allocator did not release '" + name + "'");
         }
@@ -451,21 +665,33 @@ void GraphExecutor::fork_frozen_base_convert(bool in_capture) {
     std::string kept;
     for (const auto& [why, n] : kept_reasons)
         kept += (kept.empty() ? "" : "; ") + std::to_string(n) + " " + why;
+    std::string unwritten;
+    if (n_unwritten > 0) {
+        unwritten = ", " + std::to_string(n_unwritten) +
+                    " of them not yet written (no BF16 storage from the store's construction on; their images are "
+                    "built when import_weights or init_weights writes them)";
+    }
     std::fprintf(stderr,
-                 "[fork frozen base] %s at the %s: released %zu BF16 weights (%zu MiB), new images %zu MiB; kept "
-                 "BF16: %zu block weights%s%s%s, %zu without an image; device free %zu -> %zu MiB\n",
+                 "[fork frozen base] %s at the %s: released %zu BF16 weights (%zu MiB)%s, new images %zu MiB; kept "
+                 "BF16: %zu block weights%s%s%s (%zu given their storage now, %zu MiB), %zu without an image; device "
+                 "free %zu -> %zu MiB\n",
                  fb::mode_name(m),
                  when,
                  n_released,
                  released_bytes >> 20,
+                 unwritten.c_str(),
                  image_bytes >> 20,
                  n_kept,
                  kept.empty() ? "" : " (",
                  kept.c_str(),
                  kept.empty() ? "" : ")",
+                 n_allocated,
+                 allocated_bytes >> 20,
                  n_failed,
                  free_before >> 20,
                  free_after >> 20);
+    // a forward before the fill throws; also replaces what a destroyed store at the same address left
+    fb::set_unfilled(mWeights, n_unwritten > 0);
     mForkFrozenBaseDone = true;
 }
 

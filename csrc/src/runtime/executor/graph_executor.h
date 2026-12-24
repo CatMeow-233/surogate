@@ -382,6 +382,11 @@ public:
     /// `DslRunState::shrink_stack_to_high_water_mark`).
     void reset_cuda_graphs();
 
+    // fork T113/T114: import_weights / init_weights write a released frozen weight into a transient buffer, then
+    // build its images here (fork/native/src/frozen_base_storage.cpp)
+    bool fork_frozen_base_converted() const;
+    bool fork_frozen_base_fill(const std::string& name, Tensor& bf16, std::size_t* new_image_bytes);
+
 private:
     void init(const GraphExecutorOptions& options);
     void reset_forward_plan();
@@ -510,8 +515,8 @@ private:
     bool mWeightCachesPrimed = false;  // True after first eager FP8/FP4 cache priming
     std::optional<bool> mFp8WeightCacheDecision;  // Memoized fp8_weight_cache_enabled()
     std::shared_ptr<surogate_fork::fp8_frozen::CachePlan> mForkFp8CachePlan;  // fork T35: the tiered Auto cache
-    // fork T113/T114: at the first compile (before the arenas), or at the first forward when the weights were
-    // loaded later, build the images of the frozen base and free its BF16 copy
+    // fork T113/T114: at the first compile (before the arenas) release the eligible frozen base weights (their
+    // images are built from the weights' values), at the first forward if the compile did not
     // (SUROGATE_FORK_FROZEN_BASE_STORAGE; fork/native/src/frozen_base_storage.cpp)
     void fork_frozen_base_convert_at_compile();
     void fork_frozen_base_convert(bool in_capture);

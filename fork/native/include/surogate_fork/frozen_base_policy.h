@@ -7,19 +7,34 @@
 //
 // SUROGATE_FORK_FROZEN_BASE_STORAGE (read once per process):
 //   bf16 or unset              upstream: every frozen block weight keeps its BF16 copy beside the FP8/FP4 images.
-//   quantized_resident         (T113) LoRA on fp8-hybrid or the CUTLASS nvfp4 recipe: at the first compile, before
-//                              the phase arenas are allocated (convert_point), every eligible frozen block weight
-//                              gets the images its GEMMs read (FP8: forward (N,K) and W^T (K,N); NVFP4: forward and
-//                              W^T blobs), built by the executor's own cache code, and its BF16 storage is freed. The GEMMs then read the same images as with upstream's
-//                              caches, so results are those of upstream with both caches primed.
+//   quantized_resident         (T113) LoRA on fp8-hybrid or the CUTLASS nvfp4 recipe: every eligible frozen block
+//                              weight keeps only the images its GEMMs read (FP8: forward (N,K) and W^T (K,N); NVFP4:
+//                              forward and W^T blobs), built by the executor's own cache code. The GEMMs then read the
+//                              same images as with upstream's caches, so results are those of upstream with both
+//                              caches primed.
 //   quantized_resident_lean    (T114) fp8-hybrid only: as above, but the W^T image is built only for square
 //                              weights; the dgrad of a non-square weight reads the forward image, which the recipe
 //                              transposes per call (the path of T35's tiered cache). 1 B/param resident instead of 2.
 //
+// The trainer's order of calls (py_train.cpp main_loop: the model and its parameter store, then allocate_run_state,
+// which compiles both graphs and allocates the phase arenas; Python calls import_weights or init_weights only after
+// the constructor) decides where the BF16 storage goes:
+//   construction     the store leaves every candidate (deferred_at_construction: frozen rank-2 BF16 block matmul
+//                    weight) without storage;
+//   first compile    after both graphs are compiled and before the arenas (convert_point ReleaseBeforeFill): the
+//                    candidates that turn out ineligible get their storage, the eligible ones stay released
+//                    (compile_action), so the arenas are allocated into memory the BF16 base never took;
+//   import / init    each released weight is written into one transient BF16 buffer, its images are built from it,
+//                    and the buffer is freed (fill_target); the device holds at most the converted state plus one
+//                    weight's buffer and images (transient_fill_totals).
+// When the weights are already written at the first compile (another order), the images are built from the BF16
+// storage there and it is freed before the arenas (AtCompile); at the first forward only when the compile hook did
+// not run (AtFirstForward, BF16 base and arenas at once).
+//
 // Every reader of a released weight's BF16 bytes fails loudly: the matmul call sites check that an image serves the
 // call (served()), the BF16 GEMMs and the priming loops check released(), export reloads the weight from the file
-// it was imported from, and a re-import, init_weights and GRPO's shared base refuse. The complete reader list is in
-// fork/docs/performance.md ("常驻的量化冻结 base").
+// it was imported from, and GRPO's shared base refuses. The complete reader list is in fork/docs/performance.md
+// ("常驻的量化冻结 base").
 
 #pragma once
 
@@ -103,9 +118,9 @@ inline std::string run_refusal(const RunFacts& r, Mode m) {
     }
     if (r.tiled_mlp) return "tiled MLP runs the projections on row tiles, which take the BF16 GEMM";
     if (r.capturing) {
-        return "the conversion would run inside a stream capture (weights loaded after the first compile and the "
-               "first forward captured, SUROGATE_DSL_GRAPH_SKIP_WARMUP?), and it allocates and frees; import the "
-               "weights before the first compile or run the first step eagerly";
+        return "the conversion would run inside a stream capture (the first compile did not convert and the first "
+               "forward is captured, SUROGATE_DSL_GRAPH_SKIP_WARMUP?), and it allocates and frees; run the first "
+               "step eagerly";
     }
     return {};
 }
@@ -113,20 +128,67 @@ inline std::string run_refusal(const RunFacts& r, Mode m) {
 // ---- when the conversion runs --------------------------------------------------------------------------------
 
 /// Where GraphExecutor converts. At the first compile, between the graph compile and the allocation of the phase
-/// arenas, when the parameters already hold their contents (import_weights or init_weights ran): the arenas are
-/// then allocated into the memory the BF16 copies left, so the run's peak is the converted state. Otherwise
-/// (weights filled after the first compile, e.g. a layout getter compiled first) at the first forward, when the
-/// arenas exist beside the BF16 base: that conversion's peak is BF16 base plus arenas.
+/// arenas: when the parameters already hold their contents (import_weights or init_weights ran first), the images
+/// are built from the BF16 storage and it is freed (AtCompile); when they do not (the trainer's order: the
+/// constructor compiles, Python imports afterwards), the eligible weights stay without storage and get their images
+/// when they are written (ReleaseBeforeFill). Either way the arenas are allocated into memory the BF16 copies do not
+/// hold. At the first forward (AtFirstForward) only when the compile hook did not run; the arenas then sit beside
+/// the BF16 base.
 enum class ConvertPoint : std::uint8_t {
-    NotYet,         ///< compile time, contents not loaded: leave it to the first forward
-    AtCompile,      ///< compile time, before the arenas
-    AtFirstForward  ///< the first forward, the arenas already allocated
+    NotYet,             ///< compile time, but the graphs are missing or the arenas exist: leave it to the forward
+    AtCompile,          ///< compile time, before the arenas, contents written: build the images, free the BF16
+    ReleaseBeforeFill,  ///< compile time, before the arenas, nothing written yet: release, images at the fill
+    AtFirstForward      ///< the first forward, the arenas already allocated
 };
 
 inline ConvertPoint convert_point(bool at_compile, bool graphs_compiled, bool arenas_allocated, bool contents_valid) {
     if (!at_compile) return ConvertPoint::AtFirstForward;
-    if (!graphs_compiled || arenas_allocated || !contents_valid) return ConvertPoint::NotYet;
-    return ConvertPoint::AtCompile;
+    if (!graphs_compiled || arenas_allocated) return ConvertPoint::NotYet;
+    return contents_valid ? ConvertPoint::AtCompile : ConvertPoint::ReleaseBeforeFill;
+}
+
+/// DslParamStore's constructor, under any mode but bf16: whether a parameter is created without storage. A
+/// superset of the eligible weights (ineligible_reason needs the compiled graphs and the recipe): a frozen local
+/// rank-2 BF16 block matmul weight that is not a router gate or a shared expert. Nothing reads or writes a
+/// parameter before the first compile in the trainer's order; that compile gives storage to the ones that turn out
+/// ineligible (compile_action Allocate), before the arenas.
+inline bool deferred_at_construction(Mode m,
+                                     bool frozen_base,
+                                     bool local,
+                                     bool bf16,
+                                     int rank,
+                                     bool block_matmul,
+                                     bool router_gate,
+                                     bool shared_expert) {
+    return m != Mode::Bf16 && frozen_base && local && bf16 && rank == 2 && block_matmul && !router_gate &&
+           !shared_expert;
+}
+
+/// What the conversion does with one frozen local parameter.
+enum class CompileAction : std::uint8_t {
+    Keep,          ///< ineligible, has storage: as upstream
+    Allocate,      ///< ineligible (or written without storage), deferred at construction: storage now
+    BuildAndFree,  ///< eligible, contents written: images from the BF16 storage, then free it
+    Free,          ///< eligible, nothing written, storage present: free it, images at the fill
+    StayReleased   ///< eligible, nothing written, no storage (deferred): images at the fill
+};
+
+inline CompileAction compile_action(bool eligible, bool has_storage, bool contents_written) {
+    if (!eligible || (contents_written && !has_storage)) return has_storage ? CompileAction::Keep : CompileAction::Allocate;
+    if (contents_written) return CompileAction::BuildAndFree;
+    return has_storage ? CompileAction::Free : CompileAction::StayReleased;
+}
+
+/// import_weights / init_weights, per parameter: where the values go.
+enum class FillTarget : std::uint8_t {
+    Param,      ///< the parameter's storage (not released): as upstream
+    Transient,  ///< released and the executor has converted: a transient buffer, images built from it, freed
+    Allocate    ///< released but no compiled executor (another order): the parameter gets its storage back
+};
+
+inline FillTarget fill_target(bool released, bool executor_converted) {
+    if (!released) return FillTarget::Param;
+    return executor_converted ? FillTarget::Transient : FillTarget::Allocate;
 }
 
 // ---- one weight -----------------------------------------------------------------------------------------------
@@ -408,6 +470,24 @@ inline ConversionTotals conversion_totals(const std::vector<ConversionStep>& ste
         peak = std::max(peak, level);
         level -= static_cast<long long>(s.bf16);
         t.freed += s.bf16;
+        t.allocated += s.images;
+    }
+    t.peak_extra = static_cast<std::size_t>(peak);
+    t.net = level;
+    return t;
+}
+
+/// The fill through a transient buffer, weight by weight: allocate the BF16 buffer, write it, allocate (or find)
+/// the images, build them, free the buffer. The device holds at most `start + peak_extra` (the images built so far
+/// plus one weight's buffer and images); afterwards `start + net`, net = the images (nothing resident is freed).
+inline ConversionTotals transient_fill_totals(const std::vector<ConversionStep>& steps) {
+    ConversionTotals t;
+    long long level = 0;
+    long long peak = 0;
+    for (const auto& s : steps) {
+        level += static_cast<long long>(s.bf16) + static_cast<long long>(s.images);
+        peak = std::max(peak, level);
+        level -= static_cast<long long>(s.bf16);
         t.allocated += s.images;
     }
     t.peak_extra = static_cast<std::size_t>(peak);
