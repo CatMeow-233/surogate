@@ -4404,7 +4404,7 @@ conflict_history = []
 [[topic]]
 id = "T151"
 title = "frozen routed experts: the input gradient on T112's FP8 grouped kernel, and the BF16 expert copy released"
-commits = []
+commits = ["84f8eb18"]
 switch = "SUROGATE_FORK_MOE_FP8_DGRAD=0|1|release (default unset, empty or 0: upstream's BF16 dgrad; read once per process, any other value throws std::invalid_argument naming the variable, and surogate/_fork/switch_values.py refuses it when the configuration is built). 1: the gate_up/down backward compute d_input on T112's grouped kernel (needs SUROGATE_FORK_MOE_EXPERT_GEMM=fp8_bs, SUROGATE_FP8_MOE_WEIGHT_CACHE=1 and a SUROGATE_FP8_MOE_CACHE_BUDGET_MB that holds both images); release: also no BF16 copy of the frozen stacked experts (needs SUROGATE_FORK_FROZEN_BASE_STORAGE=quantized_resident or quantized_resident_lean, so the fp8-hybrid or CUTLASS nvfp4 recipe and LoRA). One stderr line when on, one per reason when a call keeps the BF16 dgrad, one per shape that ran, and at the first compile one line saying what the release did or why it cannot act. Results differ from BF16 (E4M3 operands), hence off"
 # Package P23 (idea N5i-4, with the skeptics' correction that block-scaled dH needs a new kernel: this is the
 # per-tensor form on T112's existing kernel). T112 runs the frozen-expert forward on E4M3 but the dgrad stays the BF16
