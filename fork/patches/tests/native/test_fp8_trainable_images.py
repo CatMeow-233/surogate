@@ -618,10 +618,13 @@ def test_upstream_caches_keep_refusing_trainable_weights():
 
 def test_the_hooks_sit_where_the_contract_needs_them():
     ge = flat(GRAPH_EXEC)
-    # before the forward runs (after the decode branch returned), outside any executor-graph capture
-    assert ("fork_fp8_trainable_forward(request, comm.world_size()); // fork ledger T135: rebuild the trainable FP8 "
-            "images try { execute_forward(request.batch, request.sequence, comm, request.full_forward, "
-            "request.forward_hook, request.micro_step);") in ge
+    # before the forward runs (after the decode branch returned), outside any executor-graph capture, and inside the
+    # try whose catch restores the save list, the request context and the bindings when the hook throws (a bad
+    # switch value, a CUDA error, a refused allocation)
+    assert ("try { fork_fp8_trainable_forward(request, comm.world_size()); // fork ledger T135: rebuild the trainable "
+            "FP8 images execute_forward(request.batch, request.sequence, comm, request.full_forward, "
+            "request.forward_hook, request.micro_step); } catch (...) { if (request.disable_forward_saves) "
+            "mCompiledExecutor->set_save_list(&mSaveList);") in ge
     assert ("/*skip_zeroing=*/true); mCompiledExecutor->set_execution_request_context(nullptr); "
             "mCompiledExecutor->set_runtime_bindings(nullptr); mActiveExecutionRequest = nullptr; "
             "fork_fp8_trainable_backward_done(request); // fork ledger T135") in ge

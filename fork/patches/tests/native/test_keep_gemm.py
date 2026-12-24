@@ -123,6 +123,16 @@ int main() {
     { auto x = r; x.weight_manager = true; EXPECT(!kg::run_allows(x)); }
     { auto x = r; x.tiled_mlp = true; EXPECT(!kg::run_allows(x)); }
     { auto x = r; x.full_finetune = true; EXPECT(!kg::run_allows(x)); }  // optimizer state comes after the forward
+    // the "off in this run" reason, and no Store (so no poisoning and no poison line) where the run keeps T130 off
+    EXPECT(kg::off_reason(r) == nullptr);
+    { auto x = r; x.fp8_or_fp4_forward = true; EXPECT(std::string(kg::off_reason(x)) == "FP8/FP4 forward recipe"); }
+    { auto x = r; x.fp8_delayed_scaling = true; EXPECT(std::string(kg::off_reason(x)) == "FP8 delayed scaling"); }
+    { auto x = r; x.full_finetune = true; x.fp8_or_fp4_forward = true; EXPECT(std::string(kg::off_reason(x)) == "no LoRA"); }
+    EXPECT(!kg::record_needs_store(false, true, false) && !kg::record_needs_store(false, false, true));
+    EXPECT(kg::record_needs_store(true, true, false) && kg::record_needs_store(true, false, true));
+    EXPECT(!kg::record_needs_store(true, false, false));
+    // the poison line once per Store: a second Store (another executor) still reports its own poisoning
+    EXPECT(kg::poison_note_due(false, 0, 1) && !kg::poison_note_due(true, 0, 1) && !kg::poison_note_due(false, 1, 1));
     // T117's route with the switch as minimum row length 1.
     ka::RouteInputs in; in.min_row_len = 1; in.row_len = 1; in.recompute = true; in.training_forward = true;
     EXPECT(ka::route(in) == ka::Route::Record);
@@ -855,3 +865,18 @@ def test_dispatch_contract():
     assert "swiglu_forward(out_3d,\n                   up_3d,\n                   nullptr," in sw
     # one log line with the plan
     assert d.count('"[fork T130] keep GEMM: plan keeps') == 1
+    # a run its conditions keep T130 off in creates no Store at a record point, so a captured forward of an FP8/FP4
+    # run poisons nothing and does not print the poison line the T130-long card reads as lost slots; that line is
+    # once per Store (a decode executor's does not hide the training executor's)
+    rec = d[d.index("void CompiledExecutor::fork_keep_gemm_record("):d.index("bool CompiledExecutor::fork_keep_gemm_restore(")]
+    allowed = rec.index("if (!mForkKeepGemm && !run_allowed) return;")
+    assert allowed < rec.index("std::make_shared<kg::Store>()") and "kg::record_needs_store(run_allowed, cap," in rec
+    # a decode variant executor never runs a training forward: no Store, so its captured token steps print no poison
+    # line claiming T130 lost its slots
+    decode = rec.index("if (!mForkKeepGemm && mExecutionRequest != nullptr && mExecutionRequest->decoding()) return;")
+    assert allowed < decode < rec.index("std::make_shared<kg::Store>()")
+    note = d[d.index("static void note_poisoned_gemm("):d.index("static void fork_keep_gemm_make_plan(")]
+    assert "static bool" not in note and "kg::poison_note_due(store->said_poisoned," in note
+    assert "bool said_poisoned = false;" in d
+    prep = d[d.index("void CompiledExecutor::fork_keep_gemm_prepare("):d.index("bool CompiledExecutor::fork_keep_gemm_recapture(")]
+    assert prep.index("note_off_in_run(") < prep.index("std::make_shared<kg::Store>()")

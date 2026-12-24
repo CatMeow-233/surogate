@@ -2421,7 +2421,8 @@ switch = "SUROGATE_FORK_COLOCATE_CONCURRENCY=auto (default unset: upstream's inf
 # are priced on their own since a review found they took most of the 4 GiB reserve. A guess until the 5090 check. Not done: stopping surplus issue at the batch end (R6 second
 # half), FP8 KV (R17). The FP8 term is unreachable today: validate_configs, the first statement of grpo_native_colocate,
 # refuses every recipe but bf16 before lanes are sized; the code and its tests stay for when upstream lifts that.
-# T117 (SUROGATE_FORK_KEEP_ATTENTION) is turned off on the serve path before the trainer is built (see T117).
+# T117 (SUROGATE_FORK_KEEP_ATTENTION) and T130 (SUROGATE_FORK_KEEP_GEMM) are turned off on the serve path before the
+# trainer is built (see T117 and T130).
 files = ["surogate/grpo/native_colocate.py"]
 fork_files = [
     "surogate/_fork/colocate_concurrency.py",
@@ -3991,7 +3992,18 @@ switch = "SUROGATE_FORK_KEEP_GEMM=1|on (default unset, 0 or off: upstream; read 
 # sizes the backward arenas after the first forward, into the memory the slots fill down to the margin. The prepare
 # pass leaves a fitting block alone (prepare_needs_block): handing it to the Book clears `valid`, and the captured
 # split-attention segments replay their copies without the host record, so every later restore would miss. T100's
-# micro-batch planner keeps the configured split while the switch applies (its probes would measure the margin).
+# micro-batch planner keeps the configured split while the switch applies (its probes would measure the margin):
+# keep_gemm.applies mirrors the RunFacts the configuration shows (LoRA, recompute on, recipe bf16, no offload_master
+# or shard_weights weight manager), so an fp8-hybrid or NVFP4 run with the switch set still probes. A LoRA run the
+# RunFacts keep off prints one "off in this run: <reason>" line at its first training forward and creates no Store
+# at a record point: its captured forwards (the full-forward graph under an FP8/FP4 recipe) poison nothing and do
+# not print the "ran inside a CUDA graph capture" line T130-long rejects; that line is once per Store (executor), so
+# another executor's poisoning does not hide the training executor's. Native co-located GRPO on the serve path:
+# grpo_native_colocate calls surogate/_fork/keep_gemm.py turn_off_under_sleeping_server next to T117's
+# disable_under_sleeping_server, before GRPOTrainer is built (unsets the variable, one log line): the first training
+# forward runs while the SharedServer sleeps with its KV released, prepare would plan and allocate the slots from
+# that free memory down to the margin (no row-length floor), and the next publish_shared_adapter wake must map the KV
+# again, which T94's reserve does not cover. The training execution path keeps the switch.
 # A training forward whose matmuls replay a captured graph (split-attention segments, the full-forward graph) runs
 # no host record, while an eval forward of a row without document boundaries or a scoring pass clears `valid`: the
 # Store notes per graph cache what each slot's op did at its latest capture (Captures: Writes = a training record
@@ -4016,16 +4028,20 @@ files = [
     "csrc/src/runtime/executor/compiled_ops_execute.cpp", # the restore call in the replay loop and the persist skip (shared with T31)
     "csrc/src/runtime/executor/compiled_ops.h",          # a forward declaration, the store member and five members (shared with T34, T36, T37, T102, T117)
     "csrc/src/runtime/executor/graph_executor.cpp",      # the recapture and prepare calls before the forward runs (shared with T1, T17, T18, T35, T113, T117)
+    "surogate/grpo/native_colocate.py",                  # the serve-path refusal (shared with T94, T104, T117, T118, T119, T120)
 ]
 fork_files = [
     "fork/native/cmake/fork_native.cmake",
     "fork/native/include/surogate_fork/keep_gemm.h",
     "fork/native/src/keep_gemm_dispatch.cpp",
     "fork/patches/tests/native/test_keep_gemm.py",
+    "surogate/_fork/keep_gemm.py",
     "surogate/_fork/micro_batch_auto.py",                # the T130 blocker (shared with T100, T117, T121)
     "fork/patches/tests/native/test_micro_batch_auto.py",
+    "fork/patches/tests/grpo/test_keep_gemm_colocate.py",
 ]
-tests = ["fork/patches/tests/native/test_keep_gemm.py", "fork/patches/tests/native/test_micro_batch_auto.py"]
+tests = ["fork/patches/tests/native/test_keep_gemm.py", "fork/patches/tests/native/test_micro_batch_auto.py",
+         "fork/patches/tests/grpo/test_keep_gemm_colocate.py"]
 conflict_history = []
 
 [[topic]]
@@ -4088,7 +4104,9 @@ switch = "SUROGATE_FORK_FP8_TRAINABLE_CACHE=1 (default unset or 0: upstream's pe
 # never finds a trainable head. Estimate, unmeasured: -2 to -5 ms (0.6B) and -4 to -12 ms (1.7B) per 4096-token
 # micro-step at GA 4 (less at GA 1, more with recompute on), L2 reuse of the 25-50 MB block weights being the main
 # uncertainty. Hooks: graph_executor.h (forward declaration, two members, the state pointer), graph_executor.cpp
-# (include; fork_fp8_trainable_forward right before execute_forward(request.batch, ...) after the decode branch;
+# (include; fork_fp8_trainable_forward right before execute_forward(request.batch, ...) after the decode branch, as
+# the first statement of its try, so a throw from the hook (a bad switch value, a CUDA error, a refused allocation)
+# restores the save list, the request context and the bindings like any other forward error;
 # fork_fp8_trainable_backward_done after the backward). CPU proof: test_fp8_trainable_images.py compiles the real
 # header and checks every GEMM operand against the per-call operand in eager, full-step-graph, executor-graph and
 # no-warmup capture orders, with evaluation, LR 0, a checkpoint load, short and abandoned windows; two header
