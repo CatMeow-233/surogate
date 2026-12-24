@@ -460,6 +460,8 @@ class Runner:
         self._extras: list[str] | None = None
         # (experiment, purpose) -> the timeout of a run in seconds, or None for the catalog's (Session.run_timeout)
         self.timeout_for = None
+        # experiment -> how long its server may take to start, or None for the catalog's (Session.ready_timeout)
+        self.ready_timeout_for = None
 
     def card_uuid(self, env: dict) -> tuple[int, str] | None:
         """(exit code, output) of an nvidia-smi query of the card's UUID; None without nvidia-smi (Session.health)."""
@@ -619,18 +621,22 @@ class Runner:
         log = open(work / "server.log", "w", encoding="utf-8")
         proc = _spawn(server, env, self.ctx.root, log, subprocess.STDOUT)
         try:
-            ready_to = float(w.get("ready_timeout_s", self.cat.defaults.get("ready_timeout_s", 900)))
+            ready_to = (self.ready_timeout_for(e) if self.ready_timeout_for else None) or float(
+                w.get("ready_timeout_s", self.cat.defaults.get("ready_timeout_s", 900))
+            )
+            rec["ready_timeout_s"] = ready_to
             ready, ready_s = wait_ready(substitute(w["ready"], mp), proc, ready_to)
             rec.update(ready=ready, ready_s=ready_s)
             if not ready:
                 rec["exit_code"] = proc.poll()
                 rec["ok"] = bool(w.get("allow_exit")) and proc.poll() is not None
                 if not rec["ok"]:
-                    rec["error"] = (
-                        ("服务没有就绪" if proc.poll() is None else f"服务在就绪前退出（{proc.poll()}）")
-                        + "："
-                        + last_line(work)
-                    )
+                    if proc.poll() is None:
+                        # still alive at its start-up timeout: a hang, handled as a timed-out run (Session.health)
+                        rec.update(timed_out=True, ready_timed_out=True)
+                        rec["error"] = "服务没有就绪" + timeout_text(ready_to) + "：" + last_line(work)
+                    else:
+                        rec["error"] = f"服务在就绪前退出（{proc.poll()}）：" + last_line(work)
                 return
             clients = w.get("capture", []) if purpose == "capture" else w.get("client", [])
             ok = True

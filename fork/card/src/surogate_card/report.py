@@ -134,6 +134,8 @@ def build(session, state: str) -> dict:
         "looks": getattr(session, "looks", None),
         "deciding_looks": getattr(session, "deciding", None),
         "bisect_share": getattr(session, "bisect_share", 0.0),
+        "extra_tests": dict(getattr(session, "extra_tests", None) or {}),
+        "splits": getattr(session, "splits", None),
         "errors": dict(getattr(session, "errors", {})),
         "skipped_steps": session.skipped,
         "experiments": exps,

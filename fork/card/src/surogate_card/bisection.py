@@ -290,6 +290,12 @@ def bisect(sess, row: C.Experiment, run: bool) -> dict:
         "baseline_failed": 0,  # failed A (default) runs in the nodes: those nodes stay open (--retry-failed)
         "alpha_half": None,  # the level of a test of one half of the row (Session.bisect_alpha)
     }
+    if kind == "baseline":
+        # a default that timed out while the card check right after it worked: most likely one transient hang
+        out["card_ok_after"] = any(
+            r.get("experiment") == row.id and r.get("side") == "A" and not r.get("ok", True) and r.get("card_ok_after")
+            for r in sess.j.steps.values()
+        )
     if kind not in ("correctness", "speed"):
         return out
     speed = kind == "speed"
@@ -387,13 +393,12 @@ def bisect(sess, row: C.Experiment, run: bool) -> dict:
         out["state"] = "done" if complete else "running"
     except BudgetExceeded:
         out["state"] = "running"
-    measured = [r for r in out["steps"] + ([out["final"]] if out["final"] else []) if r.get("metric")]
-    good = [
-        r for r in measured if r["state"] == "done" and not r["bad"] and (r["metric"] or {}).get("verdict") == "better"
-    ]
-    if good:
-        best = max(good, key=lambda r: r["metric"].get("gain") or 0.0)
-        out["best"] = {"id": best["id"], "vars": best["vars"], "topics": best["topics"], "metric": best["metric"]}
+    # Only the final measurement may be reported as a gain: its "better" is tested at its own share of the family
+    # rate (bisect_alpha). A half is tested against a false "worse" (a culprit); its "better" is in no family bound,
+    # so a half that happened to look faster is never offered as the best combination.
+    f = out["final"]
+    if f and f.get("metric") and f["state"] == "done" and not f["bad"] and f["metric"].get("verdict") == "better":
+        out["best"] = {"id": f["id"], "vars": f["vars"], "topics": f["topics"], "metric": f["metric"]}
     out["culprit_topics"] = [names[c].topic for c in out["culprits"]]
     out["pair_topics"] = [[names[n].topic for n in p] for p in out["pairs"]]
     return out

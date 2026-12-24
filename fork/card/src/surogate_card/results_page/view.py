@@ -1270,7 +1270,12 @@ def bisect_view(row: dict) -> dict | None:
     if kind == "baseline":
         return {
             "title": "没有二分：默认设置自己没有跑通",
-            "next": f"A 侧（默认）失败：{b.get('why', '')}。先让默认配置在这张卡上跑通，再看这些开关。",
+            "next": f"A 侧（默认）失败：{b.get('why', '')}。"
+            + (
+                "失败之后检查卡的那次默认设置跑通了，这多半只是一次卡住：用同样的命令加 --retry-failed 重跑失败的步骤。"
+                if b.get("card_ok_after")
+                else "先让默认配置在这张卡上跑通，再看这些开关。"
+            ),
             "tone": "bad",
             "steps": [],
             "why": b.get("why", ""),
@@ -1366,9 +1371,6 @@ def bisect_view(row: dict) -> dict | None:
             lines.append(f"去掉之后其余 {rest} 个开关：正确性通过，{_metric_text(final.get('metric'))}。")
     elif culprits and len(set(culprits) | set(dropped)) == len(row["switches"]):
         lines.append("这一行的开关都被判为原因，没有剩下可以一起打开的。")
-    best = b.get("best")
-    if best and set(best.get("vars") or []) != {v.get("name") for v in row["switches"]}:
-        lines.append(f"测过的组合里最好的是 {_switch_names(row, best['vars'])}：{_metric_text(best.get('metric'))}。")
     if b.get("undecidable"):
         lines.append(
             f"{b['undecidable']}。下一步：用单项的条目（fork/dev card run --ids <topic>）分别测这些开关，"

@@ -206,6 +206,7 @@ class Session:
         # bisection node id -> the id of its all-on row: a node is part of its row (one build, RowRebuilt)
         self.parent: dict[str, str] = {}
         self.runner.timeout_for = self.run_timeout
+        self.runner.ready_timeout_for = self.ready_timeout
         self.unhealthy: list[str] = []  # failed steps recorded since the last run that worked (Session.health)
         self.canary: tuple[C.Experiment, str] | None = None  # the latest default that worked (last_default)
 
@@ -254,6 +255,57 @@ class Session:
         self.bisect_share = float(self.cat.defaults.get("bisect_share", 0.2)) if self.splits else 0.0
         self.deciding = len(S.decision_looks(self.plan()))
         self.alpha = S.test_alpha(self.family_alpha * (1.0 - self.bisect_share), self.rows, self.deciding)
+        self.extra_tests = self.rule_tests()
+
+    def rule_directions(self, e: C.Experiment) -> dict[str, set[str]]:
+        """The metrics other than e's primary that a rule of e judges by a tested verdict, with the directions of
+        that verdict that change e's outcome: "better" (an expect rule that claims a gain, a refute rule on a better
+        verdict) or "worse" (a refute rule on a worse verdict or a bound that the test must find worse). Each is a test
+        at e's level beside the primary's (refute_tested, tested_gain), so the stated family bounds count them."""
+        specs = self.metric_specs(e) if e.workload in self.cat.workloads else {}
+        out: dict[str, set[str]] = {}
+        for kind, rules in (("expect", e.expect), ("refute", e.refute)):
+            for rule in rules:
+                m = rule.get("metric")
+                if not m or m == e.primary or S.b_only(rule):
+                    continue
+                better = (specs.get(m) or {}).get("better")
+                ways: set[str] = set()
+                if rule.get("verdict") in ("better", "worse"):
+                    ways.add(rule["verdict"])
+                elif kind == "expect" and S.tested_gain(rule, better):
+                    ways.add("better")
+                elif kind == "refute" and better in ("higher", "lower") and S.claimed_change(rule):
+                    up = S.claimed_change(rule) == "up"
+                    ways.add("better" if up == (better == "higher") else "worse")
+                if ways:
+                    out.setdefault(m, set()).update(ways)
+        return out
+
+    def rule_tests(self) -> dict[str, int]:
+        """The tests of the family's rows beyond their primary verdicts, per direction (rule_directions): the family
+        bound of a false "better" (or "worse") grows by one row's share for each. "nodes": the further tests of the
+        bisection nodes (node_tests - 1, summed over the rows that can be bisected); each adds one such row's share of
+        the bisection to the bound of a false culprit."""
+        n = {"better": 0, "worse": 0, "nodes": 0}
+        ids = self.family_ids()
+        for e in self.cat.experiments:
+            if e.id in ids and e.mode == "ab" and e.primary:
+                for ways in self.rule_directions(e).values():
+                    for w in ways:
+                        n[w] += 1
+                if self.quick and e.all_on and len(e.profile_vars) >= 2:
+                    n["nodes"] += self.node_tests(e) - 1
+        return n
+
+    def node_tests(self, row: C.Experiment) -> int:
+        """The tests that can make a bisection node of row bad: its primary verdict and every other metric whose
+        decided refute rule makes it bad (bisection.refuted_and_decided). A node's level is shared over them."""
+        refuted = {
+            r.get("metric") for r in row.refute if r.get("metric") not in (None, row.primary) and not S.b_only(r)
+        }
+        ways = self.rule_directions(row)
+        return 1 + sum(1 for m in refuted if m in ways)
 
     def bisect_alpha(self, row: C.Experiment, size: int, role: str, row_worse: bool = False) -> float:
         """The two-sided level of one test of a bisection node of `row` (bisection.py).
@@ -270,7 +322,10 @@ class Session:
         bad, so a false culprit needs a false verdict of the largest node without a real culprit, and those nodes
         are disjoint with weights adding up to at most 1; the row's level already counts the row's own false
         "worse"). The larger of the two levels is used: either way the chance of a false culprit stays inside the
-        bound of its scheme. The final measurement always uses the share.
+        bound of its scheme. The final measurement always uses the share. A node of a row whose refute rules test
+        other metrics as well (node_tests: the KV row also refutes on decode_tok_s) is tested at this level on each of
+        them; the stated bounds count those tests (rule_tests) instead of splitting the level, which would put the
+        exact test of the KV capacity out of reach.
 
         The nodes tested at the share falsely call a half worse with a chance of at most family_alpha *
         bisect_share / 2; a false culprit at a row's level shares that row's chance of a false "worse" (it needs either
@@ -471,13 +526,35 @@ class Session:
             t = min(t, max(left, 0.0) + TIMEOUT_GRACE_S)
         return t
 
+    def ready_timeout(self, e: C.Experiment, capped: bool = True) -> float:
+        """How long a server of e (or of a bisection node: its row's) may take to answer its health check
+        (Runner._serve), as run_timeout does for the runs: TIMEOUT_FACTOR times the median start-up time (ready_s) of
+        the row's servers that started, at least TIMEOUT_MIN_S; the catalog's ready_timeout_s before any started (the
+        first start may convert a checkpoint) and at most that. capped: never more than TIMEOUT_GRACE_S past the time
+        budget. A server still alive at this timeout has hung: the run is a timed-out run (Session.health)."""
+        w = self.cat.workloads.get(e.workload or "", {})
+        full = float(w.get("ready_timeout_s", self.cat.defaults.get("ready_timeout_s", 900)))
+        ids = {e.id, self.parent.get(e.id, e.id)}
+        starts = sorted(
+            float(r["ready_s"])
+            for r in self.j.steps.values()
+            if r.get("experiment") in ids and r.get("ok") and r.get("ready") and isinstance(r.get("ready_s"), (int, float))
+        )
+        t = min(full, max(TIMEOUT_FACTOR * starts[len(starts) // 2], TIMEOUT_MIN_S)) if starts else full
+        left = self.time_left()
+        if capped and left != float("inf"):
+            t = min(t, max(left, 0.0) + TIMEOUT_GRACE_S)
+        return t
+
     def budget_cut(self, e: C.Experiment | None, rec: dict) -> bool:
-        """Whether a failed run was stopped only because its timeout was cut to the time budget (run_timeout): the
-        run says nothing about the switch, the default or the card."""
+        """Whether a failed run was stopped only because its timeout (or its server's start-up timeout) was cut to the
+        time budget (run_timeout, ready_timeout): the run says nothing about the switch, the default or the card."""
         if e is None or rec.get("ok", True) or not timed_out(rec) or rec.get("purpose") not in RUN_PURPOSES:
             return False
-        t = rec.get("timeout_s")
-        full = self.run_timeout(e, rec["purpose"], capped=False)
+        if rec.get("ready_timed_out"):
+            t, full = rec.get("ready_timeout_s"), self.ready_timeout(e, capped=False)
+        else:
+            t, full = rec.get("timeout_s"), self.run_timeout(e, rec["purpose"], capped=False)
         return isinstance(t, (int, float)) and full is not None and t < full - 1e-6
 
     def budget_stop(self, key: str) -> None:
@@ -524,7 +601,10 @@ class Session:
             cheaper);
           - a default that failed twice or timed out, or a B run that timed out or whose log points at the card or
             the driver (GPU_ERROR), is followed by one run of the latest default that worked on this card
-            (last_default; not a step): when that fails too, the session stops.
+            (last_default; not a step): when that fails too, the session stops. When that check ran the very default
+            that timed out (the same default: same spec) and it worked, the hang was transient: the step runs once more
+            (one normal run; its timeout still bounds a lasting hang). Otherwise the failed step records the passed
+            check (card_ok_after) and the page points at --retry-failed.
         A failure for lack of space (space_failure: another file system is full) is recorded without either run:
         they would fail on the same full disk, and the card is not to blame. With the time budget spent, neither
         run starts: the step stays unrecorded (BudgetExceeded) and a resume runs it. A failure without such signs is
@@ -571,6 +651,31 @@ class Session:
         )
         if h.get("ok"):
             self.unhealthy = []  # the card works: the failures so far are real
+            rec["card_ok_after"] = hk
+            if (
+                rec.get("side") == "A"
+                and timed_out(rec)
+                and e is not None
+                and self.spec(ce, ce.a) == self.spec(e, e.a)
+            ):
+                # The check ran this very default (the row's capture or speed run of A) and it worked: the hang was
+                # transient, and one hang must not drop the row for the night. Run the step once more (its timeout
+                # still bounds a lasting hang).
+                if self.time_left() <= 0:
+                    self.budget_stop(key)
+                again = fn()
+                again["retried"] = str(rec.get("error", ""))[:300]
+                if again.get("ok"):
+                    print(
+                        f"fork/dev card: {key} 默认设置超时了一次，检查卡时同样的默认设置跑通，重跑也通过。",
+                        file=sys.stderr,
+                    )
+                    return again
+                if self.budget_cut(e, again):
+                    self.budget_stop(key)
+                self.space_failure(key, again)
+                again["card_ok_after"] = hk
+                return again
             return rec
         if self.budget_cut(ce, {**h, "purpose": purpose}):
             self.budget_stop(key)  # the check was cut by the budget: it says nothing about the card

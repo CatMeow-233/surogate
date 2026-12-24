@@ -854,19 +854,40 @@ def _shares_text(res: dict | None) -> str:
 
 
 def _rate_text(res: dict | None) -> str:
-    """The false-verdict rates the levels promise (stats.py), in words."""
+    """The false-verdict rates the levels promise (stats.py), in words, rounded up. Rules that test a metric other than
+    a row's primary (Session.rule_tests) are tests at that row's level as well: each adds one row's share to its
+    direction, and each further test of a bisection node one bisectable row's share of the bisection."""
+    import math
+
     r = res or {}
     fam = r.get("family_alpha") if isinstance(r.get("family_alpha"), (int, float)) else 0.10
     share = r.get("bisect_share") or 0.0
+    n = r.get("rows_tested") if isinstance(r.get("rows_tested"), int) and r.get("rows_tested") > 0 else None
+    splits = r.get("splits") if isinstance(r.get("splits"), int) and r.get("splits") > 0 else None
+    extra = r.get("extra_tests") or {}
+    eb, ew = (int(extra.get(w) or 0) if n else 0 for w in ("better", "worse"))
+    en = int(extra.get("nodes") or 0) if splits else 0
     rows = fam * (1 - share) / 2
-    text = f"一次没有任何真实效果的会话里，至少一行被误判为更好的概率不超过 {rows:.0%}，误判为更差的也不超过 {rows:.0%}"
+    rb, rw = (rows * (n + x) / n if n else rows for x in (eb, ew))
+    tree = fam * share / 2 * ((splits + en) / splits if splits else 1.0)
+    fin = fam * share / 2
+
+    def pct(x: float) -> str:
+        return f"{math.ceil(x * 1000 - 1e-6) / 10:.1f}%".replace(".0%", "%")
+
+    text = f"一次没有任何真实效果的会话里，至少一行被误判为更好的概率不超过 {pct(rb)}，误判为更差的不超过 {pct(rw)}"
+    if eb or ew:
+        parts = "、".join(f"{x} 个判{w}的" for x, w in ((eb, "更好"), (ew, "更差")) if x)
+        text += f"（规则另外检验主指标以外的指标：{parts}检验，各自也用这一行的 α，所以各算一行的份额）"
     if share:
         text += (
             f"；二分的每一次检验另用自己的 α（family_alpha 的 {share:g} 按可二分的行、开关数与判定次数分下去；"
             "这一行自己判为更差时，至少是这一行的 α 乘以这一半的开关数占这一行的比例），"
-            f"只用这份 α 检验的那一半误判为更差（点错原因）的概率不超过 {fam * share / 2:.0%}；"
-            "用这一行自己的 α 检验的那一半与这一行自己误判为更差共用这一行的那一份；"
-            f"合计起来，一次会话里任何误判为更差（一行或一个原因）的概率不超过 {fam / 2:.0%}，误判为更好的也一样"
+            f"只用这份 α 检验的那一半误判为更差（点错原因）的概率不超过 {pct(tree)}"
+            + ("（一半还要看别的指标的行，每个指标算一次）" if en else "")
+            + "；用这一行自己的 α 检验的那一半与这一行自己误判为更差共用这一行的那一份；"
+            f"合计起来，一次会话里任何误判为更差（一行或一个原因）的概率不超过 {pct(rw + tree)}，"
+            f"误判为更好（一行或二分最后的复测；二分里的一半只检验是否更差，页面不把它当作收益）的不超过 {pct(rb + fin)}"
         )
     return text
 

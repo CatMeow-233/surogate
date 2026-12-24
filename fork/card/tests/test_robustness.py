@@ -719,6 +719,32 @@ def test_the_input_table_names_every_quick_and_first_session_input():
     assert "Qwen3.6-27B" not in cat.inputs["s27b-nvfp4"]["desc"]
 
 
+def test_the_hub_models_and_datasets_of_the_quick_rows_are_downloaded_beforehand():
+    """A Hub model or dataset is otherwise downloaded inside the first run that uses it, whose timeout is FIRST_FACTOR x
+    est_s (ALL-cpu-8b: 1 h for about 16 GB of Qwen3-8B, the model load and the steps). card.md must give the download
+    command of every Hub model and dataset a quick row uses, and say that a first run that times out on a new host is
+    usually the download, before it suggests a larger est_s."""
+    cat = C.load(CARD / "experiments.toml")
+    text = (ROOT / "fork/docs/card.md").read_text(encoding="utf-8")
+    section = text.split("### 输入从哪里来", 1)[1].split("\n## ", 1)[0]
+    hubs, sets = set(), set()
+    for e in SS.select(cat, None, 1, True):
+        for iid in C.required_inputs(cat, e):
+            if cat.inputs[iid].get("hub"):
+                hubs.add(cat.inputs[iid]["hub"])
+        base = C.merged_vars(cat, e).get("base_yaml")
+        if base:
+            body = (ROOT / base).read_text(encoding="utf-8").split("datasets:", 1)[-1]
+            sets.update(re.findall(r'path:\s*"?([\w.-]+/[\w.-]+)"?', body.split("\n\n", 1)[0]))
+    assert "Qwen/Qwen3-8B" in hubs and "OpenLLM-Ro/ro_gsm8k" in sets, (hubs, sets)
+    for h in hubs:
+        assert f".venv/bin/hf download {h}\n" in section, h
+    for d in sets:
+        assert f".venv/bin/hf download {d} --repo-type dataset" in section, d
+    timeouts = next(line for line in text.splitlines() if line.startswith("- 超时："))
+    assert timeouts.index("下载") < timeouts.index("改大"), timeouts
+
+
 # -- the environment and the interpreters (X8-3, X4-4, X8-2) --------------------------------------------------
 def test_the_scrub_keeps_paths_and_caches(monkeypatch):
     monkeypatch.setenv("SUROGATE_SERVE_CACHE", "/big/cache")
@@ -1638,7 +1664,9 @@ checks = [{{ name = "shared", cmd = ["{{tool.py}}", "-c", "print(1)"] }}]
 def test_the_input_commands_can_be_followed_after_the_first_set_up():
     text = (ROOT / "fork/docs/card.md").read_text(encoding="utf-8")
     table = text.split("### 输入从哪里来", 1)[1].split("\n## ", 1)[0]
-    cmds = re.findall(r"`([^`]*\bhf download[^`]*)`", table)
+    fenced = re.findall(r"```[a-z]*\n(.*?)```", table, re.S)
+    lines = [x for block in fenced for x in block.splitlines() if "hf download" in x]
+    cmds = re.findall(r"`([^`]*\bhf download[^`]*)`", re.sub(r"```.*?```", "", table, flags=re.S)) + lines
     assert cmds and all(c.startswith(".venv/bin/hf ") for c in cmds), cmds
     readme = (ROOT / "fork/README.md").read_text(encoding="utf-8")
     section = readme.split("### 全新 Ubuntu 主机（RTX 5090）", 1)[1].split("\n## ", 1)[0]
@@ -1978,22 +2006,78 @@ def replace_est(e, est):
 
 
 def test_a_timed_out_default_speed_run_goes_straight_to_the_card_check(tmp_path):
-    calls = []
+    """A speed run of the default hangs (timed out). It is not repeated before the card check (a hang costs its whole
+    timeout); the check runs the latest default that worked, here the row's own capture of A. That check works, so the
+    hang was transient: the step runs once more and the row is measured. Before, the row was dropped for the night
+    (recorded as a failed default, no B, no bisection) although the same default had just run fine on this card. A
+    hang that lasts is recorded after that one repeat, and the page then says the check passed and names
+    --retry-failed instead of telling the owner to fix the default."""
+    for lasting in (False, True):
+        calls = []
 
-    def run(key, e, side, env):
-        calls.append(key)
-        if key == "speed:ALL-r0:0:A":
-            return {"ok": False, "values": {}, "timed_out": True, "error": "退出码 -9（超时，15 分钟）"}
-        return {"ok": True, "values": {"m": 1000.0 * (1 + 0.003 * (len(calls) % 3))}}
+        def run(key, e, side, env, calls=calls, lasting=lasting):
+            calls.append(key)
+            if key == "speed:ALL-r0:0:A" and (lasting or calls.count(key) == 1):
+                return {"ok": False, "values": {}, "timed_out": True, "error": "退出码 -9（超时，15 分钟）"}
+            return {"ok": True, "values": {"m": 1000.0 * (1 + 0.003 * (len(calls) % 3))}}
 
-    s = _two_switch_session(tmp_path, run)
-    s.runner.card_uuid = lambda env: None
-    row = s.selected[0]
-    s.correctness(row)
-    s.speed(row)
-    assert calls.count("speed:ALL-r0:0:A") == 1, calls  # not repeated
-    assert [k for k in calls if k.startswith("health:")] == ["health:ALL-r0:0"], calls  # the card check instead
-    assert not s.j.steps["speed:ALL-r0:0:A"]["ok"]
+        s = _two_switch_session(tmp_path / str(lasting), run)
+        s.runner.card_uuid = lambda env: None
+        row = s.selected[0]
+        s.correctness(row)
+        s.speed(row)
+        assert [k for k in calls if k.startswith("health:")] == ["health:ALL-r0:0"], calls  # one card check
+        first = calls.index("speed:ALL-r0:0:A")
+        assert calls[first + 1] == "health:ALL-r0:0" and calls[first + 2] == "speed:ALL-r0:0:A", calls
+        assert calls.count("speed:ALL-r0:0:A") == 2, calls  # once more after the check, never a third time
+        st = s.j.steps["speed:ALL-r0:0:A"]
+        if not lasting:
+            assert st["ok"] and "超时" in st["retried"], st
+            assert any(k.startswith("speed:ALL-r0:") and k.endswith(":B") for k in calls), calls  # the row goes on
+            continue
+        assert not st["ok"] and st["card_ok_after"] == "health:ALL-r0:0", st
+        b = B.bisect(s, row, run=False)
+        assert b["kind"] == "baseline" and b["card_ok_after"], b
+        text = _bisect_text(s, b)
+        assert "--retry-failed" in text and "先让默认配置" not in text, text
+
+
+def test_a_server_that_hangs_at_start_up_is_a_timed_out_run_bounded_like_the_others(tmp_path):
+    """A server that never answers its health check but stays alive: before, its run waited the catalog's
+    ready_timeout_s (20 min) whatever the budget, was not a timeout (so the default ran once more, another 20 min, and
+    a B side got no card check). Now the start-up wait is TIMEOUT_FACTOR times the row's measured start-up time (at
+    least TIMEOUT_MIN_S, the catalog's value before any start), capped by the budget, and a live server at that time is
+    a timed-out run."""
+    defaults = {"quick_repeats": 2, "looks": 3, "family_alpha": 0.10, "min_noise": 0.01}
+    path = tmp_path / "sim.toml"
+    text = SIM.catalog_text(2, defaults).replace("[defaults]\n", "[defaults]\nready_timeout_s = 1200\n", 1)
+    path.write_text(text, encoding="utf-8")
+    cat = C.load(path)
+    ctx = X.Context(root=SIM.HERE, out=tmp_path, gpu="", dry_run=False, fake_profile=None, inputs={})
+    s = SS.Session(cat, ctx, SIM._Journal(tmp_path / "j"), ids=["r0"])
+    e = s.selected[0]
+    assert s.ready_timeout(e) == 1200  # no server of the row started yet: the catalog's
+    s.j.steps["capture:r0:A"] = {"experiment": "r0", "ok": True, "ready": True, "ready_s": 40.0, "purpose": "capture"}
+    s.j.steps["capture:r0:B"] = {"experiment": "r0", "ok": True, "ready": True, "ready_s": 600.0, "purpose": "capture"}
+    s.j.steps["speed:r0:0:A"] = {"experiment": "r0", "ok": True, "ready": True, "ready_s": 300.0, "purpose": "speed"}
+    assert s.ready_timeout(e) == 900  # 3 x 300 s
+    s.j.steps["speed:r0:0:A"]["ready_s"] = 60.0
+    assert s.ready_timeout(e) == SS.TIMEOUT_MIN_S  # 3 x 60 s, at least the minimum
+    s.budget_s, s.t0 = 100.0, time.monotonic()
+    assert s.ready_timeout(e) <= 100 + SS.TIMEOUT_GRACE_S and s.ready_timeout(e, capped=False) == SS.TIMEOUT_MIN_S
+
+    # the runner: a live server at the start-up timeout is a timed-out run, and the budget cut is a budget stop
+    srv = tmp_path / "hang.py"
+    srv.write_text("import time\ntime.sleep(60)\n", encoding="utf-8")
+    w = {"kind": "serve", "server": [sys.executable, str(srv)], "ready": "http://127.0.0.1:{port}/health", "client": []}
+    r = X.Runner(ctx, cat)
+    r.ready_timeout_for = lambda x: 0.5
+    rec = {"side": "A", "purpose": "speed"}
+    (tmp_path / "w").mkdir()
+    r._serve(rec, w, e, e.a, {"port": "1"}, os.environ.copy(), tmp_path / "w", "speed", 60.0)
+    assert rec["ok"] is False and rec["timed_out"] and rec["ready_timed_out"] and rec["ready_timeout_s"] == 0.5, rec
+    assert SS.timed_out(rec) and "服务没有就绪" in rec["error"] and "超时" in rec["error"], rec
+    assert s.budget_cut(e, {**rec, "ready_timeout_s": 0.5})  # shorter than the uncapped start-up timeout
 
 
 def test_a_full_other_file_system_never_reads_as_a_lost_card(tmp_path):
@@ -2140,3 +2224,62 @@ def test_repeats_below_two_are_refused(tmp_path, capsys):
     with pytest.raises(SystemExit) as ex:
         cli.main(["--root", str(ROOT), "run", "--quick", "--dry-run", "--repeats", "1", "--out", str(tmp_path / "o")])
     assert ex.value.code == 2 and "--repeats 至少是 2" in capsys.readouterr().err
+
+
+def test_a_half_that_looks_faster_is_not_offered_as_the_best_combination(tmp_path):
+    """Switch 1 alone is 10 % faster, both together are as fast as the default (an interaction), 0.5 % noise. The row
+    is not better, so it is bisected; no half is bad, so there is no final measurement. A half is tested against a
+    false "worse" only, and its "better" is in no stated family bound: before, the page named that half the best
+    combination tested."""
+    import random
+
+    rnd = random.Random(3)
+
+    def run(key, e, side, env):
+        fast = 1.10 if side == "B" and list(env) == ["SIM_r0_1"] else 1.0
+        return {"ok": True, "values": {"m": 1000 * fast * (1 + 0.005 * rnd.gauss(0, 1))}}
+
+    s = _two_switch_session(tmp_path, run)
+    e = s.selected[0]
+    s.correctness(e)
+    s.speed(e)
+    b = B.bisect(s, e, run=True)
+    assert b["state"] == "done" and b["final"] is None, b
+    assert any((st.get("metric") or {}).get("verdict") == "better" for st in b["steps"]), b["steps"]
+    assert b["best"] is None, b["best"]
+    assert "最好的是" not in _bisect_text(s, b)
+
+
+def test_the_stated_bounds_count_the_rules_that_test_another_metric(tmp_path):
+    """ALL-kv-q8b-w8 is refuted also when decode_tok_s is judged worse, a second test at the row's level, and its
+    bisection nodes are bad on either metric. The page's bound of a false "worse" counts both (4.4 % for the rows, 5.6 %
+    with the bisection, rounded up; "better" stays 4 % and 5 %). Before, the page stated 4 % and 5 %. The node levels
+    are not split over the two metrics: the exact test of the KV capacity must stay within reach (card.md)."""
+    from surogate_card.results_page import sections as SE
+
+    sess = _quick_session(tmp_path, ["ALL-*"])
+    kv = next(e for e in sess.selected if e.id == "ALL-kv-q8b-w8")
+    assert sess.rule_directions(kv) == {"decode_tok_s": {"worse"}}
+    assert sess.extra_tests == {"better": 0, "worse": 1, "nodes": 1}
+    assert sess.node_tests(kv) == 2
+    other = next(e for e in sess.selected if e.id == "ALL-gguf-9b-mtp1")
+    assert sess.node_tests(other) == 1 and sess.rule_directions(other) == {}
+    level = S.look_level(sess.bisect_alpha(kv, 1, "half", row_worse=True), sess.plan(), sess.plan()[-1])
+    assert sess.exact_reach(kv) < level  # a KV capacity judged worse can still be bisected
+    res = {
+        "family_alpha": sess.family_alpha,
+        "bisect_share": sess.bisect_share,
+        "rows_tested": sess.rows,
+        "extra_tests": sess.extra_tests,
+        "splits": sess.splits,
+    }
+    text = SE._rate_text(res)
+    assert "误判为更好的概率不超过 4%" in text and "误判为更差的不超过 4.4%" in text, text
+    assert "不超过 1.2%" in text, text  # the nodes tested at the share: 1 % + one row's share of the bisection
+    assert "一个原因）的概率不超过 5.6%" in text and "页面不把它当作收益）的不超过 5%" in text, text
+    # without such rules the bounds are the round ones
+    plain = SE._rate_text({**res, "extra_tests": {"better": 0, "worse": 0, "nodes": 0}})
+    assert "不超过 4%，误判为更差的不超过 4%" in plain and "不超过 5%" in plain and "5.6%" not in plain, plain
+    # a full session of the priority-1 rows: the T78 rows test extract_tok_s (better) and prose_tok_s (worse) too
+    full = SS.Session(sess.cat, sess.ctx, SIM._Journal(tmp_path / "f"), ids=["T78-gguf-d1"], quick=False)
+    assert full.extra_tests == {"better": 1, "worse": 1, "nodes": 0}
