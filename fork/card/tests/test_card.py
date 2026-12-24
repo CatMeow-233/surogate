@@ -16,6 +16,7 @@ import subprocess
 import sys
 import time
 import tomllib
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -684,9 +685,10 @@ def test_resume_after_a_simulated_interruption(tmp_path):
     assert exp(results(out), "good")["speed"]["metrics"]["tok_s"]["verdict"] == "better"
 
 
-def test_a_time_budget_stops_cleanly_and_lists_what_was_not_measured(tmp_path):
+def test_a_time_budget_stops_cleanly_and_lists_what_was_not_measured(tmp_path, capsys):
     out = tmp_path / "b"
     assert run_cli(out, "--ids", "good", "--budget", "1") == 3
+    assert "时间预算用完" in capsys.readouterr().err  # a nohup log must say why exit code 3 came, and how to resume
     res = results(out)
     assert res["state"] == "budget"
     assert any("good" == x["id"] for x in res["not_measured"])
@@ -1000,3 +1002,111 @@ def test_t95_rows_are_judged_on_decode_time_alone():
     assert '{"decode", outcome.metrics.decode_seconds}' in (ROOT / "csrc/src/serve/serve/request_log.cpp").read_text(
         encoding="utf-8"
     )
+
+
+def test_a_resume_under_another_power_limit_is_refused_until_accepted(tmp_path, capsys):
+    """A reboot resets the power limit and the clock locks; a resume must not mix runs at 400 W with runs at 575 W
+    in one comparison without the owner saying so."""
+    out = tmp_path / "pl"
+    assert run_cli(out, "--ids", "good", "--max-new-steps", "3") == 3
+    other = tmp_path / "575.toml"
+    other.write_text("power_limit_w = 575\n" + FAKE.read_text(encoding="utf-8"), encoding="utf-8")
+    capsys.readouterr()
+    assert run_cli(out, "--ids", "good", fake=other) == 4
+    err = capsys.readouterr().err
+    assert "power.limit：第一个会话 400.00，现在 575.00" in err and "nvidia-smi -i 0 -pl" in err
+    assert run_cli(out, "--ids", "good") == 0  # the limit set again: the resume goes on
+    assert run_cli(out, "--ids", "good", "--accept-settings", fake=other) == 0
+    sessions = results(out)["sessions"]
+    assert sessions[-1]["settings_changed"] == {"power.limit": ["400.00", "575.00"], "enforced.power.limit": ["400.00", "575.00"]}
+    page = (out / "index.html").read_text(encoding="utf-8")
+    assert "会话 1：power.limit 400.00 W" in page and "575.00 W" in page
+
+
+def test_a_verdict_rule_on_a_metric_without_direction_is_a_catalog_error(tmp_path):
+    """stats.verdict never judges better = "none": a refute rule on such a metric could never hold (T144-bench)."""
+    text = (CARD / "experiments.toml").read_text(encoding="utf-8")
+    rule = 'refute = [{ metric = "kernel_us", verdict = "worse" }]'
+    assert text.count(rule) == 1
+    bad = tmp_path / "experiments.toml"
+    bad.write_text(text.replace(rule, 'refute = [{ metric = "wall_s", verdict = "worse" }]'), encoding="utf-8")
+    for d in ("profiles",):
+        (tmp_path / d).symlink_to(CARD / d)
+    with pytest.raises(C.CatalogError, match="without a direction"):
+        C.load(bad)
+
+
+def test_the_t144_bench_reads_the_kernel_time_of_the_csv(tmp_path):
+    from surogate_card import readers
+
+    cat = C.load(CARD / "experiments.toml")
+    spec = cat.workloads["gdn-chunked-bench"]["metrics"]["kernel_us"]
+    (tmp_path / "stdout.txt").write_text(
+        "state_form,normalization,implementation,dtype,state_dim,qk_heads,value_heads,tokens,...\n"
+        "running,pre_normalized,public.chunked.qk_pre_normalized,BF16,128,16,32,4096,1,64,0,1048576,123,456,78,"
+        "11,cold_l2,cuda_graph,5,20,812.345,800.000,830.000,1.234,2.345,,\n",
+        encoding="utf-8",
+    )
+    values, _ = readers.read_all(tmp_path, {"kernel_us": spec}, {})
+    assert values["kernel_us"] == pytest.approx(812.345)
+    e = cat.experiment("T144-bench-h32")
+    assert e.primary == "kernel_us" and spec["better"] == "lower"
+
+
+def test_a_stream_k_pick_that_every_launch_declines_does_not_pass_t97(tmp_path):
+    """T97's mode line is printed when the variable is read, and a pick line before the launcher may decline it:
+    B passes only with a shape picked for stream-K and not declined."""
+    from surogate_card import session as SS
+
+    e = replace(C.load(CARD / "experiments.toml").experiment("T97-qwen3-8b-auto"), checks=[])
+    pick = "[fork T97] FP4 GEMM M=4096 N=12288 K=4096: picks stream-K 256x128x128 (...)\n"
+    decline = "[fork T97] FP4 GEMM M=4096 N=12288 K=4096: stream-K declined (workspace: needs 9 B, has 1 B), runs ...\n"
+    mode = "[fork T97] SUROGATE_FORK_FP4_SCHED=auto: the SM120 NVFP4 training GEMM picks its kernel per shape\n"
+
+    def gate(log: str) -> dict:
+        class Fake(SS.Session):
+            def __init__(self):
+                self.ctx = type("Ctx", (), {"out": tmp_path})()
+
+            def prerequisites(self, e):
+                return {"ok": True}
+
+            def capture(self, e, side):
+                return {"ok": True, "dir": side}
+
+            def compare_spec(self, e):
+                return None
+
+        for side, text in (("A", ""), ("B", log)):
+            (tmp_path / side).mkdir(exist_ok=True)
+            (tmp_path / side / "stderr.txt").write_text(text, encoding="utf-8")
+        return SS.Session._correct(Fake(), e)
+
+    assert gate(mode + pick)["gate"]
+    r = gate(mode + pick + decline)
+    assert not r["gate"] and "撤回" in r["why"], r
+
+
+def test_a_pass_without_an_effect_line_says_nothing_showed_the_switch_ran(tmp_path):
+    from surogate_card import session as SS
+
+    cat = C.load(CARD / "experiments.toml")
+
+    class Fake(SS.Session):
+        def __init__(self):
+            self.ctx = type("Ctx", (), {"out": tmp_path})()
+
+        def prerequisites(self, e):
+            return {"ok": True}
+
+        def capture(self, e, side):
+            return {"ok": True, "dir": side}
+
+        def compare_spec(self, e):
+            return None
+
+    for side in ("A", "B"):
+        (tmp_path / side).mkdir(exist_ok=True)
+        (tmp_path / side / "stderr.txt").write_text("", encoding="utf-8")
+    r = SS.Session._correct(Fake(), replace(cat.experiment("T89-nvfp4"), checks=[]))
+    assert r["gate"] and r["effect_checked"] is False and "没有查开关生效的文字" in r["why"], r

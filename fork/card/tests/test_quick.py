@@ -504,3 +504,237 @@ def test_three_switches_that_fail_only_together_are_named_as_a_group(tmp_path):
     assert b["final"]["correct"]["gate"] and draft not in b["final"]["vars"]
     text = re.sub(r"<[^>]+>", "", (out / "index.html").read_text(encoding="utf-8"))
     assert "相互作用涉及两个以上的开关" in text
+
+
+@pytest.mark.parametrize(
+    "fault", ['fail = "start"\nmessage = "fake transient: address already in use"', "differs = true"]
+)
+def test_a_row_failure_that_does_not_happen_again_names_no_interaction(tmp_path, fault):
+    """One failed start or one flipped output of the row's B capture: both halves pass, the whole set captured once
+    more passes too. No interaction is named, no switch is dropped, and the row gets its speed series."""
+    row = "ALL-gguf-9b-mtp1"
+    fake = planted(tmp_path, f'[[effect]]\nmatch = {{ CARD_RUN_KEY = "capture:{row}:B" }}\n{fault}\n')
+    out = tmp_path / "o"
+    assert quick(out, "--ids", row, "--fake-profile", str(fake)) == 0
+    b = next(x for x in results(out)["bisections"] if x["row"] == row)
+    assert b["kind"] == "correctness" and b["state"] == "done"
+    assert not b["culprits"] and not b["pairs"] and not b["unexplained"] and not b["dropped"]
+    assert len(b["not_reproduced"]) == 1 and [s["role"] for s in b["steps"]] == ["half", "half", "repeat"]
+    final = b["final"]
+    assert final["state"] == "done" and final["correct"]["gate"] and final["metric"] is not None
+    assert len(final["vars"]) == len(P.parse(PROFILES / "serve-gguf.env"))
+    text = re.sub(r"<[^>]+>", "", (out / "index.html").read_text(encoding="utf-8"))
+    assert "失败没有重现" in text and "相互作用涉及两个以上的开关" not in text
+
+
+def test_one_failed_speed_run_of_a_one_switch_node_names_no_culprit(tmp_path):
+    """T89 really slows the row; the T82-only leaf fails one B start. The leaf runs once more and passes: T82 is not
+    named, T89 is."""
+    row = "ALL-gguf-9b-mtp1"
+    leaf = "speed:bisect-ALL-gguf-9b-mtp1-28dba9ce:1:B"  # the T82-only node (node_id hashes the switch names)
+    fake = tmp_path / "fake.toml"  # the profile's base numbers without its planted effects
+    fake.write_text(
+        (CARD / "fake/profile.toml").read_text(encoding="utf-8").split("\n[[effect]]", 1)[0]
+        + '\n[[effect]]\nmatch = { SUROGATE_FORK_SERVE_DECODE_PDL = "1" }\nscale = { decode_tok_s = 0.95 }\n'
+        f'[[effect]]\nmatch = {{ CARD_RUN_KEY = "{leaf}" }}\nfail = "start"\nmessage = "fake transient"\n',
+        encoding="utf-8",
+    )
+    out = tmp_path / "o"
+    assert quick(out, "--ids", row, "--fake-profile", str(fake)) == 0
+    b = next(x for x in results(out)["bisections"] if x["row"] == row)
+    assert b["kind"] == "speed" and b["state"] == "done"
+    assert b["culprits"] == ["SUROGATE_FORK_SERVE_DECODE_PDL"], b["culprits"]
+    t82 = next(s for s in b["steps"] if s["topics"] == ["T82"])
+    assert t82["not_reproduced"] == "speed" and not t82["bad"]
+    assert leaf in json.loads((out / "state.json").read_text(encoding="utf-8"))["steps"]
+
+
+def test_greedy_captures_of_the_column_pool_rows_cannot_differ_by_batch_order():
+    """T67's column pool queues the requests that need a column when more are in flight than it has columns, so B's
+    batches differ from A's; without --batch-invariant the batch composition alone changes low logit bits. Such a
+    greedy capture must send one request at a time (or run batch-invariant), or a flip names T67 a culprit."""
+    cat = C.load(CARD / "experiments.toml")
+    seen = []
+    for e in cat.experiments:
+        w = cat.workloads.get(e.workload) or {}
+        if e.cls != "identical" or not any("{greedy_conc}" in c for cmd in w.get("capture", []) for c in cmd):
+            continue
+        env = {**e.b.env, **{v.name: v.value for v in e.profile_vars}}
+        if "SUROGATE_FORK_SERVE_SAMPLING_ROW_POOL" not in env:
+            continue
+        seen.append(e.id)
+        args = " ".join(e.a.args + e.b.args + [str(x) for x in e.raw.get("args", [])])
+        assert C.merged_vars(cat, e).get("greedy_conc") == "1" or "--batch-invariant" in args, e.id
+    assert {"ALL-kv-q8b-w8", "T67-q8b-w8", "T67-s27b-nvfp4"} <= set(seen), seen
+
+
+def test_every_grpo_run_gets_its_own_output_dir_and_discards_it(tmp_path):
+    """The owner's three GRPO configs are copied per run: train output_dir in the run directory, orch output_dir its
+    run_default, no resume. Reused as given, every run after the first fails on (or resumes from) the same
+    output_dir; the fake refuses that as surogate/grpo/native_checkpoint.py does."""
+    out = tmp_path / "g"
+    code = cli.main(["--root", str(ROOT), "run", "--dry-run", "--out", str(out), "--gpu", "", "--ids", "T94-06b"])
+    assert code == 0
+    steps = json.loads((out / "state.json").read_text(encoding="utf-8"))["steps"]
+    runs = {k: r for k, r in steps.items() if r.get("purpose") in SS.RUN_PURPOSES}
+    assert len(runs) >= 6 and all(r.get("ok") for r in runs.values()), {k: r.get("error") for k, r in runs.items()}
+    for r in runs.values():
+        work = out / r["dir"]
+        train = (work / "train.yaml").read_text(encoding="utf-8")
+        assert f'output_dir: "{work / "out"}"' in train and "resume_from_checkpoint: false" in train
+        assert f'output_dir: "{work / "out" / "run_default"}"' in (work / "orch.yaml").read_text(encoding="utf-8")
+        assert not (work / "out").exists() and r["discarded"] == ["out"]
+
+
+def test_the_full_parameter_export_of_a_training_run_is_deleted(tmp_path):
+    """trainer.py exports the whole model after every run (Qwen3-8B full-parameter: about 16 GB into runs/<step>/out);
+    ALL-cpu-8b runs it 15 to 27 times a night. The runs keep their logs, the export is deleted once read."""
+    out = tmp_path / "c"
+    assert quick(out, "--ids", "ALL-cpu-8b", "--max-new-steps", "3") == 3
+    dirs = [d for d in (out / "runs").iterdir() if (d / "train-log.json").exists()]
+    assert dirs and all(not (d / "out").exists() for d in dirs)
+    assert all(json.loads((d / "run.json").read_text(encoding="utf-8")).get("discarded") == ["out"] for d in dirs)
+
+
+def test_a_faster_row_names_the_metrics_measured_worse(tmp_path):
+    """Decode +8 % with the memory peak +10 % and TTFT +30 %: the row is better on its primary metric, and the
+    headline and the row block say what got worse; without a memory row the memory figure does not say unmeasured."""
+    row = "ALL-gguf-9b-mtp1"
+    fake = tmp_path / "fake.toml"
+    fake.write_text(
+        (CARD / "fake/profile.toml").read_text(encoding="utf-8").split("\n[[effect]]", 1)[0]
+        + '\n[[effect]]\nmatch = { SUROGATE_SERVE_GGML_DECODE_COLUMNS = "1" }\n'
+        "scale = { decode_tok_s = 1.08, peak_mib = 1.10, ttft_p50_ms = 1.3 }\n",
+        encoding="utf-8",
+    )
+    out = tmp_path / "o"
+    assert quick(out, "--ids", row, "--fake-profile", str(fake)) == 0
+    from surogate_card.results_page import view as V
+
+    res = results(out)
+    ao = V.all_on(res)
+    r = next(x for x in ao["rows"] if x["id"] == row)
+    assert r["state"] == "better" and any("更费" in w for w in r["worse_other"]), r["worse_other"]
+    assert "但" in V.all_on_headline(res, ao)
+    mem = next(f for f in V.all_on_figures(res, ao) if f["family"] == "memory")
+    assert mem["what"] != "这次没有测" and "显存测出更差" in mem["what"], mem
+    text = re.sub(r"<[^>]+>", "", (out / "index.html").read_text(encoding="utf-8"))
+    assert re.search(r"个开关 · 更好，但[^。]*更费", text)
+
+
+def test_the_fake_prints_the_recompute_decision_only_for_a_config_that_asks_for_it(tmp_path):
+    """T93-4b's b_expect must be able to fail in the dry run: the decision line follows the copied YAML's recompute
+    key, not the side the run is on."""
+    from surogate_card import catalog as Cm
+
+    cat = Cm.load(CARD / "experiments.toml")
+    e = cat.experiment("T93-4b")
+    noop = tmp_path / "experiments.toml"
+    noop.write_text(
+        (CARD / "experiments.toml")
+        .read_text(encoding="utf-8")
+        .replace(
+            'b = { set = { recompute = "auto" } }\nb_expect = [\'\\[recompute: auto\\]',
+            'b = { set = { recompute = "true" } }\nb_expect = [\'\\[recompute: auto\\]',
+            1,
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "profiles").symlink_to(CARD / "profiles")
+    assert Cm.load(noop).experiment("T93-4b").b.set == {"recompute": "true"} and e.b.set == {"recompute": "auto"}
+    out = tmp_path / "o"
+    args = [
+        "--root",
+        str(ROOT),
+        "--catalog",
+        str(noop),
+        "run",
+        "--dry-run",
+        "--out",
+        str(out),
+        "--gpu",
+        "",
+        "--ids",
+        "T93-4b",
+    ]
+    assert cli.main(args) == 0
+    c = next(x for x in results(out)["experiments"] if x["id"] == "T93-4b")["correctness"]
+    assert c["status"] == "fail" and "recompute" in c["why"], c
+
+
+@pytest.mark.parametrize(
+    "row,single",
+    [("ALL-qwen35-packed", "T102-0.8b"), ("ALL-lora-long-0.6b", "T117-long"), ("ALL-lora-fp8-8b", "T113-fp8-8b")],
+)
+def test_an_all_on_row_holds_the_decline_checks_of_its_single_rows(row, single):
+    cat = C.load(CARD / "experiments.toml")
+    a, s = cat.experiment(row), cat.experiment(single)
+    assert set(s.b_reject) <= set(a.b_reject) and set(s.b_expect) <= set(a.b_expect), (a.b_reject, a.b_expect)
+
+
+def test_a_declined_switch_fails_its_all_on_row_instead_of_reading_as_noise(tmp_path):
+    """GDN varlen declines and the per-document loops run with the same bits: the quick row must not pass the
+    identical gate and then call the switch's gain 'in the noise'."""
+    row = "ALL-qwen35-packed"
+    fake = planted(
+        tmp_path,
+        '[[effect]]\nmatch = { SUROGATE_GDN_VARLEN = "1" }\n'
+        'message = "[gdn varlen] rows exceed the plan; this call and others like it run upstream\'s per-document loops"\n',
+    )
+    out = tmp_path / "o"
+    assert quick(out, "--ids", row, "--fake-profile", str(fake)) == 0
+    c = next(x for x in results(out)["experiments"] if x["id"] == row)["correctness"]
+    assert c["status"] == "fail" and "per-document" in c["why"], c
+
+
+def test_the_greedy_check_has_a_prompt_of_several_attention_tiles():
+    """T129 reorders the 64-row query tiles of a prompt; prompts that fit in one tile run A's grid order exactly."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("sgd", ROOT / "fork/patches/bench/serve_greedy_diff.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert max(len(p.split()) for p in mod.PROMPTS) >= 300  # well above 64 tokens with any tokenizer
+    assert len(mod.PROMPTS[-1]) < 4000  # fits max_len 2048 with the 128 output tokens
+
+
+def test_t126_backlog_row_cannot_pass_with_a_rule_that_does_nothing():
+    """B equal to A must not meet T126-32x2048's expectation: one of its expect rules needs a tested verdict."""
+    from surogate_card import stats as S
+
+    e = C.load(CARD / "experiments.toml").experiment("T126-32x2048")
+    same = {"verdict": "undecided", "better": "lower"}
+    held = [S.apply_rule(r, {"median": 100.0}, {"median": 100.0}, same, "lower") for r in e.expect]
+    assert False in held, e.expect
+    assert "一直在阈值之上" not in e.pass_text
+
+
+def test_rows_under_kv_capacity_auto_do_not_judge_by_a_falling_runtime_reservation():
+    """Under --kv-capacity auto runtime= holds the KV pages: savings become KV tokens and runtime= barely moves."""
+    cat = C.load(CARD / "experiments.toml")
+    for e in cat.experiments:
+        if e.workload != "serve-board" or C.merged_vars(cat, e).get("kv") != "auto":
+            continue
+        if "--kv-capacity" in " ".join(str(x) for x in e.raw.get("args", []) + e.a.args + e.b.args):
+            continue
+        for text in (e.pass_text, e.refute_text):
+            assert "runtime= 下降" not in text and "runtime= 不变：" not in text, e.id
+
+
+@pytest.mark.parametrize(
+    "args,what",
+    [(["--max-priority", "2"], "`--max-priority 2` 约"), (["--max-priority", "999"], "（`--max-priority 999`）约")],
+)
+def test_card_md_states_the_catalog_totals_the_list_command_prints(tmp_path, monkeypatch, capsys, args, what):
+    """card.md's run-time totals must follow the catalog (every prerequisite taken as met, as card.md says)."""
+    orig = SS.Session.prerequisites
+
+    def met(self, e):
+        p = orig(self, e)
+        return p if p.get("ok") or p.get("status") == "manual" else {"ok": True}
+
+    monkeypatch.setattr(SS.Session, "prerequisites", met)
+    assert cli.main(["--root", str(ROOT), "list", "--out", str(tmp_path), "--gpu", "", *args]) == 0
+    total = float(re.search(r"可运行的实验合计约 ([\d.]+) 小时", capsys.readouterr().out).group(1))
+    doc = (ROOT / "fork/docs/card.md").read_text(encoding="utf-8")
+    assert f"{what} {round(total)} 小时" in doc, (what, total)

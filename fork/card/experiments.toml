@@ -10,6 +10,8 @@
 #   checks：正确性检查（ctest 条目等），每个 { name, cmd, expect, reject }
 #   compare：输出比较（默认用负载的），false 表示没有
 #   b_expect、b_reject：B 侧日志里必须出现、不能出现的文字（确认开关真的生效）
+#   b_effect：[{ on, off }]，on 的第 1 组是键（例如形状）；至少一个键有 on 而没有同一个键的 off 才通过
+#   负载的 config：一个 { from, to, set, set_if } 或它们的列表（每次运行复制进运行目录）；discard：读完指标后删掉的子目录
 #   primary：主指标；reads：要记录的指标；expect、refute：证实与否定的规则（中位数比较）
 #   pass、refute_text：人读的判据；reads_text：本命令不自动读、要人工看的部分
 #   needs：必须存在的构建产物；priority：越小越先测；est_s：一次运行的预计秒数
@@ -326,6 +328,7 @@ vars = { base_yaml = "examples/sft/qwen3/qwen3-lora-bf16.yaml", steps = "50", sa
 compare = { kind = "series", series = ["loss", "norm"], rtol = 0.0, baseline_twice = true }
 warmup_runs = 0
 est_s = 900
+discard = ["out"]  # 导出的最终模型（8B 全参约 16 GB）与 checkpoint：读完指标之后没有人读，运行完删掉
 [workload.sft.metrics]
 tok_s = { reader = "train_log", field = "tok_s", skip = 5, better = "higher", kind = "speed", unit = "tok/s", label = "训练吞吐（第 6 步起）" }
 step_ms = { reader = "train_log", field = "step_ms", skip = 5, better = "lower", kind = "speed", unit = "ms", label = "步时间中位数" }
@@ -358,6 +361,7 @@ vars = { base_yaml = "fork/experimental/examples/5090-lora.yaml", steps = "20" }
 compare = false
 warmup_runs = 0
 est_s = 900
+discard = ["out"]  # 导出的最终模型（8B 全参约 16 GB）与 checkpoint：读完指标之后没有人读，运行完删掉
 [workload.exp-train.metrics]
 tok_s = { reader = "jsonl", file = "{work}/out/metrics.jsonl", num = "valid_tokens_per_second", agg = "median", skip = 2, better = "higher", kind = "speed", unit = "tok/s", label = "valid tokens/s 中位数（第 3 步起）" }
 step_s = { reader = "jsonl", file = "{work}/out/metrics.jsonl", num = "step_seconds", agg = "median", skip = 2, better = "lower", kind = "speed", unit = "s", label = "步时间中位数" }
@@ -369,7 +373,15 @@ peak_mib = { reader = "gpu", field = "peak_mib", better = "lower", kind = "memor
 kind = "command"
 domain = "train"
 desc = "surogate grpo-colocate"
-cmd = ["{tool.surogate}", "grpo-colocate", "--train", "{train_cfg}", "--infer", "{infer_cfg}", "--orch", "{orch_cfg}", "{args}"]
+cmd = ["{tool.surogate}", "grpo-colocate", "--train", "{work}/train.yaml", "--infer", "{work}/infer.yaml", "--orch", "{work}/orch.yaml", "{args}"]
+# 每次运行用三个配置的副本：output_dir 指到运行目录（orch 的必须是它下面的 run_ 目录），不从上一次运行续训。
+# 所有者的配置原样复用时，第二次运行就会在同一个 output_dir 上失败或续训。
+config = [
+    { from = "{train_cfg}", to = "train.yaml", set = { output_dir = "{work}/out", resume_from_checkpoint = "false" }, set_if = { checkpoint_dir = "{work}/out/checkpoints", surogate_metrics_path = "{work}/out/metrics.jsonl" } },
+    { from = "{infer_cfg}", to = "infer.yaml" },
+    { from = "{orch_cfg}", to = "orch.yaml", set = { output_dir = "{work}/out/run_default" } },
+]
+discard = ["out"]
 vars = { train_cfg = "{input.grpo-06b-train}", infer_cfg = "{input.grpo-06b-infer}", orch_cfg = "{input.grpo-06b-orch}" }
 compare = false
 warmup_runs = 0
@@ -556,6 +568,7 @@ vars = { base_yaml = "examples/training/cpu-offload.yaml", steps = "20", save_st
 compare = false
 warmup_runs = 0
 est_s = 900
+discard = ["out"]  # 导出的最终模型（8B 全参约 16 GB）与 checkpoint：读完指标之后没有人读，运行完删掉
 [workload.sft-hostmem.metrics]
 host_peak_mib = { reader = "regex", source = "stderr", pattern = 'Maximum resident set size \(kbytes\): (\d+)', agg = "last", scale = 0.0009765625, better = "lower", kind = "memory", unit = "MiB", label = "主机内存峰值（最大 RSS）", min_noise = 0.003 }
 tok_s = { reader = "train_log", field = "tok_s", skip = 5, better = "higher", kind = "speed", unit = "tok/s", label = "训练吞吐（第 6 步起）" }
@@ -578,6 +591,7 @@ vars = { base_yaml = "examples/distillation/qwen3-kd.yaml", steps = "50", save_s
 compare = false
 warmup_runs = 0
 est_s = 900
+discard = ["out"]  # 导出的最终模型（8B 全参约 16 GB）与 checkpoint：读完指标之后没有人读，运行完删掉
 [workload.sft-kd.metrics]
 tok_s = { reader = "train_log", field = "tok_s", skip = 5, better = "higher", kind = "speed", unit = "tok/s", label = "训练吞吐（第 6 步起）" }
 step_ms = { reader = "train_log", field = "step_ms", skip = 5, better = "lower", kind = "speed", unit = "ms", label = "步时间中位数（第 6 步起）" }
@@ -864,12 +878,14 @@ workload = "serve-board"
 model = "q8b-w8"
 class = "identical"
 profiles = ["serve-memory"]
-vars = { lanes = "128", max_len = "2304", users = "32", window_s = "30" }
+# greedy_conc = 1：没有 --batch-invariant 时批的组成会改变 logit 的低位；T67 的列池在并发 32 时让需要列的请求排队，
+# B 的批与 A 不同。一次一个请求，两侧的批才相同（逐位比较只在这时有意义）；排队由 T67-sampled 核对。
+vars = { lanes = "128", max_len = "2304", users = "32", window_s = "30", greedy_conc = "1" }
 primary = "kv_tokens"
 reads = ["kv_tokens", "runtime_mib", "decode_tok_s", "ttft_p50_ms", "peak_mib"]
 expect = [{ metric = "kv_tokens", verdict = "better" }]
 refute = [{ metric = "kv_tokens", verdict = "worse" }, { metric = "decode_tok_s", verdict = "worse" }]
-pass = "greedy 输出逐字相同（并发 32，请求里有 bias 与 penalty）；KV 容量（启动日志的 resolved=）大于默认：T66 约 0.92 GiB 的 embedding 投影、T67 约 139 MiB 的采样表（计算，performance.md）；--kv-capacity auto 下省下的固定预留变成 KV，runtime= 基本不变，所以只判 resolved=；decode tok/s 不变差。"
+pass = "greedy 输出逐字相同（一次一个请求，请求里有 bias 与 penalty）；KV 容量（启动日志的 resolved=）大于默认：T66 约 0.92 GiB 的 embedding 投影、T67 约 139 MiB 的采样表（计算，performance.md）；--kv-capacity auto 下省下的固定预留变成 KV，runtime= 基本不变，所以只判 resolved=；decode tok/s 不变差。"
 excluded = [
     "T68（对话 checkpoint 按使用计费）：ledger 与目录都是结果不同类（本来会从 checkpoint 恢复的一轮改为重新 prefill）；128 lane 时约少 9.4 GiB（计算），单独测在 T68-l128",
     "T85（MTP 图预留）：只作用于 MTP 计划且容量超过 4096 token，这一行没有草稿头；目录归为结果不同类（KV 变大改变显存压力下的准入）",
@@ -930,6 +946,9 @@ model = "qwen3-8b"
 class = "identical"
 profiles = ["train-lora-fp8"]
 vars = { base_yaml = "examples/sft/qwen3/qwen3-lora-fp8.yaml", steps = "30" }
+# T113 的生效行（与 T113-fp8-8b 相同的配方与模型）与 frozen_base_storage.cpp 没建成像、留下 BF16 副本时的行。
+b_expect = ['\[fork frozen base\] quantized_resident at the first compile, before the arenas: released \d+ BF16 weights', '\[fork frozen base\] import_weights: images of \d+ released weights built from one transient BF16 buffer']
+b_reject = ["released the BF16 copy of", "an image was not built, the BF16 copy stays"]
 primary = "step_ms"
 reads = ["step_ms", "tok_s", "peak_mib"]
 expect = [{ metric = "step_ms", verdict = "better" }]
@@ -2117,7 +2136,8 @@ model = "{m}"
 class = "identical"
 matrix = { m = ["q8b-w8", "s27b-w8vocab"] }
 id_format = "T66-{m}"
-vars = { lanes = "32", max_len = "4096", users = "32" }
+# greedy_conc = 1：并发时批的组成随时序变，没有 --batch-invariant 时会改变 logit 的低位（见 ALL-kv-q8b-w8）。
+vars = { lanes = "32", max_len = "4096", users = "32", greedy_conc = "1" }
 b = { env = { SUROGATE_FORK_SERVE_SKIP_EMBED_PROJECTION = "1" } }
 primary = "kv_tokens"
 reads = ["kv_tokens", "runtime_mib", "decode_tok_s", "ttft_p50_ms", "peak_mib"]
@@ -2135,7 +2155,7 @@ source = "fork/docs/performance.md#派生平面的投影不算只做-gather-的-
 workload = "serve-board"
 model = "s27b-nvfp4"
 class = "identical"
-vars = { lanes = "32", max_len = "4096", users = "32" }
+vars = { lanes = "32", max_len = "4096", users = "32", greedy_conc = "1" }
 b = { env = { SUROGATE_FORK_SERVE_SKIP_EMBED_PROJECTION = "1" } }
 primary = "kv_tokens"
 reads = ["kv_tokens", "runtime_mib", "decode_tok_s", "peak_mib"]
@@ -2171,7 +2191,8 @@ source = "fork/docs/performance.md#采样表改为按需分配的列池t67"
 workload = "serve-board"
 model = "q8b-w8"
 class = "identical"
-vars = { lanes = "128", max_len = "2304", users = "32" }
+# greedy_conc = 1：并发 32 ≥ K 时需要列的请求排队，B 的批与 A 不同，没有 --batch-invariant 时低位会变（见 ALL-kv-q8b-w8）。
+vars = { lanes = "128", max_len = "2304", users = "32", greedy_conc = "1" }
 b = { env = { SUROGATE_FORK_SERVE_SAMPLING_ROW_POOL = "8" } }
 b_expect = ["sampling row pool"]
 primary = "kv_tokens"
@@ -2179,7 +2200,7 @@ reads = ["kv_tokens", "runtime_mib", "decode_tok_s", "peak_mib"]
 # --kv-capacity auto：runtime= 含 KV 页，省下的固定预留变成 KV，runtime= 几乎不动；所以判 resolved=（kv_tokens）。
 expect = [{ metric = "kv_tokens", verdict = "better" }]
 refute = [{ metric = "decode_tok_s", verdict = "worse" }]
-pass = "resolved= 增加约 139 MiB 的 KV（计算；BF16 KV 每 token 144 KiB 时约 1k token，按页组取整），runtime= 基本不变；启动日志有 sampling row pool 一行；greedy 对照逐字相同（serve_greedy_diff 的请求里有 bias 与 penalty，并发 32 ≥ K 时会排队）。贪心的行不读计数列，这里只核对 bias 列；计数列由 T67-sampled 核对。"
+pass = "resolved= 增加约 139 MiB 的 KV（计算；BF16 KV 每 token 144 KiB 时约 1k token，按页组取整），runtime= 基本不变；启动日志有 sampling row pool 一行；greedy 对照逐字相同（serve_greedy_diff 的请求里有 bias 与 penalty，一次一个请求：两侧的批相同）。贪心的行不读计数列，这里只核对 bias 列；计数列与排队由 T67-sampled（--batch-invariant，并发 32）核对。"
 reads_text = "K=1 的上游 logit_bias 测试与队首阻塞的两组（performance.md T67）：人工。"
 priority = 2
 
@@ -2213,7 +2234,7 @@ source = "fork/docs/performance.md#采样表改为按需分配的列池t67"
 workload = "serve-board"
 model = "s27b-nvfp4"
 class = "identical"
-vars = { lanes = "128", max_len = "2304", users = "32" }
+vars = { lanes = "128", max_len = "2304", users = "32", greedy_conc = "1" }
 # 27B 128 lane 在默认设置下预计拒绝启动（performance.md T68 的计算），T67 省的 227 MiB 不够；两侧都设
 # SUROGATE_SERVE_CONVERSATION_CHECKPOINTS=1 才能得到数字。
 args = ["--kv-cache-dtype", "fp8"]
@@ -3745,6 +3766,9 @@ id_format = "T97-qwen3-8b-{s}"
 vars = { base_yaml = "examples/sft/qwen3/qwen3-lora-fp4.yaml", steps = "50" }
 b = { env = { SUROGATE_FORK_FP4_SCHED = "{s}" } }
 b_expect = ['\[fork T97\] SUROGATE_FORK_FP4_SCHED=']
+# 模式那一行在读环境变量时就打印；还要至少一个形状选了 stream-K 而没有被启动器退回（nvfp4_sm120_streamk.cu 的
+# report 与 report_fallback），否则 B 跑的就是 A 的 data-parallel kernel。
+b_effect = [{ on = '\[fork T97\] FP4 GEMM (M=\d+ N=\d+ K=\d+): picks stream-K', off = '\[fork T97\] FP4 GEMM (M=\d+ N=\d+ K=\d+): stream-K declined' }]
 compare = false
 primary = "step_ms"
 reads = ["step_ms", "tok_s", "peak_mib"]
@@ -3769,6 +3793,9 @@ id_format = "T97-qwen3-0_6b-{s}"
 vars = { base_yaml = "examples/sft/qwen3/qwen3-lora-fp4.yaml", steps = "50" }
 b = { env = { SUROGATE_FORK_FP4_SCHED = "{s}" } }
 b_expect = ['\[fork T97\] SUROGATE_FORK_FP4_SCHED=']
+# 模式那一行在读环境变量时就打印；还要至少一个形状选了 stream-K 而没有被启动器退回（nvfp4_sm120_streamk.cu 的
+# report 与 report_fallback），否则 B 跑的就是 A 的 data-parallel kernel。
+b_effect = [{ on = '\[fork T97\] FP4 GEMM (M=\d+ N=\d+ K=\d+): picks stream-K', off = '\[fork T97\] FP4 GEMM (M=\d+ N=\d+ K=\d+): stream-K declined' }]
 compare = false
 primary = "step_ms"
 reads = ["step_ms", "tok_s", "peak_mib"]
@@ -4120,6 +4147,9 @@ model = "qwen35-0_8b"
 class = "identical"
 profiles = ["train-qwen35-packed"]
 vars = { base_yaml = "examples/sft/qwen35/qwen35-text-lora-bf16.yaml", steps = "30" }
+# 与 T102-0.8b 相同的生效与退回的行：计划拒绝时以同样的位跑上游的逐文档循环，没有这两项就判成“收益在噪声内”。
+b_expect = ['\[gdn varlen\] SUROGATE_GDN_VARLEN=1']
+b_reject = ['packed documents with .*: the gated delta rule', "run upstream's per-document loops"]
 primary = "step_ms"
 reads = ["step_ms", "tok_s", "peak_mib"]
 expect = [{ metric = "step_ms", verdict = "better" }]
@@ -4144,7 +4174,15 @@ est_s = 400
 kind = "command"
 domain = "train"
 desc = "surogate grpo-colocate（另读等策略的时间）"
-cmd = ["{tool.surogate}", "grpo-colocate", "--train", "{train_cfg}", "--infer", "{infer_cfg}", "--orch", "{orch_cfg}", "{args}"]
+cmd = ["{tool.surogate}", "grpo-colocate", "--train", "{work}/train.yaml", "--infer", "{work}/infer.yaml", "--orch", "{work}/orch.yaml", "{args}"]
+# 每次运行用三个配置的副本：output_dir 指到运行目录（orch 的必须是它下面的 run_ 目录），不从上一次运行续训。
+# 所有者的配置原样复用时，第二次运行就会在同一个 output_dir 上失败或续训。
+config = [
+    { from = "{train_cfg}", to = "train.yaml", set = { output_dir = "{work}/out", resume_from_checkpoint = "false" }, set_if = { checkpoint_dir = "{work}/out/checkpoints", surogate_metrics_path = "{work}/out/metrics.jsonl" } },
+    { from = "{infer_cfg}", to = "infer.yaml" },
+    { from = "{orch_cfg}", to = "orch.yaml", set = { output_dir = "{work}/out/run_default" } },
+]
+discard = ["out"]
 vars = { train_cfg = "{input.grpo-06b-train}", infer_cfg = "{input.grpo-06b-infer}", orch_cfg = "{input.grpo-06b-orch}" }
 compare = false
 warmup_runs = 0
@@ -4246,7 +4284,15 @@ local = true
 kind = "command"
 domain = "train"
 desc = "surogate grpo-colocate，读周期、学习步时间与 [grpo mismatch] 一行"
-cmd = ["{tool.surogate}", "grpo-colocate", "--train", "{train_cfg}", "--infer", "{infer_cfg}", "--orch", "{orch_cfg}", "{args}"]
+cmd = ["{tool.surogate}", "grpo-colocate", "--train", "{work}/train.yaml", "--infer", "{work}/infer.yaml", "--orch", "{work}/orch.yaml", "{args}"]
+# 每次运行用三个配置的副本：output_dir 指到运行目录（orch 的必须是它下面的 run_ 目录），不从上一次运行续训。
+# 所有者的配置原样复用时，第二次运行就会在同一个 output_dir 上失败或续训。
+config = [
+    { from = "{train_cfg}", to = "train.yaml", set = { output_dir = "{work}/out", resume_from_checkpoint = "false" }, set_if = { checkpoint_dir = "{work}/out/checkpoints", surogate_metrics_path = "{work}/out/metrics.jsonl" } },
+    { from = "{infer_cfg}", to = "infer.yaml" },
+    { from = "{orch_cfg}", to = "orch.yaml", set = { output_dir = "{work}/out/run_default" } },
+]
+discard = ["out"]
 vars = { train_cfg = "{input.grpo-8b-train}", infer_cfg = "{input.grpo-8b-infer}", orch_cfg = "{input.grpo-8b-orch}" }
 compare = false
 warmup_runs = 0
@@ -4881,6 +4927,9 @@ source = "fork/docs/card.md#快速路径全部开关一起打开"
 workload = "sft-own"
 class = "identical"
 profiles = ["train-lora-long"]
+# 与 T117-long 相同的生效行（同一个负载与输入），以及 keep_attention_dispatch.cpp 关掉或放弃保留时的行。
+b_expect = ['\[fork T117\] keep attention: layer \d+ kept']
+b_reject = ['\[fork T117\] keep attention: off in this run', '\[fork T117\] keep attention: layer \d+ ran inside a CUDA graph capture']
 primary = "step_ms"
 reads = ["step_ms", "tok_s", "peak_mib", "kept_layers"]
 expect = [{ metric = "step_ms", verdict = "better" }]
@@ -5363,12 +5412,13 @@ class = "tolerance"
 vars = { lanes = "32", users = "32", prompt = "2048", output = "16", greedy_conc = "8" }
 args = ["--max-num-batched-tokens", "4096"]
 b = { env = { SUROGATE_FORK_SERVE_ROUND_BUDGET = "backlog", SUROGATE_FORK_SERVE_ROUND_BUDGET_BASE = "2048" } }
-primary = "latency_p50_ms"
+# 规则改变的是 TTFT（闭环恒等式 TTFT = L - 15 tau）：判 TTFT，两侧相同（规则没有生效）不能通过。
+primary = "ttft_p50_ms"
 reads = ["ttft_p50_ms", "ttft_p99_ms", "latency_p50_ms", "decode_tok_s", "runtime_mib", "peak_mib"]
-expect = [{ metric = "decode_tok_s", min_ratio = 0.98 }]
+expect = [{ metric = "ttft_p50_ms", verdict = "worse" }, { metric = "decode_tok_s", min_ratio = 0.98 }]
 refute = [{ metric = "decode_tok_s", max_ratio = 0.98 }]
-pass = "两侧在噪声内相同：这一负载的积压（约 17 个等待的 2048 token prompt）一直在阈值之上，B 每轮都用 4096。"
-refute_text = "两侧不同：积压的计算或阈值与预期不符。"
+pass = "B 的 TTFT p50 高于 A，吞吐在 2% 以内（估计，不是测量：固定 4096 时 tau 约 78 ms，TTFT = L - 15 tau 约 0.08 s，约一轮，等待的积压只有约 4096 token，低于 8192 的阈值，B 多数轮次用 2048，TTFT 向固定 2048 的约 0.66 s 靠近）；TTFT 变高是规则生效的读数，不是收益，所以这一行最多“在界内”，不进 best.env 的收益。"
+refute_text = "吞吐下降 2% 以上。TTFT 不变（判为未定）：规则没有生效，或积压的计算与估计不同，要看日志与 T126-sweep 再判断。"
 reads_text = "TPOT 按 (latency_p50 - TTFT p50) / (输出 token 数 - 1) 估计，两侧都写进结果；与 T126-sweep-4096 的 A 侧（固定 2048）比较 TTFT。"
 priority = 4
 est_s = 420
@@ -5654,7 +5704,9 @@ vars = { qk_heads = "16", value_heads = "32", tokens = "4096" }
 warmup_runs = 1
 est_s = 120
 [workload.gdn-chunked-bench.metrics]
-wall_s = { reader = "run", field = "wall_s", better = "none", kind = "info", unit = "s", label = "墙钟（kernel 时间见 stdout 的 CSV）" }
+# --csv 不加 --breakdown 时每个 T 只有一行 public.chunked.qk_pre_normalized；tokens 之后第 13 列是 median_us。
+kernel_us = { reader = "regex", source = "stdout", pattern = 'public\.chunked\.qk_pre_normalized,BF16,\d+,\d+,\d+,\d+,(?:[^,\n]*,){12}([\d.]+),', agg = "last", better = "lower", kind = "speed", unit = "us", label = "chunked 流水线的 kernel 时间中位数（CSV 的 median_us）" }
+wall_s = { reader = "run", field = "wall_s", better = "none", kind = "info", unit = "s", label = "整个 bench 的墙钟" }
 
 [[experiment]]
 id = "T144-bench-h{h}"
@@ -5672,12 +5724,12 @@ a = { env = { SUROGATE_SERVE_GDN_PREFILL = "fused" } }
 b = { env = { SUROGATE_SERVE_GDN_PREFILL = "fused", SUROGATE_FORK_SERVE_GDN_FUSED_STRIPS = "2" } }
 b_expect = ['gdn fused strips \(ledger T144\): on, 2 CTAs']
 compare = false
-primary = "wall_s"
-reads = ["wall_s"]
-refute = [{ metric = "wall_s", verdict = "worse" }]
-pass = "两个 ctest 条目通过（孪生 kernel 与上游融合 kernel 的 out 与终态逐字相同；上游的 GDN 用例在融合路线加开关下通过）；stdout 的 CSV 中 4096 个 token 的时间 B 至少比 A 快 15%（估计：吞吐受限时最好 0.55 倍，延迟受限时不变）。h16 与 h48 也要不变慢。R19-gdn-prefill（融合对 staged）要先测。"
+primary = "kernel_us"
+reads = ["kernel_us", "wall_s"]
+refute = [{ metric = "kernel_us", verdict = "worse" }]
+pass = "两个 ctest 条目通过（孪生 kernel 与上游融合 kernel 的 out 与终态逐字相同；上游的 GDN 用例在融合路线加开关下通过）；4096 个 token 的 kernel 时间（CSV 的 median_us）B 至少比 A 快 15%（估计：吞吐受限时最好 0.55 倍，延迟受限时不变）。h16 与 h48 也要不变慢。R19-gdn-prefill（融合对 staged）要先测。"
 refute_text = "B 快不到 5%，或任何一个 h 变慢超出噪声：每个 sub-partition 一个 warp 藏不住延迟，开关保持关闭。ctest 不通过（位不同）：孪生 kernel 有缺陷，不能用。"
-reads_text = "stdout 的 CSV（每行一个 T 的 kernel 时间）：人工比较两侧；wall_s 只是整个 bench 的墙钟。"
+reads_text = "kernel_us 读 stdout 的 CSV；“至少快 15%”与“快不到 5%”看页面上的变化，wall_s 只是整个 bench 的墙钟。"
 priority = 3
 est_s = 120
 
@@ -5872,9 +5924,9 @@ primary = "kv_tokens"
 reads = ["kv_tokens", "runtime_mib", "decode_tok_s", "ttft_p99_ms", "latency_p50_ms", "peak_mib"]
 expect = [{ metric = "kv_tokens", verdict = "better" }]
 refute = [{ metric = "decode_tok_s", max_ratio = 0.99 }]
-pass = "ctest 条目通过（ops::sample() 分两个 tile 与整批排序逐位相同）；greedy 对照逐字相同；runtime= 下降、resolved= 增加（估计，按代码算：排序键 484.5 MiB → 60.6 MiB，工作区只降掉采样器高出 prompt 分块层峰值的部分：分块 2048 约 0.06–0.22 GiB，FP8 KV 每 token 32 KiB 约 +2k–7k token）；生成 tok/s 不低于 A 侧 1% 以上（贪心，没有宽行：100 个用户一轮最多 100 列，ordinary 轮按确切的 b 选 graph，T = 16 时最多 7 个 tile，比上游多 6 个，V = 248,077 时每个 tile 1 次排序、8 次归并、1 次宽 kernel，估计每轮最多多 60 次空启动，约 0.12–0.30 ms；performance.md 的 70 次是 128 列的数）。"
-refute_text = "分块 2048 时 runtime= 不变：工作区的最大值不是采样器定的（prompt 分块的层峰值或 MTP/别的阶段更大），开关对这个模型没有用。tok/s 下降超过 1%：额外的空启动比估计贵，tile 调大（32、64）或不用。ctest 或 greedy 不同是缺陷。"
-reads_text = "工作区的阶段（text_prefill、ordinary_round）没有单独的日志；只看 runtime= 与 resolved= 的差。"
+pass = "ctest 条目通过（ops::sample() 分两个 tile 与整批排序逐位相同）；greedy 对照逐字相同；resolved= 增加（--kv-capacity auto 下省下的固定预留变成 KV，runtime= 基本不变，所以只判 resolved=；估计，按代码算：排序键 484.5 MiB → 60.6 MiB，工作区只降掉采样器高出 prompt 分块层峰值的部分：分块 2048 约 0.06–0.22 GiB，FP8 KV 每 token 32 KiB 约 +2k–7k token）；生成 tok/s 不低于 A 侧 1% 以上（贪心，没有宽行：100 个用户一轮最多 100 列，ordinary 轮按确切的 b 选 graph，T = 16 时最多 7 个 tile，比上游多 6 个，V = 248,077 时每个 tile 1 次排序、8 次归并、1 次宽 kernel，估计每轮最多多 60 次空启动，约 0.12–0.30 ms；performance.md 的 70 次是 128 列的数）。"
+refute_text = "分块 2048 时 resolved= 不增加：工作区的最大值不是采样器定的（prompt 分块的层峰值或 MTP/别的阶段更大），开关对这个模型没有用。tok/s 下降超过 1%：额外的空启动比估计贵，tile 调大（32、64）或不用。ctest 或 greedy 不同是缺陷。"
+reads_text = "工作区的阶段（text_prefill、ordinary_round）没有单独的日志；只看 resolved= 的差（auto 下 runtime= 含 KV 页，基本不动）。"
 priority = 3
 est_s = 1200
 

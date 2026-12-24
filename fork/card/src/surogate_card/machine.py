@@ -40,7 +40,7 @@ def record(runner, env: dict) -> dict:
     smi = tools.get("nvidia_smi")
     sel = ["-i", ctx.gpu] if ctx.gpu != "" else []
     if smi:
-        code, text = _run(smi + sel + [f"--query-gpu={GPU_FIELDS}", "--format=csv"], env, ctx.root)
+        code, text = _run(smi + sel + [f"--query-gpu={GPU_FIELDS}", "--format=csv,nounits"], env, ctx.root)
         (out / "gpu.csv").write_text(text, encoding="utf-8")
         gpu = _parse_csv(code, text)
         if gpu is None:
@@ -48,7 +48,7 @@ def record(runner, env: dict) -> dict:
             # card-change guard) and the rest are still recorded, and name the fields it rejected.
             gpu, rejected = {}, []
             for f in GPU_FIELDS.split(","):
-                c, t = _run(smi + sel + [f"--query-gpu={f}", "--format=csv"], env, ctx.root)
+                c, t = _run(smi + sel + [f"--query-gpu={f}", "--format=csv,nounits"], env, ctx.root)
                 one = _parse_csv(c, t)
                 if one is None:
                     rejected.append(f)
@@ -155,7 +155,19 @@ def _parse_csv(code: int, text: str) -> dict | None:
     vals = [v.strip() for v in lines[1].split(",")]
     if len(keys) != len(vals):
         return None
-    return dict(zip(keys, vals))
+    out = {}
+    for k, v in zip(keys, vals):
+        # The header names the unit ("power.limit [W]"); a driver that ignores nounits still appends it to the value.
+        m = re.search(r"\[(.+)\]$", k)
+        if m and v.endswith(" " + m.group(1)):
+            v = v[: -len(m.group(1)) - 1].strip()
+        out[k] = v
+    return out
+
+
+def throttle_reasons(g: dict) -> str | None:
+    """The active clock-event mask: drivers from R535 name the header after clocks_event_reasons, the alias queried."""
+    return g.get("clocks_event_reasons.active") or g.get("clocks_throttle_reasons.active")
 
 
 def host_mem_gib() -> float | None:
@@ -165,6 +177,44 @@ def host_mem_gib() -> float | None:
     except OSError:
         return None
     return round(int(mem.group(1)) / 2**20, 1) if mem else None
+
+
+# What the owner sets by hand for comparable numbers and a reboot resets: queried at the start of every session.
+SETTING_FIELDS = (
+    "power.limit",
+    "enforced.power.limit",
+    "clocks.applications.graphics",
+    "clocks.applications.memory",
+    "persistence_mode",
+)
+
+
+def settings(runner, env: dict) -> dict | None:
+    """The card settings of SETTING_FIELDS now (field -> value without unit; a field this driver rejects is left
+    out), None without nvidia-smi or an answer."""
+    smi = runner.tools.get("nvidia_smi")
+    if not smi:
+        return None
+    ctx = runner.ctx
+    sel = ["-i", ctx.gpu] if ctx.gpu != "" else []
+    out = {}
+    for f in SETTING_FIELDS:
+        code, text = _run(smi + sel + [f"--query-gpu={f}", "--format=csv,noheader,nounits"], env, ctx.root)
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        if code == 0 and lines and "not a valid field" not in text.lower():
+            out[f] = lines[0]
+    return out or None
+
+
+def settings_changed(first: dict | None, now: dict | None) -> dict:
+    """field -> [first, now] for the settings both sessions recorded and that differ."""
+    if not first or not now:
+        return {}
+    return {
+        f: [first[f], now[f]]
+        for f in SETTING_FIELDS
+        if f in first and f in now and str(first[f]).strip().lower() != str(now[f]).strip().lower()
+    }
 
 
 def fingerprint(m: dict | None) -> str | None:

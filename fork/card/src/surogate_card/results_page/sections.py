@@ -172,7 +172,7 @@ def all_on(res: dict) -> str:
                 f"<small>{esc(r['note'])}</small></li>"
             )
         out.append("</ul>")
-    nexts = [(r, V.bisect_view(r)) for r in ao["rows"]]
+    nexts = [(r, V.bisect_view(r, V.last_inputs_file(res))) for r in ao["rows"]]
     nexts = [(r, bv) for r, bv in nexts if bv]
     if nexts:
         out.append(
@@ -218,6 +218,8 @@ def _all_on_switches(r: dict) -> str:
         "missing": "没有测量",
         "crashed": "速度运行失败",
     }.get(r["state"], r["state"])
+    if r.get("worse_other"):
+        state += "，但" + "、".join(r["worse_other"])
     out = [
         f'<details class="block"><summary><h3>{esc(r["id"])}</h3><span>{len(r["switches"])} 个开关 · {esc(state)}</span></summary>',
         f"<p>{esc(r['title'])}</p>",
@@ -940,10 +942,31 @@ def quick_rules(res: dict) -> str:
         "要导出开关，跑一次完整会话（<code>fork/dev card run</code>）。</p>"
         "<p>二分：正确性不通过，或者主指标不是“更好”（未定、更差、否定规则成立、B 的速度运行失败）的行，"
         "把开关按 profile 文件的顺序对半拆开，每一半对同一个 A 先查正确性、（不更快时）再测速度；有问题的一半继续拆到单个开关。"
-        "两半各自通过、只有一起才不通过时，再找相互作用的一对：前一半加上后一半逐个增加的前缀，找出补上失败的那个开关，"
+        "两半各自通过、只有一起才不通过时，先把整组再测一次（通过就是失败没有重现，不点、不去掉开关），仍不通过再找相互作用的一对："
+        "前一半加上后一半逐个增加的前缀，找出补上失败的那个开关，"
         "再用前一半的前缀找出它的搭档，最后单独查这一对。最后去掉找到的原因（一对里去掉后加上的那个）再测一次其余的开关。"
-        "A 侧（默认）自己失败的行不二分。</p>"
+        "一组的 B 侧运行失败时先再跑一次，再跑通过就不算原因。A 侧（默认）自己失败的行不二分。</p>"
         "</div></details>"
+    )
+
+
+def _session_settings(res: dict) -> str | None:
+    """The power limit, application clocks and persistence mode of every session that recorded them, when they
+    changed between sessions (a reboot resets them): the steps after a change ran under other settings."""
+    rec = [(i + 1, s.get("settings") or {}) for i, s in enumerate(res.get("sessions") or []) if s.get("settings")]
+    if not rec:
+        return None
+    if len({tuple(sorted(x.items())) for _, x in rec}) < 2:
+        return "各会话相同（功率上限、应用时钟、持久模式）"
+    unit = {
+        "power.limit": " W",
+        "enforced.power.limit": " W",
+        "clocks.applications.graphics": " MHz",
+        "clocks.applications.memory": " MHz",
+    }
+    return (
+        "；".join(f"会话 {i}：" + "，".join(f"{k} {v}{unit.get(k, '')}" for k, v in x.items()) for i, x in rec)
+        + "（不同设置下测的步骤混在同一个比较里）"
     )
 
 
@@ -973,9 +996,10 @@ def machine(res: dict) -> str:
             f"Gen{g.get('pcie.link.gen.current', '?')} x{g.get('pcie.link.width.current', '?')} / "
             f"Gen{g.get('pcie.link.gen.max', '?')} x{g.get('pcie.link.width.max', '?')}",
         ),
+        ("每个会话开始时的设置", _session_settings(res)),
         ("显存", f"{g['memory.total [MiB]']} MiB" if g.get("memory.total [MiB]") else None),
         ("持久模式", g.get("persistence_mode")),
-        ("降频原因", g.get("clocks_throttle_reasons.active")),
+        ("降频原因", g.get("clocks_event_reasons.active") or g.get("clocks_throttle_reasons.active")),
         ("开始时卡上的其他进程", "；".join(map(str, m.get("other_processes") or [])) or "无"),
         ("nvcc", m.get("nvcc")),
         ("复制引擎数（deviceQuery）", m.get("device_query")),

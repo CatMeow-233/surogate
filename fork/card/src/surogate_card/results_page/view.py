@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 import re
+import shlex
 
 from .fmt import bare, finite, gib, num, pct
 
@@ -51,7 +52,7 @@ STATE_ZH = {
     "interrupted": "被中断（可续跑）",
     "budget": "时间预算用完（可续跑）",
     "disk_full": "磁盘空间不够（腾出空间后可续跑）",
-    "card_lost": "卡没有响应，会话停止（重启机器后用同样的命令续跑；之后失败的步骤没有记录，会重测）",
+    "card_lost": "卡没有响应，会话停止（重启机器后先重新设置功率上限与时钟锁定，再用同样的命令续跑；之后失败的步骤没有记录，会重测）",
     "running": "进行中",
     "unfinished": "没有正常结束（进程被杀、崩溃或断电，可续跑）",
     "crashed": "出错停止（错误信息在终端或日志里，可续跑）",
@@ -1138,6 +1139,20 @@ def all_on(res: dict) -> dict:
         if (bis.get(x["id"]) or {}).get("kind") == "baseline":
             # the default itself failed: nothing is known about the switches yet
             state, note = "baseline", (bis[x["id"]].get("why") or "") or note
+        # the row's other metrics that a test judged worse (a faster row that costs memory or TTFT must say so)
+        worse_other = (
+            [
+                f"{_short_label(mm.get('label', n))}{verdict_word(mm)} {pct(mm.get('gain'), sign=False)}"
+                for n, mm in ((x.get("speed") or {}).get("metrics") or {}).items()
+                if is_ab(x)
+                and n != x.get("primary")
+                and mm.get("verdict") == "worse"
+                and mm.get("kind") != "info"
+                and finite(mm.get("gain"))
+            ]
+            if drawable
+            else []
+        )
         rows.append(
             {
                 "id": x["id"],
@@ -1156,6 +1171,13 @@ def all_on(res: dict) -> dict:
                 "bar": _hero_row(x, m, "all", None, combined=True) if drawable else None,
                 "bisect": bis.get(x["id"]),
                 "pass": x.get("pass", ""),
+                "worse_other": worse_other,
+                # memory metrics a test judged, whatever the row's primary metric
+                "memory_tested": [
+                    mm
+                    for n, mm in ((x.get("speed") or {}).get("metrics") or {}).items()
+                    if is_ab(x) and mm.get("kind") in SPACE and not is_host_metric(n) and comparable(mm)
+                ],
             }
         )
     units: dict[tuple, list] = {}
@@ -1191,6 +1213,7 @@ def all_on_headline(res: dict, ao: dict) -> str:
 
     parts = [
         f"{who(r)} {_spaced(_short_label(r['bar']['label']))}{_plain(r['bar']['word'])} {pct(r['bar']['gain'], sign=False)}"
+        + (f"（但{'、'.join(r['worse_other'])}）" if r["worse_other"] else "")
         for r in better[:2]
     ]
     text = lead + (
@@ -1202,6 +1225,9 @@ def all_on_headline(res: dict, ao: dict) -> str:
     )
     if len(better) > 2:
         text += f"，另有 {len(better) - 2} 行更好"
+        costly = [r for r in better[2:] if r["worse_other"]]
+        if costly:
+            text += f"（其中 {len(costly)} 行别的指标测出更差）"
     if bad:
         open_ = any((r["bisect"] or {}).get("state") in ("running", "waiting") for r in bad)
         text += f"；{len(bad)} 行正确性未通过或不更好，" + ("二分还在进行，进展在下面" if open_ else "二分的结果在下面")
@@ -1244,6 +1270,17 @@ def all_on_figures(res: dict, ao: dict) -> list[dict]:
                 where="",
                 qualifier="",
             )
+        elif fam == "memory" and any(r["memory_tested"] for r in ao["rows"]):
+            worse = [r for r in ao["rows"] if any(verdict(m) == "worse" for m in r["memory_tested"])]
+            fig.update(
+                state="none",
+                big="无",
+                word="",
+                what="没有以显存为主指标的行"
+                + (f"；{len(worse)} 行的显存测出更差（见各行）" if worse else "；各行测了显存峰值，见完整结果"),
+                where="",
+                qualifier="",
+            )
         else:
             fig.update(state="absent", big="—", word="", what="这次没有测", where="", qualifier="")
         out.append(fig)
@@ -1261,8 +1298,20 @@ def _metric_text(m: dict | None) -> str:
     return f"{_spaced(_short_label(m.get('label', '')))}{verdict_word(m)} {pct(m['gain'])}"
 
 
-def bisect_view(row: dict) -> dict | None:
+def single_cmd(inputs_file: str | None = None) -> str:
+    """The command that runs single-switch rows: a full session needs its own --out (the quick directory refuses it)
+    and the inputs file, or the serving rows skip for missing inputs."""
+    inp = shlex.quote(inputs_file) if inputs_file else "card-inputs.toml"
+    return f"fork/dev card run --ids <topic> --inputs {inp} --out build/card/run"
+
+
+def last_inputs_file(res: dict) -> str | None:
+    return next((s.get("inputs_file") for s in reversed(res.get("sessions") or []) if s.get("inputs_file")), None)
+
+
+def bisect_view(row: dict, inputs_file: str | None = None) -> dict | None:
     """What the page says about the bisection of one all-on row: the cause, the next step, the steps."""
+    cmd = single_cmd(inputs_file)
     b = row.get("bisect")
     if not b or b.get("kind") in (None, "waiting"):
         return None
@@ -1319,7 +1368,7 @@ def bisect_view(row: dict) -> dict | None:
                     f"可能让这一行变慢的是 {_switch_names(row, measured)}：它所在的那一半单独测出变差，"
                     "这一行本身没有判为更差（其余开关的收益可能抵消了它）。"
                 )
-        lines.append("下一步：先不打开它，用单项的条目（fork/dev card run --ids <topic>）查原因。")
+        lines.append(f"下一步：先不打开它，用单项的条目（{cmd}）查原因。")
     for pr in pairs:
         lines.append(
             f"{_switch_names(row, pr)} 各自通过、两个一起打开才不通过：这一对开关有相互作用"
@@ -1352,6 +1401,19 @@ def bisect_view(row: dict) -> dict | None:
                 f"{_switch_names(row, s)} 的两半单独都没有判为更差：没有找到拖慢这一行的单个开关；"
                 "这一行不更快可能是收益太小或次数不够判定，不能说某一个开关拖慢了它。"
             )
+    for s in b.get("not_reproduced") or []:
+        lines.append(
+            f"{_switch_names(row, s)} 打开时失败或输出不同了一次，再测一次通过：失败没有重现，不说是哪个开关，也不去掉哪个"
+            "（一次输出差异或一次启动失败，可能与开关无关）"
+            + ("；这一行的速度还没有测完，续跑或重跑这一行。" if kind == "speed" else "。")
+        )
+    flaky = [s for s in b.get("steps") or [] if s.get("not_reproduced") and s.get("role") != "repeat"]
+    if flaky:
+        lines.append(
+            "；".join(_switch_names(row, s.get("vars") or []) for s in flaky)
+            + " 的 B 侧运行失败了一次，再跑一次通过：失败没有重现，不算原因"
+            + ("（这一组的速度没有测完）。" if any(s.get("not_reproduced") == "speed" for s in flaky) else "。")
+        )
     in_noise = b.get("in_noise") or []
     if in_noise:
         lines.append(
@@ -1360,23 +1422,31 @@ def bisect_view(row: dict) -> dict | None:
         )
     if dropped and kind == "correctness":
         lines.append(f"下一次可以一起打开的组合不含 {_switch_names(row, dropped)}（相互作用里后加上的那个）。")
-    if final and (culprits or dropped):
+    if final and (culprits or dropped or b.get("not_reproduced")):
         rest = len(final.get("vars") or [])
         fc = final.get("correct") or {}
+        head = f"去掉之后其余 {rest} 个开关" if culprits or dropped else f"全部 {rest} 个开关再测（正确性与速度）"
         if final.get("state") != "done":
-            lines.append(f"去掉之后其余 {rest} 个开关的复测还没有做完。")
+            lines.append(f"{head}的复测还没有做完。")
         elif not fc.get("gate"):
-            lines.append(f"去掉之后其余 {rest} 个开关仍不通过（{fc.get('why', '')}）：还有别的原因或相互作用。")
+            lines.append(f"{head}仍不通过（{fc.get('why', '')}）：还有别的原因或相互作用。")
         else:
-            lines.append(f"去掉之后其余 {rest} 个开关：正确性通过，{_metric_text(final.get('metric'))}。")
+            lines.append(f"{head}：正确性通过，{_metric_text(final.get('metric'))}。")
     elif culprits and len(set(culprits) | set(dropped)) == len(row["switches"]):
         lines.append("这一行的开关都被判为原因，没有剩下可以一起打开的。")
     if b.get("undecidable"):
         lines.append(
-            f"{b['undecidable']}。下一步：用单项的条目（fork/dev card run --ids <topic>）分别测这些开关，"
+            f"{b['undecidable']}。下一步：用单项的条目（{cmd}）分别测这些开关，"
             "或者在一次完整会话里测（有 A/A 运行，精确检验的 p 能更小）。"
         )
-    elif b.get("state") == "done" and not culprits and not pairs and not unexplained and not in_noise:
+    elif (
+        b.get("state") == "done"
+        and not culprits
+        and not pairs
+        and not unexplained
+        and not in_noise
+        and not b.get("not_reproduced")
+    ):
         lines.append("二分没有找到原因。")
     if b.get("build") and (b.get("steps") or final):
         lines.append(f"这一行与它的二分都只用构建 {b['build']} 的运行；别的构建的步骤不算。")
@@ -1399,11 +1469,13 @@ def bisect_view(row: dict) -> dict | None:
                     if s.get("role") == "final"
                     else "找相互作用"
                     if s.get("role") == "pair"
+                    else "再测一次整组"
+                    if s.get("role") == "repeat"
                     else "一半"
                 ),
                 "switches": _switch_names(row, s.get("vars") or []),
                 "n": len(s.get("vars") or []),
-                "result": res_text,
+                "result": res_text + ("（B 侧失败了一次，再跑一次通过：不算原因）" if s.get("not_reproduced") else ""),
                 "verdict": v,
                 "bad": bool(s.get("bad")) and s.get("role") == "half",
             }

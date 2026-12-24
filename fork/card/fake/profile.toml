@@ -201,9 +201,11 @@ match = { SUROGATE_FORK_COLOCATE_CONCURRENCY = "auto" }
 scale = { cycle_s = 0.85, pack_s = 0.8 }
 message = "[colocate concurrency] serve path, 90 lanes, KV 184320 tokens: from the free memory"
 
+# T93: keyed on the config the run was given (CARD_CFG_<KEY>, set by the fake trainer), not on the side, so that
+# the decision line appears only when the copied YAML really says recompute: auto.
 [[effect]]
 experiment = "T93-4b"
-match = { CARD_SIDE = "B" }
+match = { CARD_CFG_RECOMPUTE = "auto" }
 scale = { tok_s = 1.2 }
 add = { peak_mib = 6000.0 }
 message = "[recompute: auto] recompute=false: 9000 MiB stayed free, margin 2048 MiB"
@@ -212,12 +214,12 @@ message = "[recompute: auto] recompute=false: 9000 MiB stayed free, margin 2048 
 [[effect]]
 match = { SUROGATE_FORK_FP4_SCHED = "auto" }
 scale = { tok_s = 1.04 }
-message = "[fork T97] SUROGATE_FORK_FP4_SCHED=auto: the SM120 NVFP4 training GEMM picks its kernel per shape"
+message = "[fork T97] SUROGATE_FORK_FP4_SCHED=auto: the SM120 NVFP4 training GEMM picks its kernel per shape\n[fork T97] FP4 GEMM M=4096 N=12288 K=4096: picks stream-K 256x128x128 (256x128 grid 1536 tiles, 10 waves on 170 SMs, 0.904 busy)"
 
 [[effect]]
 match = { SUROGATE_FORK_FP4_SCHED = "sk" }
 scale = { tok_s = 1.02 }
-message = "[fork T97] SUROGATE_FORK_FP4_SCHED=sk: the SM120 NVFP4 training GEMM picks its kernel per shape"
+message = "[fork T97] SUROGATE_FORK_FP4_SCHED=sk: the SM120 NVFP4 training GEMM picks its kernel per shape\n[fork T97] FP4 GEMM M=4096 N=12288 K=4096: picks stream-K 256x128x128 (256x128 grid 1536 tiles, 10 waves on 170 SMs, 0.904 busy)"
 
 [[effect]]
 match = { SUROGATE_FORK_FP4_SCHED = "dp128" }
@@ -269,3 +271,21 @@ message = "[colocate kv dtype] SharedServer KV cache dtype fp8_e4m3"
 [[effect]]
 match = { SUROGATE_FORK_COLOCATE_KV_DTYPE = "fp8" }
 message = "[grpo mismatch] step=3 mismatch_kl=0.0009 ratio_gt2=0.001100 masked=0.005000 r3_unrouted=- policy=exact kv=fp8_e4m3"
+
+# The lines the switches print when they take effect (T102, T117, T113; the texts of fork/native/src), so that the
+# b_expect of their rows and of the all-on rows that hold them can pass in the dry run.
+[[effect]]
+match = { SUROGATE_GDN_VARLEN = "1" }
+message = "[gdn varlen] SUROGATE_GDN_VARLEN=1: packed documents run one launch per stage (4 document rows)"
+
+[[effect]]
+match = { SUROGATE_FORK_KEEP_ATTENTION = "auto" }
+message = "[fork T117] keep attention: layer 0 kept, 96 MiB (total 2688 MiB, T=32768)"
+
+[[effect]]
+match = { SUROGATE_FORK_FROZEN_BASE_STORAGE = "quantized_resident" }
+message = "[fork frozen base] quantized_resident at the first compile, before the arenas: released 252 BF16 weights (13900 MiB)"
+
+[[effect]]
+match = { SUROGATE_FORK_FROZEN_BASE_STORAGE = "quantized_resident" }
+message = "[fork frozen base] import_weights: images of 252 released weights built from one transient BF16 buffer at a time"

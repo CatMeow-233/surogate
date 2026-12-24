@@ -117,7 +117,10 @@ def _num(x):
     try:
         return float(x)
     except (TypeError, ValueError):
-        return None
+        pass
+    # "575.00 W": a value recorded with its unit
+    m = re.match(r"\s*(-?\d+(?:\.\d+)?)\s*[A-Za-z%]+\s*$", x) if isinstance(x, str) else None
+    return float(m.group(1)) if m else None
 
 
 def _when(x):

@@ -200,6 +200,7 @@ def build(args) -> tuple[C.Catalog, X.Context, J.Journal, dict]:
         tool_override=overrides,
         counters=getattr(args, "counters", None) or "full",
         input_problems=problems,
+        inputs_file=Path(args.inputs).resolve() if args.inputs else None,
     )
     return cat, ctx, J.Journal(out), fake
 
@@ -340,6 +341,21 @@ def _run_locked(args, cat, ctx, journal, fake) -> int:
             if not _save(journal):
                 return 3
             sess.card = None
+    first = next((s.get("settings") for s in journal.data.get("sessions", []) if s.get("settings")), None)
+    sess.settings = S.M.settings(sess.runner, ctx.base_env())
+    changed = S.M.settings_changed(first, sess.settings)
+    if changed:
+        what = "；".join(f"{f}：第一个会话 {a}，现在 {b}" for f, (a, b) in changed.items())
+        if not args.accept_settings:
+            print(
+                f"fork/dev card: 卡的设置与这个输出目录的第一个会话不同（{what}）。重启机器会把功率上限与时钟锁定"
+                "恢复成默认值：先照第一个会话重新设置（例如 sudo nvidia-smi -i 0 -pl 400，锁过时钟的再锁一次），"
+                "再用同样的命令续跑；有意改用新设置时加 --accept-settings（之后测的步骤与之前的混在同一个比较里）。",
+                file=sys.stderr,
+            )
+            return 4
+        sess.settings_changed = changed
+        print(f"fork/dev card: 卡的设置与第一个会话不同（{what}），按 --accept-settings 继续。", file=sys.stderr)
     if not sess.selected:
         print("fork/dev card: --ids 没有选中任何实验", file=sys.stderr)
         return 2
@@ -600,6 +616,12 @@ def main(argv=None) -> int:
             s.add_argument("--budget")
             s.add_argument("--retry-failed", action="store_true")
             s.add_argument("--new-card", action="store_true")
+            s.add_argument(
+                "--accept-settings",
+                action="store_true",
+                help="resume although the power limit, application clocks or persistence mode differ from the first "
+                "session of --out (a reboot resets them)",
+            )
             s.add_argument("--max-new-steps", type=int, help=argparse.SUPPRESS)
     args = p.parse_args(argv)
     if args.cmd is None:
