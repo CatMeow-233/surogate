@@ -10,14 +10,15 @@ The search halves the row's switches (in the order of the profile files):
     better, its speed series (A B B A, the row's repeats);
   - a node checks the row's lines that show a switch took effect (b_expect, b_reject, b_effect) when it holds the
     switch they belong to (text_lines); a node is bad when its correctness fails (reason "effect" when only those
-    lines fail), or when (speed) a B run fails twice (reason "crash": nothing was measured, the page says the switch
-    failed when on), its primary metric is worse or a refute rule holds on a metric whose verdict passed the test
-    (worse or better, see stats.py). A failed B run is retried once (retry:<node>:B); when the retry passes, the
-    failed run runs again in its place and the series continues (rerun_b), so the node is judged on a complete
-    series; the row's own failed B speed run is handled the same way before anything is split. A failed run of the node's A side (the
-    row's default; Session.health has already run it once more) says nothing about the switches: the node stays
-    open, without a split, until --retry-failed measures it again. A speed series is judged only once it is
-    finished as planned (Session.series_done): one stopped between looks or inside a round stays open;
+    lines fail), or when (speed) the same B run fails twice (reason "crash": nothing was measured, the page says the
+    switch failed when on), its primary metric is worse or a refute rule holds on a metric whose verdict passed the
+    test (worse or better, see stats.py). Each failed B run is retried once (retry:<node>:<i>:B); when the retry
+    passes, the failed run runs again in its place and the series continues (rerun_b), so the node is judged on a
+    complete series; the row's own failed B speed runs are handled the same way before anything is split. A failed
+    run of the node's A side (the row's default; Session.health has already run it once more) says nothing about
+    the switches: the node stays open, without a split, until --retry-failed measures it again. A speed series is
+    judged only once it is finished as planned (Session.series_done): one stopped between looks or inside a round
+    stays open;
   - both halves of a bad set are evaluated and every bad half is halved again, down to single switches: the
     culprits. When neither half is bad:
       correctness: the switches fail only together, and a pair search follows (see pair()): the first half
@@ -149,13 +150,17 @@ def same_build(r: dict, a: dict) -> bool:
     return r.get("build") is None or a.get("build") is None or r.get("build") == a.get("build")
 
 
-def _correct(sess, row: C.Experiment, n: C.Experiment, run: bool, repeat: bool = False) -> dict:
+def _correct(
+    sess, row: C.Experiment, n: C.Experiment, run: bool, repeat: bool = False, again: str | None = ":repeat"
+) -> dict:
     """The node's correctness against the row's A capture (and A2 for series). repeat: the second capture of the
-    set (capture:<node>:B:repeat), taken when its first B run failed or before a pair search."""
+    set (capture:<node>:B<again>), taken when its first B run failed or before a pair search. The final step has its
+    own second capture (":final-repeat"), never the record of the set's earlier repeat; again=None: a failed first
+    capture is not captured once more (the set failed once already, this is its second failure)."""
     a = sess.capture(row, "A")
     if a is None or not a.get("ok"):
         return {"gate": False, "status": "pending", "why": "A 侧的对照运行没有完成"}
-    tag = ":repeat" if repeat else ""
+    tag = (again or ":repeat") if repeat else ""
     key = f"capture:{n.id}:B{tag}"
     spec_b = sess.spec(n, n.b)
     if run:
@@ -170,12 +175,12 @@ def _correct(sess, row: C.Experiment, n: C.Experiment, run: bool, repeat: bool =
         if why:
             return {"gate": False, "status": "fail", "why": why, "effect": True}
     if not b.get("ok"):
-        if not repeat:
+        if not repeat and again:
             # One failed start (a port in use, a client timeout) must not name a switch: the set runs once more, and
             # only a second failure counts.
-            again = _correct(sess, row, n, run, True)
-            if again["status"] != "fail" or not again.get("crashed"):
-                return {**again, "not_reproduced": again["status"] != "pending"} if again["gate"] else again
+            second = _correct(sess, row, n, run, True, again)
+            if second["status"] != "fail" or not second.get("crashed"):
+                return {**second, "not_reproduced": second["status"] != "pending"} if second["gate"] else second
         return {"gate": False, "status": "fail", "why": f"B 侧运行失败：{b.get('error', '')}", "crashed": True}
     cmp = sess.compare_spec(row)
     if cmp is None:
@@ -223,52 +228,70 @@ def failed_b(sess, n: C.Experiment) -> list[tuple[str, dict]]:
     ]
 
 
-def rerun_b(sess, row: C.Experiment, n: C.Experiment, run: bool) -> str:
-    """After a failed B speed run of n (a set, or the row itself): "crash" when it failed again (on its retry, or on
-    the run that replaced it), "pending" while a step is missing, "rerun" when the series was continued.
+def rerun_b(sess, row: C.Experiment, n: C.Experiment, run: bool) -> str | None:
+    """After a failed B speed run of n (a set, or the row itself): "crash" when a run failed again (on its retry, or
+    when it ran again in its place), "pending" while a step is missing, None when no failed B run is left (each
+    failure was replaced and the series continued).
 
-    The failed run is retried once outside the series (retry_b). When the retry passes, the failure did not recur:
-    the failed run of the series runs once more in its place (Session.redo, the same key and place in the A B B A
-    order) and the series continues as planned, so the set is judged from a complete series like any other. Whether
-    a run is repeated depends only on its failure, never on a measured value."""
-    if retried(sess, n):
-        return "crash"  # a failure after one was already replaced: it failed twice
-    again = retry_b(sess, row, n, run)
-    if again is None:
-        return "pending"
-    if not again.get("ok"):
-        return "crash"
-    if not run:
-        return "pending"  # the failed run has not been replaced yet: a resume does it
-    keys = {k for k, _ in failed_b(sess, n)}
-    print(
-        f"fork/dev card: {n.id} 的 B 侧速度运行失败了一次，再跑一次通过；失败的那次在原位重跑，这一串接着测完。",
-        file=sys.stderr,
-    )
-    sess.redo |= keys
-    try:
-        sess.speed(n)
-    finally:
-        sess.redo -= keys
-    return "rerun"
+    Each failed run is treated on its own: it is retried once outside the series (retry_b, its own key). When the
+    retry passes, the failure did not recur: the failed run runs once more in its place (Session.redo, the same key
+    and place in the A B B A order) and the series continues as planned, so the set is judged from a complete series
+    like any other. Another run of the series that fails later gets its own retry; only the same run failing twice
+    is a crash. Whether a run is repeated depends only on its failure, never on a measured value."""
+    done: set[str] = set()  # the runs replaced in this call
+    while True:
+        if sess.analyse(n)["failed_a"]:
+            return None  # the default failed: the caller keeps the node open
+        fails = failed_b(sess, n)
+        if not fails:
+            return None
+        if any("redone" in r or k in done for k, r in fails):
+            return "crash"  # a run that replaced a failure failed as well: the same run failed twice
+        for key, _ in fails:
+            again = retry_b(sess, row, n, key, run)
+            if again is None:
+                return "pending"
+            if not again.get("ok"):
+                return "crash"
+        if not run:
+            return "pending"  # the failed run has not been replaced yet: a resume does it
+        keys = {k for k, _ in fails}
+        print(
+            f"fork/dev card: {n.id} 的 B 侧速度运行 {'、'.join(sorted(keys))} 失败了一次，再跑一次通过；"
+            "失败的那次在原位重跑，这一串接着测完。",
+            file=sys.stderr,
+        )
+        done |= keys
+        sess.redo |= keys
+        try:
+            sess.speed(n)
+        finally:
+            sess.redo -= keys
 
 
-def retried(sess, n: C.Experiment) -> bool:
-    """Whether a run of n's speed series replaced a failure that did not recur (rerun_b)."""
+def recovered(sess, n: C.Experiment) -> int:
+    """How many runs of n's speed series replaced a failure that did not recur (rerun_b)."""
     want = sess.spec(n, n.b)
-    return any(
-        k.startswith(f"speed:{n.id}:") and "redone" in r and r.get("spec") == want for k, r in sess.j.steps.items()
+    return sum(
+        1
+        for k, r in sess.j.steps.items()
+        if k.startswith(f"speed:{n.id}:") and "redone" in r and r.get("ok", True) and r.get("spec") == want
     )
 
 
-def retry_b(sess, row: C.Experiment, n: C.Experiment, run: bool) -> dict | None:
-    """One more B speed run of a set whose B speed run failed (retry:<node>:B, outside the series): None while it is
+def retry_key(key: str) -> str:
+    """The retry of the failed speed run `key` (speed:<id>:<i>:B -> retry:<id>:<i>:B): one per failed run."""
+    return "retry:" + key.split(":", 1)[1]
+
+
+def retry_b(sess, row: C.Experiment, n: C.Experiment, key: str, run: bool) -> dict | None:
+    """One more B speed run of a set whose B speed run `key` failed (retry_key, outside the series): None while it is
     pending, else its record. A failure that does not happen again names no switch."""
-    key = f"retry:{n.id}:B"
+    rk = retry_key(key)
     spec_b = sess.spec(n, n.b)
     if run:
-        sess.step(key, lambda: sess.runner.run(key, n, n.b, "B", "speed"), sess.estimate(row), n, spec_b)
-    r = sess.done(key, spec_b)
+        sess.step(rk, lambda: sess.runner.run(rk, n, n.b, "B", "speed"), sess.estimate(row), n, spec_b)
+    r = sess.done(rk, spec_b)
     a = sess.capture(row, "A")
     if r is not None and a is not None and not same_build(r, a):
         return None
@@ -284,6 +307,7 @@ def _evaluate(
     role: str,
     row_worse: bool = False,
     repeat: bool = False,
+    again: str | None = ":repeat",
 ) -> dict:
     n = node(row, subset, sess.cat)
     sess.parent[n.id] = row.id  # the node is part of the row: the row's build, the row's re-measurement
@@ -299,7 +323,7 @@ def _evaluate(
         "reason": "",
         "metric": None,
     }
-    c = _correct(sess, row, n, run, repeat)
+    c = _correct(sess, row, n, run, repeat, again)
     out["correct"] = {k: c.get(k) for k in ("gate", "status", "why", "identical")}
     if c.get("not_reproduced"):
         out["not_reproduced"] = "capture"
@@ -316,13 +340,12 @@ def _evaluate(
     an = sess.analyse(n)
     state = None
     if an["failed_b"] and not an["failed_a"]:
-        # failed once: retried; a failure that did not recur is replaced and the series continues (rerun_b)
+        # each failed run is retried; a failure that did not recur is replaced and the series continues (rerun_b)
         state = rerun_b(sess, row, n, run)
-        if state == "rerun":
-            an = sess.analyse(n)
-            state = rerun_b(sess, row, n, False) if an["failed_b"] and not an["failed_a"] else None
-    if retried(sess, n) and state != "crash":
+        an = sess.analyse(n)
+    if state != "crash" and recovered(sess, n):
         out["not_reproduced"] = "speed"
+        out["recovered"] = recovered(sess, n)
     pm = an["metrics"].get(row.primary)
     out["metric"] = pm
     out["runs"], out["failed_runs"], out["outcome"] = an["runs"], an["failed_runs"], an["outcome"]
@@ -427,6 +450,8 @@ def bisect(sess, row: C.Experiment, run: bool) -> dict:
         # shown stable, which is not noise (a race a switch adds looks like this); only a failed start is transient
         "unstable": [],
         "final": None,
+        # sets whose failure did not recur on the repeat but did again on the final step (two failures in three)
+        "recurred": [],
         "best": None,
         "switches": len(row.profile_vars),
         "row_bad": False,  # the row itself was measured bad (row_is_bad), not only not better
@@ -498,7 +523,7 @@ def bisect(sess, row: C.Experiment, run: bool) -> dict:
             # The row's own B speed run failed: retried before anything is split or named. A failure that did not
             # recur is replaced and the row's series continues (rerun_b); the row is then judged anew.
             st = rerun_b(sess, row, row, run)
-            if st == "rerun":
+            if st is None and not sess.analyse(row)["failed_b"]:
                 return bisect(sess, row, run)
             if st == "pending":
                 frontier, complete = [], False
@@ -582,29 +607,51 @@ def bisect(sess, row: C.Experiment, run: bool) -> dict:
             # a correctness failure that did not happen again still leaves the row without a speed measurement
             again = kind == "correctness" and out["not_reproduced"]
             if (out_ or again) and rest:
-                r = _evaluate(sess, row, rest, True, run, "final")
+                held = {v.name for v in rest}
+                # The final step has its own captures (never the earlier repeat's record). A set that holds a set
+                # whose failure did not recur is not given another chance: its failure here is that set's second.
+                twice = [x for x in out["not_reproduced"] if set(x) <= held]
+                r = _evaluate(sess, row, rest, True, run, "final", again=None if twice else ":final-repeat")
                 out["final"] = r
                 complete = r["state"] == "done"
+                if complete and r["bad"] and twice and kind == "correctness":
+                    # the failure recurred: the sets are no longer "did not recur"; a row of one switch names it
+                    out["not_reproduced"] = [x for x in out["not_reproduced"] if x not in twice]
+                    out["unstable"] = [x for x in out["unstable"] if x not in twice]
+                    out["recurred"] = twice
+                    if len(row.profile_vars) == 1:
+                        out["culprits"].append(rest[0].name)
+                        out["culprit_reasons"][rest[0].name] = r["reason"]
         out["state"] = "done" if complete else "running"
     except BudgetExceeded:
         out["state"] = "running"
     # Only the final measurement may be reported as a gain: its "better" is tested at its own share of the family
     # rate (bisect_alpha). A half is tested against a false "worse" (a culprit); its "better" is in no family bound,
     # so a half that happened to look faster is never offered as the best combination.
+    # A set whose outputs differed once (unstable) is not shown identical: nothing of it is offered as best.
     f = out["final"]
-    if f and f.get("metric") and f["state"] == "done" and not f["bad"] and f["metric"].get("verdict") == "better":
+    if (
+        f
+        and f.get("metric")
+        and f["state"] == "done"
+        and not f["bad"]
+        and f["metric"].get("verdict") == "better"
+        and not out["unstable"]
+    ):
         out["best"] = {"id": f["id"], "vars": f["vars"], "topics": f["topics"], "metric": f["metric"]}
     out["culprit_topics"] = [names[c].topic for c in out["culprits"]]
     out["pair_topics"] = [[names[n].topic for n in p] for p in out["pairs"]]
     return out
 
 
-def row_result(sess, row: C.Experiment, b: dict | None) -> tuple[dict, dict] | None:
+def row_result(sess, row: C.Experiment, b: dict | None) -> tuple[dict, dict | None] | None:
     """The correctness and speed of an all-on row whose correctness failure did not recur: its bisection captured the
-    whole set again (it passed) and measured all of its switches once more (the final step, correctness and speed).
-    That final step is the row's all-on measurement, so the row is reported from it, with the first failure kept as
-    a note: "pass_rerun" when the first failure was a failed run, "unstable" when B's outputs (or effect lines) failed
-    once and passed the second time (not shown stable: not noise). None for any other row."""
+    whole set again (it passed) and measured all of its switches once more (the final step, correctness and speed,
+    with captures of its own; a failure there is the set's second, bisect() records it in `recurred` and this row is
+    not cleared). "pass_rerun" when the first failure was a failed run: the row is reported from the final step,
+    with the first failure kept as a note. "unstable" when B's outputs (or effect lines) failed once and passed the
+    second time: B is not shown identical, so the row does not pass (gate false, no speed: the final step's speed is
+    in the bisection only, as information). None for any other row."""
     if not b or b.get("kind") != "correctness" or b.get("state") != "done" or not b.get("not_reproduced"):
         return None
     f = b.get("final") or {}
@@ -613,18 +660,17 @@ def row_result(sess, row: C.Experiment, b: dict | None) -> tuple[dict, dict] | N
         return None
     first = sess.correct(row)
     unstable = bool(b.get("unstable"))
-    why = (
-        f"第一次不通过（{first.get('why', '')}），整组再对照一次与复测都通过：B 侧不稳定，逐位相同没有得到证明"
-        if unstable
-        else f"第一次 B 侧运行失败（{first.get('why', '')}），整组再测一次与复测都通过：失败没有重现"
-    )
-    c = {
-        **fc,
-        "gate": True,
-        "status": "unstable" if unstable else "pass_rerun",
-        "why": why + "；速度来自二分里全部开关的复测",
+    common = {
         "first": {k: first.get(k) for k in ("status", "why", "detail")},
         "measured_by": f.get("id"),
         "effect_checked": bool(row.b_expect or row.b_effect),
     }
+    if unstable:
+        why = (
+            f"第一次不通过（{first.get('why', '')}），整组再对照一次与复测通过：B 侧不稳定，逐位相同没有得到证明，"
+            "所以不测这一行的速度（二分里复测的速度只作参考）"
+        )
+        return {**fc, "gate": False, "status": "unstable", "why": why, **common}, None
+    why = f"第一次 B 侧运行失败（{first.get('why', '')}），整组再测一次与复测都通过：失败没有重现"
+    c = {**fc, "gate": True, "status": "pass_rerun", "why": why + "；速度来自二分里全部开关的复测", **common}
     return c, sess.analyse(node(row, list(row.profile_vars), sess.cat))

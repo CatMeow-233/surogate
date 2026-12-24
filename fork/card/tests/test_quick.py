@@ -527,20 +527,28 @@ def test_a_row_failure_that_does_not_happen_again_names_no_interaction(tmp_path,
     text = re.sub(r"<[^>]+>", "", page)
     assert "相互作用涉及两个以上的开关" not in text
     # The final step measured all switches: it is the row's result. The row is not reported as failing correctness
-    # nor as unmeasured; a flipped output is "B unstable" (not noise), a failed start a failure that did not recur.
+    # nor as unmeasured, after one failed start (a failure that did not recur). One flipped output is "B unstable"
+    # (not noise): B is not shown identical, so the row does not pass, gets no speed and is not counted as better;
+    # the final step's speed is information in the bisection only, and is not offered as the best set.
     res = results(out)
     x = next(x for x in res["experiments"] if x["id"] == row)
     flip = fault == "differs = true"
-    assert x["correctness"]["gate"] and x["correctness"]["status"] == ("unstable" if flip else "pass_rerun")
-    assert x["speed"]["metrics"][x["primary"]]["verdict"] == final["metric"]["verdict"]
-    assert all(n["id"] != row for n in res["not_measured"]), res["not_measured"]
+    assert x["correctness"]["status"] == ("unstable" if flip else "pass_rerun")
+    assert x["correctness"]["gate"] == (not flip)
     head = re.sub(r"<[^>]+>", "", re.search(r"<h1>(.*?)</h1>", page, re.S).group(1))
-    assert "正确性未通过" not in head and "没有一行测完" not in head, head
-    assert ("B 侧输出不稳定" in head) == flip, head
-    assert "1 行测完" in text and "1 行正确性未通过" not in text
+    assert ("B 侧不稳定" in head) == flip, head
     if flip:
-        assert b["unstable"] == b["not_reproduced"] and "不是噪声" in text and "可能与开关无关" not in text
+        assert x["speed"] is None and any(n["id"] == row for n in res["not_measured"]), res["not_measured"]
+        assert b["best"] is None and b["unstable"] == b["not_reproduced"]
+        assert "没有一行测完" in head and "1 行测完" not in text, head
+        assert "不是噪声" in text and "速度只作参考" in text and "可能与开关无关" not in text
+        figures = re.sub(r"<[^>]+>", " ", page.split('id="bisect"', 1)[0])  # the cards and the row lists
+        assert not re.search(r"\+\d+(\.\d+)?%\s*更快", figures), figures
     else:
+        assert x["speed"]["metrics"][x["primary"]]["verdict"] == final["metric"]["verdict"]
+        assert all(n["id"] != row for n in res["not_measured"]), res["not_measured"]
+        assert "正确性未通过" not in head and "没有一行测完" not in head, head
+        assert "1 行测完" in text and "1 行正确性未通过" not in text
         assert not b["unstable"] and "失败没有重现" in text
 
 
@@ -579,7 +587,7 @@ def test_one_failed_speed_run_of_a_node_names_no_culprit_and_hides_none(tmp_path
     node = next(s for s in b["steps"] if s["id"] == leaf)
     assert node["not_reproduced"] == "speed" and node["failed_runs"] == 0 and node["runs"] >= 4, node
     steps = json.loads((out / "state.json").read_text(encoding="utf-8"))["steps"]
-    assert steps[key]["ok"] and steps[key]["redone"] and steps[f"retry:{leaf}:B"]["ok"]
+    assert steps[key]["ok"] and steps[key]["redone"] and steps[f"retry:{leaf}:1:B"]["ok"]
     text = re.sub(r"<[^>]+>", "", (out / "index.html").read_text(encoding="utf-8"))
     assert "这一组的速度照常测完" in text and "没有测完" not in text
 
@@ -640,10 +648,12 @@ def test_one_failed_capture_of_a_one_switch_row_does_not_name_its_switch(tmp_pat
     b = next(x for x in res["bisections"] if x["row"] == row)
     assert b["kind"] == "correctness" and b["state"] == "done" and not b["culprits"], b
     assert b["not_reproduced"] == [["SUROGATE_GDN_VARLEN"]] and [s["role"] for s in b["steps"]] == ["repeat"]
-    assert bool(b["unstable"]) == (fault == "differs = true")
+    flip = fault == "differs = true"
+    assert bool(b["unstable"]) == flip
     assert b["final"]["state"] == "done" and b["final"]["metric"] is not None
     x = next(x for x in res["experiments"] if x["id"] == row)
-    assert x["correctness"]["gate"] and all(n["id"] != row for n in res["not_measured"])
+    assert x["correctness"]["gate"] == (not flip)  # a flipped output: B is not shown identical, the row not passed
+    assert any(n["id"] == row for n in res["not_measured"]) == flip
     text = re.sub(r"<[^>]+>", "", (out / "index.html").read_text(encoding="utf-8"))
     assert "单独打开时运行失败的是" not in text and "这一行的开关都被判为原因" not in text
 
@@ -665,7 +675,7 @@ def test_one_failed_speed_run_of_a_one_switch_row_continues_its_series(tmp_path,
     res = results(out)
     b = next(x for x in res["bisections"] if x["row"] == row)
     steps = json.loads((out / "state.json").read_text(encoding="utf-8"))["steps"]
-    assert steps[f"retry:{row}:B"]["ok"] and steps[key]["redone"]
+    assert steps[f"retry:{row}:1:B"]["ok"] and steps[key]["redone"]
     x = next(x for x in res["experiments"] if x["id"] == row)
     if once:
         assert steps[key]["ok"] and x["speed"]["failed_runs"] == 0 and x["speed"]["runs"] >= 4
@@ -673,6 +683,77 @@ def test_one_failed_speed_run_of_a_one_switch_row_continues_its_series(tmp_path,
     else:
         assert not steps[key]["ok"] and b["culprits"] == ["SUROGATE_GDN_VARLEN"]
         assert b["culprit_reasons"] == {"SUROGATE_GDN_VARLEN": "crash"}
+
+
+@pytest.mark.parametrize(
+    "row,node",
+    [
+        ("ALL-gguf-9b-mtp1", "bisect-ALL-gguf-9b-mtp1-28dba9ce"),  # the T82-only leaf, not slow (T89 is)
+        ("ALL-qwen35-packed", "ALL-qwen35-packed"),  # a row of one switch: its own series
+    ],
+)
+def test_two_different_one_off_speed_failures_in_one_series_are_each_retried(tmp_path, row, node):
+    """Two different B speed runs of one series fail once each (a transient start failure; both pass when run again).
+    Each failed run gets its own retry and is run again in its place: the series is completed, no switch is named
+    for a crash, and the page counts the two failures."""
+    keys = [f"speed:{node}:1:B", f"speed:{node}:2:B"]
+    second = f'[[effect]]\nmatch = {{ CARD_RUN_KEY = "{keys[1]}" }}\nonce = true\nfail = "start"\nmessage = "fake transient"\n'
+    if row == node:  # the profile as it is (its T102 lines), two transient failures
+        second = second.replace('"start"', '"run"')  # a training row starts no server
+        fake = planted(tmp_path, second.replace(keys[1], keys[0]) + second)
+    else:
+        fake = slow_t89(tmp_path, keys[0])
+        fake.write_text(fake.read_text(encoding="utf-8") + second, encoding="utf-8")
+    out = tmp_path / "o"
+    assert quick(out, "--ids", row, "--fake-profile", str(fake)) == 0
+    res = results(out)
+    steps = json.loads((out / "state.json").read_text(encoding="utf-8"))["steps"]
+    for k in keys:
+        assert steps[k]["ok"] and steps[k]["redone"], (k, steps[k])
+        assert steps["retry:" + k.split(":", 1)[1]]["ok"]
+    b = next(x for x in res["bisections"] if x["row"] == row)
+    assert "crash" not in b["culprit_reasons"].values(), b
+    x = next(x for x in res["experiments"] if x["id"] == row)
+    if row == node:
+        assert not b["culprits"] and x["speed"]["failed_runs"] == 0 and x["speed"]["runs"] >= 4
+        assert all(n["id"] != row for n in res["not_measured"]), res["not_measured"]
+    else:
+        assert b["state"] == "done" and b["culprits"] == ["SUROGATE_FORK_SERVE_DECODE_PDL"], b
+        leaf = next(s for s in b["steps"] if s["id"] == node)
+        assert not leaf["bad"] and leaf["failed_runs"] == 0 and leaf["recovered"] == 2, leaf
+        assert "SUROGATE_FORK_GGML_DECODE_ROWS" in b["final"]["vars"]
+        text = re.sub(r"<[^>]+>", "", (out / "index.html").read_text(encoding="utf-8"))
+        assert "2 次不同的运行" in text and "单独打开时运行失败的是" not in text
+
+
+def test_a_failure_of_the_final_capture_is_the_second_failure_of_the_set(tmp_path):
+    """ALL-qwen35-packed: the row's B capture fails once, the repeat of the set passes, and the final step's own capture
+    fails as well. The final step does not reuse the repeat's passing record: the set failed two times of three, so
+    the row is not cleared and its one switch is named for it."""
+    row = "ALL-qwen35-packed"
+    nid = "bisect-ALL-qwen35-packed-66a75719"  # the node of all switches (node_id hashes the switch names)
+    fake = planted(
+        tmp_path,
+        f'[[effect]]\nmatch = {{ CARD_RUN_KEY = "capture:{row}:B" }}\nonce = true\nfail = "run"\n'
+        'message = "fake transient: address already in use"\n'
+        f'[[effect]]\nmatch = {{ CARD_RUN_KEY = "capture:{nid}:B" }}\nfail = "run"\nmessage = "fake: in use again"\n',
+    )
+    out = tmp_path / "o"
+    assert quick(out, "--ids", row, "--fake-profile", str(fake)) == 0
+    res = results(out)
+    steps = json.loads((out / "state.json").read_text(encoding="utf-8"))["steps"]
+    assert steps[f"capture:{nid}:B:repeat"]["ok"] and not steps[f"capture:{nid}:B"]["ok"]
+    b = next(x for x in res["bisections"] if x["row"] == row)
+    assert b["state"] == "done" and not b["final"]["correct"]["gate"], b["final"]
+    assert not b["not_reproduced"] and b["recurred"] == [["SUROGATE_GDN_VARLEN"]] and b["best"] is None
+    assert b["culprits"] == ["SUROGATE_GDN_VARLEN"] and b["culprit_reasons"] == {"SUROGATE_GDN_VARLEN": "crash"}
+    x = next(x for x in res["experiments"] if x["id"] == row)
+    assert not x["correctness"]["gate"] and x["correctness"]["status"] == "fail" and x["speed"] is None
+    assert any(n["id"] == row for n in res["not_measured"])
+    text = re.sub(r"<[^>]+>", "", (out / "index.html").read_text(encoding="utf-8").split('id="bisect"', 1)[1])
+    text = text.split(f"{row}：二分", 1)[1].split("步骤打开的开关", 1)[0]  # the row's bisection, not the rules
+    assert "失败没有重现" not in text and "再测通过" not in text and "失败重现了" not in text  # named once, above
+    assert "单独打开时运行失败的是 T102" in text
 
 
 def test_greedy_captures_of_the_column_pool_rows_cannot_differ_by_batch_order():

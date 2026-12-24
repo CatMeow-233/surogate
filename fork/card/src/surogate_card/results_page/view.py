@@ -1123,7 +1123,7 @@ def all_on(res: dict) -> dict:
             state, note = "crashed", f"速度运行失败 {crashed} 次"
         elif drawable:
             state, note = verdict(m), ""
-        elif st == "fail":
+        elif st in ("fail", "unstable"):  # unstable: B's outputs differed once, not shown identical
             state, note = "fail", c.get("why", "")
         elif st == "pending" or (c.get("gate") and not is_ab(x)):
             state, note = "pending", "还没有测"
@@ -1404,9 +1404,10 @@ def bisect_view(row: dict, inputs_file: str | None = None) -> dict | None:
             )
         elif crashed:
             lines.append(
-                f"这一行 B 侧的速度运行失败了两次（含再跑的一次），而 {_switch_names(row, s)} 的两半单独都没有失败，"
-                "也没有判为更差：失败要两半的开关一起打开才出现，这一行的速度不知道（不能说哪个开关拖慢了它）。"
-                "下一步：把两半的开关组合起来对照默认设置，查是哪几个一起失败；runs/ 下有失败那几次运行的日志。"
+                f"这一行 B 侧有一次速度运行再跑也失败，而 {_switch_names(row, s)} 的两半单独都没有失败，"
+                "也没有判为更差：没有找到单独失败的一半（两半一起打开才失败只是一种可能，没有测过），"
+                "这一行的速度不知道（不能说哪个开关拖慢了它）。"
+                "下一步：用同样的命令加 --retry-failed 再测这一行，看失败是否重现；runs/ 下有失败那几次运行的日志。"
             )
         elif row_bad:
             lines.append(
@@ -1432,11 +1433,22 @@ def bisect_view(row: dict, inputs_file: str | None = None) -> dict | None:
                 f"{_switch_names(row, s)} 打开时 B 侧运行失败了一次，再测一次通过：失败没有重现，不说是哪个开关，"
                 "也不去掉哪个（runs/ 下有失败那次运行的日志）。"
             )
+    for s in b.get("recurred") or []:
+        if set(s) <= set(culprits):
+            continue  # a row of one switch: named above as the cause
+        lines.append(
+            f"{_switch_names(row, s)} 打开时 B 侧第一次不通过，整组再对照一次通过，最后的复测又不通过：三次里失败两次，"
+            "失败重现了，这一行不算通过。下一步：用单项的条目分别对照几次，看是哪个开关；runs/ 下有失败那几次运行的日志。"
+        )
     flaky = [s for s in b.get("steps") or [] if s.get("not_reproduced") and s.get("role") != "repeat"]
     if flaky:
         lines.append(
-            "；".join(_switch_names(row, s.get("vars") or []) for s in flaky)
-            + " 的 B 侧运行失败了一次，再跑一次通过：失败没有重现，不算原因"
+            "；".join(
+                _switch_names(row, s.get("vars") or [])
+                + (f"（{s['recovered']} 次不同的运行）" if count(s.get("recovered")) > 1 else "")
+                for s in flaky
+            )
+            + " 的 B 侧运行失败，每次失败的那次再跑都通过：失败没有重现，不算原因"
             + (
                 "；失败的那次速度运行在原位重跑，这一组的速度照常测完。"
                 if any(s.get("not_reproduced") == "speed" for s in flaky)
@@ -1451,16 +1463,21 @@ def bisect_view(row: dict, inputs_file: str | None = None) -> dict | None:
         )
     if dropped and kind == "correctness":
         lines.append(f"下一次可以一起打开的组合不含 {_switch_names(row, dropped)}（相互作用里后加上的那个）。")
-    if final and (culprits or dropped or b.get("not_reproduced")):
+    if final and (culprits or dropped or b.get("not_reproduced") or b.get("recurred")):
         rest = len(final.get("vars") or [])
         fc = final.get("correct") or {}
-        head = f"去掉之后其余 {rest} 个开关" if culprits or dropped else f"全部 {rest} 个开关再测（正确性与速度）"
-        if not (culprits or dropped) and unstable:
-            head += "（B 侧不稳定，这次对照通过也不证明逐位相同）"
+        # whether the final step left switches out (a row of one switch whose failure recurred names it, keeps it)
+        cut = rest < len(row["switches"]) if row.get("switches") else bool(culprits or dropped)
+        head = f"去掉之后其余 {rest} 个开关" if cut else f"全部 {rest} 个开关再测（正确性与速度）"
+        if not cut and unstable:
+            head += "（B 侧不稳定：这次对照通过也不证明逐位相同，速度只作参考）"
         if final.get("state") != "done":
             lines.append(f"{head}的复测还没有做完。")
         elif not fc.get("gate"):
-            lines.append(f"{head}仍不通过（{fc.get('why', '')}）：还有别的原因或相互作用。")
+            lines.append(
+                f"{head}仍不通过（{fc.get('why', '')}）"
+                + ("。" if b.get("recurred") and not cut else "：还有别的原因或相互作用。")
+            )
         else:
             lines.append(f"{head}：正确性通过，{_metric_text(final.get('metric'))}。")
     elif culprits and len(set(culprits) | set(dropped)) == len(row["switches"]):
@@ -1477,11 +1494,13 @@ def bisect_view(row: dict, inputs_file: str | None = None) -> dict | None:
         and not unexplained
         and not in_noise
         and not b.get("not_reproduced")
+        and not b.get("recurred")
     ):
         lines.append("二分没有找到原因。")
     if b.get("build") and (b.get("steps") or final):
         lines.append(f"这一行与它的二分都只用构建 {b['build']} 的运行；别的构建的步骤不算。")
-    steps, seen = [], {s.get("id") for s in b.get("steps") or []}
+    # a repeat step only captured (its own key): a final step of the same set reuses none of it
+    steps, seen = [], {s.get("id") for s in b.get("steps") or [] if s.get("role") != "repeat"}
     for s in (b.get("steps") or []) + ([final] if final else []):
         c = s.get("correct") or {}
         m = s.get("metric")
@@ -1496,7 +1515,14 @@ def bisect_view(row: dict, inputs_file: str | None = None) -> dict | None:
         steps.append(
             {
                 "role": (
-                    ("去掉原因后复测" + ("（同上面一步，结果复用）" if s.get("id") in seen else ""))
+                    (
+                        (
+                            "去掉原因后复测"
+                            if len(s.get("vars") or []) < len(row.get("switches") or [])
+                            else "全部开关再测"
+                        )
+                        + ("（同上面一步，结果复用）" if s.get("id") in seen else "")
+                    )
                     if s.get("role") == "final"
                     else "找相互作用"
                     if s.get("role") == "pair"
@@ -1506,7 +1532,7 @@ def bisect_view(row: dict, inputs_file: str | None = None) -> dict | None:
                 ),
                 "switches": _switch_names(row, s.get("vars") or []),
                 "n": len(s.get("vars") or []),
-                "result": res_text + ("（B 侧失败了一次，再跑一次通过：不算原因）" if s.get("not_reproduced") else ""),
+                "result": res_text + ("（B 侧失败过，再跑通过：不算原因）" if s.get("not_reproduced") else ""),
                 "verdict": v,
                 "bad": bool(s.get("bad")) and s.get("role") == "half",
             }
@@ -1514,7 +1540,7 @@ def bisect_view(row: dict, inputs_file: str | None = None) -> dict | None:
     return {
         "title": f"二分（{BISECT_KIND_ZH.get(kind, kind)}）：{b.get('why', '')}",
         "next": "".join(lines),
-        "tone": "bad" if culprits or pairs or unexplained or b.get("state") != "done" else "ok",
+        "tone": "bad" if culprits or pairs or unexplained or b.get("recurred") or b.get("state") != "done" else "ok",
         "steps": steps,
         "why": b.get("why", ""),
     }

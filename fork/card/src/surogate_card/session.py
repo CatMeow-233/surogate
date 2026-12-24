@@ -473,13 +473,14 @@ class Session:
             raise BudgetExceeded(key)
         self.check_space(key)
         rec = fn()
-        if replaced is not None:
-            rec["redone"] = str(replaced.get("error", ""))[:300]  # the failure this run replaces
         if not rec.get("ok", True):
             if self.budget_cut(e, rec):
                 self.budget_stop(key)
             self.space_failure(key, rec)
             rec = self.health(key, rec, fn, e, spec)
+        if replaced is not None:
+            # the failure this run replaces (set after health(), whose repeat is a new record)
+            rec["redone"] = str(replaced.get("error", ""))[:300]
         if e is not None:
             rec["experiment"] = e.id
         if spec is not None:
