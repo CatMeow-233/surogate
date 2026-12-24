@@ -690,3 +690,95 @@ def test_pin_the_hunks_sit_where_the_header_assumes():
     # The LFM2-MoE experts are LagunaMoEExperts with a plain swiglu (no limit attribute unless swiglu_limit is set).
     moe = flat(REPO / "surogate/dsl/modules/moe.py")
     assert 'expert_act = g.swiglu( expert_gate_up, out_name=tracer.prefixed("expert_act"), limit=getattr(self, "swiglu_limit", None), )' in moe
+
+
+# -- the card experiments of T132 and recompute: auto (T93) ------------------------------------------------------------
+# The time gain of T132 exists only where recompute: auto picks true with the switch off and false with it on. By the
+# documents' own estimate that is rare, so the experiment that claims the time gain (T132-replay) fixes both sides, and
+# the one that runs the probe (T132-auto) checks the decision and reads A's decision instead of expecting a time gain.
+
+CATALOG = REPO / "fork/card/experiments.toml"
+SAVED_BYTES = 2.77e9  # X and A of the 22 routed-expert layers (performance.md, T132)
+
+
+def _card():
+    sys.path.insert(0, str(REPO / "fork/card/src"))
+    from surogate_card import catalog as C
+    from surogate_card import readers as R
+
+    return C.load(CATALOG), R
+
+
+def _recompute_auto_tests():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("fork_t93_tests", Path(__file__).with_name("test_recompute_auto.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _recompute_settings(cat, e):
+    w = cat.workloads[e.workload]
+    base = {**w.get("config", {}).get("set", {}), **e.raw.get("set", {})}
+    return {**base, **e.a.set}.get("recompute"), {**base, **e.b.set}.get("recompute")
+
+
+def test_card_auto_decisions_in_the_documented_range():
+    """float64 model of the decision: free after the probe = card - full save set (A) and + 2.77 GB (B)."""
+    from surogate._fork import recompute_auto as ra
+
+    total = int(34.2e9)
+    margin = ra.margin_bytes(total)
+    n, a_true = 2401, 0
+    for i in range(n):
+        saves = 29.8e9 + (32.2e9 - 29.8e9) * i / (n - 1)
+        free_a = int(total - saves)
+        free_b = int(free_a + SAVED_BYTES)
+        a_true += ra.decide([free_a], total, margin).recompute
+        assert not ra.decide([free_b], total, margin).recompute
+        # The pinned-margin procedure of T132-auto's reads_text: F + 1400 MiB flips the decision on either side.
+        pinned = ra.margin_bytes(total, str(free_a // ra.MIB + 1400))
+        assert ra.decide([free_a], total, pinned).recompute and not ra.decide([free_b], total, pinned).recompute
+    # A picks true in only about 6% of the range: an expected time gain on the probe's decision would mostly fail.
+    assert 0 < a_true / n < 0.1
+
+
+def test_card_auto_true_metric_reads_the_planner_line(tmp_path, monkeypatch):
+    """The auto_true metric counts plan_recompute's decision line and not the config's 'read as recompute=true' line."""
+    import surogate.utils.logger as logger_mod
+    from surogate._fork import recompute_auto as ra
+
+    cat, R = _card()
+    t93 = _recompute_auto_tests()
+    spec = cat.workloads["sft"]["metrics"]["auto_true"]
+    for free, want in ((1 * t93.GIB, 1.0), (8 * t93.GIB, 0.0)):
+        # Real order: SFTConfig reads auto (take_auto logs), then the trainer wrapper plans (plan_recompute logs).
+        config_log = t93.Log()
+        monkeypatch.setattr(logger_mod, "get_logger", lambda: config_log)
+        cfg = t93.config()
+        assert ra.take_auto(cfg, "auto") is True
+        decision, log = t93.plan(cfg, t93.FakeSurogate([free]), monkeypatch)
+        assert decision.recompute == bool(want)
+        assert any("read as recompute=true" in line for line in config_log.lines)
+        run = tmp_path / f"run-{free}"
+        run.mkdir()
+        (run / "stdout.txt").write_text("\n".join(config_log.lines + log.lines) + "\n", encoding="utf-8")
+        assert R.read_regex(run, spec) == want
+
+
+def test_card_t132_auto_expects_no_time_gain_and_replay_fixes_both_sides():
+    cat, _ = _card()
+    time_metrics = {"step_ms", "tok_s"}
+    auto = cat.experiment("T132-auto")
+    assert _recompute_settings(cat, auto) == ("auto", "auto")
+    assert not [r for r in auto.expect + auto.refute if r["metric"] in time_metrics]
+    assert "auto_true" in auto.reads and {"metric": "auto_true", "b_max": 0.0} in auto.expect
+    assert any("recompute=false" in p for p in auto.b_expect)
+    assert "SUROGATE_FORK_RECOMPUTE_AUTO_MARGIN_MIB" in auto.reads_text
+    replay = cat.experiment("T132-replay")
+    assert _recompute_settings(cat, replay) == ("true", "false")
+    assert "SUROGATE_FORK_MOE_LEAN_SAVES" not in replay.a.env and replay.b.env == {"SUROGATE_FORK_MOE_LEAN_SAVES": "1"}
+    assert replay.primary == "step_ms"
+    assert any(r["metric"] == "step_ms" and r.get("max_delta", 0) < 0 for r in replay.expect)
+    assert any("fork T132" in p for p in replay.b_expect)

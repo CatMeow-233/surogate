@@ -3856,6 +3856,10 @@ switch = "SUROGATE_FORK_MOE_LEAN_SAVES=1 (default unset, empty or 0: upstream; r
 # the backward stack as Mapped outputs, and the stack bound (which returned 0 before: remat_bytes with a zero width)
 # holds only an unshaped one. The module-backward branch of GraphExecutor::init reads the switch too
 # (fork_moe_lean_module_backward), so a wrong value is refused there before the first forward.
+# Card fix: by the estimate above auto already picks false without the switch in most of the range, so T132-auto no
+# longer expects a time gain; it checks B's decision and records A's (sft metric auto_true). The time gain is measured by
+# T132-replay with both sides fixed (A recompute true, B recompute false with the switch), which is what auto runs when
+# it flips; forcing the flip with SUROGATE_FORK_RECOMPUTE_AUTO_MARGIN_MIB is a manual two-step procedure.
 files = [
     "csrc/src/runtime/executor/graph_executor.cpp",   # the rewrite call after derive_backward_graph and the switch read in the module-backward branch (shared with T1, T17, T18, T35, T113, T117, T130, T131)
     "csrc/src/runtime/executor/compiled_ops_save.cpp", # the include, fork_moe_lean_skips and its call in save_moe_layer_tensors (shared with T30)
