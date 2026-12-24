@@ -4457,3 +4457,52 @@ fork_files = [
 ]
 tests = ["fork/patches/tests/native/test_fp8bs_streamk.py"]
 conflict_history = []
+
+[[topic]]
+id = "T142"
+title = "serve: the KV history of a short prompt chunk split across CTAs of the prompt attention kernel"
+commits = []
+switch = "SUROGATE_FORK_SERVE_GQA_PROMPT_KV_SPLIT=1|2..8 (default unset, empty or 0: upstream's launch; any other value throws std::invalid_argument naming the variable at the first dense prompt launch on the e4m3 Q K^T path; read once per process; one stderr line `gqa prompt KV split (ledger T142): on (...)` when on). On, a dense (not QSA), unwindowed, image-free prompt launch of gqa_attention_prefill_bf16_kernel over an e4m3 cache on the e4m3 Q K^T path (head dim 128 or 256), on a stream that holds the split's workspace (allocated at its first such launch outside a capture, whatever the shape), whose split instantiation has the unsplit one's residency, and whose shape the wave rule takes (1: the piece count 2..8 of least ceil(tiles x s / slots) / s, taken at <= 0.9 of one piece's; 2..8: that count; the workspace within 64 MiB either way), runs on (tiles, heads, pieces): every piece walks its run of the history blocks (the last also the chunk's own causal blocks) and stores unnormalised FP32 rows, row maxima and sums; a combine kernel merges them (log-sum-exp rescale). The device decides per launch or graph replay from positions[0]: below max(4096, 4 x width) history keys the last piece runs upstream's whole range and writes the output (upstream's bits), the other pieces and the combine return. Not bit-identical where it splits (FP32 reassociation, and the e4m3 P V path rounds P against each piece's maximum); deterministic. Memory: one 64 MiB workspace a (device, stream), at most 8 streams, outside the engine's arena. Off until measured"
+# Package P16 of the 5090 limit study, idea S3i-A1 with the reviewers' corrections (fewer pieces than the 2048-key
+# split of the plan: 16 pieces are 136 MB of partials a layer on the 8B, past L2, and cancel the gain; the wave rule
+# takes 5 pieces, 42.6 MB, for 512 tokens). Topic number T142 (the plan's T144 went to GDN strips). The package's other
+# idea, S3i-E2 (norm-to-codes fusion for prefill and FP8 codes from the attention epilogue, planned as T143), was not
+# built: it is bit-identical only with the BF16 round before the amax, needs a fused variant at every norm site whose
+# GEMM is its only consumer (Qwen3's two per layer, Qwen3.5's gdn_norm_gating_proj, LoRA, logprob and native-storage
+# layers keep BF16) plus the attention epilogue and the fp8_block prepared-planes route, for 1-2 % at 8K and 32K by the
+# reviewers' corrected estimate (the normed tensor's read mostly hits L2); out of proportion to one package here.
+# Upstream's launch: grid (ceil(T / 64), q_heads, 1) for head dims up to 256, each CTA walking all keys. On 170 SMs at
+# two CTAs a SM (ptxas: 180-188 registers at 128 wide, 238-254 at 256 wide with __launch_bounds__(128, 2); the
+# e4m3 Q K^T arena 49,408 B at 256), a 512-token warm chunk has 256 CTAs on the 8B (86 SMs with two, 84 with one) and
+# 128 on the 9B (38 % of the slots). Estimate (wave model: 5 pieces run in 0.8 of one piece's time on the 8B against
+# 0.753 ideal; minus 85 MB a layer of partial writes and reads and 36 combine launches; not measured): 8B warm 32K
+# with 512 new tokens 4-8 ms of 47-74 ms; 9B 1.5-3.5 ms of 28-40 ms (depends on how much faster two co-resident CTAs
+# are than one, unmeasured); nothing on cold prompts (the rule keeps one piece).
+# Hooks: the kernel gains `bool KvSplit = false` after PvFp8, a last parameter `Args kv_split = {}`, d_out0 = 0 under
+# KvSplit (z is the piece), the cut of [n_block_min, n_block_max) through piece_of<KvSplit> (identity when false) with
+# an early return for an idle piece, and the partial store after the row sums are final; the launcher includes the
+# launch header, tries try_launch() before the e4m3 Q K^T launch of a dense head <= 256 and passes Args{} to
+# upstream's launch through its function pointer.
+# Switch off: sm_120a build of gqa_attention_prefill.cu (nvcc 13.5, its real compile command, cuobjdump -sass): all
+# 1138 functions of the build before (801 prompt kernel instances) have identical SASS. A first version that read
+# n_block_min/max out of the piece also when KvSplit is false changed 63 QSA gather instances (same instruction count,
+# other selection); the ternaries `KvSplit ? fork_piece.lo : n_block_min_all` keep them identical. The 114 split
+# instances: 182-194 registers at 128 wide, 240-254 at 256, STACK 0, LOCAL 0; the combine 40-48 registers, STACK 32.
+# GPU test fork/native/tests/test-fork-prompt-kv-split.cpp (ctest sinfer_prompt_kv_split_test): off and on in one
+# process (its test hook), upstream's bits where the device rule does not split, a float64 bound where it does, the
+# census, a graph captured at a short history and replayed at a long one; `--bench` times both.
+files = [
+    "csrc/src/serve/ops/kernel/gqa_attention_prefill_bf16.cuh",   # shared with T129
+    "csrc/src/serve/ops/launcher/gqa_attention_prefill.cu",   # shared with T16, T129
+]
+fork_files = [
+    "fork/native/include/surogate_fork/prompt_kv_split.h",
+    "fork/native/include/surogate_fork/prompt_kv_split_launch.cuh",
+    "fork/native/tests/host/prompt_kv_split_check.cpp",
+    "fork/native/tests/test-fork-prompt-kv-split.cpp",
+    "fork/native/cmake/fork_native.cmake",   # the GPU test and its ctest entry (shared with T141, T144 and the topics listed at T16)
+    "fork/patches/tests/native/test_prompt_kv_split.py",
+    "fork/patches/tests/native/test_prompt_tile_order.py",   # T129's hook checks read T142's added argument (shared with T129)
+]
+tests = ["fork/patches/tests/native/test_prompt_kv_split.py"]
+conflict_history = []

@@ -8,6 +8,7 @@
 #include "ops/kernel/gqa_attention_prefill_i8.cuh"
 #include "core/device.h" // CUDA_CHECK
 #include "surogate_fork/gqa_fork_shapes.h" // fork T16
+#include "surogate_fork/prompt_kv_split_launch.cuh" // fork ledger T142
 
 #include <atomic>
 #include <cstddef>
@@ -253,13 +254,31 @@ void gqa_attention_prompt_attention_launch_for(const Tensor& q, const Tensor& po
                     kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
                     cudaSharedmemCarveoutMaxShared));
             }
+            if constexpr (!Sparse && QkFp8 && kGqaPrefillOutSplit<Geometry::HeadDim> == 1) { // fork ledger T142
+                if (surogate_fork::prompt_kv_split::try_launch<Geometry::HeadDim, kGqaPrefillBcFor<Geometry::HeadDim>>(
+                        gqa_attention_prefill_bf16_kernel<Geometry, Metadata, std::uint8_t, false, 4, true, false,
+                                                          PvFp8, true>,
+                        kernel, attention_grid, kGqaPrefillThreads, bytes, stream,
+                        metadata.window <= 0 && selection.image_end == 0,
+                        static_cast<const std::int32_t*>(positions.data), metadata,
+                        static_cast<__nv_bfloat16*>(out.data), tokens,
+                        static_cast<const __nv_bfloat16*>(q.data),
+                        static_cast<const std::uint8_t*>(cache_k.data),
+                        static_cast<const std::uint8_t*>(cache_v.data), metadata,
+                        static_cast<const std::int32_t*>(positions.data), scale,
+                        static_cast<__nv_bfloat16*>(out.data), tokens, selection,
+                        surogate_fork::prompt_order::tile_order())) {
+                    return;
+                }
+            }
             kernel<<<attention_grid, kGqaPrefillThreads, bytes, stream>>>(
                 static_cast<const __nv_bfloat16*>(q.data),
                 static_cast<const std::uint8_t*>(cache_k.data),
                 static_cast<const std::uint8_t*>(cache_v.data), metadata,
                 static_cast<const std::int32_t*>(positions.data), scale,
                 static_cast<__nv_bfloat16*>(out.data), tokens, selection,
-                surogate_fork::prompt_order::tile_order()); // ledger T129
+                surogate_fork::prompt_order::tile_order(), // ledger T129
+                surogate_fork::prompt_kv_split::Args{}); // fork ledger T142: no split
         };
         const bool gather = selection.tile_blocks != nullptr && selection.tile_counts != nullptr &&
                             selection.tile_rows == kGqaPrefillBr && selection.image_end == 0;

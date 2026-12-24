@@ -5709,6 +5709,65 @@ refute_text = "TTFT 不变或变差：最后一波的空闲不是 prompt 轮的�
 priority = 4
 est_s = 600
 
+# -- serve：短 prompt chunk 的长 KV 历史拆到多个 CTA（T142） ------------------------------------------------
+[tool.prompt_kv_split_test]
+candidates = [["csrc/build-serve/serve_tests/sinfer_prompt_kv_split_test"]]
+
+# T142 的 kernel 时间：e4m3 缓存上 8B 与 9B 形状的 ops::gqa_attention_cached，同一进程里开关关与开（测试钩子），stdout 每个例子一行 BENCH。
+[workload.prompt-kv-split-bench]
+kind = "command"
+domain = "serve"
+desc = "sinfer_prompt_kv_split_test --bench（prompt 注意力 KV 拆分的位检查、float64 误差与 eager 时间，T142）"
+cmd = ["{tool.prompt_kv_split_test}", "--bench"]
+compare = false
+warmup_runs = 0
+est_s = 300
+[workload.prompt-kv-split-bench.metrics]
+wall_s = { reader = "run", field = "wall_s", better = "none", kind = "info", unit = "s", label = "墙钟（kernel 时间见 stdout 的 BENCH 行）" }
+
+[[experiment]]
+id = "T142-attn"
+topic = "T142"
+title = "prompt 注意力的 KV 拆分：e4m3 缓存上 8B 与 9B 的 warm chunk（同一进程里 off_us 对 on_us），拆开时不逐位相同"
+source = "fork/docs/performance.md#短-prompt-chunk-的长-kv-历史拆到多个-ctaledger-t142"
+workload = "prompt-kv-split-bench"
+class = "different"
+needs = ["csrc/build-serve/serve_tests/sinfer_prompt_kv_split_test"]
+checks = [{ name = "ctest-t142", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_prompt_kv_split_test$", "--output-on-failure"], expect = '100% tests passed', reject = 'No tests were found|\*\*\*Skipped|The following tests did not run' }]
+b = { env = { SUROGATE_FORK_SERVE_GQA_PROMPT_KV_SPLIT = "1" } }
+b_expect = ['gqa prompt KV split \(ledger T142\): on \(wave rule\)']
+compare = false
+primary = "wall_s"
+reads = ["wall_s"]
+refute = [{ metric = "wall_s", verdict = "worse" }]
+pass = "ctest 通过（设备规则不拆的历史与上游逐位相同；拆开的历史对 float64 的最大误差不超过上游的 1.5 倍加 4e-3、RMS 不超过 1.1 倍加 1e-3；split_calls 计数说明规则取的形状确实拆了、不取的没有拆；短历史捕获、长历史回放的图与 eager 逐位相同）；BENCH 行里 8B history=32768 width=512 的 on_us 比 off_us 至少少 10%，9B 同一行至少少 15%（估计，不是测量）；history=1000、history=2048 与 width=4096 的行不变慢超过 2%。"
+refute_text = "拆开的行 on_us 不少于 off_us（部分结果的读写或合并吃掉了收益，或一个 SM 上两个 CTA 并不比一个快），或不拆的行慢了 2% 以上（两个近乎空的启动比估计贵）：开关保持关闭。ctest 不通过（误差超界、split_calls 不对、回放与 eager 不同、短历史的位与上游不同）：实现有缺陷，不能用。"
+reads_text = "stdout 的 BENCH 行（每个例子一行 off_us 与 on_us，同一个进程、同一个开关值里用测试钩子切换）：人工比较；wall_s 只是整个测试的墙钟。"
+priority = 3
+est_s = 300
+
+[[experiment]]
+id = "T142-warm-{m}"
+topic = "T142"
+title = "prompt 注意力的 KV 拆分：多轮 agent 负载（前缀复用，8K–24K 历史上的短新 chunk）的 warm-turn TTFT，e4m3 KV"
+source = "fork/docs/performance.md#短-prompt-chunk-的长-kv-历史拆到多个-ctaledger-t142"
+workload = "serve-agentic"
+class = "different"
+matrix = { m = ["q8b-fp8", "q35-9b-nvfp4"] }
+id_format = "T142-warm-{m}"
+model = "{m}"
+args = ["--kv-cache-dtype", "fp8"]
+b = { env = { SUROGATE_FORK_SERVE_GQA_PROMPT_KV_SPLIT = "1" } }
+b_expect = ['gqa prompt KV split \(ledger T142\): on \(wave rule\)']
+primary = "warm_ttft_p50_s"
+reads = ["warm_ttft_p50_s", "warm_cache_misses", "peak_mib"]
+expect = [{ metric = "warm_ttft_p50_s", verdict = "better" }]
+refute = [{ metric = "warm_ttft_p50_s", verdict = "worse" }, { metric = "warm_cache_misses", verdict = "worse" }]
+pass = "warm-turn TTFT p50 低于 A；重新 prefill 次数不变（开关不改缓存）；显存最多多 64 MiB（每个 stream 一块工作区）。估计（不是测量）：8B 32K 历史上 512 个新 token 少 4–8 ms，9B 少 1.5–3.5 ms；这个负载的历史在 8K–24K，收益按比例更小。"
+refute_text = "warm-turn TTFT 不变或变差：短 chunk 的注意力不是 warm turn 的瓶颈，或拆分的额外读写太贵，开关保持关闭。先确认 B 侧日志有 T142 的那一行、KV 是 e4m3（e4m3 Q·Kᵀ 路线），否则这次比较不算数。"
+priority = 4
+est_s = 1500
+
 # T134：可训练 LM 头的权重梯度也在前向里算（全参 SFT，examples/training/full-finetune.yaml，GA=4，整步捕获） ---
 
 [[experiment]]

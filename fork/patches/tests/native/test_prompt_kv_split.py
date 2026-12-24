@@ -1,0 +1,172 @@
+"""Ledger topic T142 (the KV history of a short prompt chunk split across CTAs), runnable without a GPU.
+
+gqa_attention_prefill_bf16_kernel walks every key of the history in one CTA per (64-row query tile, query head). With
+SUROGATE_FORK_SERVE_GQA_PROMPT_KV_SPLIT the e4m3 Q K^T launch of a dense, unwindowed chunk can run on a z extent of
+`splits` pieces, each storing unnormalised rows, maxima and sums in a per-stream workspace, merged by a combine kernel
+(fork/native/include/surogate_fork/prompt_kv_split.h and prompt_kv_split_launch.cuh).
+
+What runs here: the host check fork/native/tests/host/prompt_kv_split_check.cpp, compiled from the real header with
+the host compiler (the switch parser and mode() with the environment, the wave rule's fixtures on the Qwen3-8B and
+Qwen3.5-9B shapes, the pieces' coverage, and the split arithmetic in the kernel's FP32 order against float64 with the
+causal diagonal tile and padding rows); the hooks in the kernel and the launcher; the docs, ledger and card entries.
+Speed and the kernel's own output are GPU-unverified: fork/native/tests/test-fork-prompt-kv-split.cpp and
+fork/card/experiments.toml (T142-*).
+"""
+
+import os
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[4]
+INCLUDE = REPO / "fork/native/include"
+HEADER = INCLUDE / "surogate_fork/prompt_kv_split.h"
+LAUNCH = INCLUDE / "surogate_fork/prompt_kv_split_launch.cuh"
+CHECK = REPO / "fork/native/tests/host/prompt_kv_split_check.cpp"
+KERNEL = REPO / "csrc/src/serve/ops/kernel/gqa_attention_prefill_bf16.cuh"
+LAUNCHER = REPO / "csrc/src/serve/ops/launcher/gqa_attention_prefill.cu"
+GPU_TEST = REPO / "fork/native/tests/test-fork-prompt-kv-split.cpp"
+CMAKE = REPO / "fork/native/cmake/fork_native.cmake"
+CATALOG = REPO / "fork/card/experiments.toml"
+PERFORMANCE = REPO / "fork/docs/performance.md"
+LEDGER = REPO / "fork/patches/ledger.toml"
+SWITCH = "SUROGATE_FORK_SERVE_GQA_PROMPT_KV_SPLIT"
+
+
+def collapse(text: str) -> str:
+    return " ".join(re.sub(r"//[^\n]*", " ", text).split())
+
+
+@pytest.fixture(scope="module")
+def probe(tmp_path_factory):
+    compiler = os.environ.get("CXX") or shutil.which("g++") or shutil.which("clang++") or shutil.which("c++")
+    if compiler is None:
+        pytest.skip("needs a C++17 compiler")
+    binary = tmp_path_factory.mktemp("kv_split") / "probe"
+    result = subprocess.run(
+        [compiler, "-std=c++17", "-O1", "-Wall", "-Wextra", "-Werror", f"-I{INCLUDE}", str(CHECK), "-o", str(binary)],
+        capture_output=True, text=True, timeout=180,
+    )
+    assert result.returncode == 0, result.stderr[-3000:]
+    return binary
+
+
+def run_probe(binary, value=None):
+    args = [str(binary)] if value is None else [str(binary), value]
+    run = subprocess.run(args, capture_output=True, text=True, timeout=300, env={"PATH": os.environ["PATH"]})
+    assert run.returncode == 0, run.stdout[-4000:] + run.stderr[-2000:]
+    assert run.stdout.strip().endswith("failures 0")
+    return run
+
+
+def test_the_host_check_passes(probe):
+    out = run_probe(probe).stdout
+    numerics = [line for line in out.splitlines() if line.startswith("numerics ")]
+    assert len(numerics) == 4, out
+
+
+@pytest.mark.parametrize("value", ["", "0", "1", "5", "bogus", "9", "10"])
+def test_the_switch_is_read_once_and_bad_values_throw(probe, value):
+    run = run_probe(probe, value)
+    logged = "gqa prompt KV split (ledger T142): on" in run.stderr
+    assert logged == (value in ("1", "5")), run.stderr
+
+
+def test_the_wave_rule_fixtures(probe):
+    out = run_probe(probe).stdout
+    rule = dict(
+        (m.group(1), (int(m.group(2)), int(m.group(3))))
+        for m in re.finditer(r"^rule (\S+) (\d+) bytes (\d+)$", out, re.M)
+    )
+    # 170 SMs x 2 CTAs; 8B 512 x 32 heads x 5 pieces x 130 floats = 42.6 MB, in a 64 MiB workspace
+    assert rule["8b-warm-512"] == (5, 5 * 512 * 32 * 130 * 4)
+    assert rule["9b-warm-512"] == (5, 5 * 512 * 16 * 258 * 4)
+    assert rule["8b-warm-1024"][0] == 3
+    for cold in ("8b-cold-2048", "8b-cold-4096", "9b-cold-4096"):
+        assert rule[cold][0] == 1, cold
+
+
+def test_the_kernel_hooks():
+    text = collapse(KERNEL.read_text(encoding="utf-8"))
+    assert '#include "surogate_fork/prompt_kv_split.h"' in KERNEL.read_text(encoding="utf-8")
+    assert "bool PvFp8 = false, bool KvSplit = false /* fork ledger T142 */>" in text
+    assert "surogate_fork::prompt_kv_split::Args kv_split = {} /* fork ledger T142 */) {" in text
+    assert "const int d_out0 = KvSplit ? 0 : static_cast<int>(blockIdx.z) * DOut;" in text
+    assert (
+        "const auto fork_piece = surogate_fork::prompt_kv_split::piece_of<KvSplit>( kv_split, "
+        "static_cast<int>(blockIdx.z), base_pos, width, Bc, n_block_min_all, n_block_max_all); "
+        "if (KvSplit && fork_piece.idle) { return; } const int n_block_min = KvSplit ? fork_piece.lo : n_block_min_all; "
+        "const int n_block_max = KvSplit ? fork_piece.hi : n_block_max_all;"
+        in text
+    )
+    # the piece is cut after the window's and the tile's own bounds, before any key is staged
+    body = text[text.index("void gqa_attention_prefill_bf16_kernel(") :]
+    assert body.index("n_block_max_all =") < body.index("n_block_min_all =") < body.index("fork_piece")
+    assert body.index("fork_piece") < body.index("int physical_page = page_of(n_block_min);")
+    # the partial store sits after the row sums are final (warp sums, e4m3 P V's scale) and replaces the output
+    tail = body[body.index("l0 = warp_sum<4>(l0, FullMask);") :]
+    assert tail.index("l1 *= kGqaPrefillPv8Scale;") < tail.index("if constexpr (KvSplit) {")
+    assert tail.index("store_partial<PVNt>(") < tail.index("return; } }") < tail.index("pack_bf16x2(")
+
+
+def test_the_launcher_hands_only_dense_e4m3_qk_launches_to_the_split():
+    raw = LAUNCHER.read_text(encoding="utf-8")
+    text = collapse(raw)
+    assert '#include "surogate_fork/prompt_kv_split_launch.cuh"' in raw
+    assert text.count("surogate_fork::prompt_kv_split::try_launch<") == 1
+    hook = text[text.index("if constexpr (!Sparse && QkFp8 && kGqaPrefillOutSplit<Geometry::HeadDim> == 1) {") :]
+    hook = hook[: hook.index("kernel<<<attention_grid")]
+    assert "gqa_attention_prefill_bf16_kernel<Geometry, Metadata, std::uint8_t, false, 4, true, false, PvFp8, true>" in hook
+    assert "metadata.window <= 0 && selection.image_end == 0" in hook
+    assert "return; }" in hook
+    # upstream's own launch passes an empty workspace (no split) and stays the fallback
+    assert "surogate_fork::prompt_order::tile_order(), surogate_fork::prompt_kv_split::Args{}); };" in text
+    # the int8 kernel and the bf16-cache launches are not split
+    assert "KvSplit" not in text
+    assert text.count("prompt_kv_split::Args{}") == 1
+
+
+def test_the_combine_and_launch_follow_the_device_rule():
+    text = collapse(LAUNCH.read_text(encoding="utf-8"))
+    assert "if (!live(positions[0], width, args.splits, block_keys) || token >= metadata.valid_tokens(width)) { return; }" in text
+    assert "if (requested == kOff || !eligible || grid.z != 1 || width <= 0) { return false; }" in text
+    assert "split_per_sm <= 0 || split_per_sm != unsplit_per_sm" in text
+    # the workspace is asked before the shape rule, so an eager chunk allocates it for later captures
+    assert text.index("detail::stream_workspace(stream)") < text.index("choose_splits(")
+    assert "if (capturing(stream) || static_cast<int>(state.by_stream.size()) >= kMaxStreams) { return nullptr; }" in text
+    header = collapse(HEADER.read_text(encoding="utf-8"))
+    assert 'kSwitch = "SUROGATE_FORK_SERVE_GQA_PROMPT_KV_SPLIT"' in header
+
+
+def test_the_gpu_test_is_built_and_checks_the_census():
+    cmake = CMAKE.read_text(encoding="utf-8")
+    assert '"${SUROGATE_FORK_NATIVE_DIR}/tests/test-fork-prompt-kv-split.cpp"' in cmake
+    assert "add_test(NAME sinfer_prompt_kv_split_test COMMAND sinfer_prompt_kv_split_test)" in cmake
+    gpu = collapse(GPU_TEST.read_text(encoding="utf-8"))
+    assert "ks::split_launches.load()" in gpu
+    assert "failures += replay != split;" in gpu
+    assert "ok_bits = split == upstream;" in gpu
+
+
+def test_docs_ledger_and_card():
+    import tomllib
+
+    ledger = tomllib.loads(LEDGER.read_text(encoding="utf-8"))
+    topic = next(t for t in ledger["topic"] if t["id"] == "T142")
+    assert SWITCH in topic["switch"]
+    assert set(topic["files"]) == {
+        "csrc/src/serve/ops/kernel/gqa_attention_prefill_bf16.cuh",
+        "csrc/src/serve/ops/launcher/gqa_attention_prefill.cu",
+    }
+    for path in topic["fork_files"] + topic["tests"]:
+        assert (REPO / path).exists(), path
+    doc = PERFORMANCE.read_text(encoding="utf-8")
+    assert "（ledger T142）" in doc and SWITCH in doc
+    catalog = tomllib.loads(CATALOG.read_text(encoding="utf-8"))
+    experiments = [e for e in catalog["experiment"] if e["id"].startswith("T142-")]
+    assert experiments
+    for experiment in experiments:
+        assert experiment.get("b_expect") and experiment.get("refute"), experiment["id"]
