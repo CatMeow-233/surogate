@@ -7,6 +7,7 @@
 | [避免冗余工作与交接](#避免冗余工作与交接) | T1、T3、T4、T6、T7、T8、T19 |
 | [不能捕获的整步只预热一次](#不能捕获的整步只预热一次) | T20 |
 | [重计算回放的冗余工作](#重计算回放的冗余工作ledger-t30t31) | T30、T31 |
+| [FP8 delayed scaling 下的回放掩码（T131）](#fp8-delayed-scaling-下的回放掩码t131) | T131 |
 | [CPU 优化器并行](#cpu-优化器并行) | T5 |
 | [cpu_training 主机端步](#cpu_training-主机端步) | T13、T14、T15、T39 |
 | [LoRA 融合输入梯度](#lora-融合输入梯度) | T2 |
@@ -48,6 +49,7 @@
 | [GDN 融合 prefill 按 value 行分成两条](#gdn-融合-prefill-按-value-行分成两条ledger-t144) | T144 |
 | [可训练 LM 头的权重梯度也在前向里算](#可训练-lm-头的权重梯度也在前向里算t134) | T134 |
 | [decode 图的 executable 只留 K 个批大小](#decode-图的-executable-只留-k-个批大小ledger-t136) | T136 |
+| [回放直接用前向保留的 qkv、注意力输出投影与 gate/up](#回放直接用前向保留的-qkv注意力输出投影与-gateupledger-t130) | T130 |
 
 尚未实现的改进项、要先在 5090 上跑的零代码实验和研究中发现的缺陷见[性能路线图](perf-roadmap/README.md)（2026 年 10 月无 GPU 的效率研究，按收益排序，标出各项在本分支的状态）。
 
@@ -119,9 +121,38 @@ ledger T20：`has_capture_unsafe_ops()` 在第一次 warmup 之前就已知（gr
 
 稠密 SwiGLU 块中，down 投影的输出 `mlp_down` 只被下一个块的融合残差 norm 读，而那个 norm 的反向读的是它自己的 residual 与 rstd；down matmul 的反向读它的输入（swiglu）和权重，不读输出。上游的回放仍然跑 down GEMM、它的输入量化和两个 LoRA-down GEMM。
 
-`SUROGATE_FORK_REPLAY_DCE=1`（默认关闭，每个进程读一次）在回放中跳过结果没人读的纯 op。按前向图、反向图和保存列表算一次每层的掩码（`fork/native/include/surogate_fork/replay_live_mask.h`）：根是反向可能读的每个前向张量（保存列表；反向 op 的每个非梯度输入，按 tensor id 和名字；以及与反向非梯度输入同层同 slot 的前向输出，这覆盖了 `<field>_flat` 一类别名）；然后在这一层的 op 上从后往前做活性传播。可以跳过的只有 MLP tile group 之外的 Matmul、MatmulBias 与 View，其余 op（路由、MoE、注意力、norm、EP、保存）一律照跑，所以 MoE 层与 Gemma 的 post-norm 块自动保留 down。被跳过的 matmul 像 `dispatch_matmul` 一样消耗 FP8 输入预量化标志（gate 投影除外），之后的 matmul 不会把这一层的缓冲当作已量化。FP8 delayed scaling 下不跳过任何 op（recipe 每次 matmul 都记录 amax）；fp8-hybrid 配方不论 `fp8_amax_history_len` 都建 FP8 scaling 状态（`dsl_run_state.cpp`，`has_fp8_delayed_scaling()` 因此为真），所以 T31 对每个 fp8-hybrid 运行（`qwen3-lora-fp8.yaml`，QLoRA 的 `qwen3-lora-qfp8.yaml`、`qwen3-lora-qfp4.yaml`、`qwen3-lora-qbnb.yaml`，以及同样是 `recipe: fp8-hybrid` 的 `qwen3-lora-nvfp4.yaml`）都不起作用、也不打印 trace 行，只在 bf16 与 nvfp4 配方下生效。`SUROGATE_FORK_REPLAY_DCE_TRACE=1` 在每次回放时向 stderr 打印 `[fork-replay-dce] layer=<L> skipped=<k> of <n> ops`。roadmap 附带的 LN1 回放改动（不超过 0.2%）没有做。
+`SUROGATE_FORK_REPLAY_DCE=1`（默认关闭，每个进程读一次）在回放中跳过结果没人读的纯 op。按前向图、反向图和保存列表算一次每层的掩码（`fork/native/include/surogate_fork/replay_live_mask.h`）：根是反向可能读的每个前向张量（保存列表；反向 op 的每个非梯度输入，按 tensor id 和名字；以及与反向非梯度输入同层同 slot 的前向输出，这覆盖了 `<field>_flat` 一类别名）；然后在这一层的 op 上从后往前做活性传播。可以跳过的只有 MLP tile group 之外的 Matmul、MatmulBias 与 View，其余 op（路由、MoE、注意力、norm、EP、保存）一律照跑，所以 MoE 层与 Gemma 的 post-norm 块自动保留 down。被跳过的 matmul 像 `dispatch_matmul` 一样消耗 FP8 输入预量化标志（gate 投影除外），之后的 matmul 不会把这一层的缓冲当作已量化。FP8 delayed scaling 下不跳过任何 op（recipe 每次 matmul 都记录 amax；另开 T131 时例外，见下文）；fp8-hybrid 配方不论 `fp8_amax_history_len` 都建 FP8 scaling 状态（`dsl_run_state.cpp`，`has_fp8_delayed_scaling()` 因此为真），所以 T31 对每个 fp8-hybrid 运行（`qwen3-lora-fp8.yaml`，QLoRA 的 `qwen3-lora-qfp8.yaml`、`qwen3-lora-qfp4.yaml`、`qwen3-lora-qbnb.yaml`，以及同样是 `recipe: fp8-hybrid` 的 `qwen3-lora-nvfp4.yaml`）都不起作用、也不打印 trace 行，只在 bf16 与 nvfp4 配方下生效。`SUROGATE_FORK_REPLAY_DCE_TRACE=1` 在每次回放时向 stderr 打印 `[fork-replay-dce] layer=<L> skipped=<k> of <n> ops`。roadmap 附带的 LN1 回放改动（不超过 0.2%）没有做。
 
 估计（不是测量）：Qwen3-0.6B 每 token 每层少 3.15M 次乘加（down GEMM，C=1024、C_ff=3072），Qwen3-8B 少 50.3M 次（C=4096、C_ff=12288），另加 rank 16 的 LoRA-down；roadmap 估计步 FLOPs 分别 −5.2% 与 −8.1%。每个回放层的 base GEMM 从 4 个变为 3 个。`dispatch_matmul` 在同一次调用里执行 down 投影的 LoRA（`apply_lora_forward_payload` → `apply_lora_contribution`），所以 LoRA 挂在 `down_proj` 上时，每个回放层还少两次 LoRA GEMM（x·A 与 (x·A)·B；设了 `SUROGATE_ENABLE_LORA_B_SMALL_RANK` 时第二次可能是小 rank 专用 kernel，`lora_dropout` 大于 0 时另少一个 dropout kernel）。
+
+### FP8 delayed scaling 下的回放掩码（T131）
+
+做什么：`SUROGATE_FORK_REPLAY_DCE_FP8_DELAYED=1`（默认关闭，每个进程读一次，必须同时设 `SUROGATE_FORK_REPLAY_DCE=1`）让 T31 的掩码在 FP8 delayed scaling 下也生效，也就是在每个 fp8-hybrid 运行（`qwen3-lora-fp8.yaml` 及 QLoRA 的各配置）里。重计算开启时，回放不再跑稠密块中没人读的 down GEMM、它的 E4M3 输入量化、它的 view 和挂在 `down_proj` 上的两个 LoRA GEMM。
+
+为什么以前不跳：delayed scaling 下 `FP8HybridRecipe::forward_matmul` 用历史 scale 量化 matmul 的输入，并把这次输入的 absmax 并入 `recorded_amaxes[q]`（q 是这一层这个投影的 quantizer 编号，down 投影是 `FWD_SWIGLU`）。跳过 matmul 就少了一次记录。为什么少这一次不改变结果（读代码的结论）：
+
+- 记录是取最大值：`quantize_with_delayed_scale_kernel` 经 `handle_absmax_reduction` 对 float 的位做无符号 `atomicMax`，同一个值再并一次不变（max(a, a) = a）。
+- `GraphExecutor::begin_step` 只在 micro step 0 把记录清零；只有优化器步里的 `delayed_scaling_update` 读这些记录并更新 scale。一个层的前向与它的回放之间，scale 不变、记录不被读。
+- 回放量化的是前向的同一份数据（重计算的约定），所以它写的是前向已经写过的值。delayed scaling 下 SwiGLU、融合 gate/up 与融合残差 norm 都不预量化（它们的条件要求 `!has_fp8_delayed_scaling()`），量化在 down matmul 里面，随它一起去掉；反向不读 FP8 前向缓冲（`fp8_forward_quants()` 只在前向 op 里用）。
+
+逐 op 的检查：每个可跳过的 op 先按 `fp8_quantizer_index` 算出它会记录的编号；只有同一层里在前向中运行过的某个 op 记录同一个编号时，它才可以跳过，否则它的记录会是这一步唯一的一次，它照跑（`replay_live_mask.h` 的 `delayed_prunable`，在活性传播之前生效，所以它读的输入也保持活着）。前向是否运行过一个 op 按前向的 `required_mask` 判断；前向只覆盖图的一段（dispatch-PP 的 `mFwdOpLo`/`mFwdOpHi`）时整层照跑。在今天的图上前向运行每个 op，这一检查不会留下任何 op，它防的是以后前向与回放运行的 op 不同。
+
+是否逐位相同：按读代码的结论，loss、梯度、amax 历史与 scale 逐位相同，前提是回放的输入与前向逐位相同（T31 与 T130 依赖的同一个重计算约定）。如果某个配方下回放与前向不是逐位相同，上游的回放会把 max(a, a′) 并进记录，打开开关后记录变成 a，之后的 scale 可能变：那时就不是逐位相同类，开关保持关闭。
+
+显存：不变（不分配东西）。速度：只少做事，不会变慢。
+
+日志：第一次在 delayed scaling 下用掩码时向 stderr 打印一行 `[fork T131] replay DCE under FP8 delayed scaling: on (a skipped matmul's amax record repeats the forward's)`；`SUROGATE_FORK_REPLAY_DCE_TRACE=1` 照旧每层打印 `[fork-replay-dce] layer=<L> skipped=<k> of <n> ops`。错误的值在建 GraphExecutor 时（`init_compiled_execution` 的第一句，第一次前向之前）抛出 `std::invalid_argument`：不是 `0`、`1` 或空，或者设了 `1` 而没有设 `SUROGATE_FORK_REPLAY_DCE=1`。不开重计算、从不回放的运行也在这里被拒绝。两个变量都不设时与上游完全相同。
+
+估计（不是测量，待 RTX 5090 实测）：Qwen3-8B（36 层，C=4096，C_ff=12288），每个 micro-step 4096 个 token，重计算开启。回放里的 down GEMM 是 2 × 4096 × 4096 × 12288 × 36 = 14.8 TFLOP，在 650–830 TFLOPS 的持续 FP8 速率下约 17.9–22.8 ms；再加上旁边的访存：down 输入的 E4M3 量化（每层读 100.7 MB BF16、写 50.3 MB）、LoRA-down 再读一遍同一个 BF16 输入（100.7 MB）、LoRA-B 累加进 4096 × 4096 的 BF16 输出（读写约 67 MB），每层约 320 MB，每个 micro-step 约 11.5 GB，按 1.5–1.6 TB/s 的有效带宽约 7–7.7 ms（量化约 3.4 ms，LoRA-down 读约 2.2 ms，LoRA-B 读改写约 1.5 ms），记作 6–8 ms。合计每个 micro-step 约少 24–31 ms，约 5–8%。没有 FP8 权重缓存、每次调用都量化冻结权重时，还少每层一次 down 权重的量化（约 0.25 GB 流量）。T130 在 FP8 配方下不起作用，所以 fp8-hybrid 下每个回放层都有这一项。
+
+**本机检查**：`fork/dev test patches -k replay_dce_fp8_delayed`。探针把 fork 头文件编译成主机 C++，对一个 fp8-hybrid 的 Qwen3 稠密层（融合 gate/up + SwiGLU）打印回放的 op 表：只开 T31 时每个 op 都跑，开 T131 后 down 与它的 view 被跳过，被跳过的 op 的 quantizer 编号是前向记录的编号的子集；只有回放才会记录的编号让那个 op 和喂它的 view 照跑；开关的解析与报错。另一部分在 Python 里按位模拟记录（无符号最大值）与历史更新，按真实顺序（micro step 0 清零、前向各层、反向逆序回放、GA 个 micro step、优化器步）比较有无回放记录：amax 历史与 scale 逐位相同；回放输入与前向不同时则不同。其余是对上游代码的 pin，包括 `init_compiled_execution` 的第一句是开关检查；探针也确认只调用这个检查（不回放）时错误的值同样被拒绝。`compiled_ops_execute.cpp` 与 `graph_executor.cpp` 用 surogate-common 的编译命令编译通过；没有在 GPU 上运行过。
+
+**在 RTX 5090 上验证（待做）**：`examples/sft/qwen3/qwen3-lora-fp8.yaml` 改为 `model: Qwen/Qwen3-8B`、`max_steps: 50`、`save_steps: 50`，`recompute` 保持默认。同一构建跑两次：A 设 `SUROGATE_FORK_REPLAY_DCE=1`，B 再加 `SUROGATE_FORK_REPLAY_DCE_FP8_DELAYED=1`；B 先加 `SUROGATE_FORK_REPLAY_DCE_TRACE=1` 跑 2 步。
+
+- 生效：B 的日志有 `[fork T131]` 那一行，每个回放层打印 `skipped=2`；A 不打印 trace 行。打印 `skipped=0` 说明这个模型的反向读了 `mlp_down`，记录下来。
+- 数值：50 步的 loss 与梯度范数逐位相同，第 50 步 adapter 权重的 sha256 相同。不相同就否定“逐位相同”（最可能的原因是回放与前向不逐位相同，scale 因此变了），开关保持关闭。
+- 速度：`nsys stats --report cuda_gpu_kern_sum` 中，B 每个 micro-step 少 36 次 FP8 GEMM、36 次 `quantize_with_delayed_scale_kernel` 和挂在 `down_proj` 上的 72 次 LoRA GEMM；50 步 tok/s 中位数快 4% 以上，步时间每个 micro-step 少 25 ms 上下。变慢则否定；快得少于 2% 说明 FP8 GEMM 在这张卡上比估计的快很多或回放不在关键路径上，记录下来。
+- 显存：`debug_memory_breakdown` 的峰值在 ±1% 内。
 
 ### 本机检查
 
@@ -140,7 +171,7 @@ T30，M10 一类模型：在 `examples/sft/lfm2/lfm25-lora-bf16.yaml` 的基础�
 - 速度：`nsys profile` 一个预热后的 micro-step，`nsys stats --report cuda_gpu_mem_size_sum`：Device-to-Device 字节数应少约 2 × 0.47 GB × 层数；步时不得变慢（50 步 tok/s 中位数，在 ±1% 内或更快）。
 - 原来放不下的形状：默认 OOM 的 BT 在打开开关后能否跑完 20 步。
 
-T31，稠密 LoRA：`examples/sft/qwen3/qwen3-lora-bf16.yaml`（Qwen3-0.6B）与改为 `model: Qwen/Qwen3-8B` 的同一配置，再加 `qwen3-lora-fp4.yaml`（`recipe: nvfp4`）；fp8-hybrid 的配置（`qwen3-lora-fp8.yaml`、`qwen3-lora-qfp8.yaml`）不在其中，T31 在那里不起作用（见上）；每个配置 `max_steps: 50`、`save_steps: 50`，同一构建不设与设 `SUROGATE_FORK_REPLAY_DCE=1` 各跑一次。
+T31，稠密 LoRA：`examples/sft/qwen3/qwen3-lora-bf16.yaml`（Qwen3-0.6B）与改为 `model: Qwen/Qwen3-8B` 的同一配置，再加 `qwen3-lora-fp4.yaml`（`recipe: nvfp4`）；fp8-hybrid 的配置（`qwen3-lora-fp8.yaml`、`qwen3-lora-qfp8.yaml`）不在其中，T31 单独在那里不起作用（见上；那里的检查见 T131）；每个配置 `max_steps: 50`、`save_steps: 50`，同一构建不设与设 `SUROGATE_FORK_REPLAY_DCE=1` 各跑一次。
 
 - 生效：先设 `SUROGATE_FORK_REPLAY_DCE=1 SUROGATE_FORK_REPLAY_DCE_TRACE=1` 跑 2 步，每个回放层应打印 `skipped=2`（down matmul 与它的 view）；打印 `skipped=0` 说明反向确实读了 `mlp_down`，这一项对该模型没有收益，记录下来。
 - 数值：50 步的 loss 与梯度范数逐位相同，第 50 步 adapter 权重的 sha256 相同（fp4 也要求逐位相同；不相同就否定该配置下的“逐位相同”）。
@@ -3540,3 +3571,54 @@ python3 -I fork/patches/bench/serve_greedy_diff.py diff off.jsonl on.jsonl
 ```
 
 确认：第 1 步 `KV capacity … resolved=` 增加约 1.125 GiB 换算的 token（27B FP8 KV 约 36k），`graphs=` 的实测不超过预留，引擎正常启动；第 2 步每行的 ms 在 30 ms 以内，条目未命中占轮数的比例与模拟同一量级（模拟是开环 Poisson 负载，0.9%；这里是 100 个用户的闭环负载，只比较量级）；第 3 步 `diff` 退出码为 0；第 4 步生成 tok/s 下降不超过 1%。A 侧（不设开关）在这些设置下仍拒绝启动时，那是默认预留本身的问题，不是 T136 的结果，比较不成立，先查 T67-s27b-nvfp4。否定：B 侧 K = 32 时拒绝启动而 A 侧能启动（每 lane 预留里不随个数变化的部分很大，单个条目的界不够，要先量出那部分再决定）、未命中超过 30 ms 或 tok/s 下降超过 1%（把 K 调大或不用）、`diff` 不为 0（缺陷）。
+
+## 回放直接用前向保留的 qkv、注意力输出投影与 gate/up（ledger T130）
+
+ledger T130，开关 `SUROGATE_FORK_KEEP_GEMM=1`（也认 `on`），默认不设（`0`、`off` 同样是关，上游的路径；每个进程读一次；别的取值在第一次前向开始时（`fork_keep_gemm_prepare` 里）抛出 `std::invalid_argument`，消息里写出变量名）。余量 `SUROGATE_FORK_KEEP_GEMM_MARGIN_MIB`，默认 max(2 GiB, 卡的 6%)（T93、T117 的规则），不是 MiB 整数时在定计划时抛出；不定计划的运行（没有 LoRA、FP8 配方等不起作用的情况）不会读它，写错也不报。来源：性能分析的工作包 P04（想法 N3i-1，以及 N2i-1 的一部分，见下面“没有做的部分”）。
+
+### 做什么，为什么
+
+重计算开启时，`qkv`、`att_out` 与融合 gate/up 的输出 `up` 的共享策略是 `when_recomputed`（`surogate/dsl/modules/attention.py`、`mlp.py`，测试 pin 住），所以 `replay_layer_forward` 在每层反向之前重跑稠密层四个冻结 GEMM 中的三个（T31 已经去掉了没人读的 down GEMM），连同它们的 LoRA 前向。Qwen3-0.6B 一行 32k：2 × 12.58M 参数 × 28 层 × 32,768 token = 2.31e13 FLOP/行（估计）。T117 只保留注意力输出与 LSE，T31 只去掉死的 GEMM，这三个 GEMM 的输出是活的，两者都不处理。
+
+开关打开时，第一次训练前向开始之前、在任何捕获之外（`GraphExecutor::execute_forward` 在权重缓存预热之后调用 `fork_keep_gemm_prepare`）先定一个保留计划（`fork/native/include/surogate_fork/keep_gemm.h`）：前向图中每个可以保留的 matmul（普通的 qkv、att_out、up matmul，以及生产融合 `matmul_swiglu` 的 `up` 输出）是一个候选，按“每保留一字节省下的 GEMM FLOP”（2 × 输入特征数 ÷ 元素字节）从大到小贪心地放进预算，相同时按层、再按投影的顺序；放不下的跳过，较小的仍然试。预算 = 当时的空闲显存 − 余量 − T117 可以保留时它的槽（注意力前向每字节值得更多，先留给它）。Qwen3-0.6B 一行 32k、预算 16.75 GiB 时：28 层的 att_out 全部（输入 2048，每层 64 MiB，共 1.75 GiB），再是第 0–23 层的 qkv 与 gate/up（输入 1024，每层 256 + 384 MiB，共 15 GiB），去掉回放 GEMM FLOP 的 88%（2.03e13）。日志打印一行计划：`[fork T130] keep GEMM: plan keeps N of M projection outputs, X MiB (free …, margin …, reserved for T117 …, T=…)`。
+
+计划中的每个槽也在这一步 `cudaMalloc`，前提是分配之后空闲显存仍不少于余量（不够时打印 `not kept`，照旧重算，之后不再尝试）；之后每次即时的训练前向之前，这一步只给变大了的形状换块（被捕获用过的块不换），已经放得下的块不碰（`prepare_needs_block`）：交给 `Book::slot_for_record` 会把记录标成无效，而之后被捕获的 split-attention 分段重放时只在显卡上复制、不经过主机的记录，没有人再把它标回有效，从第二步起每个恢复都会落空（结果仍然相同，收益却没了，日志也不说）。之后 `dispatch_matmul` 与 `dispatch_matmul_swiglu` 在 GEMM 与 LoRA slice 之后把计划中的输出复制进它自己的槽。槽按（层，投影，序号）区分：序号是这个 op 在同一层、同一投影类型的可保留 matmul 中按图顺序的位置。Qwen3.5/3.6 的全注意力层有分开的 q、k、v 三个投影，线性注意力层有 `lin_in_proj_qkv` 与 `lin_in_proj_z`，它们都标成 `MatmulOp::QKV`；每个都有自己的槽，回放时每个 op 拿到的是它自己前向写的块（以前按（层，投影）只有一个槽时，k 与 v 大小相同，回放会把 V 当成 K，梯度错而不报错）。回放时 `replay_layer_forward` 在每个 op 之前调用 `fork_keep_gemm_restore`：槽里是这一层这次前向的记录时，把指向槽的张量存为这个 op 的输出（零复制：回放后面的 op 与反向都直接读槽），并像 `dispatch_matmul` 那样把这一层的 block 激活槽指过去，然后跳过这个 op（不跑 GEMM，也不跑 LoRA 前向）。融合的 `matmul_swiglu` 只保留 `up`，激活用 `dispatch_matmul_swiglu` 里同一个 `swiglu_forward` 调用、同样的形状从槽重建。回放的 persist 一步不再复制指向槽的已保存张量（`fork_keep_gemm_owns`）：槽只会被下一次训练前向改写，那时这一层的反向早已结束。
+
+槽的记账与 graph 规则就是 T117 的 `Book`（`keep_attention.h`），索引是（层 × 3 + 投影）× 8 + 序号：评估前向只让记录失效（下一次训练前向怎样让它重新有效见下一段）；捕获走到记录点却没有记录（包括计划还不存在时的捕获）的输出在这次运行里不再保留（日志打印一次）；捕获里写进已有的块是允许的，捕获用过的块不搬家。因为槽在前向开始之前就已分配，matmul 在捕获中运行也能记录：打包长文档（行内有文档边界）且开着 CUDA graph 时，`train_step_graphed` 的预热前向走 split-attention 模式，matmul 所在的分段在第一次执行时就被捕获（只有 FlashAttention 与捕获不安全的 op 即时运行），之后的整步捕获也在捕获中运行这些 matmul；两者都写进准备好的槽。以前计划与分配放在第一次记录时，这种配置下第一次记录就在捕获中，所有输出都被标成不再保留，开关不起作用。仍然一个也不保留的情况：第一次训练前向本身就在整步捕获里（之前没有即时的前向）；行长在捕获过的块之上变大时，那些输出在这次运行里不再保留。
+
+评估与打分前向夹在训练前向之间：split-attention 模式下训练前向的 matmul 在被捕获的分段里重放，不经过主机的记录，反向却是即时的，每个恢复都在主机上查 `valid`。一次没有文档边界的评估（不分段，主机的记录照常运行，`eval_forward`）或一次关掉保存的打分前向（`compute_logprobs`，即时，`forward_without_record`）会把 `valid` 清掉；以前之后没有任何主机代码再把它设回去，这次运行剩下的每个恢复都落空（结果相同，收益没了，日志也不说）。现在 `Store` 按 graph 缓存（split-attention 分段、整段前向 graph）记下每个槽的 op 最近一次被捕获时做了什么（`Captures`）：训练前向的记录复制进了槽（Writes），或者没有复制（Skips，例如评估捕获了这些分段）。捕获总会运行主机代码，graph 只在捕获之后重放，所以这份记录总是最新的。准备步骤在每次训练前向之前按这次前向要走的缓存（`mSplitAttentionGraphs`）处理放得下的块（`keep_gemm.h` 的 `rearm`）：Writes 且块被捕获用过、没有被标成不再保留、上次记录的字节数相同时，把记录标成有效（这次前向的重放会在反向之前改写它）；Skips 时标成无效（重放不复制，块里是更早的前向；以前这种情况下恢复会读到上一步的块）；否则不动。这次前向若即时运行或重新捕获，主机的记录随后照常设 `valid`。Skips 本身不会自己消失：这些 graph 由训练与评估共用，只在不存在时捕获，`GraphExecutor` 只在 B 或 T 变化时重置（`mGraphB` 从 0 开始，所以第一次没有文档边界的前向会把所有 graph 重置一次）。如果评估先于训练碰到第一行没有文档边界的数据，这次重置会毁掉训练捕获的分段，评估随后捕获整段前向 graph 与新的分段（Skips），训练从此重放它们，这次运行剩下的每个恢复都落空（结果仍然相同，收益没了）。所以训练前向在 `GraphExecutor` 决定是否捕获之前（在 B/T 的重置检查之前、准备步骤之前）先调用 `fork_keep_gemm_recapture`：这次前向要重放的缓存（分段；或整段 graph 已存在时的整段前向）被评估捕获过（`Captures` 的 foreign 标记，只有不记录的前向在捕获中设它），并且有一个计划保留的槽在那里是 Skips 时（`keep_gemm.h` 的 `wants_recapture`），返回真，`GraphExecutor` 调用上游的 `reset_cuda_graphs()`（与 B/T 变化时的重置相同），`Captures` 全部清空，这次训练前向带着记录重新捕获。代价是一次重新捕获（前向与反向的 graph），每次对应一次评估的捕获；训练前向自己的捕获从不设 foreign，所以不会每步都重捕获。日志打印一次 `[fork T130] keep GEMM: the … graph this training forward would replay was captured by an evaluation …; its CUDA graphs are dropped and captured again by this forward (logged once)`。之后仍遇到 Skips 时（只剩没有重放的情况）日志打印一次 `[fork T130] keep GEMM: layer N …: the forward graph this training forward replays was captured by a forward that does not record …`，这些输出在这次前向里重算。dispatch-PP 的分段执行（`force_linear`）不做这两步。
+
+在 LoRA 运行里用基座模型打分（`compute_logprobs` 且 `use_lora=false`）时，这一次前向会把 LoRA 状态摘掉；准备步骤先按请求判断是不是训练前向，不是就直接返回，所以不会打印 `off in this run: no LoRA` 一行。
+
+### 结果是否相同
+
+逐位相同，前提与 T117 相同（重计算的约定）：回放的 GEMM 用前向的输入、同样的 kernel 重新算这些输出，保留的字节就是它会算出的字节；LoRA 的反向从保存的输入重新算 x·A（`backward_lora_layer`），跳过的 LoRA 前向没有留下后面要读的东西；dropout 的种子只取决于层、目标与 micro-step。cuBLASLt 在前向与回放中为同一形状选了不同算法时，回放本来就不逐位重现前向，这时反向读到的是前向自己的字节。
+
+不起作用（上游路径）：`recompute: false`、sequence chunk、MoE rollout parity、FP8 或 FP4 的前向配方（它们在 GEMM 里量化并记录 amax，所以 fp8-hybrid 的 Qwen3-8B 不受影响）、FP8 delayed scaling、有权重管理器（offload、streaming、分片）、tiled MLP、带 bias 的 matmul、单独的 gate 投影、分组（MoE）LoRA slice、后面不跟反向的前向。没有 LoRA 的全量微调也不起作用（日志打印一行 `[fork T130] keep GEMM: off in this run: no LoRA …`）：优化器状态（AdamW 每个参数 8 字节，Qwen3-0.6B 约 4.5 GiB）在第一个优化器步才分配（即时路径在 `step()` 里，`train_step_graphed` 在预热之后），反向的跨层缓冲也在第一次反向时才定大小，都在 T130 分配槽之后；槽把空闲显存填到余量（默认 2 GiB），全量微调会在第一个优化器步 OOM。LoRA 的优化器状态很小，分析与卡上实验也都是 LoRA。
+
+### 显存与收益（估计，未在 RTX 5090 上测量）
+
+显存：多出保留的输出（上面的 16.75 GiB 是 0.6B 一行 32k 时的上限；实际按空闲显存与余量定）。这些槽在第一次前向之前分配，比 T121 按空闲显存决定常驻梯度层数要早；T121 的日志会写出 T130 的槽占了多少 MiB，要给常驻梯度留地方时调大 `SUROGATE_FORK_KEEP_GEMM_MARGIN_MIB`。第一次前向之后才分配的东西（LoRA 的优化器状态、反向的跨层缓冲）要放进余量里；全量微调的优化器状态放不下，所以没有 LoRA 时开关不起作用（见上）。T100 的 micro-batch 规划在开关打开、有 LoRA、重计算开着时保持配置的拆分而不探测：探测的预热前向也会先把槽分配到余量，每个候选量到的空闲显存只是这个余量。分析给的配置 B（T117 + T115 + T31 + T107）峰值约 10.5–11 GiB，加上之后约 27–27.5 GiB。回放的临时显存不变：恢复时仍按原样为保留的输出取一次输出张量（随后指向槽），融合 op 的 SwiGLU 激活也照样分配并从槽重建，所以这里不省回放的临时缓冲。
+
+时间：去掉的 2.03e13 FLOP 在 190–215 TF/s 下约 0.095–0.107 s/行，加上 rank-16 LoRA 前向的 slice 约 0.01–0.02 s；前向一侧的复制（16.75 GiB 读一次写一次，约 36 GB）在 1.5–1.6 TB/s 下约 0.022–0.024 s 要扣掉（让 GEMM 直接写进槽需要缓冲计划里按层的共享策略，没有做）。净收益约 0.07–0.10 s/行，是配置 B（2.31–3.35 s/行）的 2–4%。这是按 FLOP 与带宽的估计，待 RTX 5090 实测。
+
+### 没有做的部分
+
+工作包里 N2 的部分（fp8-hybrid 的 Qwen3-8B LoRA：按层选“回放 / 精简保存 / 完整保存”、精简集合在反向里用前向的 kernel 重建两个 RMSNorm 与 SwiGLU、计划在第一次捕获之前写进缓冲计划）没有做：它需要在上游的缓冲计划里引入按层的共享策略、在反向中加 norm 与 SwiGLU 的重建 op，并且要在 FP8 配方上逐配方核对量化与 amax，改动面远大于这里，没有 GPU 无法验证。按 FLOP 的估计（−65 到 −115 ms/micro-step，分析的数字）记在这里供以后参考。
+
+### 本机检查
+
+- `fork/patches/tests/native/test_keep_gemm.py`（`fork/dev test patches`，不需要 GPU）：用主机编译器编译 `keep_gemm.h` 与 T117 的 `keep_attention.h`，检查开关与余量拒绝错误取值；哪些 op 可以保留；贪心计划在一组预算上从不超出预算、预算变大不会保留得更少、att_out 先于 qkv/up；0.6B 一行 32k、16.75 GiB 时恰好是 28 层 att_out 加 24 层 qkv + gate/up、去掉 88% 的 2.31e13 FLOP；按真实顺序的一次运行（前向按图的顺序记录、回放按反向顺序恰好恢复计划中的输出、评估使记录失效、下一次前向重新记录、计划之前的捕获使之不再保留、被拒绝的分配不再尝试）；一层里同一投影类型的几个 matmul（Qwen3.5 的 q、k、v 与 `lin_in_proj_qkv`/`lin_in_proj_z`）各有一个槽，回放时每个 op 读到的是它自己前向写的块（用带标记的主机块检查）；打包长文档开着 CUDA graph 时的真实顺序（前向之前的准备步骤在捕获之外分配，第一次记录在被捕获的分段里，回放也在捕获里，两步），以及没有准备步骤时同样的顺序使所有输出不再保留；之后两步在每次前向之前跑准备步骤、分段只在显卡上重放（不调用主机的记录），恢复仍然成功（准备步骤若把放得下的块交给 Book，这里失败）；评估与打分前向夹在分段重放的训练前向之间的真实顺序（有 `rearm` 时之后每个恢复都命中并读到这一步的块，没有时一个也不命中；训练前向重放评估捕获的分段时不恢复，没有 `rearm` 时恢复的是上一步的块）；`GraphExecutor` 共用 graph 的真实规则（`mGraphB` 从 0 开始的第一次重置、只在不存在时捕获）下训练与评估交替的顺序：评估先碰到没有文档边界的一行（`Td Td Td Ed En Ed Td×6`）时，没有重新捕获只有前 3 步命中，有时 9 步全部命中、只重置一次；4000 个随机顺序里从不恢复过期的块，有重新捕获时每个训练前向都恢复全部保留的输出，重置次数不超过评估捕获的次数；以及 `graph_executor.cpp` 里重新捕获调用的位置（在两条路径的决定之后、B/T 重置、捕获决定与准备步骤之前）；全量微调时 `run_allows` 为假；准备步骤先按请求返回，再查 LoRA。`test_micro_batch_auto.py::test_kept_projections_keep_the_split` 检查 T100 在开关打开时保持拆分，关、重计算关、全量微调时不受影响。另外 pin 住 `matmul.cpp`、`matmul_swiglu.cpp`、`compiled_ops_execute.cpp`、`compiled_ops.h`、`graph_executor.cpp`（准备调用在即时分支的预热之后、op 运行或被捕获之前）与 CMake 中的改动位置，三个输出的共享策略，Qwen3.5 投影都映射到 `MatmulOp::QKV` 这一前提，以及 T121 的空闲显存提示里写出 T130 的槽。
+- 用 `compile_commands.json` 的真实命令编译了 `keep_gemm_dispatch.cpp`、`matmul.cpp`、`matmul_swiglu.cpp`、`compiled_ops_execute.cpp`，修正之后又编译了 `keep_gemm_dispatch.cpp`、`graph_executor.cpp` 与 `cpu_grad_store_fork.cpp`（都通过）；加上重新捕获之后再用真实命令对 `keep_gemm_dispatch.cpp` 与 `graph_executor.cpp` 做了语法检查（`-fsyntax-only`）。没有链接整个库，也没有在 GPU 上运行。
+
+### RTX 5090 上的测量
+
+```bash
+# 长文档 LoRA（与 T117-long 相同的 longdoc-sft 配置：Qwen3-0.6B，sequence_len 32768，recompute 默认），两侧都开 T117。
+fork/dev card run --ids T130-long --inputs card-inputs.toml
+# 手动：同一配置跑两次，只差 SUROGATE_FORK_KEEP_GEMM。
+SUROGATE_FORK_KEEP_ATTENTION=auto surogate sft config.yaml
+SUROGATE_FORK_KEEP_ATTENTION=auto SUROGATE_FORK_KEEP_GEMM=1 surogate sft config.yaml
+```
+
+确认：30 步的 loss 与梯度范数逐位相同；日志有 `[fork T130] keep GEMM: plan keeps` 一行（在第一个 split-attention 分段被捕获之前打印），没有 `ran inside a CUDA graph capture` 一行、`off in this run` 一行与 `captured by a forward that does not record` 一行（卡上实验用 `b_reject` 自动检查；`captured again by this forward` 一行可以出现，表示评估捕获的 graph 被训练重新捕获了一次）；步时间在噪声之外短于只开 T117（估计 2–4%）；显存峰值多出计划的 MiB 而不 OOM。否定：loss 不逐位相同（回放没有重现前向的 GEMM，或这一配方不该开）；或步时间不变短、变长（复制的代价超过省下的 GEMM）。日志有捕获那一行时开关在这次运行里没有起作用，结论无效而不是否定。

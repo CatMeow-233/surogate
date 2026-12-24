@@ -351,6 +351,19 @@ def test_kept_attention_keeps_the_split(monkeypatch):
         assert not any("KEEP_ATTENTION" in r for r in mba.blockers(cfg, {"SUROGATE_FORK_KEEP_ATTENTION": value}))
 
 
+def test_kept_projections_keep_the_split(monkeypatch):
+    # T130 plans and allocates its slots down to its margin (T100's default) before the probes' first forward.
+    table = {(b, True): (1.0 / b, 20 * GIB) for b in (2, 4, 8, 16)}
+    for value in ("1", "on"):
+        decision, fake, *_ = plan(config(), table, monkeypatch, SUROGATE_FORK_KEEP_GEMM=value)
+        assert decision.candidate.k == 1 and "SUROGATE_FORK_KEEP_GEMM" in decision.reason and fake.built == []
+    # inert: off or unset, recompute off, a full fine-tune (T130 is off without LoRA)
+    for value, recompute, lora in (("0", True, True), ("off", True, True), ("", True, True), ("1", False, True),
+                                   ("1", True, False)):
+        cfg = config(recompute=recompute, lora=lora)
+        assert not any("KEEP_GEMM" in r for r in mba.blockers(cfg, {"SUROGATE_FORK_KEEP_GEMM": value}))
+
+
 @pytest.mark.parametrize("override, text", [
     (dict(gradient_accumulation_steps=1), "nothing to trade"),
     (dict(parallelism="dispatch_pp"), "dispatch_pp"),

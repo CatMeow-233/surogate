@@ -80,6 +80,9 @@ class Kernels;
 namespace surogate_fork::keep_attention {  // fork ledger T117 (fork/native/include/surogate_fork/keep_attention.h)
 class Store;
 }  // namespace surogate_fork::keep_attention
+namespace surogate_fork::keep_gemm {  // fork ledger T130 (fork/native/include/surogate_fork/keep_gemm.h)
+class Store;
+}  // namespace surogate_fork::keep_gemm
 
 namespace dsl {
 
@@ -218,6 +221,9 @@ public:
 
     void set_recompute_fn(std::function<void(int, long, long, bool)> fn);
     void set_recompute_enabled(bool enabled);
+    // fork ledger T130: plan and slots before a forward, outside any capture (fork/native/src/keep_gemm_dispatch.cpp)
+    void fork_keep_gemm_prepare(const CompiledGraph& graph, long T);
+    bool fork_keep_gemm_recapture(const CompiledGraph& graph, long T, bool split, bool full_replays);
     void set_recompute_use_graphs(bool enabled) {
         mRecomputeUseGraphs = enabled;
     }
@@ -964,6 +970,11 @@ private:
     std::shared_ptr<surogate_fork::keep_attention::Store> mForkKeepAttention;
     bool fork_keep_attention_restore(int layer_idx, Tensor& out, Tensor& lse, bool has_sinks);
     void fork_keep_attention_record(int layer_idx, const Tensor& out, const Tensor& lse, bool has_sinks);
+    // fork ledger T130: projection outputs kept for the replay (fork/native/src/keep_gemm_dispatch.cpp)
+    std::shared_ptr<surogate_fork::keep_gemm::Store> mForkKeepGemm;
+    void fork_keep_gemm_record(const CompiledOp& op, const Tensor& out);
+    bool fork_keep_gemm_restore(const CompiledOp& op);
+    bool fork_keep_gemm_owns(const std::byte* ptr) const;
     std::unordered_map<std::string, MoEFP8WeightCacheEntry>* mMoEFP8Cache = nullptr;
     std::size_t mMoEFP8CacheBytes = 0;
     std::optional<std::size_t> mMoEFP8CacheBudgetBytes;

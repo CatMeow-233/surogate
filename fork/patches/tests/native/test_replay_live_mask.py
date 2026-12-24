@@ -296,8 +296,10 @@ def test_the_replay_loop_uses_the_mask():
                  "return s != TensorSlot::Mapped && s != TensorSlot::Saved && s != TensorSlot::Parameter;"):
         assert line in mask, line
     replay = body(REPLAY, r"void CompiledExecutor::replay_layer_forward\(")
-    assert ("if (surogate_fork::replay_live_mask::enabled() && !mRunState.has_fp8_delayed_scaling()) { "
-            "fork_live = &fork_replay_live_mask(fwd_graph, saved_graph, mSaveList, layer_idx);") in replay
+    # Without FP8 delayed scaling the mask is used whenever T31 is on (T131 adds the delayed-scaling branch).
+    assert ("if (surogate_fork::replay_live_mask::active(mRunState.has_fp8_delayed_scaling())) { "
+            "if (!mRunState.has_fp8_delayed_scaling()) { "
+            "fork_live = &fork_replay_live_mask(fwd_graph, saved_graph, mSaveList, layer_idx); }") in replay
     # The skip comes after the loss-op skip and before the tile-group dispatch and the op call.
     skip = replay.index("if (fork_live && idx - start < fork_live->size() && !(*fork_live)[idx - start]) {")
     assert replay.index("op.type == CompiledOpType::FusedLMHeadLoss") < skip < replay.index(

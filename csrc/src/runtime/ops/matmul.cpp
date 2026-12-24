@@ -597,6 +597,7 @@ void CompiledExecutor::dispatch_matmul(const CompiledOp& op, const modules::Forw
     if (!op.attrs.lora_slices.empty() && !after_produce_payload.lora_applied) {
         apply_lora_forward_payload(&lora_apply_ctx);
     }
+    fork_keep_gemm_record(op, out);  // fork ledger T130: no-op unless switched on
 }
 
 void CompiledExecutor::dispatch_matmul_backward(const CompiledOp& op, const modules::BackwardHook* hook) {

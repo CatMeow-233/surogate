@@ -59,10 +59,14 @@ namespace {
 
 // fork T31: the ops of layer `layer` that replay must run (surogate_fork/replay_live_mask.h). Prunable are
 // dense matmuls and views outside MLP tile groups; every other op always runs.
+// fork ledger T131: `recorded_by` (non-null under FP8 delayed scaling) gives the quantizer index an op's amax record
+// uses; an op whose record no op of the layer's forward writes stays (replay_live_mask::delayed_prunable).
+template <class RecordedBy = std::nullptr_t>
 const std::vector<char>& fork_replay_live_mask(const CompiledGraph& fwd,
                                                const CompiledGraph* bwd,
                                                const std::vector<std::string>* save_list,
-                                               int layer) {
+                                               int layer,
+                                               RecordedBy recorded_by = nullptr) {
     thread_local surogate_fork::replay_live_mask::Cache cache;
     auto for_each_tid = [&fwd](const std::string& name, const auto& mark) {
         mark(fwd.find_tensor_id(name));
@@ -82,7 +86,21 @@ const std::vector<char>& fork_replay_live_mask(const CompiledGraph& fwd,
         }
         return true;
     };
-    return cache.mask(fwd, bwd, save_list, static_cast<std::size_t>(layer), for_each_tid, is_block_slot, prunable);
+    if constexpr (!std::is_same_v<RecordedBy, std::nullptr_t>) {
+        // fork ledger T131: its own cache (other prunable set); the forward runs op i unless required_mask drops it.
+        thread_local surogate_fork::replay_live_mask::Cache delayed_cache;
+        const auto L = static_cast<std::size_t>(layer);
+        const std::size_t lo = L < fwd.layer_start_indices.size() ? fwd.layer_start_indices[L] : 0;
+        const std::size_t hi = L < fwd.layer_end_indices.size() ? std::min(fwd.layer_end_indices[L], fwd.ops.size()) : 0;
+        auto ran_in_forward = [&fwd](std::size_t i) {
+            return fwd.required_mask.empty() || (i < fwd.required_mask.size() && fwd.required_mask[i]);
+        };
+        return delayed_cache.mask(fwd, bwd, save_list, L, for_each_tid, is_block_slot,
+                                  surogate_fork::replay_live_mask::delayed_prunable(lo, hi, prunable, recorded_by,
+                                                                                    ran_in_forward));
+    } else {
+        return cache.mask(fwd, bwd, save_list, static_cast<std::size_t>(layer), for_each_tid, is_block_slot, prunable);
+    }
 }
 
 std::optional<bool> rope_role_from_ref(const CompiledGraph* graph, const TensorRef& ref) {
@@ -341,10 +359,23 @@ void CompiledExecutor::replay_layer_forward(int layer_idx,
         }
     }
     // fork T31: skip pure ops whose results nothing reads. With FP8 delayed scaling every op runs
-    // (the recipe records an amax per matmul call).
+    // (the recipe records an amax per matmul call), except with fork ledger T131 on and a forward over the whole
+    // graph: then an op is skipped only if the layer's forward wrote the amax record it would repeat.
     const std::vector<char>* fork_live = nullptr;
-    if (surogate_fork::replay_live_mask::enabled() && !mRunState.has_fp8_delayed_scaling()) {
-        fork_live = &fork_replay_live_mask(fwd_graph, saved_graph, mSaveList, layer_idx);
+    if (surogate_fork::replay_live_mask::active(mRunState.has_fp8_delayed_scaling())) {
+        if (!mRunState.has_fp8_delayed_scaling()) {
+            fork_live = &fork_replay_live_mask(fwd_graph, saved_graph, mSaveList, layer_idx);
+        } else if (mFwdOpLo == 0 && mFwdOpHi >= fwd_graph.ops.size()) {
+            auto recorded_by = [&](std::size_t i) {
+                const CompiledOp& o = fwd_graph.ops[i];
+                if (!o.attrs.allow_quant || !o.attrs.matmul_op.has_value() || !mRecipe || !mRecipe->uses_fp8_forward())
+                    return -1;
+                return fp8_quantizer_index(mRunState, *o.attrs.matmul_op, o.attrs.layer_idx);
+            };
+            fork_live = &fork_replay_live_mask(fwd_graph, saved_graph, mSaveList, layer_idx, recorded_by);
+        }
+    }
+    if (fork_live) {
         static const bool fork_trace = std::getenv("SUROGATE_FORK_REPLAY_DCE_TRACE") != nullptr;
         if (fork_trace) {
             std::fprintf(stderr,
@@ -394,6 +425,9 @@ void CompiledExecutor::replay_layer_forward(int layer_idx,
             }
             continue;
         }
+
+        // fork ledger T130: a kept projection output is bound from its slot (no GEMM, no LoRA forward)
+        if (fork_keep_gemm_restore(op)) continue;
 
         // Tile MLP during replay — produces correct output without full intermediates.
         // The backward tiled execution will recompute intermediates per-chunk.
@@ -546,6 +580,7 @@ void CompiledExecutor::replay_layer_forward(int layer_idx,
         std::size_t trace_current_bytes=0,trace_other_bytes=0,trace_global_bytes=0,trace_current_count=0,trace_other_count=0,trace_global_count=0;
         for (auto& [name, tensor] : *mSaved) {
             if (!tensor.Data) continue;
+            if (fork_keep_gemm_owns(tensor.Data)) continue;  // fork ledger T130: a kept slot outlives the replay
             const bool stack_backed = mRunState.Stack.owns(tensor.Data);
             const bool temp_backed = replay_temp_backed(tensor);
             const bool slot_requires_persist = replay_saved_slot_requires_persist(name);
