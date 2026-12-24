@@ -651,6 +651,51 @@ def test_a_rejected_field_does_not_lose_the_uuid(tmp_path):
     assert m["gpu_fields_rejected"] == ["clocks_throttle_reasons.active"]
 
 
+def test_machine_record_reads_a_driver_that_keeps_units_and_renames_headers(tmp_path):
+    # R2-5-1, R2-5-2: without nounits the real tool prints "575.00 W"; R535+ heads the alias with the canonical name.
+    from surogate_card import utilization as U
+    from surogate_card.results_page import sections as SEC
+
+    smi = tmp_path / "nvidia-smi"
+    smi.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "q = next((a.split('=', 1)[1] for a in sys.argv if a.startswith('--query-gpu=')), None)\n"
+        "if q is None:\n"
+        "    sys.exit(0)\n"
+        "nounits = any('nounits' in a for a in sys.argv)\n"
+        "known = {'uuid': ('uuid', 'GPU-aaaa'), 'power.limit': ('power.limit [W]', '575.00 W'),\n"
+        "         'clocks.max.sm': ('clocks.max.sm [MHz]', '3090 MHz'), 'memory.total': ('memory.total [MiB]', '32607 MiB'),\n"
+        "         'clocks_throttle_reasons.active': ('clocks_event_reasons.active', '0x0000000000000004')}\n"
+        "f = q.split(',')\n"
+        "h = [known.get(x, (x, 'v'))[0] for x in f]\n"
+        "v = [known.get(x, (x, 'v'))[1] for x in f]\n"
+        "print(', '.join(h))\n"
+        "print(', '.join(x.split(' ')[0] if nounits else x for x in v))\n",
+        encoding="utf-8",
+    )
+    smi.chmod(0o755)
+    cat = C.load(catalog(tmp_path))
+    ctx = X.Context(
+        root=ROOT,
+        out=tmp_path / "o",
+        gpu="",
+        dry_run=False,
+        fake_profile=None,
+        inputs={},
+        tool_override={"nvidia_smi": [str(smi)]},
+    )
+    runner = X.Runner(ctx, cat)
+    runner.tools["nvidia_smi"] = [str(smi)]
+    m = M.record(runner, dict(os.environ))
+    s = U.summarize(tmp_path / "none", {}, m)
+    assert s["power_limit_w"] == 575.0 and s["sm_max_mhz"] == 3090.0 and s["mem_total_mib"] == 32607.0
+    assert U._num("575.00 W") == 575.0
+    html = SEC.machine({"machine": m})
+    assert "575.00 / " in html and "W W" not in html and "MiB MiB" not in html
+    assert "0x0000000000000004" in html
+
+
 # -- paths that need quoting (X5-12) -----------------------------------------------------------------------------
 def test_yaml_values_that_need_quoting_are_quoted():
     assert X.yaml_set("a: 1\n", "log_file", "/x/测试 dir #1/log.json") == 'a: 1\nlog_file: "/x/测试 dir #1/log.json"\n'
@@ -938,6 +983,17 @@ def test_the_page_says_may_slow_when_the_row_itself_was_not_worse():
     assert "让这一行变差的是" in V.bisect_view(_row(["V0"], row_bad=True))["next"]
 
 
+def test_the_suggested_single_switch_command_carries_the_inputs_and_its_own_out():
+    # Without --inputs the serving rows it suggests skip as missing inputs; the quick --out refuses a full session.
+    from surogate_card.results_page import view as V
+
+    text = V.bisect_view(_row(["V0"]), "/data/my inputs.toml")["next"]
+    assert "--ids <topic> --inputs '/data/my inputs.toml' --out build/card/run" in text, text
+    res = {"sessions": [{"inputs_file": "/data/in.toml"}, {"inputs_file": None}], "all_on": None}
+    assert V.last_inputs_file(res) == "/data/in.toml"
+    assert "--inputs card-inputs.toml" in V.bisect_view(_row(["V0"]))["next"]
+
+
 def test_an_unexplained_slowdown_of_a_worse_row_is_not_a_gain_in_the_noise():
     from surogate_card.results_page import view as V
 
@@ -1223,7 +1279,9 @@ def test_every_expected_gain_of_the_catalog_is_tested():
             continue
         for r in e.expect:
             better = ms.get(r["metric"], {}).get("better")
-            assert S.not_worse_bound(r, better) or r.get("verdict") == "undecided", (e.id, r)
+            # verdict = "worse": a tested side effect the row expects (T126-32x2048's TTFT); like a "not worse" bound
+            # it gives "within_bound" at best, never "confirmed"
+            assert S.not_worse_bound(r, better) or r.get("verdict") in ("undecided", "worse"), (e.id, r)
 
 
 def test_a_sibling_row_is_never_the_big_number():
@@ -1756,7 +1814,13 @@ def test_a_crash_of_a_node_is_named_a_crash_and_not_a_slowdown(tmp_path):
     rnd = random.Random(2)
 
     def run(key, e, side, env):
-        if e.id.startswith("bisect-") and side == "B" and key.startswith("speed:") and list(env) == ["SIM_r0_0"]:
+        # a lasting failure: the retry of the failed run (retry:<node>:B) fails as well
+        if (
+            e.id.startswith("bisect-")
+            and side == "B"
+            and key.startswith(("speed:", "retry:"))
+            and list(env) == ["SIM_r0_0"]
+        ):
             return {"ok": False, "values": {}, "error": "AssertionError: bad plan"}
         slow = 1.03 if side == "B" and "SIM_r0_0" in env else 1.0
         return {"ok": True, "values": {"m": 1000 / slow * (1 + 0.005 * rnd.gauss(0, 1))}}

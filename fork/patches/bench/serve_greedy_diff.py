@@ -6,7 +6,8 @@
 `run` sends a fixed set of chat completions at temperature 0, `--concurrency` at a time (default 32), and writes one
 JSON line per request with the generated text and token count. The set mixes requests without sampling tables,
 with a logit_bias map, with presence/frequency penalties, with a repetition penalty, and with both, so a pooled
-table (T67) is shared and refills, and a request that needs a column can queue. A greedy row is the argmax of its raw
+table (T67) is shared and refills, and a request that needs a column can queue. The last prompt is about 600 tokens
+long (several query tiles of the prompt attention); the others are short. A greedy row is the argmax of its raw
 logits plus logit_bias: it never reads the penalties or the token counts, so of T67's two tables only logit_bias is
 compared here; serve_sampled_diff.py covers the counts.
 
@@ -32,6 +33,10 @@ PROMPTS = [
     "Give three tips for writing clear commit messages.",
     "What is the derivative of x^3 * sin(x)? Show the steps.",
     "Explain the difference between TCP and UDP for a beginner.",
+    # About 600 tokens: a prompt of several 64-row query tiles, so that a switch that reorders the prompt tiles (T129)
+    # is compared on a prompt it actually reorders; the short prompts above fit in one tile.
+    "Read this log of measurements and say which sensor drifted most, quoting its readings:\n"
+    + "\n".join(f"sensor {i % 7}: reading {(i * 37) % 101} at minute {i}" for i in range(48)),
 ]
 
 # The server under test is reached directly: proxy variables in the environment are ignored.

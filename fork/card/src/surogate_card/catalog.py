@@ -91,6 +91,9 @@ class Experiment:
     combines: str
     raw: dict
     profile_vars: list = field(default_factory=list)  # profiles.Var of an all-on row, in file order
+    # [{on, off}]: B passes only when some key (group 1 of `on`) has no `off` line with the same key; a pick line
+    # printed before a launcher can still decline it proves nothing alone
+    b_effect: list = field(default_factory=list)
     excluded: list = field(default_factory=list)  # what an all-on row leaves out, and why
 
     @property
@@ -210,6 +213,7 @@ def _experiment(raw: dict, catalog_defaults: dict, profile_dir: Path | None = No
         "checks",
         "b_expect",
         "b_reject",
+        "b_effect",
         "compare",
         "primary",
         "reads",
@@ -259,6 +263,10 @@ def _experiment(raw: dict, catalog_defaults: dict, profile_dir: Path | None = No
     for key in ("b_expect", "b_reject", "reads", "needs", "profiles", "excluded"):
         if not isinstance(raw.get(key, []), list):
             raise CatalogError(f"{where}: {key} must be a list")
+    effect = raw.get("b_effect", [])
+    for x in effect if isinstance(effect, list) else [None]:
+        if not isinstance(x, dict) or set(x) != {"on", "off"} or re.compile(str(x["on"])).groups < 1:
+            raise CatalogError(f"{where}: b_effect entries are {{ on, off }}, on with a group that names the key")
     b = _side(raw.get("b"), where + ".b")
     pvars: list = []
     if raw["id"].startswith(ALL_PREFIX):
@@ -291,6 +299,7 @@ def _experiment(raw: dict, catalog_defaults: dict, profile_dir: Path | None = No
         checks=checks,
         b_expect=[str(x) for x in raw.get("b_expect", [])],
         b_reject=[str(x) for x in raw.get("b_reject", [])],
+        b_effect=[{"on": str(x["on"]), "off": str(x["off"])} for x in effect],
         compare=compare,
         primary=raw.get("primary"),
         reads=list(raw.get("reads", [])),
@@ -324,6 +333,7 @@ def _validate_workload(name: str, w: dict) -> None:
         "capture",
         "compare",
         "config",
+        "discard",
         "metrics",
         "series",
         "vars",
@@ -357,8 +367,12 @@ def _validate_workload(name: str, w: dict) -> None:
         if m.get("source", "stdout") not in SOURCES and "file" not in m:
             raise CatalogError(f"{where}: metric {mname}: source must be one of {SOURCES}")
     cfg = w.get("config")
-    if cfg is not None and ("from" not in cfg or "to" not in cfg):
-        raise CatalogError(f"{where}: config needs from and to")
+    for c in [cfg] if isinstance(cfg, dict) else cfg or []:
+        if not isinstance(c, dict) or "from" not in c or "to" not in c:
+            raise CatalogError(f"{where}: config needs from and to")
+    for d in w.get("discard", []):
+        if not isinstance(d, str) or not d or d.startswith("/") or ".." in Path(d).parts:
+            raise CatalogError(f"{where}: discard lists directories inside the run directory")
 
 
 def placeholders(obj) -> set[str]:
@@ -438,6 +452,11 @@ def _cross_check(cat: Catalog) -> None:
         for rule in e.expect + e.refute:
             if rule["metric"] not in w.get("metrics", {}):
                 raise CatalogError(f"experiment {e.id}: rule metric {rule['metric']} unknown")
+            if "verdict" in rule and w["metrics"][rule["metric"]].get("better", "none") == "none":
+                # stats.verdict never judges a metric without a direction: such a rule could never hold
+                raise CatalogError(
+                    f"experiment {e.id}: a verdict rule on {rule['metric']}, a metric without a direction (better = none)"
+                )
         cmp = w.get("compare") if e.compare == "inherit" else e.compare
         if isinstance(cmp, dict) and cmp.get("kind") == "series":
             for s in cmp.get("series", []):

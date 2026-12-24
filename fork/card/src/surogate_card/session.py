@@ -36,6 +36,12 @@ from . import journal as J
 from . import machine as M
 from . import stats as S
 
+# What a full disk may delete and what it must keep: a crashed run can leave its exported model behind.
+KEEP_RUNS = (
+    "（可以删的：runs/*/out 里没删掉的导出模型；要留着的：runs/ 下其余的文件，如 greedy.jsonl 与日志，"
+    "续跑与二分还要拿它们对照）"
+)
+
 
 class CardLost(Exception):
     """The card stopped answering (nvidia-smi fails or reports another card, or the default fails where it ran
@@ -205,6 +211,9 @@ class Session:
         self.rebuilt: set[str] = set()  # experiments measured again on this build (RowRebuilt)
         # bisection node id -> the id of its all-on row: a node is part of its row (one build, RowRebuilt)
         self.parent: dict[str, str] = {}
+        # failed steps that run once more although they are recorded (bisection.rerun_b: a failure that did not recur
+        # on its retry is replaced, so the series it stopped continues)
+        self.redo: set[str] = set()
         self.runner.timeout_for = self.run_timeout
         self.runner.ready_timeout_for = self.ready_timeout
         self.unhealthy: list[str] = []  # failed steps recorded since the last run that worked (Session.health)
@@ -442,8 +451,9 @@ class Session:
             and done.get("build") not in (None, self.build_id)
         ):
             done = None  # this row (and its bisection) is measured again on this build
-        if done is not None and not (self.retry_failed and not done.get("ok", True)):
+        if done is not None and not ((self.retry_failed or key in self.redo) and not done.get("ok", True)):
             return done
+        replaced = done if done is not None and key in self.redo else None
         if e is not None and self.build_id and owner not in self.rebuilt:
             other = self.other_build(e) or (self.other_build_id(owner) if owner != e.id else None)
             if other:
@@ -468,6 +478,9 @@ class Session:
                 self.budget_stop(key)
             self.space_failure(key, rec)
             rec = self.health(key, rec, fn, e, spec)
+        if replaced is not None:
+            # the failure this run replaces (set after health(), whose repeat is a new record)
+            rec["redone"] = str(replaced.get("error", ""))[:300]
         if e is not None:
             rec["experiment"] = e.id
         if spec is not None:
@@ -759,7 +772,7 @@ class Session:
         if free is not None and free < self.min_free():
             raise DiskFull(
                 f"输出目录 {self.ctx.out} 只剩 {free / 2**30:.1f} GiB（需要至少 {self.min_free() / 2**30:.1f} GiB）"
-                f"，{key} 没有开始"
+                f"，{key} 没有开始{KEEP_RUNS}"
             )
 
     def out_of_space(self, rec: dict) -> str | None:
@@ -790,7 +803,7 @@ class Session:
             free = self.free_bytes() or 0.0
             raise DiskFull(
                 f"{key} 失败时输出目录 {out} 只剩 {free / 2**30:.1f} GiB（需要至少 {self.min_free() / 2**30:.1f} GiB）"
-                "；这一步不记录，腾出空间后续跑"
+                f"；这一步不记录，腾出空间后续跑{KEEP_RUNS}"
             )
         seen = self.j.data.setdefault("enospc", {})
         free = self.free_bytes()
@@ -829,6 +842,7 @@ class Session:
         if explicit is not None:
             return float(explicit)
         cfg = w.get("config")
+        cfg = cfg[0] if isinstance(cfg, list) and cfg else cfg  # the training YAML comes first
         model = self.cat.inputs.get(e.b.model or e.model or "", {})
         if not cfg or "params_b" not in model:
             return None
@@ -941,7 +955,8 @@ class Session:
             state = "interrupted"
         except CardLost as err:
             print(
-                f"fork/dev card: 卡没有响应，会话停止：{err}。重启机器后用同样的命令续跑；"
+                f"fork/dev card: 卡没有响应，会话停止：{err}。重启机器后先重新设置功率上限与时钟锁定"
+                "（重启会恢复默认值，例如 sudo nvidia-smi -i 0 -pl 400），再用同样的命令续跑；"
                 "这之后失败的步骤没有记录，续跑时重测。",
                 file=sys.stderr,
             )
@@ -953,6 +968,13 @@ class Session:
             state = "disk_full"
         if any(v == "超出时间预算" for v in self.skipped.values()):
             state = "budget" if state == "done" else state
+        if state == "budget":
+            left = sum(1 for v in self.skipped.values() if v == "超出时间预算")
+            print(
+                f"fork/dev card: 时间预算用完，{left} 个步骤没有运行；用同样的命令再运行一次即可续跑"
+                "（--budget 再给剩下要用的时间），已完成的步骤不会重测。",
+                file=sys.stderr,
+            )
         return state
 
     def bisect_order(self) -> list[C.Experiment]:
@@ -1068,8 +1090,12 @@ class Session:
             "quick": self.quick,
             "profile": self.profile,
             "counters": self.ctx.counters,
+            # the power limit, application clocks and persistence mode at the start (a reboot resets them)
+            "settings": getattr(self, "settings", None),
+            "settings_changed": getattr(self, "settings_changed", None),
             # What `report` reuses: the resolved inputs and tools, the catalog and the fake profile of this session.
             "inputs": dict(self.ctx.inputs),
+            "inputs_file": str(self.ctx.inputs_file) if self.ctx.inputs_file else None,
             "tools": dict(self.runner.tools),
             "catalog": str(self.cat.path),
             "fake_profile": str(self.ctx.fake_profile) if self.ctx.fake_profile else None,
@@ -1191,13 +1217,9 @@ class Session:
         for name, r in (("A", a), ("B", b)):
             if not r.get("ok"):
                 return {"gate": False, "status": "fail", "why": f"{name} 侧运行失败：{r.get('error', '')}"}
-        text_b = X.logs_text(self.ctx.out, b)
-        for pat in e.b_reject:
-            if re.search(pat, text_b, re.MULTILINE):
-                return {"gate": False, "status": "fail", "why": f"B 侧输出中出现 /{pat}/（开关可能没有生效）"}
-        for pat in e.b_expect:
-            if not re.search(pat, text_b, re.MULTILINE):
-                return {"gate": False, "status": "fail", "why": f"B 侧输出中没有 /{pat}/（开关可能没有生效）"}
+        why_effect = self.effect_failure(e, b)
+        if why_effect:
+            return {"gate": False, "status": "fail", "why": why_effect, "effect": True}
         cmp = self.compare_spec(e)
         detail = None
         if cmp is None:
@@ -1233,7 +1255,37 @@ class Session:
                 }
         if identical is None and e.cls != "different":
             status = "unproven"
-        return {"gate": True, "status": status, "identical": identical, "why": "；".join(why), "detail": detail}
+        # Whether anything in B's log showed the switch took effect: an identical output of a switch that silently
+        # did nothing passes the same gate, so the page says when nothing was looked for.
+        effect = bool(e.b_expect or e.b_effect)
+        if not effect and e.cls != "different" and e.mode == "ab":
+            why.append("没有查开关生效的文字：开关静默地没有生效时同样通过")
+        return {
+            "gate": True,
+            "status": status,
+            "identical": identical,
+            "why": "；".join(why),
+            "detail": detail,
+            "effect_checked": effect,
+        }
+
+    def effect_failure(self, e: C.Experiment, b: dict) -> str | None:
+        """Why B's log shows that a switch did not take effect (b_reject, b_expect, b_effect), else None."""
+        if not (e.b_reject or e.b_expect or e.b_effect):
+            return None
+        text_b = X.logs_text(self.ctx.out, b)
+        for pat in e.b_reject:
+            if re.search(pat, text_b, re.MULTILINE):
+                return f"B 侧输出中出现 /{pat}/（开关可能没有生效）"
+        for pat in e.b_expect:
+            if not re.search(pat, text_b, re.MULTILINE):
+                return f"B 侧输出中没有 /{pat}/（开关可能没有生效）"
+        for eff in e.b_effect:
+            on = {m.group(1) for m in re.finditer(eff["on"], text_b, re.MULTILINE)}
+            off = {m.group(1) for m in re.finditer(eff["off"], text_b, re.MULTILINE)}
+            if not on - off:
+                return f"B 侧输出中 /{eff['on']}/ 的每一个都被 /{eff['off']}/ 撤回（{len(on)} 个），开关没有生效"
+        return None
 
     def series_compare(self, e, cmp, a, b):
         rtol = float(cmp.get("rtol", 0.0))
@@ -1532,6 +1584,10 @@ class Session:
             # failed runs of the A side (the default; a bisection node's A is its row's) and of the B side
             "failed_a": sum(1 for r in failed if r.get("side") == "A"),
             "failed_b": sum(1 for r in failed if r.get("side") != "A"),
+            # runs that failed once, passed their retry and ran again in their place (bisection.rerun_b): counted
+            # here so a failed start is not hidden by "failed 0 times"
+            "recovered": sum(1 for r in ok_runs if "redone" in r),
+            "recovered_errors": [r["redone"] for r in ok_runs if "redone" in r][:3],
             "partial_runs": partial,
             "contended_runs": contended,
             "rules": rules,
@@ -1664,6 +1720,7 @@ class Session:
             check_env_b={},
             b_expect=[],
             b_reject=[],
+            b_effect=[],
             expect=[],
             refute=[],
             priority=0,

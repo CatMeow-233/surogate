@@ -15,7 +15,8 @@ Profile keys:
   [base]        metric = value
   [[effect]]    match = {VAR = "value"} (all must hold), experiment = "glob" (optional),
                 scale = {metric = factor}, add = {metric = delta}, noise = sigma, differs = true,
-                fail = "run" | "start" | "check" | "nonzero", message = "printed to stderr"
+                fail = "run" | "start" | "check" | "nonzero", message = "printed to stderr",
+                once = true (the failure happens on the first run of each CARD_RUN_KEY only: a transient one)
   other_processes = ["pid, name, MiB"] when contended = "<CARD_RUN_KEY glob>"
 """
 
@@ -76,10 +77,28 @@ def value(name: str, prof: dict | None = None) -> float:
 
 
 def failing(kind: str) -> str | None:
-    for eff in matching(profile()):
+    for i, eff in enumerate(matching(profile())):
         if eff.get("fail") == kind:
+            if eff.get("once") and not first_time(f"{i}|{kind}"):
+                continue
             return eff.get("message", f"fake failure ({kind})")
     return None
+
+
+def first_time(tag: str) -> bool:
+    """Whether this run key reaches `tag` for the first time (a marker in CARD_FAKE_STATE): a run that runs again under
+    the same key (a failed step repeated in place) does not fail again."""
+    state = os.environ.get("CARD_FAKE_STATE")
+    if not state:
+        return True
+    h = hashlib.sha256(f"{os.environ.get('CARD_RUN_KEY', '')}|{tag}".encode()).hexdigest()[:16]
+    mark = Path(state) / f"once_{h}"
+    Path(state).mkdir(parents=True, exist_ok=True)
+    try:
+        mark.touch(exist_ok=False)
+    except FileExistsError:
+        return False
+    return True
 
 
 def messages() -> None:
@@ -247,8 +266,8 @@ def nvidia_smi(args: list[str]) -> int:
                 + f".{int(time.time() * 1000) % 1000:03d}",
                 "utilization.gpu": f"{r.randint(70, 95) if live_memory() else 0}",
                 "utilization.memory": f"{r.randint(25, 45) if live_memory() else 0}",
-                "enforced.power.limit": "400.00",
-                "power.limit": "400.00",
+                "enforced.power.limit": f"{float(prof.get('power_limit_w', 400)):.2f}",
+                "power.limit": f"{float(prof.get('power_limit_w', 400)):.2f}",
                 "clocks.max.sm": "3090",
                 "memory.total": "32607",
                 "clocks_throttle_reasons.sw_power_cap": "Active" if r.random() < 0.3 else "Not Active",
@@ -279,7 +298,7 @@ def nvidia_smi(args: list[str]) -> int:
         "uuid": prof.get("uuid", "GPU-fake-0000"),
         "pci.bus_id": "00000000:01:00.0",
         "driver_version": "000.00",
-        "power.limit": "400.00 W",
+        "power.limit": f"{float(prof.get('power_limit_w', 400)):.2f} W",
         "power.default_limit": "575.00 W",
         "power.max_limit": "600.00 W",
         "clocks.sm": "2400 MHz",
@@ -298,7 +317,9 @@ def nvidia_smi(args: list[str]) -> int:
         "timestamp": "2026/01/01 00:00:00.000",
         "utilization.gpu": "0 %",
         "utilization.memory": "0 %",
-        "enforced.power.limit": "400.00 W",
+        "enforced.power.limit": f"{float(prof.get('power_limit_w', 400)):.2f} W",
+        "clocks.applications.graphics": "2407 MHz",
+        "clocks.applications.memory": "14001 MHz",
         "clocks_throttle_reasons.sw_power_cap": "Not Active",
         "clocks_throttle_reasons.hw_slowdown": "Not Active",
         "clocks_throttle_reasons.sw_thermal_slowdown": "Not Active",
@@ -317,6 +338,8 @@ def nvidia_smi(args: list[str]) -> int:
         "clocks.max.mem": "clocks.max.memory [MHz]",
         "memory.total": "memory.total [MiB]",
         "memory.used": "memory.used [MiB]",
+        # R535 and later name the header after the canonical field; the old name is an accepted alias
+        "clocks_throttle_reasons.active": "clocks_event_reasons.active",
     }
     nounits = "nounits" in " ".join(args)
     vals = []
@@ -324,9 +347,7 @@ def nvidia_smi(args: list[str]) -> int:
         v = known.get(f, "N/A")
         if nounits:
             v = v.split(" ")[0]
-        elif f in headers:
-            v = v.split(" ")[0]
-        vals.append(v)
+        vals.append(v)  # without nounits the real tool keeps the unit after the value
     if "noheader" not in " ".join(args):
         print(", ".join(headers.get(f, f) for f in fields))
     print(", ".join(vals))
@@ -400,12 +421,16 @@ def serve(args: list[str]) -> int:
 
 
 def train(args: list[str], experimental: bool = False) -> int:
+    cfg = Path(args[0]).read_text(encoding="utf-8") if args and Path(args[0]).exists() else ""
+    # The top-level scalars of the config the run was given, for effects that match what the YAML says
+    # (match = { CARD_CFG_RECOMPUTE = "auto" }).
+    for k, v in re.findall(r'^([A-Za-z_][\w]*):[ \t]*"?([^"\n#]*?)"?[ \t]*(?:#.*)?$', cfg, re.MULTILINE):
+        os.environ[f"CARD_CFG_{k.upper()}"] = v
     msg = failing("run")
     if msg:
         print(msg, file=sys.stderr)
         return 1
     messages()
-    cfg = Path(args[0]).read_text(encoding="utf-8") if args and Path(args[0]).exists() else ""
 
     def key(k, d):
         m = re.search(rf'^{k}:[ \t]*("(?:[^"\\]|\\.)*"|[^\n#]*?)[ \t]*(?:#.*)?$', cfg, re.MULTILINE)
@@ -471,7 +496,26 @@ def train(args: list[str], experimental: bool = False) -> int:
         return 0
     Path(log).parent.mkdir(parents=True, exist_ok=True)
     Path(log).write_text("[\n" + ",\n".join("  " + x for x in lines) + "\n]\n", encoding="utf-8")
+    # surogate/train/trainer.py always exports the final model (an adapter with lora: true) into output_dir
+    out = Path(key("output_dir", "out"))
+    if out.is_absolute():
+        out.mkdir(parents=True, exist_ok=True)
+        (out / ("adapter_model.safetensors" if key("lora", "true") == "true" else "model.safetensors")).write_bytes(
+            b"0"
+        )
     return 0
+
+
+def _yaml_key(path: str | None, k: str) -> str | None:
+    try:
+        cfg = Path(path).read_text(encoding="utf-8") if path else ""
+    except OSError:
+        return None
+    m = re.search(rf'^{k}:[ \t]*("(?:[^"\\]|\\.)*"|[^\n#]*?)[ \t]*(?:#.*)?$', cfg, re.MULTILINE)
+    if not m:
+        return None
+    v = m.group(1)
+    return json.loads(v) if v.startswith('"') else v
 
 
 def grpo(args: list[str]) -> int:
@@ -479,6 +523,23 @@ def grpo(args: list[str]) -> int:
     if msg:
         print(msg, file=sys.stderr)
         return 1
+    # As surogate/grpo/native_colocate.py and native_checkpoint.py: orch.output_dir is a run_ directory inside
+    # train.output_dir, and a train.output_dir that already holds a run is refused unless the config resumes.
+    out = _yaml_key(arg(args, "--train"), "output_dir")
+    run = _yaml_key(arg(args, "--orch"), "output_dir")
+    if not out or not run or Path(run).resolve().parent != Path(out).resolve() or not Path(run).name.startswith("run_"):
+        print("ValueError: orch.output_dir must be a run directory directly inside train.output_dir", file=sys.stderr)
+        return 1
+    if Path(out).exists() and any(Path(out).iterdir()):
+        resume = str(_yaml_key(arg(args, "--train"), "resume_from_checkpoint")).lower() == "true"
+        print(
+            f"ValueError: {out} already holds a run"
+            + ("; resuming from its checkpoint" if resume else "; set resume_from_checkpoint: true to resume it"),
+            file=sys.stderr,
+        )
+        return 1
+    Path(run).mkdir(parents=True, exist_ok=True)
+    (Path(run) / "rollouts").mkdir(exist_ok=True)
     messages()
     note_memory(value("peak_mib"))
     for s in range(8):
@@ -564,6 +625,13 @@ def bench(args: list[str]) -> int:
     if msg:
         print(msg, file=sys.stderr)
         return 1
+    if "--chunked-only" in args and "--csv" in args:  # sinfer_gated_delta_net_bench --csv: header and one row
+        t = arg(args, "--tokens", "1024")
+        print("state_form,normalization,implementation,dtype,state_dim,qk_heads,value_heads,tokens,batch,...")
+        print(
+            f"running,pre_normalized,public.chunked.qk_pre_normalized,BF16,128,16,32,{t},1,32,0,0,0,0,0,9,"
+            f"cold_l2,cuda_graph,5,20,{value('kernel_us'):.3f},1.0,2.0,1.0,1.0,,"
+        )
     print(f"BENCH op=linear_add n=4096 k=4096 route=fake us={value('kernel_us'):.2f} gbps=1000.0 workspace=0 copies=1")
     print(f"synthetic value {value('decode_tok_s'):.2f}")
     return 0

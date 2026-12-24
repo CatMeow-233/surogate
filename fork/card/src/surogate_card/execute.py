@@ -140,6 +140,7 @@ class Context:
     counters: str = "full"  # full: probed extra nvidia-smi fields and dmon; base: the four fields of before, no dmon
     scrubbed: list[str] = field(default_factory=list)
     input_problems: dict[str, str] = field(default_factory=dict)  # input id -> why the given value is not used
+    inputs_file: Path | None = None  # the --inputs file, recorded so that the page can print a complete command
     card_src: Path = Path(__file__).resolve().parents[1]
 
     def base_env(self) -> dict[str, str]:
@@ -568,14 +569,23 @@ class Runner:
         rec["other_processes"] = procs
         rec["contended"] = bool(procs)
         try:
-            cfg = w.get("config")
-            if cfg:
+            cfgs = w.get("config")
+            for i, cfg in enumerate([cfgs] if isinstance(cfgs, dict) else cfgs or []):
                 text = Path(substitute(cfg["from"], mp)).read_text(encoding="utf-8")
-                sets = {**cfg.get("set", {}), **e.raw.get("set", {}), **side.set}
+                # the experiment's and the side's keys go into the first config (the training YAML)
+                sets = {
+                    **cfg.get("set", {}),
+                    **(e.raw.get("set", {}) if i == 0 else {}),
+                    **(side.set if i == 0 else {}),
+                }
+                # set_if: keys rewritten only when the copied file has them (a checkpoint_dir of the owner's config)
+                sets.update(
+                    {k: v for k, v in cfg.get("set_if", {}).items() if re.search(rf"^{re.escape(k)}:", text, re.M)}
+                )
                 for k, v in sets.items():
                     text = yaml_set(text, k, substitute(str(v), mp))
                 (work / cfg["to"]).write_text(text, encoding="utf-8")
-                rec["config_set"] = {k: substitute(str(v), mp) for k, v in sets.items()}
+                rec.setdefault("config_set", {}).update({k: substitute(str(v), mp) for k, v in sets.items()})
             nsys = self._nsys(w, work, profile)
             sampler = Sampler(self.smi, self.ctx, work / "gpu.csv", env, self.sampler_fields(env))
             t0 = time.monotonic()
@@ -610,6 +620,13 @@ class Runner:
             for n, s in specs.items()
         }
         rec["values"], rec["read_errors"] = readers.read_all(work, specs, rec)
+        # What a run writes and nothing reads after its values (the final model a full-parameter sft exports, about
+        # 16 GB for an 8B model; GRPO checkpoints): deleted, or a night of runs fills the disk.
+        for d in w.get("discard", []):
+            p = work / d
+            if p.is_dir() and p.resolve().is_relative_to(work.resolve()):
+                shutil.rmtree(p, ignore_errors=True)
+                rec.setdefault("discarded", []).append(d)
         (work / "run.json").write_text(json.dumps(rec, ensure_ascii=False, indent=1), encoding="utf-8")
         return rec
 
