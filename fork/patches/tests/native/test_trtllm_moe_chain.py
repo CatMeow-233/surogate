@@ -303,6 +303,25 @@ def test_build_wiring():
     assert "COMMAND_EXPAND_LISTS)" in sass[:sass.index("endif()")]
 
 
+def test_sass_ctests_expand_their_object_lists():
+    # A $<FILTER:...> argument that matches several objects is one semicolon-joined string unless the add_test call
+    # carries COMMAND_EXPAND_LISTS; the checker then opens a path that does not exist (T146's filter matches 11).
+    cmake = _read(FORK_CMAKE)
+    calls = []
+    for m in re.finditer(r"add_test\(NAME (\w+)", cmake):
+        depth, i = 0, cmake.index("(", m.start())
+        for j in range(i, len(cmake)):
+            depth += {"(": 1, ")": -1}.get(cmake[j], 0)
+            if depth == 0:
+                break
+        call = cmake[m.start():j + 1]
+        if "$<FILTER:$<TARGET_OBJECTS:" in call:
+            calls.append((m.group(1), call))
+    assert {name for name, _ in calls} >= {"sinfer_fork_trtllm_moe_chain_sass_test", "sinfer_fork_decode_pdl_sass_test",
+                                           "sinfer_fork_nvfp4_decode_pdl_sass_test"}
+    assert [name for name, call in calls if "COMMAND_EXPAND_LISTS" not in call] == []
+
+
 def test_gpu_test_covers_every_setting():
     text = _read(GPU_TEST)
     assert 'for (const char* value : {"0", "1", "2", "3"})' in text

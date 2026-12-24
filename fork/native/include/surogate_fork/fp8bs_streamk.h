@@ -30,8 +30,9 @@
 // Graph captures: a stream gets its workspace at its first Wide call of at least kMinTokens tokens outside a capture;
 // a captured call runs the twin when its stream holds one (the memset of the flags becomes a graph node), else
 // upstream's kernel. The serve engine's eager warm-up chunk runs before it captures the prefill graphs, so eager and
-// captured calls of one shape run the same kernel there. Never below kMinTokens tokens, never for per-row weights,
-// never for the narrow and mid tiles.
+// captured calls of one shape run the same kernel there. Never below kMinTokens tokens (a count of GEMM columns, so
+// decode and verify rounds that wide take it as well), never for per-row weights, never for the narrow and mid tiles.
+// A call the twin declines prints kDeclineFormat once a reason.
 #pragma once
 
 #include <cstddef>
@@ -70,8 +71,10 @@ inline const char* name(Mode mode) noexcept {
     return "invalid";
 }
 
-/// Rounds of fewer tokens keep upstream's kernel: the switch is for prompt chunks (the engine's default chunk is
-/// 2048 tokens, run eagerly or as a replayed prefill graph), not for decode rounds.
+/// Rounds of fewer tokens keep upstream's kernel. The switch is meant for prompt chunks (the engine's default chunk is
+/// 2048 tokens, run eagerly or as a replayed prefill graph), but the floor counts the GEMM's columns only: a decode
+/// round of at least 512 lanes (--max-num-seqs 512 or more) and a speculative verify round of at least 512 columns
+/// (lanes x (k + 1)) take the twin too, with the same non-identical bits.
 inline constexpr std::int64_t kMinTokens = 512;
 
 inline constexpr std::int64_t kTileTokens = 128;  // the Wide tile: 128 tokens (M) ...
@@ -198,5 +201,41 @@ constexpr Estimate estimate(Mode mode, std::int64_t tokens, std::int64_t n, std:
 inline constexpr const char* kLogFormat =
     "fp8 block stream-K (ledger T141): on (%s), the 128x128 sm_120 tile of block-scaled weights where CUTLASS splits "
     "k, deterministic reduction, %zu MiB workspace a stream (graph captures too, once the stream holds it)\n";
+
+/// Why a call the switch sends to the twin keeps upstream's kernel. The on line above says only that the switch was
+/// read; these say that the twin did not run for some calls it would have split (Allocation: no later call of that
+/// stream runs it), so a run whose twin never ran shows it in its log (the card's T141 rows reject the line).
+/// Capture and Streams are reported only for a shape CUTLASS would split (one it keeps data-parallel runs upstream's
+/// kernel with or without a workspace); Allocation is reported with the shape of the call that tried to allocate,
+/// split or not, since no later call of that stream runs the twin. Each reason is printed once per process, with the
+/// shape of the first call that met it.
+enum class Decline : int {
+    Capture = 0,     // a captured split call on a stream that holds no workspace (no allocation under a capture)
+    Streams = 1,     // a split call on a stream without one, kMaxStreams streams of the device already hold one
+    Allocation = 2,  // the stream's kWorkspaceBytes allocation failed (the stream keeps upstream's kernel for good)
+    Twin = 3,        // CUTLASS declined a split shape: can_implement, a workspace over kWorkspaceBytes, initialize, run
+};
+inline constexpr int kDeclineKinds = 4;
+
+inline const char* reason(Decline why) noexcept {
+    switch (why) {
+        case Decline::Capture: return "captured on a stream without a workspace";
+        case Decline::Streams: return "the device already holds kMaxStreams workspaces";
+        case Decline::Allocation: return "the workspace allocation failed";
+        case Decline::Twin: return "CUTLASS declined the twin";
+    }
+    return "unknown";
+}
+
+/// Whether `why` is still to be printed, given the reasons printed so far (one bit each); the device glue keeps the
+/// mask in an atomic and prints when this holds for the value its fetch_or returned.
+constexpr bool first_decline(unsigned printed, Decline why) {
+    return (printed & (1u << static_cast<int>(why))) == 0;
+}
+
+/// The decline line: reason(why), then the shape (tokens x n x k) of the first call that met it.
+inline constexpr const char* kDeclineFormat =
+    "fp8 block stream-K (ledger T141): declined, %s, first at %d x %d x %d (tokens x n x k); such calls run "
+    "upstream's kernel (printed once a reason)\n";
 
 }  // namespace surogate_fork::fp8bs_streamk

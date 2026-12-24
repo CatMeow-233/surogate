@@ -14,6 +14,7 @@
 #include "ops/linear/plane_storage.h"
 #include "surogate_fork/fp8bs_streamk_launch.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
@@ -42,6 +43,14 @@ Mode mode() {
 
 namespace {
 
+// Prints kDeclineFormat the first time `why` keeps a call off the twin.
+void report(Decline why, int tokens, int n, int k) {
+    static std::atomic<unsigned> printed{0};
+    if (first_decline(printed.fetch_or(1u << static_cast<int>(why), std::memory_order_relaxed), why)) {
+        std::fprintf(stderr, kDeclineFormat, reason(why), tokens, n, k);
+    }
+}
+
 // One workspace a stream: calls on one stream are ordered (CUTLASS zeroes the flags with a memset on that stream
 // before each launch, recorded as a memset node when the call is captured), calls on two streams never share one.
 // States live as long as the engine context (DevicePlaneStates waits for the device before it frees them), so a
@@ -58,18 +67,29 @@ bool capturing(cudaStream_t stream) {
 }
 
 // `stream`'s workspace, allocated here at the first call outside a capture; under a capture only an existing one.
-sinfer::DeviceArena* stream_workspace(cudaStream_t stream) {
+// A refusal is reported (once a reason) with the shape of the call that met it: a failed allocation whatever the
+// shape (the stream keeps upstream's kernel for good), a capture or the stream cap only when `split` holds, as a
+// call the twin would not split keeps upstream's kernel with or without a workspace.
+sinfer::DeviceArena* stream_workspace(cudaStream_t stream, bool split, int tokens, int n, int k) {
     auto& state = sinfer::ops::engine_slot<sinfer::ops::detail::DevicePlaneStates<DeviceWorkspaces>>().current();
     const std::lock_guard<std::mutex> lock(state.mutex);
     const auto found = state.by_stream.find(stream);
     const bool held = found != state.by_stream.end();
-    switch (workspace_step(held, !held && capturing(stream), static_cast<int>(state.by_stream.size()))) {
-        case WorkspaceStep::Use: return found->second.get();
-        case WorkspaceStep::Decline: return nullptr;
+    const bool capture = !held && capturing(stream);
+    switch (workspace_step(held, capture, static_cast<int>(state.by_stream.size()))) {
+        case WorkspaceStep::Use: return found->second.get();  // null after a failed allocation, reported then
+        case WorkspaceStep::Decline:
+            if (split) {
+                report(capture ? Decline::Capture : Decline::Streams, tokens, n, k);
+            }
+            return nullptr;
         case WorkspaceStep::Allocate: break;
     }
     auto& buffer = state.by_stream[stream];
     buffer = sinfer::ops::detail::try_plane_storage(kWorkspaceBytes);
+    if (buffer == nullptr) {
+        report(Decline::Allocation, tokens, n, k);
+    }
     return buffer.get();
 }
 
@@ -84,15 +104,19 @@ bool takes(int tokens, int n, int k, int sm_count, cudaStream_t stream) {
     // whether or not this shape splits; a captured call runs the twin when its stream holds one. The serve engine
     // runs an eager prompt chunk (warm_prefill) on the stream before it captures the prefill buckets, so the captured
     // prompt GEMMs, the lazily captured mixed rounds and their eager fallbacks all run the same kernel for a shape.
-    // A capture on a stream that never ran such a call eagerly keeps upstream's kernel.
-    return stream_workspace(stream) != nullptr && takes_shape(m, tokens, n, k, sm_count);
+    // A capture on a stream that never ran such a call eagerly keeps upstream's kernel; it prints a decline line only
+    // when the shape splits, so the line names a call that should have run the twin.
+    const bool split = takes_shape(m, tokens, n, k, sm_count);
+    return stream_workspace(stream, split, tokens, n, k) != nullptr && split;
 }
 
 void* workspace(std::size_t bytes, cudaStream_t stream) {
     if (bytes > kWorkspaceBytes) {
         return nullptr;
     }
-    sinfer::DeviceArena* buffer = stream_workspace(stream);
+    // takes() made sure of the stream's workspace for this call and reported a refusal; a bytes refusal above is
+    // reported as Decline::Twin by launch_wide_streamk.
+    sinfer::DeviceArena* buffer = stream_workspace(stream, false, 0, 0, 0);
     return buffer != nullptr ? buffer->base() : nullptr;
 }
 
@@ -109,6 +133,8 @@ bool launch_wide_streamk(const Operands& o, bool residual, bool force) {
     }
     if (ran) {
         surogate_fork::fp8bs_streamk::twin_launches.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        surogate_fork::fp8bs_streamk::report(surogate_fork::fp8bs_streamk::Decline::Twin, o.tokens, o.n, o.k);
     }
     return ran;
 }
