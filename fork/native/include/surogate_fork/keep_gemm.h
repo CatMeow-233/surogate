@@ -33,7 +33,11 @@
 // quantize inside the GEMM and keep amax histories), FP8 delayed scaling, a weight manager (offload, streaming,
 // sharding: the GEMM's weight may move), tiled MLP, matmuls with a bias, separate gate
 // projections, grouped (MoE) LoRA slices, forwards no backward follows (Eval invalidates the slot, any other
-// non-recording forward poisons it inside a capture) -- the slot bookkeeping and its graph rules are T117's Book.
+// non-recording forward poisons it inside a capture) -- the slot bookkeeping and its graph rules are T117's Book --,
+// and native co-located GRPO on the serve path (surogate/_fork/keep_gemm.py removes the switch before the trainer is
+// built: the training forward runs while the sleeping SharedServer's KV is released, and the slots would take it).
+// A LoRA run the run conditions keep off prints one "off in this run" line and creates no Store, so its captured
+// forwards poison nothing; the poison line is printed once per Store (per executor).
 // A training forward whose matmuls replay a captured graph runs no host record, so the prepare step sets `valid`
 // for it from what that graph's capture did (Captures, rearm): an evaluation between two replayed training forwards
 // does not leave the slots invalid, and a replay of a graph an evaluation captured does not restore a stale block.
@@ -249,6 +253,29 @@ struct RunFacts {
 inline bool run_allows(const RunFacts& r) {
     return !r.fp8_or_fp4_forward && !r.fp8_delayed_scaling && !r.weight_manager && !r.tiled_mlp &&
            !r.full_finetune;
+}
+
+/// The first run condition that keeps T130 off (nullptr when run_allows), for the one "off in this run" line.
+inline const char* off_reason(const RunFacts& r) {
+    if (r.full_finetune) return "no LoRA";
+    if (r.fp8_or_fp4_forward) return "FP8/FP4 forward recipe";
+    if (r.fp8_delayed_scaling) return "FP8 delayed scaling";
+    if (r.weight_manager) return "weight manager (offload, streaming or sharding)";
+    if (r.tiled_mlp) return "tiled MLP";
+    return nullptr;
+}
+
+/// Whether a matmul's record point must create the executor's Store: only where the run conditions let T130 keep
+/// slots, and then inside a capture (to note it) or at a record. Where they do not, nothing is kept, so nothing is
+/// invalidated or poisoned, and no "ran inside a CUDA graph capture" line is printed for a run T130 is off in.
+inline bool record_needs_store(bool run_allowed, bool capturing, bool record) {
+    return run_allowed && (capturing || record);
+}
+
+/// Whether the "ran inside a CUDA graph capture without a record" line is due: once per Store (per executor, so a
+/// decode executor's poisoning does not hide the training executor's), when this record point poisoned a slot.
+inline bool poison_note_due(bool said, int poisoned_before, int poisoned_now) {
+    return !said && poisoned_now != poisoned_before;
 }
 
 /// Whether the prepare step before a forward must hand slot `s` (nullptr = none yet) to Book::slot_for_record for

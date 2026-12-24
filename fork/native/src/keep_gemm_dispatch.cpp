@@ -38,6 +38,7 @@ public:
     Plan plan;
     Captures captures;  ///< what the latest capture of each slot's op did, per forward graph cache
     std::size_t bytes = 0;
+    bool said_poisoned = false;  ///< the poison line is printed once per Store (poison_note_due)
     // assign_slots of the graph last looked up (rebuilt when the executor runs another graph object)
     const void* keyed_graph = nullptr;
     const void* keyed_ops = nullptr;
@@ -119,6 +120,31 @@ int op_slot(kg::Store& store, const CompiledGraph* graph, const CompiledOp& op) 
 
 }  // namespace
 
+// The run-level conditions (keep_gemm.h RunFacts).
+static kg::RunFacts fork_keep_gemm_run_facts(const recipes::Recipe* recipe,
+                                             const DslRunState& rs,
+                                             const DslWeightManager* weight_manager,
+                                             const CompiledGraph* graph,
+                                             bool lora_configured) {
+    kg::RunFacts r;
+    r.fp8_or_fp4_forward = recipe != nullptr && (recipe->uses_fp8_forward() || recipe->uses_fp4_forward());
+    r.fp8_delayed_scaling = rs.has_fp8_delayed_scaling();
+    r.weight_manager = weight_manager != nullptr;
+    r.tiled_mlp = graph != nullptr && !graph->mlp_tile_groups.empty();
+    r.full_finetune = !lora_configured;
+    return r;
+}
+
+// One line per process for a LoRA run the run conditions keep T130 off in (the no-LoRA case has its own line).
+static void note_off_in_run(const kg::RunFacts& r) {
+    static bool said = false;
+    const char* why = kg::off_reason(r);
+    if (said || why == nullptr || r.full_finetune) return;
+    said = true;
+    std::fprintf(stderr, "[fork T130] keep GEMM: off in this run: %s (every projection is recomputed by the replay)\n",
+                 why);
+}
+
 // The run-level conditions and T117's route (the switch stands in for the minimum row length 1).
 static ka::Route fork_keep_gemm_route(const RuntimeOptions& options,
                                       const ExecutionRequest* request,
@@ -132,13 +158,9 @@ static ka::Route fork_keep_gemm_route(const RuntimeOptions& options,
                                       bool in_replay,
                                       bool chunked,
                                       long row_len) {
-    kg::RunFacts r;
-    r.fp8_or_fp4_forward = recipe != nullptr && (recipe->uses_fp8_forward() || recipe->uses_fp4_forward());
-    r.fp8_delayed_scaling = rs.has_fp8_delayed_scaling();
-    r.weight_manager = weight_manager != nullptr;
-    r.tiled_mlp = graph != nullptr && !graph->mlp_tile_groups.empty();
-    r.full_finetune = !lora_configured;
-    if (!kg::run_allows(r)) return ka::Route::Off;
+    if (!kg::run_allows(fork_keep_gemm_run_facts(recipe, rs, weight_manager, graph, lora_configured))) {
+        return ka::Route::Off;
+    }
     ka::RouteInputs in;
     in.min_row_len = 1;
     in.row_len = row_len;
@@ -155,14 +177,15 @@ static ka::Route fork_keep_gemm_route(const RuntimeOptions& options,
     return ka::route(in);
 }
 
-static void note_poisoned_gemm(const kg::Store* store, int poisoned_before, int layer_idx, int kind) {
-    static bool said = false;
-    if (said || store == nullptr || store->book.poisoned_layers() == poisoned_before) return;
-    said = true;
+static void note_poisoned_gemm(kg::Store* store, int poisoned_before, int layer_idx, int kind) {
+    if (store == nullptr || !kg::poison_note_due(store->said_poisoned, poisoned_before, store->book.poisoned_layers())) {
+        return;
+    }
+    store->said_poisoned = true;
     std::fprintf(stderr,
                  "[fork T130] keep GEMM: layer %d %s ran inside a CUDA graph capture without a record (no slot yet, or "
                  "a forward no backward follows); a replay of that graph would leave the slot stale, so such outputs "
-                 "are recomputed for the rest of the run (logged once)\n",
+                 "are recomputed for the rest of the run (logged once per executor)\n",
                  layer_idx, kg::kind_name(kind));
 }
 
@@ -258,6 +281,7 @@ void CompiledExecutor::fork_keep_gemm_prepare(const CompiledGraph& graph, long T
         }
         return;
     }
+    note_off_in_run(fork_keep_gemm_run_facts(mRecipe, mRunState, mWeightManager, &graph, true));
     if (fork_keep_gemm_route(mOptions, mExecutionRequest, mRecipe, mRunState, mWeightManager, &graph,
                              mLoRAConfig != nullptr, mLoRARunState != nullptr, mRecomputeEnabled, mInReplay,
                              sequence_chunk_active(), T) != ka::Route::Record) {
@@ -364,7 +388,14 @@ void CompiledExecutor::fork_keep_gemm_record(const CompiledOp& op, const Tensor&
                                              mRecomputeEnabled, mInReplay, sequence_chunk_active(),
                                              static_cast<long>(mT));
     const bool cap = capturing(mRunState.MainStream);
-    if (!mForkKeepGemm && (cap || r == ka::Route::Record)) mForkKeepGemm = std::make_shared<kg::Store>();
+    // Where the run conditions keep T130 off (an FP8/FP4 recipe, ...), no Store: nothing is kept, so a captured
+    // forward poisons nothing and prints no poison line (prepare printed the "off in this run" line).
+    const bool run_allowed =
+        kg::run_allows(fork_keep_gemm_run_facts(mRecipe, mRunState, mWeightManager, mCurrentGraph, true));
+    if (!mForkKeepGemm && !run_allowed) return;
+    if (!mForkKeepGemm && kg::record_needs_store(run_allowed, cap, r == ka::Route::Record)) {
+        mForkKeepGemm = std::make_shared<kg::Store>();
+    }
     const int idx = mForkKeepGemm ? op_slot(*mForkKeepGemm, mCurrentGraph, op) : -1;
     // The graph cache this capture fills (none for an outer capture: GraphExecutor then neither splits nor captures
     // itself, and prepare never sees that graph's replays). Every capture of a keyed op is noted; a record that

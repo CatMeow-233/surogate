@@ -227,6 +227,10 @@ def grpo_native_colocate(train_config, infer_config, orch_config):
     from surogate._fork.keep_attention import disable_under_sleeping_server
 
     disable_under_sleeping_server(execution, logger)
+    # Fork ledger T130: SUROGATE_FORK_KEEP_GEMM likewise (no row-length floor, so its slots would take that KV).
+    from surogate._fork.keep_gemm import turn_off_under_sleeping_server
+
+    turn_off_under_sleeping_server(execution, logger)
     with tempfile.TemporaryDirectory(prefix="surogate-shared-grpo-") as temporary:
         artifact = Path(temporary) / "model.sinfer"
         bindings = write_shared_artifact(train_config.model_dir, artifact) if execution == "serve" else None

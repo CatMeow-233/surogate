@@ -2075,8 +2075,8 @@ ExecutionResult GraphExecutor::execute_forward(const ExecutionRequest& request, 
     if (request.disable_forward_saves) {
         mCompiledExecutor->set_save_list(&empty_save_list);
     }
-    fork_fp8_trainable_forward(request, comm.world_size());  // fork ledger T135: rebuild the trainable FP8 images
     try {
+        fork_fp8_trainable_forward(request, comm.world_size());  // fork ledger T135: rebuild the trainable FP8 images
         execute_forward(request.batch, request.sequence, comm, request.full_forward,
                         request.forward_hook, request.micro_step);
     } catch (...) {

@@ -362,6 +362,15 @@ def test_kept_projections_keep_the_split(monkeypatch):
                                    ("1", True, False)):
         cfg = config(recompute=recompute, lora=lora)
         assert not any("KEEP_GEMM" in r for r in mba.blockers(cfg, {"SUROGATE_FORK_KEEP_GEMM": value}))
+    # inert where keep_gemm.h RunFacts keep T130 off: FP8/FP4 forward recipes (fp8_hybrid also carries the delayed
+    # scaling), a weight manager from offload_master or shard_weights; QLoRA builds no weight manager
+    for override in (dict(recipe="fp8_hybrid"), dict(recipe="nvfp4"), dict(offload_master=True),
+                     dict(shard_weights=True)):
+        cfg = config(**override)
+        assert not any("KEEP_GEMM" in r for r in mba.blockers(cfg, {"SUROGATE_FORK_KEEP_GEMM": "1"})), override
+    for override in (dict(recipe=None), dict(qlora_fp8=True, offload_master=True)):
+        cfg = config(**override)
+        assert any("KEEP_GEMM" in r for r in mba.blockers(cfg, {"SUROGATE_FORK_KEEP_GEMM": "1"})), override
 
 
 @pytest.mark.parametrize("override, text", [

@@ -4076,6 +4076,7 @@ excluded = [
     "T2（LoRA 融合输入梯度）：结果不是逐位相同",
     "T50（评估打包）、T70、T71：结果不同类",
     "T13–T15、T39、T92：只作用于 cpu_training；T20、T30：只作用于 MoE",
+    "T130（保留投影输出，逐位相同类，也保留 Qwen3.5 的 q、k、v 与 lin_in_proj 槽）：它的槽在第一个训练前向之前把空闲显存占到余量为止，先要在 T130-long 上通过",
 ]
 priority = 10
 est_s = 400
@@ -4624,6 +4625,7 @@ excluded = [
     "T20、T30：只作用于 MoE",
     "T2（LoRA 融合输入梯度）：一次合并的 GEMM 改变 dX 的求和顺序，不是逐位相同",
     "T50、T70、T71：结果不同类",
+    "T130（保留投影输出，逐位相同类）：它的槽在第一个训练前向之前把空闲显存占到余量为止，先要在 T130-long 上通过",
 ]
 priority = 9
 est_s = 450
@@ -4835,6 +4837,7 @@ excluded = [
     "T30、T20：只作用于 MoE",
     "T34–T37：只作用于 fp8-hybrid 的冻结权重",
     "T13–T15、T39、T92：只作用于 cpu_training",
+    "T130（保留投影输出，逐位相同类）：T130-long 用的就是这一行的负载，它在那里单独判断；它的槽把 T117 之后剩下的空闲显存占到余量为止，通过之前不放进这一行",
 ]
 priority = 11
 est_s = 1500
@@ -5733,9 +5736,9 @@ primary = "step_ms"
 reads = ["step_ms", "tok_s", "peak_mib"]
 expect = [{ metric = "step_ms", verdict = "better" }]
 refute = [{ metric = "step_ms", verdict = "worse" }]
-pass = "先确认两次 A 逐位相同；B 每步 loss 与梯度范数（以及评估 loss）与 A 逐位相同；日志有 FP8 images 一行、没有 not applied；步时间短于 A（估计 约 1.5–4%，每 micro-step 约 2–5 ms，未测量）；显存峰值多出约 0.9 GB（每块参数 2 字节），不更多；峰值里包括普通 AdamW 约 4.8 GB 的状态（8 字节/参数），它在第一个前向的显存检查之后才分配，检查看不到。"
+pass = "先确认两次 A 逐位相同；B 每步 loss 与梯度范数（以及评估 loss）与 A 逐位相同；日志有 FP8 images 一行、没有 not applied；步时间短于 A（估计：重算关时约 1.5–4%、每 micro-step 约 2–5 ms；本行重算开，回放多一次逐次量化，收益应更大，这个范围只是下界；未测量）；显存峰值多出约 0.9 GB（每块参数 2 字节），不更多；峰值里包括普通 AdamW 约 4.8 GB 的状态（8 字节/参数），它在第一个前向的显存检查之后才分配，检查看不到。"
 refute_text = "两次 A 逐位相同而 B 有一位不同（设 SUROGATE_DEBUG_MATMUL_HEURISTICS=1 看 GEMM 算法是否因图像地址而不同），评估 loss 不同，B 显存不足而 A 不会，或步时间不变短。"
-reads_text = "nsys stats --report cuda_gpu_kern_sum：quantize_with_abs_max_kernel 与 reduce_abs_max_kernel 每步少 28×4×(2×GA−1) 次，transpose_kernel 少 28×4×(GA−1) 次：人工。"
+reads_text = "nsys stats --report cuda_gpu_kern_sum：本行重算开（full-finetune.yaml 不设 recompute，默认开），quantize_with_abs_max_kernel 与 reduce_abs_max_kernel 每步少 28×4×(3×GA−1) 次（GA=4 时 1232 次；28×4×(2×GA−1) 是重算关的数），transpose_kernel 少 28×4×(GA−1) 次：人工。"
 priority = 4
 est_s = 1200
 
@@ -5757,8 +5760,8 @@ primary = "step_ms"
 reads = ["step_ms", "tok_s", "peak_mib"]
 expect = [{ metric = "step_ms", verdict = "better" }]
 refute = [{ metric = "step_ms", verdict = "worse" }]
-pass = "先确认两次 A 逐位相同；B 每步 loss 与梯度范数（以及评估 loss）与 A 逐位相同；日志有 FP8 images 一行、没有 not applied；步时间短于 A（估计 约 1.5–4.5%，每 micro-step 约 4–12 ms，未测量）；显存峰值多出约 2.8 GB（每块参数 2 字节），不更多，且峰值（含第一个前向之后才分配的优化器状态）低于卡的容量。用 adamw_8bit：配置里的普通 AdamW 有约 13.8 GB 状态（8 字节/参数），按静态估计 A 已常驻约 27.5 GB，B 加上图像多半在分配优化器状态时显存不足，而第一个前向的检查看不到它。"
+pass = "先确认两次 A 逐位相同；B 每步 loss 与梯度范数（以及评估 loss）与 A 逐位相同；日志有 FP8 images 一行、没有 not applied；步时间短于 A（估计：重算关时约 1.5–4.5%、每 micro-step 约 4–12 ms；本行重算开，回放多一次逐次量化，收益应更大，这个范围只是下界；未测量）；显存峰值多出约 2.8 GB（每块参数 2 字节），不更多，且峰值（含第一个前向之后才分配的优化器状态）低于卡的容量。用 adamw_8bit：配置里的普通 AdamW 有约 13.8 GB 状态（8 字节/参数），按静态估计 A 已常驻约 27.5 GB，B 加上图像多半在分配优化器状态时显存不足，而第一个前向的检查看不到它。"
 refute_text = "两次 A 逐位相同而 B 有一位不同（设 SUROGATE_DEBUG_MATMUL_HEURISTICS=1 看 GEMM 算法是否因图像地址而不同），评估 loss 不同，B 显存不足而 A 不会（在 adamw_8bit 下；普通 AdamW 下这是预期的，不算否定），或步时间不变短。"
-reads_text = "nsys stats --report cuda_gpu_kern_sum：quantize_with_abs_max_kernel 与 reduce_abs_max_kernel 每步少 28×4×(2×GA−1) 次，transpose_kernel 少 28×4×(GA−1) 次：人工。"
+reads_text = "nsys stats --report cuda_gpu_kern_sum：本行重算开（full-finetune.yaml 不设 recompute，默认开），quantize_with_abs_max_kernel 与 reduce_abs_max_kernel 每步少 28×4×(3×GA−1) 次（GA=4 时 1232 次；28×4×(2×GA−1) 是重算关的数），transpose_kernel 少 28×4×(GA−1) 次：人工。"
 priority = 4
 est_s = 1500
