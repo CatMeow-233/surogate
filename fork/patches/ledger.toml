@@ -2552,7 +2552,7 @@ conflict_history = []
 [[topic]]
 id = "T98"
 title = "serve: SM 12.0 tile table for generic NVFP4 weights at 2-63 tokens, or 2-255 with table255 (SUROGATE_SERVE_NVFP4_SM120_RULE)"
-commits = ["9fca5acc"]
+commits = ["9fca5acc", "5f891976"]
 switch = "SUROGATE_SERVE_NVFP4_SM120_RULE=table|table255 (default rows: upstream's rule, unchanged; unset, empty and rows are the rows rule and never query the device; any other value is refused with std::invalid_argument from nvfp4_cublaslt_prewarm or the first NVFP4 GEMM; read once per process). table255 answers 2-255 tokens with the same derivation (ctas counts ceil(tokens / token tile) token tiles from 129 tokens), >= 256 tokens keep the rows rule; table keeps 2-63. On an SM 12.0 card (GB10 keeps gb10_tile) with SUROGATE_SERVE_NVFP4_CUTLASS unset, a W4A4 GEMM of 2-63 tokens takes the table's tile: a measured row (fork/tools/nvfp4_sm120_table.py, on 170 SMs only) or the derivation (128sk where CUTLASS's stream-K heuristic splits the 128-row tiles of a weight of >= 4096 rows that fill less than 85% of their waves, else 128swap; narrower weights keep cuBLASLt); 1 token and >= 64 tokens keep the rows rule. SUROGATE_SERVE_NVFP4_CUTLASS=<tile>|off|rows overrides the table. Results differ from rows (other tile, other accumulation order; stream-K tiles split K). With the table on, nvfp4_cublaslt_prewarm also allocates the capture thread's 64 MiB stream-K workspace"
 # Roadmap serve R4. nvfp4_cutlass_tile_for (nvfp4_cublaslt.cpp) keeps upstream's order: an explicit
 # SUROGATE_SERVE_NVFP4_CUTLASS tile, `rows` and `off` first, then GB10's rule, then the fork's table
