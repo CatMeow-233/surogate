@@ -47,6 +47,7 @@
 | [prompt 注意力的 tile 从最长的开始](#prompt-注意力的-tile-从最长的开始ledger-t129) | T129 |
 | [GDN 融合 prefill 按 value 行分成两条](#gdn-融合-prefill-按-value-行分成两条ledger-t144) | T144 |
 | [可训练 LM 头的权重梯度也在前向里算](#可训练-lm-头的权重梯度也在前向里算t134) | T134 |
+| [decode 图的 executable 只留 K 个批大小](#decode-图的-executable-只留-k-个批大小ledger-t136) | T136 |
 
 尚未实现的改进项、要先在 5090 上跑的零代码实验和研究中发现的缺陷见[性能路线图](perf-roadmap/README.md)（2026 年 10 月无 GPU 的效率研究，按收益排序，标出各项在本分支的状态）。
 
@@ -3476,3 +3477,66 @@ done; done
 ```
 
 确认：两个 ctest 条目通过；h32 在 4,096 个 token 时 B 至少快 15%，h16 与 h48 不变慢；9B 的 TTFT 下降。否定：快不到 5%，或任何一个头数变慢超出噪声（每个 sub-partition 一个 warp 藏不住延迟），开关保持关闭；ctest 的逐字比较不通过时孪生 kernel 有缺陷。卡上实验见 `fork/card/experiments.toml` 的 `T144-bench-h*` 与 `T144-ttft-p*`。
+
+## decode 图的 executable 只留 K 个批大小（ledger T136）
+
+ledger T136，开关 `SUROGATE_FORK_SERVE_GRAPH_LRU=K`（1 到 4096 的整数），默认不设（上游）；每个进程读一次，打开时启动日志有一行 `SUROGATE_FORK_SERVE_GRAPH_LRU=K: ordinary decode graph executables kept for at most K batch sizes …`。其他值（`0`、空串、带空格、超过 4096）在建计划时就报错退出；`SUROGATE_FORK_SERVE_GRAPH_LRU_TRACE` 只接受 `1`（不设为关），`0`、空串等其他值同样在建计划时报错。只作用于没有草稿头的引擎，并且 K 小于 decode 批容量（`lowers()`）；MTP、DFlash 引擎与 K 不小于批容量的引擎完全照上游。
+
+### 做什么、为什么
+
+没有草稿头的引擎在 `prepare_graphs` 里为每个（批大小 b，frontier 段）捕获一个普通 decode 图和一个串联（chained）图的定义，`instantiate_graph_family` 在启动时为每个（b，拓扑类）实例化、上传并运行一次 executable。定义（`cudaGraph_t`）在主机内存里；占显存的是 executable。`build_sequence_plan`（`layouts_impl.h`）为它们预留 `ordinary_graph_allowance_per_lane_bytes` × decode 批容量（有 base round 时再 × 2）：qwen3_5 每 lane 12 MiB（GGUF 路线 24 MiB），128 lane 时 1.5 GiB，`--kv-capacity auto` 把这部分永远让给图。负载里同一时间真正用到的批大小只是其中一部分。
+
+开关打开后，定义全部保留，executable 只给最近用过的 K 个批大小留着（每个 round flavor 各 K 个）。一个条目是一个 b，包括这个 b 在普通与串联两个 family 里的所有拓扑类：上游的每 lane 预留本来就同时覆盖两个 family，所以一个条目仍在每 lane 的界内。计划改为预留 min(K, 批容量) 个批大小。
+
+- 启动：`Cache::qualify` 对每个定义做与 `instantiate_graph_family` 相同的检验调用（实例化类里第一个 profile、上传、在代表状态上运行一次、其余 profile 逐个 update 并上传、最后装回第一个；主机测试检查调用的序列与上游相同），但每个 b 在实例化之前先进入 LRU，所以任何时候最多 K 个条目持有 executable。`fill()` 再把留下的 K 个条目（最大的 K 个 b）在两个 family 的所有类都实例化，于是 `prepare_graphs` 里的显存检查量的是 K 个完整条目，对比的是 K 个条目的预留。若 executable 的大小随 b 增大，这正好是最坏的组合。
+- 每一轮（`launch_ordinary_round`）：`admit` 把这一轮的 b 设为最近使用，被挤出的条目在两个 family 里一起释放；然后 `ensure` 对不在显存里的 executable 实例化并在发射流上上传，再交给上游的 `install_graph_profile`。先释放、后实例化，所以未命中用的是被挤出者还回来的显存。若实例化或上传仍然失败（新的比被挤出的大，或别的分配拿走了空闲显存），就再释放别的条目（先同一 flavor，再另一个）重试；只有什么都不剩时错误才传到这一轮，与上游在 profile 切换时重建失败一样。
+- `SUROGATE_FORK_SERVE_GRAPH_LRU_TRACE=1` 时，一轮每实例化一个 executable 就打印一行 `graph-lru: miss flavor=… b=… class=… family=ordinary|chained entry=new|held <ms> ms (entry misses N, instantiations M, evictions E)`。计时前后各同步一次流（`cudaGraphUpload` 只把上传排进流里就返回），所以 ms 包括主机上的实例化和 upload 在设备上的时间；这些同步让开着 trace 的轮变慢，tok/s 只在不开 trace 的运行里比较。`entry=new` 表示这一轮的 b 进入 LRU 时不在里面（条目未命中，模拟计数的单位），`entry=held` 是已在 LRU 里的 b 换到另一个拓扑类。一个条目未命中最多打印 2 × 类数 行（有 burst 时还有串联 family），所以条目未命中数要数 `family=ordinary entry=new` 的行（或看最后一行的 `entry misses`），不能数全部行。
+
+### 结果是否相同
+
+逐位相同：每个 b 仍然重放从它自己捕获的定义实例化出来的 executable，kernel、参数与 b 都不变；上游在每次 profile 切换时本来就从定义重新实例化（`install_graph_profile`，2026-08-29 的修复），这里用的是同一条路。变化的是时间（未命中的那一轮先实例化、上传）和 `--kv-capacity auto` 解析出的 KV 容量：KV 变大会改变显存压力下的准入与抢占，所以负载让 KV 成为瓶颈时，批的组成可能不同；批的调度相同时每个请求的输出逐位相同。
+
+### 内存
+
+- 预留（估计，不是测量）：K = 32、128 lane 时 1.5 GiB → 384 MiB，省下 96 × 12 MiB = 1.125 GiB（有 base round 时 2.25 GiB）。27B 的 FP8 KV 每 token 32 KiB，约 36,864 个 token；35B-A3B 每 token 10 KiB，约 118k token；8B BF16 每 token 144 KiB，约 8.2k token。实际省下的会少一些：每 lane 的 12 MiB 里有一部分是驱动与模块状态，不随 executable 的个数变化（`layouts_impl.h` 的注释），这部分有多大没有量过。
+- 启动的峰值：任何时候最多 K 个条目，所以不超过上游。
+- 主机内存：不变（定义上游本来就全部保留）。
+- 预留太小时会大声失败：开关降低预留时，即使驱动无法把占用归到本进程，图超过预留也拒绝启动（T85 的做法），信息末尾写出开关的值和批容量。代价与 T85 相同：启动时不能与同卡上另一个进程的分配重叠。
+
+### 时间（估计）
+
+`poisson_batch_sizes`（测试里的模拟，开环 Poisson 到达，平均输出 512 token，上限 128，40,000 轮）：平均 100 个活跃 lane 时 K = 32 有 0.9% 的轮未命中，K = 24 有 1.3%；平均 64 个时 K = 32 有 0.45%。一次未命中要实例化并上传一个 b 的普通与串联 executable，假定 6–20 ms（未测量；节点多的串联图可能更久），对 20 ms 的一轮平均代价约 0.3–0.9%，尾部是每次未命中多一轮慢轮。在 RTX 5090 上测量之前不能说它不变慢；所以默认关闭。
+
+### 与已有开关的组合
+
+T85 只管 MTP 计划，T136 只管没有草稿头的计划，不会同时起作用。T66–T68 也只改启动时扣掉的字节，与 T136 相加；T68 的 checkpoint 网关与 elastic KV 的 overcommit 网关看的是空闲显存，它们的余量（`SUROGATE_SERVE_ELASTIC_KV_HEADROOM_MIB`，默认 1 GiB）远大于一个条目，未命中先释放再实例化，不需要额外的空闲显存。上游的 `SUROGATE_SERVE_GRAPH_UPDATE_INPLACE=1` 下，被释放的 executable 由 `ensure` 先重新实例化，原地 update 只用于已在显存里的 executable。混合轮（prefill 与 decode 同轮）的图属于 prefill 图族，不受影响。流水线 stage 没有串联 family，条目只有普通图。T94（`SUROGATE_FORK_COLOCATE_CONCURRENCY=auto`）在 serve 路线上给 lane 定数量时扣掉图的预留：开关设为 K 时只给前 min(K, 128) 个 lane 扣（引擎也只预留这么多），K 的值按引擎的规则检查，不合法时同样报错。
+
+### 本机检查
+
+- `fork/patches/tests/native/test_decode_graph_lru.py`：把 `program_impl.h` 里上游的 `select_graph_profile`、`select_graph_topology`、`install_graph_profile` 与 `instantiate_graph_family`，`program.h` 里的三个结构体，以及 fork 头文件编译成主机 C++，用记账显存字节的假 executable 按 `prepare_graphs` 与 `launch_ordinary_round` 的调用顺序驱动：检验调用与上游逐条相同；每一轮发射的 executable 已上传、来自所请求 profile 的定义，序列与上游相同；每个 flavor 持有 executable 的批大小不超过 K，普通与串联一起离开；活着的字节不超过 K 个完整条目（预留的界）；空闲显存被别人拿走时再释放别的条目恢复，什么都不剩时错误传到这一轮。计划的算术从 `layouts_impl.h` 的 None 分支截出编译（不设：128 × 12 MiB；K = 32：32 × 12 MiB，base round 时 × 2）。LRU 与模拟里的 `OrderedDict` 逐个比较未命中数。去掉挤出时的释放、只释放普通 family、启动时不先进入 LRU、失败时不重试，这四个变体各自让测试失败。trace：只有 `1` 打开、`0` 与空串报错；每个实例化前后各有一次同步；`family=ordinary entry=new` 的行数等于按每轮 b 逐个模拟的 `OrderedDict` 未命中数；不开 trace 时轮里没有同步。`fork/patches/tests/grpo/test_colocate_concurrency.py`：开关为 K 时 T94 只给前 min(K, 128) 个 lane 扣图的预留，不合法的值报错。
+- 编译：qwen3_5 的 `variant.cpp`（实例化 `layouts_impl.h` 与 `program_impl.h`）按真实的编译命令编译通过，目标文件里有开关的字符串。没有链接，也没有在 GPU 上运行。
+
+### RTX 5090 上的测量（未验证）
+
+```bash
+# 第 1 步：启动时的预留与实测（27B nvfp4-all，128 lane，2304 上下文）；不设与 K = 32 各一次。两侧都用卡片
+# T136-k32-s27b 的设置：对话 checkpoint 降到 1 个、FP8 KV（默认设置下 27B 128 lane 预计拒绝启动，与 T67-s27b-nvfp4 相同）。
+SUROGATE_SERVE_CONVERSATION_CHECKPOINTS=1 SUROGATE_SERVE_MEM_TRACE=1 surogate serve <artifact> --max-num-seqs 128 \
+  --max-model-len 2304 --kv-capacity auto --kv-cache-dtype fp8 \
+  2>&1 | grep -E 'KV capacity|graphs instantiated|decode graphs captured'
+SUROGATE_SERVE_CONVERSATION_CHECKPOINTS=1 SUROGATE_FORK_SERVE_GRAPH_LRU=32 SUROGATE_SERVE_MEM_TRACE=1 surogate serve \
+  <artifact> --max-num-seqs 128 --max-model-len 2304 --kv-capacity auto --kv-cache-dtype fp8 \
+  2>&1 | grep -E 'KV capacity|GRAPH_LRU|graphs instantiated|decode graphs captured'
+# 第 2 步：未命中的代价与次数：用第 1 步 B 侧的服务端设置，再加 SUROGATE_FORK_SERVE_GRAPH_LRU_TRACE=1，
+# 跑 100 个用户的 decode 负载（第 3、4 步的服务端也用第 1 步的设置，第 4 步不开 trace）。
+python3 -m surogate.serve.tools.bench.serve_http_bench --url http://127.0.0.1:8080 --model <name> --concurrency 100 \
+  --prompt-tokens 512 --output-tokens 512 --warmup 15 --seconds 120
+# 服务端日志：grep 'graph-lru: miss'，看每行的 ms（含 upload）；条目未命中数 = grep -c 'family=ordinary entry=new'。
+# 第 3 步：贪心输出与不设开关时比较（同一并发、同一请求集合，KV 不成为瓶颈）。
+python3 -I fork/patches/bench/serve_greedy_diff.py run --url http://127.0.0.1:8080 --model <name> --out off.jsonl
+python3 -I fork/patches/bench/serve_greedy_diff.py run --url http://127.0.0.1:8080 --model <name> --out on.jsonl
+python3 -I fork/patches/bench/serve_greedy_diff.py diff off.jsonl on.jsonl
+# 第 4 步：第 2 步的负载在两侧各跑一次，比较生成 tok/s、TTFT 与 ITL 的 p99。
+```
+
+确认：第 1 步 `KV capacity … resolved=` 增加约 1.125 GiB 换算的 token（27B FP8 KV 约 36k），`graphs=` 的实测不超过预留，引擎正常启动；第 2 步每行的 ms 在 30 ms 以内，条目未命中占轮数的比例与模拟同一量级（模拟是开环 Poisson 负载，0.9%；这里是 100 个用户的闭环负载，只比较量级）；第 3 步 `diff` 退出码为 0；第 4 步生成 tok/s 下降不超过 1%。A 侧（不设开关）在这些设置下仍拒绝启动时，那是默认预留本身的问题，不是 T136 的结果，比较不成立，先查 T67-s27b-nvfp4。否定：B 侧 K = 32 时拒绝启动而 A 侧能启动（每 lane 预留里不随个数变化的部分很大，单个条目的界不够，要先量出那部分再决定）、未命中超过 30 ms 或 tok/s 下降超过 1%（把 K 调大或不用）、`diff` 不为 0（缺陷）。

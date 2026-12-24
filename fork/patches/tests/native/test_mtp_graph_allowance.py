@@ -297,10 +297,11 @@ def test_program_hook_refuses_loudly():
     text = flat(PROGRAM)
     assert '#include "surogate_fork/mtp_graph_allowance.h"' in text
     assert "const bool mtp_plan = speculative_backend == SpeculativeBackend::Mtp; // ledger T85" in text
-    assert ("if (!prepared.attributed && !surogate_fork::mtp_graph_allowance::refuse_unattributed(mtp_plan, capacity)) {"
+    # T136 shares the condition and the message (its own refusal for a plan its switch lowered).
+    assert ("if (!prepared.attributed && !surogate_fork::mtp_graph_allowance::refuse_unattributed(mtp_plan, capacity) &&"
             in text)
     assert ('std::to_string(graph_allowance_bytes) + " bytes" + surogate_fork::mtp_graph_allowance::refusal_note( '
-            "mtp_plan, capacity, consumed, batch_capacity, prepared.attributed));") in text
+            "mtp_plan, capacity, consumed, batch_capacity, prepared.attributed) +") in text
     # `capacity` is the plan's per-sequence capacity, the one the planner booked the allowance for.
     assert "capacity(plan.capacity)" in text
     # The figure compared is the one the planner booked, and it is checked once per process.

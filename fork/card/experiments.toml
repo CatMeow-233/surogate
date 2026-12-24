@@ -750,6 +750,7 @@ excluded = [
     "T126（混合轮的 prompt 窗口按积压定，容差类）：一个用户时没有既有解码行又有待算 prompt 的轮",
     "T127（有界 top-128 采样）与 T128（不截断的整词表一行拆给几个 CTA）：逐位相同，但只作用于温度 > 0 的宽采样行与不截断的行；这里的客户端是贪心的，开着只多几次 launch",
     "T144（GDN 融合 prefill 按 value 行分成两条）：逐位相同，但只作用于融合路线；5090 上默认走 staged 路线，SUROGATE_SERVE_GDN_PREFILL=fused 与 staged 结果不同，不放进 profile，所以开关在这一行没有作用；单独测在 T144-*",
+    "T136（decode 图 executable 的 LRU）：只作用于没有草稿头的引擎，这一行是 MTP",
 ]
 priority = 1
 est_s = 240
@@ -785,6 +786,7 @@ excluded = [
     "T126（混合轮的 prompt 窗口按积压定，容差类）：一个用户时没有既有解码行又有待算 prompt 的轮",
     "T127（有界 top-128 采样）与 T128（不截断的整词表一行拆给几个 CTA）：逐位相同，但只作用于温度 > 0 的宽采样行与不截断的行；这里的客户端是贪心的，开着只多几次 launch",
     "T144（GDN 融合 prefill 按 value 行分成两条）：逐位相同，但只作用于融合路线；5090 上默认走 staged 路线，SUROGATE_SERVE_GDN_PREFILL=fused 与 staged 结果不同，不放进 profile，所以开关在这一行没有作用；单独测在 T144-*",
+    "T136（decode 图 executable 的 LRU）：只作用于没有草稿头的引擎，这一行是 MTP",
 ]
 priority = 2
 est_s = 180
@@ -822,6 +824,7 @@ excluded = [
     "T126（混合轮的 prompt 窗口按积压定，容差类）：一个用户时没有既有解码行又有待算 prompt 的轮",
     "T127（有界 top-128 采样）与 T128（不截断的整词表一行拆给几个 CTA）：逐位相同，但只作用于温度 > 0 的宽采样行与不截断的行；这里的客户端是贪心的，开着只多几次 launch",
     "T144（GDN 融合 prefill 按 value 行分成两条）：逐位相同，但只作用于融合路线；5090 上默认走 staged 路线，SUROGATE_SERVE_GDN_PREFILL=fused 与 staged 结果不同，不放进 profile，所以开关在这一行没有作用；单独测在 T144-*",
+    "T136（decode 图 executable 的 LRU）：只作用于没有草稿头的引擎，这一行是 MTP",
 ]
 priority = 3
 est_s = 240
@@ -856,6 +859,7 @@ excluded = [
     "T124（同一 prompt 同时到达的请求只 prefill 一次，容差类）：要前缀复用，serve-board 用 --no-prefix-reuse",
     "T125、T126（容差类：同一轮结束的 prompt 一起采样、混合轮的 prompt 窗口）：32 个用户时会起作用（prompt 的切块、首个 token 的 head 计算），但不改变启动时的显存规划；不是逐位相同，不放进这一行",
     "T144（GDN 融合 prefill 按 value 行分成两条）：逐位相同，但只作用于融合路线；5090 上默认走 staged 路线，SUROGATE_SERVE_GDN_PREFILL=fused 与 staged 结果不同，不放进 profile，所以开关在这一行没有作用；单独测在 T144-*",
+    "T136（decode 图 executable 的 LRU）：输出逐位相同，但未命中把实例化与上传放进轮里，时间代价没有量过，先单独测在 T136-k32-s27b 与 T136-misses-s27b",
 ]
 priority = 4
 est_s = 240
@@ -3580,6 +3584,7 @@ excluded = [
     "T126（混合轮的 prompt 窗口按积压定，容差类）：一个用户时没有既有解码行又有待算 prompt 的轮",
     "T127（有界 top-128 采样）与 T128（不截断的整词表一行拆给几个 CTA）：逐位相同，但只作用于温度 > 0 的宽采样行与不截断的行；这里的客户端是贪心的，开着只多几次 launch",
     "T144（GDN 融合 prefill 按 value 行分成两条）：逐位相同，但只作用于融合路线；5090 上默认走 staged 路线，SUROGATE_SERVE_GDN_PREFILL=fused 与 staged 结果不同，不放进 profile，所以开关在这一行没有作用；单独测在 T144-*",
+    "T136（decode 图 executable 的 LRU）：1 个 lane 时批容量是 1，K 不小于它，开关不起作用",
 ]
 priority = 8
 est_s = 240
@@ -5618,3 +5623,47 @@ refute_text = "loss 或范数超出 A 与 A2 之间的差异，或在两次 A �
 reads_text = "nsys stats --report cuda_gpu_kern_sum：反向中 LM 头的 GEMM 数为 0，前向每块多一次 dW GEMM：人工。"
 priority = 4
 est_s = 1500
+
+# decode 图的 executable 只留 K 个批大小（T136） ---------------------------------------------------------
+[[experiment]]
+id = "T136-k32-s27b"
+topic = "T136"
+title = "decode 图的 executable 只留 32 个批大小（27B nvfp4-all，128 lane，100 个用户）"
+source = "fork/docs/performance.md#decode-图的-executable-只留-k-个批大小ledger-t136"
+workload = "serve-board"
+model = "s27b-nvfp4"
+class = "identical"
+# 与 T67-s27b-nvfp4 相同：27B 128 lane 在默认设置下预计拒绝启动，两侧都把对话 checkpoint 降到 1 个。
+vars = { lanes = "128", max_len = "2304", users = "100", output = "512" }
+args = ["--kv-cache-dtype", "fp8"]
+a = { env = { SUROGATE_SERVE_CONVERSATION_CHECKPOINTS = "1" } }
+b = { env = { SUROGATE_SERVE_CONVERSATION_CHECKPOINTS = "1", SUROGATE_FORK_SERVE_GRAPH_LRU = "32" } }
+b_expect = ["SUROGATE_FORK_SERVE_GRAPH_LRU=32: ordinary decode graph executables kept"]
+b_reject = ["CUDA Graph preparation consumed"]
+primary = "kv_tokens"
+reads = ["kv_tokens", "runtime_mib", "decode_tok_s", "ttft_p99_ms", "latency_p50_ms", "peak_mib"]
+expect = [{ metric = "kv_tokens", verdict = "better" }]
+refute = [{ metric = "decode_tok_s", verdict = "worse" }]
+pass = "两侧都能启动；resolved= 增加约 1.125 GiB 的 KV（计算，FP8 KV 每 token 32 KiB 约 36k token），graphs= 的实测不超过 B 侧的预留；greedy 对照逐字相同；生成 tok/s 不低于 A 侧超出噪声。"
+refute_text = "B 侧拒绝启动（CUDA Graph preparation consumed …）：每 lane 预留里有大块不随 executable 个数变化，K 个条目的界不够；或 tok/s 变差：未命中太贵，K 调大或不用。greedy 不同是缺陷。"
+reads_text = "未命中的次数与每次的 ms 由 T136-misses-s27b 记录。"
+priority = 2
+est_s = 600
+
+[[experiment]]
+id = "T136-misses-s27b"
+topic = "T136"
+title = "decode 图 LRU 的未命中：次数与每次的时间（K = 32，27B nvfp4-all，128 lane，100 个用户）"
+source = "fork/docs/performance.md#decode-图的-executable-只留-k-个批大小ledger-t136"
+mode = "record"
+workload = "serve-board"
+model = "s27b-nvfp4"
+vars = { lanes = "128", max_len = "2304", users = "100", output = "512" }
+args = ["--kv-cache-dtype", "fp8"]
+a = { env = { SUROGATE_SERVE_CONVERSATION_CHECKPOINTS = "1", SUROGATE_FORK_SERVE_GRAPH_LRU = "32", SUROGATE_FORK_SERVE_GRAPH_LRU_TRACE = "1" } }
+reads = ["decode_tok_s", "kv_tokens"]
+pass = "服务端日志里每行 graph-lru: miss … ms（trace 在计时前后同步流，ms 包括 upload 在设备上的时间）在 30 ms 以内；条目未命中（family=ordinary entry=new 的行，或最后一行的 entry misses）占轮数的比例与模拟同一量级（模拟是开环 Poisson 负载，估计 0.9%；这里是 100 个用户的闭环负载，只比较量级）。全部行数是实例化次数，一个条目未命中最多 2 × 类数 行，不拿它与模拟比。"
+refute_text = "有行超过 30 ms，或条目未命中远多于模拟（几倍以上）：负载里的批大小变化比模型快，K 要调大。trace 的同步让这一侧变慢，这里的 tok/s 不用于判断，tok/s 由 T136-k32-s27b 判断。"
+reads_text = "graph-lru: miss 各行在服务端日志里，人工统计：条目未命中数、实例化次数、ms 的分布。"
+priority = 3
+est_s = 600

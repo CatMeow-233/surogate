@@ -30,7 +30,9 @@ rollouts one step needs (``orch.batch_size``, at most ``orch.max_inflight_rollou
   first 128 lanes (``decode_batch_capacity``, ``kMaximumBatchColumns``), twice because the SharedServer is always armed
   for adapters (``enable_lora``) and so captures every ordinary family again as base rounds
   (``build_sequence_candidate`` in ``layouts_impl.h``). That is 24 MiB a lane up to 128 lanes, 3 GiB at 128; lanes
-  past 128 cost no graph bytes. Left out, it took 3 of the 4 GiB reserve at 128 lanes and more.
+  past 128 cost no graph bytes. Left out, it took 3 of the 4 GiB reserve at 128 lanes and more. Under ledger T136
+  (``SUROGATE_FORK_SERVE_GRAPH_LRU=K``) the engine books only min(K, 128) batch sizes, so only the first min(K, 128)
+  lanes are charged; the value is checked here as the engine checks it (an integer in [1, 4096]).
 - ``fp8_cache`` is the trainer's FP8 weight cache when it can still be allocated: recipe fp8-hybrid with LoRA and
   ``fp8_weight_cache`` not ``off`` (or ``SUROGATE_ENABLE_FP8_WEIGHT_CACHE`` set). The cache is decided at the
   trainer's first forward, inside a training phase, while the server sleeps and has released its KV; Auto then
@@ -67,6 +69,7 @@ default. Not done here: the second half of R6, stopping surplus issue at the end
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 
 GIB = 1 << 30
@@ -74,6 +77,8 @@ MIB = 1 << 20
 ENV = "SUROGATE_FORK_COLOCATE_CONCURRENCY"
 ENV_RESERVE = "SUROGATE_FORK_COLOCATE_RESERVE_MIB"
 ENV_CAP = "SUROGATE_FORK_COLOCATE_MAX_SEQS"
+ENV_GRAPH_LRU = "SUROGATE_FORK_SERVE_GRAPH_LRU"  # ledger T136, read by the engine (decode_graph_lru.h)
+GRAPH_LRU_MAXIMUM = 4096  # kMaximum in fork/native/include/surogate_fork/decode_graph_lru.h
 DEFAULT_CAP = 256
 MIN_RESERVE = 4 * GIB
 RESERVE_FRACTION = 0.12
@@ -142,6 +147,17 @@ def graph_lane_bytes(execution: str) -> int:
     return GRAPH_LANE_BYTES * GRAPH_FLAVORS if execution == "serve" else 0
 
 
+def graph_columns(value: str | None) -> int:
+    """Lanes the engine books ordinary graphs for: the first GRAPH_COLUMNS, or min(K, GRAPH_COLUMNS) under ledger
+    T136. A value the engine would refuse (anything but a decimal integer in [1, 4096]) is refused here, naming it."""
+    if value is None:
+        return GRAPH_COLUMNS
+    if re.fullmatch(r"[0-9]{1,4}", value) is None or not 1 <= int(value) <= GRAPH_LRU_MAXIMUM:
+        raise ValueError(f"{ENV_GRAPH_LRU}={value!r}: expected the number of batch sizes as an integer in "
+                         f"[1, {GRAPH_LRU_MAXIMUM}]")
+    return min(GRAPH_COLUMNS, int(value))
+
+
 def frozen_projection_elements(text: dict) -> int | None:
     """Elements of the rank-2 projection weights of every layer (q, k, v, o, gate, up, down), or None when unknown."""
     if any(text.get(k) for k in ("num_experts", "num_local_experts", "n_routed_experts", "kv_lora_rank", "q_lora_rank")):
@@ -193,22 +209,23 @@ class Choice:
     reason: str
 
 
-def lanes_that_fit(usable: int, lane: int, graph_lane: int) -> int:
-    """Lanes in ``usable`` bytes when each costs ``lane``, and the first GRAPH_COLUMNS also ``graph_lane``."""
+def lanes_that_fit(usable: int, lane: int, graph_lane: int, columns: int = GRAPH_COLUMNS) -> int:
+    """Lanes in ``usable`` bytes when each costs ``lane``, and the first ``columns`` also ``graph_lane``."""
     if usable <= 0:
         return 0
-    full = GRAPH_COLUMNS * (lane + graph_lane)
+    full = columns * (lane + graph_lane)
     if usable < full:
         return usable // (lane + graph_lane)
-    return GRAPH_COLUMNS + (usable - full) // lane
+    return columns + (usable - full) // lane
 
 
 def choose(*, free: int, total: int, context: int, per_token: int | None, vocab: int, floor: int, cap: int,
-           reserve: int, pool: int | None = None, graph_lane: int = 0, fp8_cache: int | None = 0) -> Choice:
+           reserve: int, pool: int | None = None, graph_lane: int = 0, fp8_cache: int | None = 0,
+           columns: int = GRAPH_COLUMNS) -> Choice:
     """The lane count for the numbers given (see the module docstring); ``pool`` is the page pool budget or None.
 
-    ``graph_lane`` is the server's graph allowance per lane (first 128 lanes), ``fp8_cache`` the bytes the trainer's
-    FP8 weight cache may still take (None: it may, but how much is unknown)."""
+    ``graph_lane`` is the server's graph allowance per lane (first ``columns`` lanes: 128, or K under ledger T136),
+    ``fp8_cache`` the bytes the trainer's FP8 weight cache may still take (None: it may, but how much is unknown)."""
     if per_token is None:
         return Choice(floor, "KV bytes per token unknown for this architecture; upstream's lanes kept")
     if fp8_cache is None:
@@ -216,18 +233,18 @@ def choose(*, free: int, total: int, context: int, per_token: int | None, vocab:
                              "unknown for this architecture; upstream's lanes kept")
     lane = context * per_token + 8 * vocab + MIB
     usable = free - reserve - fp8_cache
-    fit = lanes_that_fit(usable, lane, graph_lane)
+    fit = lanes_that_fit(usable, lane, graph_lane, columns)
     pool_note = ""
     if pool is not None:
         pool_fit = page_pool_lanes(pool, context, per_token)
         fit = min(fit, pool_fit)
         pool_note = f", decode page pool {pool / GIB:.2f} GiB holds {pool_fit}"
     lanes = max(floor, min(cap, fit))
-    graphs = graph_lane * min(lanes, GRAPH_COLUMNS)
+    graphs = graph_lane * min(lanes, columns)
     extra = f", FP8 weight cache {fp8_cache / GIB:.2f} GiB" if fp8_cache else ""
     why = (f"free {free / GIB:.2f} GiB of {total / GIB:.2f} GiB, reserve {reserve / GIB:.2f} GiB{extra}, "
            f"{lane / MIB:.1f} MiB per lane ({context} tokens x {per_token} B + logits)"
-           f" + {graph_lane / MIB:.0f} MiB graphs for the first {GRAPH_COLUMNS}{pool_note}, fits {fit}, "
+           f" + {graph_lane / MIB:.0f} MiB graphs for the first {columns}{pool_note}, fits {fit}, "
            f"bounds [{floor}, {cap}], graphs={graphs / GIB:.2f} GiB")
     return Choice(lanes, why)
 
@@ -271,6 +288,7 @@ def resize_concurrency(trainer, model_config: dict, settings: dict, infer_config
                         reserve=reserve_bytes(total, env.get(ENV_RESERVE)),
                         pool=page_pool_budget(settings, free) if execution == "training" else None,
                         graph_lane=graph_lane_bytes(execution),
+                        columns=graph_columns(env.get(ENV_GRAPH_LRU)) if execution == "serve" else GRAPH_COLUMNS,
                         fp8_cache=fp8_cache_reserve(text, train_config, env))
         settings["max_concurrency"] = choice.lanes
         settings["kv_capacity"] = context * choice.lanes

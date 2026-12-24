@@ -684,6 +684,13 @@ git log --oneline HEAD..MERGE_HEAD -- <文件>                # 上游改了什�
 - 解决：以上游为准，再放回这几处。前提由 `test_lmhead_head_dw.py` 的 pin 检查：反向对可训练的 head 按 0..n−1 走块（`chunk_order` 不复用）、累加规则 `d_weight_accumulate || (nano_step != 0)` 与 dW 的 `matmul` 调用（`forward_weight_grad_chunk` 发出同样的调用）、`d_weight_accumulate` 来自 `mAccumulateTensors`，而它由 `bind_param_gradient_tensors_for_backward` 按 `mAccumulate` 填、`mAccumulate = micro_step > 0` 且 micro-step 0 时 `zero_all`；`execute_backward` 里只有那一处开始 micro-step，`start_micro_step` 里 `mIsLastMicroStep = (micro_step == total_steps - 1)`，`make_forward_request` 不设 `grad_accum_steps`。上游开始在前向里读 `is_last_micro_step()`，或让 `start_micro_step` 按 `total_steps` 做别的事时，要让提前开始拿到真实步数；上游改了其中任何一项（例如反向改变块顺序、在前向与反向之间写梯度、换了累加标志的来源、把清零挪到别处）时，先确认前向的 dW 仍与反向的调用序列相同，再改 `forward_dw_accumulate` 或提前开始的条件；做不到就删去 T134。上游自己让可训练的 head 不再重算 logits 时，比较两种做法，再决定是否删去 T134。
 - 测试：`fork/patches/tests/native/test_lmhead_head_dw.py`、`test_lmhead_passes.py`（`fork/dev test patches`，不需要 GPU）。
 
+### T136 decode 图的 executable 只留 K 个批大小（`SUROGATE_FORK_SERVE_GRAPH_LRU=K`，默认关闭）
+
+- 文件：`csrc/src/serve/family/impl/runtime/layouts_impl.h`：一行 include，建计划时读一次开关（`setting()`），None 分支的批容量改为经过 `booked_batches()`；`csrc/src/serve/family/impl/runtime/program.h`：一行 include 与成员 `ordinary_graph_lru`；`csrc/src/serve/family/impl/runtime/program_impl.h`：`prepare_graphs` 里打开缓存、两个普通 family 改由 `qualify()` 检验、`fill()`、显存检查的拒绝条件与信息，`launch_ordinary_round` 里 `install_graph_profile` 之前的 `admit`/`ensure`（普通）与 `ensure`（串联）。逻辑都在 `fork/native/include/surogate_fork/decode_graph_lru.h`；`surogate/_fork/colocate_concurrency.py`（T94 的模块）在开关设为 K 时只给前 min(K, 128) 个 lane 扣图的预留。原因与 5090 检查见 [performance.md](performance.md#decode-图的-executable-只留-k-个批大小ledger-t136)。
+- 反向回放：还没有做；照“测量依据”的方法补上，记进 T136 的 `conflict_history`。
+- 解决：以上游为准，再放回这几处。`qualify()` 照抄 `instantiate_graph_family` 的检验调用，`test_decode_graph_lru.py` 把两者的调用序列逐条比较：上游改了检验步骤（多一次 launch、改用 instantiate 代替 update 等）时测试失败，照着改 `qualify()`。上游改了 `DecodeGraphProfile`/`DecodeGraphTopology`/`DecodeGraphFamily` 的字段、`topology_class` 的编码（测试的假引擎按 `class × limit + (b − 1)` 捕获）、`install_graph_profile` 的重建条件，或在别处使用普通 family 的 executable 时，看 `release()` 与 `ensure()` 是否仍对。上游改了 `launch_ordinary_round` 里 `DeviceContext::synchronize` 的含义或名字时，改两处 `ensure` 的同步参数（只有 trace 调用它）。上游改了普通图的每 lane 预留（qwen3_5 `variant.h`）或开始按需实例化、把 executable 在批大小之间共享时，重新评估 T136，可能删去。
+- 测试：`fork/patches/tests/native/test_decode_graph_lru.py` 与 `fork/patches/tests/grpo/test_colocate_concurrency.py`（`fork/dev test patches`，不需要 GPU）。
+
 ### 移动过的上游笔记与删除的文件
 
 - 上游修改已移动的笔记：没有冲突，修改合入 `docs/upstream-notes/` 中的文件。
