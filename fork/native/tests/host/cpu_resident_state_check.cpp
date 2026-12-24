@@ -518,6 +518,18 @@ int run_checks() {
         return std::string();
     });
 
+    check("resident_state_the_vector_path_needs_every_pointer_aligned", [] {
+        alignas(16) static float buf[64];
+        float* a = buf;
+        if (!rs::vector_path(a, a + 4, a + 8, a + 12)) return std::string("all aligned");
+        for (int which = 0; which < 4; ++which) {
+            float* q[4] = {a, a + 4, a + 8, a + 12};
+            q[which] += 1;  // one FP32 element (and two BF16 ones) off
+            if (rs::vector_path(q[0], q[1], q[2], q[3])) return "pointer " + std::to_string(which) + " is off";
+        }
+        return std::string();
+    });
+
     check("resident_state_element_equals_upstreams_loops_bit_for_bit", [] {
         // Random and special values through the kernel's element function and through cpu_adamw.cpp's three loops.
         std::mt19937 rng(3);

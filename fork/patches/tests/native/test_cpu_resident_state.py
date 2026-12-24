@@ -46,6 +46,7 @@ CMAKE = FORK_NATIVE / "cmake/fork_native.cmake"
 HOST_CHECK_NAMES = [
     "resident_state_switch_parses_and_refuses_junk",
     "resident_state_plan_takes_a_prefix_of_blocks_while_they_fit",
+    "resident_state_the_vector_path_needs_every_pointer_aligned",
     "resident_state_element_equals_upstreams_loops_bit_for_bit",
     "resident_state_steps_equal_serial_bf16_master",
     "resident_state_steps_equal_serial_fp32_master_bf16_grads",
@@ -454,6 +455,20 @@ def test_the_sources_are_built_into_the_library_and_the_gpu_test():
     assert ('"${SUROGATE_FORK_NATIVE_DIR}/src/cpu_resident_state.cpp" '
             '"${SUROGATE_FORK_NATIVE_DIR}/src/cpu_resident_state.cu")') in text
     assert '"${SUROGATE_FORK_NATIVE_DIR}/tests/test-fork-resident-state.cu"' in text
+
+
+def test_the_gpu_test_runs_the_vector_path_and_the_element_path():
+    # The CUDA Device picks the path with vector_path(); the GPU test requires the aligned case to take the vector path
+    # (as production does) and the case off by one element to take the element path, and lays the second moment out
+    # on a 16-byte boundary (kN + 8 FP32 elements is 12 bytes past one).
+    kernel = flat(KERNEL)
+    assert "const bool vec = vector_path(p, g, m, v);" in kernel
+    gpu = flat(FORK_NATIVE / "tests/test-fork-resident-state.cu")
+    assert "REQUIRE(rs::vector_path(device->mapped(p), device->mapped(g), dm, dv) == (offset == 0));" in gpu
+    stride = re.search(r"constexpr std::size_t kStride = (.+?) / 4 \* 4;", gpu)
+    assert stride and stride.group(1) == "(kN + 8 + 3)" and "float* dv = dev + kStride + offset;" in gpu
+    n = int(re.search(r"constexpr std::size_t kN = (\d+);", gpu).group(1))
+    assert (n + 8) * 4 % 16 != 0 and (n + 8 + 3) // 4 * 4 * 4 % 16 == 0
 
 
 def test_the_probes_refuse_to_measure_t138s_memory():

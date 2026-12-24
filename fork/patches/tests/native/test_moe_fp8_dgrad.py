@@ -478,6 +478,16 @@ def test_the_dgrad_reuses_t112s_kernel_with_swapped_shapes():
     # the off path returns before touching anything else
     body = src[src.index("bool CompiledExecutor::fork_moe_fp8_dgrad("):]
     assert body.index("if (md::mode() == md::Mode::Off && !released) return false;") < body.index("attach_moe_fp8_cache")
+    # every fact of the call before the forward image's entry is attached (attaching allocates a missing entry), and
+    # the image is the only thing eligibility adds after it
+    attach = body.index("attach_moe_fp8_cache(fwd, name);")
+    for early in ("if (const char* why = md::call_rules(c)) return decline(why);",
+                  'return decline("gradient buffers missing or not rows x N / rows x K");',
+                  'if (scratch_bytes == 0) return decline("no sm_120a/sm_120f image'):
+        assert early in body and body.index(early) < attach, early
+    assert attach < body.index("c.forward_image = fwd.cached_moe_weights_e4m3 && fwd.cached_moe_weights_e4m3->Data; "
+                               "if (const char* why = md::eligibility(c)) return decline(why);")
+    assert body.count("md::eligibility(c)") == 1
     # the hook hands run_dgrad the W^T image (wt, not the forward image fwd) and dH's stats block
     assert ("md::run_dgrad(d_output.get<nv_bfloat16>(), static_cast<int>(rows), num_experts, n, k, expert_offsets, "
             "wt.cached_moe_weights_e4m3->Data, wt.cached_moe_weight_scales->get<float>(), q.Data, q.abs_max(), "

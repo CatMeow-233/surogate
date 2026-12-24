@@ -175,12 +175,6 @@ bool CompiledExecutor::fork_moe_fp8_dgrad(const CompiledOp& op,
     };
     if (md::mode() == md::Mode::Off) return decline("SUROGATE_FORK_MOE_FP8_DGRAD is 0");  // released: throws
 
-    modules::MoeMatmulContext fwd;
-    fwd.num_experts = num_experts;
-    fwd.N = n;
-    fwd.K = k;
-    attach_moe_fp8_cache(fwd, name);
-
     md::Call c;
     c.num_experts = num_experts;
     c.n = n;
@@ -193,16 +187,25 @@ bool CompiledExecutor::fork_moe_fp8_dgrad(const CompiledOp& op,
     c.llep = llep;
     c.expert_parallel = mOptions.EPSize > 1;
     c.qlora = mWeights.qlora_provider() != nullptr;
-    c.forward_image = fwd.cached_moe_weights_e4m3 && fwd.cached_moe_weights_e4m3->Data;
     c.weight_shape_ok = weights.Rank == 3 && weights.Sizes[0] == num_experts && weights.Sizes[1] == n &&
                         weights.Sizes[2] == k;
-    if (const char* why = md::eligibility(c)) return decline(why);
+    // Every fact of the call first: attach_moe_fp8_cache allocates a missing entry (under LLEP or with FP32 weights
+    // the forward never attached one), and a call that declines must not leave an unfilled image in the cache.
+    if (const char* why = md::call_rules(c)) return decline(why);
     if (!d_output.Data || !d_input.Data || !expert_offsets || d_output.nelem() != c.total_tokens * n ||
         d_input.nelem() < c.total_tokens * k) {
         return decline("gradient buffers missing or not rows x N / rows x K");
     }
     const std::size_t scratch_bytes = surogate_fork::moe_fp8::grouped_scratch_bytes(num_experts);
     if (scratch_bytes == 0) return decline("no sm_120a/sm_120f image of the grouped kernel for this device");
+
+    modules::MoeMatmulContext fwd;
+    fwd.num_experts = num_experts;
+    fwd.N = n;
+    fwd.K = k;
+    attach_moe_fp8_cache(fwd, name);
+    c.forward_image = fwd.cached_moe_weights_e4m3 && fwd.cached_moe_weights_e4m3->Data;
+    if (const char* why = md::eligibility(c)) return decline(why);
 
     const cudaStream_t stream = mRunState.MainStream;
     if (!*fwd.cached_moe_weights_initialized) {

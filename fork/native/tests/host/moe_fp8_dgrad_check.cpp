@@ -131,7 +131,16 @@ int main() {
             f.apply(c);
             const std::string why = str(md::eligibility(c));
             check(why.find(f.reason) != std::string::npos, std::string("expected '") + f.reason + "', got " + why);
+            // call_rules (asked before the cache entry is attached) declines every flip but the missing image
+            const std::string early = str(md::call_rules(c));
+            const bool image = std::string(f.reason) == "no FP8 expert image";
+            check(image ? md::call_rules(c) == nullptr : early == why,
+                  std::string("call_rules for '") + f.reason + "', got " + early);
         }
+        md::Call no_image = good_call();
+        no_image.forward_image = false;
+        no_image.llep = true;  // a call LLEP declines is declined before the image is looked up
+        check(str(md::call_rules(no_image)).find("LLEP") != std::string::npos, "call_rules without an image");
     });
 
     run("dgrad_shape_and_transposed_offset", [] {

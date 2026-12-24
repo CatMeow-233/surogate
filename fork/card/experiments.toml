@@ -4497,7 +4497,7 @@ expect = [{ metric = "step_ms", max_delta = -100.0 }]
 refute = [{ metric = "step_ms", verdict = "worse" }]
 pass = "B 打印 [fork T152] 一行，保留的输出个数大于 0（36 层全部保留是 108 个、9792 MiB）；30 步 loss 与梯度范数逐位相同；步时间至少 −100 ms（GA = 4，每个 micro-step 约 −35 到 −73 ms 的估计，按 FLOP 与带宽，未测量）；显存峰值多出计划行写的 MiB 而不 OOM。"
 refute_text = "loss 或梯度范数不逐位相同：回放没有重现前向的 FP8 GEMM，或 amax 记录变了（记下 cuBLASLt 版本），T152 在这个配方上不是逐位相同类，开关保持关闭；步时间不变短或变长：前向一侧的复制（每层约 570 MB）和更高的显存压力抵掉了省下的 GEMM，否定这里的估计。OOM（第一个反向或第一个优化器步）：余量装不下之后的分配，调大 SUROGATE_FORK_KEEP_GEMM_MARGIN_MIB 再测，记为显存不够而不是否定；日志有 on but cannot act、off in this run 或捕获那一行时开关在这次运行里没有起作用，结论无效而不是否定；有 FP8 退回 BF16 的警告时上游的回放本来就不重现前向，逐位比较无效。"
-reads_text = "nsys stats --report cuda_gpu_kern_sum 中每个 micro-step 少 3 × 保留层数次 FP8 GEMM、同样多次 quantize_with_delayed_scale_kernel 与 6 × 保留层数次 LoRA GEMM：人工。"
+reads_text = "nsys stats --report cuda_gpu_kern_sum 中每个 micro-step 少 N 次 FP8 GEMM、N 次 quantize_with_delayed_scale_kernel 与 2 × （保留输出上的 LoRA slice 数）次 LoRA GEMM：N 是 [fork T152] 一行里 T130 keeps N projection outputs 的 N；每个 LoRA slice 是两次 GEMM（x·Aᵀ 与乘 B），整层保留时 6 个 slice（q、k、v、o、gate、up）即 12 次，单独保留的 att_out 是 2 次（8 GiB 预算的计划保留 30 整层加一个 att_out：N = 91，LoRA GEMM 2 × 181 = 362 次）：人工。"
 priority = 2
 est_s = 1200
 
@@ -6451,7 +6451,7 @@ reads = ["peak_mib", "step_ms", "tok_s"]
 # 显存的界只有专家真的被释放才能满足（不起作用的开关两侧峰值相同）；步时间要判为更好。
 expect = [{ metric = "peak_mib", max_delta = -6000.0 }, { metric = "step_ms", verdict = "better" }]
 refute = [{ metric = "peak_mib", verdict = "worse" }, { metric = "step_ms", verdict = "worse" }]
-pass = "integration-tests '[t151]' 通过（gate_up 与 down 的 FP8 dgrad 与上游的 BF16 dgrad 相差 0.5–8%，每个专家都在 8% 内，按 fork_moe_fp8_dgrad 的设备顺序跑同样的函数）；B 的日志有 release 一行（22 个 MoE 层 × 2 = 44 个专家权重）与 gate_up、down 各一行 fp8 dgrad ran，没有 release cannot act 与 BF16 dgrad kept；显存峰值比 A 低约 7 GiB（7.75 GB 的 BF16 专家，按代码计算）；步时间更短（分析的估计每个 micro-step −18 到 −41 ms，前提是分组 FP8 kernel 达到 380–410 TF；未测量）。loss 只记录（结果不同类，质量看 T151-lfm2-quality）。"
+pass = "integration-tests '[t151]' 通过（gate_up 与 down 的 FP8 dgrad 与上游的 BF16 dgrad 相差 0.5–8%，每个专家都在 8% 内，按 fork_moe_fp8_dgrad 的设备顺序跑同样的函数）；B 的日志有 release 一行（22 个 MoE 层 × 2 = 44 个专家权重）与 gate_up、down 各一行 fp8 dgrad ran，没有 release cannot act 与 BF16 dgrad kept；显存峰值比 A 低约 7 GiB（释放 15.5 GB 的 BF16 专家，多出 7.75 GB 的 W^T 图像：约 −7.75 GB，即 7.2 GiB，按代码计算）；步时间更短（分析的估计每个 micro-step −18 到 −41 ms，前提是分组 FP8 kernel 达到 380–410 TF；未测量）。loss 只记录（结果不同类，质量看 T151-lfm2-quality）。"
 refute_text = "integration-tests '[t151]' 失败：超过 8% 是 W^T 图像的 scale、码或专家对应错了（错的 scale 约差 448 倍），低于 0.5% 是 FP8 路径没有跑，先修再测 A/B，结论无效；被跳过：设备映像里没有 sm_120 的分组 kernel。峰值不降：专家没有被释放，看第一次编译时 [fork T151] 那一行的原因；步时间不变或更长：看 T111-probe 的 moe 行（分组 FP8 kernel 本身是否比 BF16 快）与 nsys 里每层反向的 GemmGrouped 是否换成了 FP8，dH 的量化（每个 micro-step 约 10 GB 的流量）是否吃掉了收益；A 侧 OOM：T112 的 23 GB 专家放不下，只看 B 能否跑。"
 reads_text = "日志里 [fork T151] 的行、[fork frozen base] 的两行 device free；nsys 里反向的 GemmGrouped：人工。"
 priority = 4

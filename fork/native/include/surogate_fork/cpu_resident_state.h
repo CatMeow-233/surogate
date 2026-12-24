@@ -250,6 +250,14 @@ SUROGATE_FORK_T138_HD void step_one(Kind kind, void* p, const void* g, float* m,
     }
 }
 
+// Whether the kernel takes its vector path (groups of eight elements through 16-byte loads and stores, then the tail
+// element by element) rather than step_one per element: every pointer must be 16-byte aligned. The CUDA Device decides
+// with this function; the GPU test requires it to hold for its aligned case, so that case cannot fall back silently.
+inline bool vector_path(const void* p, const void* g, const float* m, const float* v) {
+    const auto aligned16 = [](const void* ptr) { return (reinterpret_cast<std::uintptr_t>(ptr) & 15u) == 0; };
+    return aligned16(p) && aligned16(g) && aligned16(m) && aligned16(v);
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // The CUDA operations T138 needs. cpu_resident_state.cu implements them with a stream, one event per block and the
 // kernel; the host check implements them on the host with deferred execution (work runs only when waited for).

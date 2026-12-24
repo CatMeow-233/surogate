@@ -3541,7 +3541,7 @@ kernel 对每个元素做 `adamw_elem`：上游 `cpu_adamw.cpp` 三个循环的�
 
 ### 与其他开关
 
-- T122：必需（只在它的分支里运行）。T123（反向中求范数）：不变，范数仍由主机的梯度求，kernel 在范数之后运行。T137（embedding 拆分）：不同的张量，互不影响；它余下的任务在 drain 时也照旧。T121（块梯度在卡上累加，GA>1）：它在第一个 GA>1 步的 micro-step 1 先按空闲显存分配，T138 在之后的第一个优化器步再从剩下的空闲里取；两者都留各自的余量。主机梯度在 `wait_all_offloads` 之后完整，T138 读的就是它。T38：8-bit 状态时 T138 不起作用。T13（主机梯度清零）：`zero_rest` 与 memset 之前的 drain 等 T138 的 stream。T92：只涉及非块张量。
+- T122：必需（只在它的分支里运行）。T123（反向中求范数）：不变，范数仍由主机的梯度求，kernel 在范数之后运行。T137（embedding 拆分）：不同的张量，互不影响；它余下的任务在 drain 时也照旧。T121（块梯度在卡上累加，GA>1）：它在第一个 GA>1 步的 micro-step 1 先按空闲显存分配，T138 在之后的第一个优化器步再从剩下的空闲里取。两个余量不相加：T121 一层一层地分配，直到剩下的不到它的余量加一层，所以留给 T138 的只有 T121 的余量（默认 2 GiB）加不到一层 T121 的梯度（Qwen3-8B 的 BF16 梯度约 386 MB、4B 约 202 MB），而 T138 在它自己的余量（默认也是 2 GiB）之上要放下至少一块的矩（8B 1.55 GB、4B 约 0.81 GB）。因此 GA>1 时两者都用 `auto`，T138 总是打印 nothing is resident 的那一行，一块也不常驻。要两者一起起作用，用 `SUROGATE_FORK_CPU_GRAD_RESIDENT=<N>` 限制 T121 的层数，或者把 `SUROGATE_FORK_CPU_GRAD_RESIDENT_MARGIN_MIB` 调大到 T138 的余量加上想常驻的块的矩；GA = 1 时 T121 不定计划，不影响 T138。主机梯度在 `wait_all_offloads` 之后完整，T138 读的就是它。T38：8-bit 状态时 T138 不起作用。T13（主机梯度清零）：`zero_rest` 与 memset 之前的 drain 等 T138 的 stream。T92：只涉及非块张量。
 - 显存：T117、T130、T133 的槽在第一个前向之前或之中按空闲显存分配，T138 在它们之后取剩下的（T117、T130、T133 只在 LoRA 下留槽，全参的 cpu_training 本来就不留）；T132 在不重算的 MoE 上省显存，同样在 T138 计划之前。T113、T114 只作用于 LoRA 的冻结权重；T135 不作用于流式的权重，而 cpu_training 的块权重是流式的。T131 只省回放的计算，T136 只在服务里，都与 T138 无关。T93（recompute: auto）与 T100（micro-batch auto）的探测会在探测步里看到 T138 占去的显存，所以设了 T138 的 cpu_training 运行两者都不探测（`recompute_auto.blockers`、`micro_batch_auto.blockers` 各加一条原因）。T107、T134 只涉及 LM 头的计算。co-located GRPO 要求 LoRA 且不允许 cpu_training（`native_colocate.py`），所以与 T138 不会同时出现。
 - 没有做的同一工作包中的 T139（推测的不裁剪更新）与 T138 可以分开：T138 常驻前几块，T139 推测最后几块。
 
@@ -3565,14 +3565,14 @@ GA=4（C8，150 TF）：8B 9.63 → 9.20 s，4B 5.07 → 4.48 s。工作包的�
 
 目录表中的行是 `T138-ga1-8b` 与 `T138-ga1-4b`（`fork/card/experiments.toml`）：与 `T137-ga1` 相同的配置（`examples/training/cpu-offload.yaml`，`per_device_train_batch_size: 8`、`gradient_accumulation_steps: 1`，20 步），A 侧 `SUROGATE_FORK_CPU_STEP_PIPELINE=1 SUROGATE_FORK_CPU_NORM_IN_BACKWARD=1 SUROGATE_FORK_CPU_EMBED_SPLIT=1`，B 侧再加 `SUROGATE_FORK_CPU_RESIDENT_STATE=auto`。
 
-1. 正确性：`csrc/build/integration-tests '[resident-state]'`（设备 kernel 对映射的 pinned master 与梯度、三种 dtype 组合、向量与逐元素两条路径、三步，与上游 CPU 循环逐位相同；另一条 stream 经 `wait_layer_on` 之后的拷贝看到更新过的 master）。再跑 A、B 两侧各 20 步，每步 loss 与梯度范数应逐位相同；加 `save_steps: 10` 时第 10 步 checkpoint 中权重与矩分片的 sha256 应相同，从它续训的第 11–12 步也应逐位相同。有一位不同（FP32 NaN 的 payload 除外）就否定 T138。
+1. 正确性：`csrc/build/integration-tests '[resident-state]'`（设备 kernel 对映射的 pinned master 与梯度、三种 dtype 组合、向量与逐元素两条路径（测试用 `vector_path` 要求对齐的一例确实走向量路径、错开一个元素的一例走逐元素路径，两个矩数组都从 16 字节边界开始）、三步，与上游 CPU 循环逐位相同；另一条 stream 经 `wait_layer_on` 之后的拷贝看到更新过的 master）。再跑 A、B 两侧各 20 步，每步 loss 与梯度范数应逐位相同；加 `save_steps: 10` 时第 10 步 checkpoint 中权重与矩分片的 sha256 应相同，从它续训的第 11–12 步也应逐位相同。有一位不同（FP32 NaN 的 payload 除外）就否定 T138。
 2. 时间：每侧 3 次，第 6–20 步 `step_ms` 的中位数。估计 8B 的 B 比 A 短约 0.4 s（约 6%），4B 短约 0.3–0.4 s；B 不更快就否定（用 nsys 量 T138 的 stream 上全部 kernel 的总时长、最后一个 T138 kernel 结束到下一步第一个前向 kernel 的间隔（应只有 `cudaDeviceSynchronize` 返回与排队的主机开销，约 1 ms 以内），T138 kernel 的总时长在模型里（GA=1、180 TF、65 GB/s、PCIe 45 GB/s）从范数结束算起 8B 9 块约 0.27 s、4B 24 块约 0.38 s，明显更长就说明映射访问慢于 PCIe 满速；用实测的主机 DRAM 与 PCIe 带宽重跑 model.py）。
 3. B 侧日志里应有 `[surogate fork T138] AdamW moments of blocks 0-`；没有就说明没有常驻，这一行不算数，另一行 `[surogate fork T138] ...` 写出原因。记下行里的块数与空闲显存，用它们重跑 model.py。
 4. 显存：B 的最小空闲应约为余量（2 GiB）；评估或 checkpoint 时 OOM 就把 `SUROGATE_FORK_CPU_RESIDENT_STATE_MARGIN_MIB` 调大再测。
 
 ### 复现（本机）
 
-`fork/patches/tests/native/test_cpu_resident_state.py`：主机程序 `fork/native/tests/host/cpu_resident_state_check.cpp` 14 项（开关、计划、元素函数与上游三个循环在随机与特殊值上逐位相同、BF16/FP32 master 下 5 块中 2 块常驻与全部常驻时连续三步与上游串行循环逐位相同（每个 master 在等待之后立即比较，checkpoint 保存的矩也比较）、24 块按排序后的名字排列（`blocks[10]` 在 `blocks[1]` 之前）时 12 块与 24 块常驻、每个常驻槽每步恰好发一次 kernel 且与上游串行循环逐位相同、续训、放不下、只有所属优化器跳过槽、槽不再匹配时交还矩并抛出上游的错误、8-bit 状态、等待只到达常驻 master），模拟设备的工作只在被等待时才执行，所以漏掉的上传、等待或拷回会让某一位不同；10 个植入变异（不上传、不拷回、续训后不重新上传、常驻槽又按槽顺序排序、槽被更新两次、拷贝不等 kernel、主机读者不等、两处结合顺序、BF16 截断）各编译一次，都必须失败；nvcc 生成 kernel 的 PTX 检查运算；Python 的开关检查与本机读取逐值一致；另有 pin 检查上游的 hook，以及 `update_with_config` 在优化器之后的 `cudaDeviceSynchronize` 与 model.py 里同一个屏障（`test_the_kernels_finish_before_the_next_forward`：每步第一个前向 kernel 在全部常驻块的写回之后开始）。改动的上游编译单元（`adamw_8bit_optimizer.cpp`、`dsl_weight_manager.cpp`）与 fork 的 `cpu_resident_state.cpp`、`cpu_step_slot.cpp`、`cpu_step_pipeline.cpp`、`cpu_adamw_checkpoint.cpp`、`cpu_grad_store_fork.cpp` 用 surogate-common 的编译命令编译通过，`cpu_resident_state.cu` 与 `test-fork-resident-state.cu` 用 nvcc 13.5 按 sm_120a 编译通过；`cuobjdump -sass` 中 kernel 的 FFMA 与 MUFU.RCP/RSQ 只出现在 `div.rn`、`sqrt.rn` 的展开里（带 FCHK 与慢路径调用的正确舍入序列），每个 kernel 至多 64 个寄存器、没有栈与溢出；GPU 上没有运行过。
+`fork/patches/tests/native/test_cpu_resident_state.py`：主机程序 `fork/native/tests/host/cpu_resident_state_check.cpp` 15 项（开关、计划、向量路径只在四个指针都 16 字节对齐时选用（`vector_path`，CUDA 设备用它选路径）、元素函数与上游三个循环在随机与特殊值上逐位相同、BF16/FP32 master 下 5 块中 2 块常驻与全部常驻时连续三步与上游串行循环逐位相同（每个 master 在等待之后立即比较，checkpoint 保存的矩也比较）、24 块按排序后的名字排列（`blocks[10]` 在 `blocks[1]` 之前）时 12 块与 24 块常驻、每个常驻槽每步恰好发一次 kernel 且与上游串行循环逐位相同、续训、放不下、只有所属优化器跳过槽、槽不再匹配时交还矩并抛出上游的错误、8-bit 状态、等待只到达常驻 master），模拟设备的工作只在被等待时才执行，所以漏掉的上传、等待或拷回会让某一位不同；10 个植入变异（不上传、不拷回、续训后不重新上传、常驻槽又按槽顺序排序、槽被更新两次、拷贝不等 kernel、主机读者不等、两处结合顺序、BF16 截断）各编译一次，都必须失败；nvcc 生成 kernel 的 PTX 检查运算；Python 的开关检查与本机读取逐值一致；另有 pin 检查上游的 hook、GPU 测试的对齐布局与它对两条路径的要求（`test_the_gpu_test_runs_the_vector_path_and_the_element_path`），以及 `update_with_config` 在优化器之后的 `cudaDeviceSynchronize` 与 model.py 里同一个屏障（`test_the_kernels_finish_before_the_next_forward`：每步第一个前向 kernel 在全部常驻块的写回之后开始）。改动的上游编译单元（`adamw_8bit_optimizer.cpp`、`dsl_weight_manager.cpp`）与 fork 的 `cpu_resident_state.cpp`、`cpu_step_slot.cpp`、`cpu_step_pipeline.cpp`、`cpu_adamw_checkpoint.cpp`、`cpu_grad_store_fork.cpp` 用 surogate-common 的编译命令编译通过，`cpu_resident_state.cu` 与 `test-fork-resident-state.cu` 用 nvcc 13.5 按 sm_120a 编译通过；`cuobjdump -sass` 中 kernel 的 FFMA 与 MUFU.RCP/RSQ 只出现在 `div.rn`、`sqrt.rn` 的展开里（带 FCHK 与慢路径调用的正确舍入序列），每个 kernel 至多 64 个寄存器、没有栈与溢出；GPU 上没有运行过。
 
 ## 服务调度：成组 prompt 只 prefill 一次、批量收尾、按积压决定轮次窗口（ledger T124–T126）
 
@@ -4347,7 +4347,7 @@ SUROGATE_FORK_KEEP_GEMM=1 SUROGATE_FORK_KEEP_GEMM_FP8=1 surogate sft config.yaml
 nsys profile -t cuda --stats=true ...   # 两侧各一次：FP8 GEMM、quantize_with_delayed_scale_kernel、LoRA GEMM 的次数
 ```
 
-确认需要同时满足：30 步的 loss 与梯度范数逐位相同；B 侧日志有 `[fork T152] keep GEMM FP8: T130 keeps N projection outputs`（N > 0），并且没有 `on but cannot act`、T130 的 `off in this run` 和 `ran inside a CUDA graph capture` 这几行；步时间在噪声之外变短（估计 GA = 4 时每步 −0.14 到 −0.29 s）；显存峰值多出计划行写的 MiB 而不 OOM。nsys 里每个 micro-step 少了 3 × 保留层数次 FP8 GEMM 和同样多次的输入量化。
+确认需要同时满足：30 步的 loss 与梯度范数逐位相同；B 侧日志有 `[fork T152] keep GEMM FP8: T130 keeps N projection outputs`（N > 0），并且没有 `on but cannot act`、T130 的 `off in this run` 和 `ran inside a CUDA graph capture` 这几行；步时间在噪声之外变短（估计 GA = 4 时每步 −0.14 到 −0.29 s）；显存峰值多出计划行写的 MiB 而不 OOM。nsys 里每个 micro-step 少了 N 次 FP8 GEMM、N 次 `quantize_with_delayed_scale_kernel`（N 是计划行 `T130 keeps N projection outputs` 的 N，部分保留时不是 3 × 保留层数：8 GiB 预算保留 30 整层加一个 att_out，N = 91）和 2 × （保留输出上的 LoRA slice 数）次 LoRA GEMM（每个 slice 两次 GEMM，x·Aᵀ 与乘 B；整层保留是 q、k、v、o、gate、up 六个 slice 即 12 次，单独的 att_out 是 2 次）。
 
 否定：loss 或梯度不逐位相同（回放没有重现前向的 FP8 GEMM，或者 amax 记录变了；记下 cuBLASLt 版本与有没有 FP8 退回 BF16 的警告），这时 T152 不是逐位相同类，开关保持关闭；或者步时间不变或变长（复制和更大的显存压力抵掉了省下的 GEMM，否定这里的估计）。在第一个优化器步或反向时 OOM，说明余量装不下之后的分配，调大 `SUROGATE_FORK_KEEP_GEMM_MARGIN_MIB` 再测，结论记为显存不够而不是否定逐位相同。日志有捕获那一行或 `on but cannot act` 一行时，开关在这次运行里没有起作用，结论无效而不是否定。
 
@@ -4367,7 +4367,7 @@ nsys profile -t cuda --stats=true ...   # 两侧各一次：FP8 GEMM、quantize_
 
 没有新 kernel：用的就是 T112 编译出的那一个 CUTLASS 实例（`moe_fp8_bs_gemm.cu` 没有改），布局检查用对调后的形状核对它的步长。上游文件里只有三处：`compiled_ops.h` 的成员声明，两个反向 op 在 QLoRA 刷新、权重梯度和 skip/compact 置零分支之后、BF16 dgrad 之前的一个分支。其余在 `fork/native/include/surogate_fork/moe_fp8_dgrad.h`（全部决定，纯 C++）、`moe_fp8_dgrad_dispatch.h`、`fork/native/src/moe_fp8_dgrad_dispatch.cpp`，以及 `frozen_base_storage.cpp` 的专家分支和 `moe_fp8_bs_dispatch.cpp`（T112）的两处。
 
-留给 BF16 dgrad 的情况（每个原因打印一次 `[fork T151] BF16 dgrad kept: …`）：T112 没开、不是 BF16、专家被压缩、EP 或 LLEP、有 QLoRA provider（它的刷新会重写前向图像，W^T 就过期了）、没有图像条目或预算放不下 W^T、N 或 K 不是 16 的倍数、没有行、设备没有 sm_120 的 kernel 映像。跑过的每个形状打印一次 `[fork T151] fp8 dgrad ran: experts=… n=… k=…`。
+留给 BF16 dgrad 的情况（每个原因打印一次 `[fork T151] BF16 dgrad kept: …`）：T112 没开、不是 BF16、专家被压缩、EP 或 LLEP、有 QLoRA provider（它的刷新会重写前向图像，W^T 就过期了）、没有图像条目或预算放不下 W^T、N 或 K 不是 16 的倍数、没有行、设备没有 sm_120 的 kernel 映像。钩子先只按调用本身的事实判断（`call_rules`：除图像以外的全部条件，再加梯度缓冲与 kernel 映像），都满足之后才取前向图像的缓存条目：取条目时缺的条目会被分配，所以在 LLEP 或 FP32 权重下（前向不建图像）被拒绝的调用不会在 `SUROGATE_FP8_MOE_CACHE_BUDGET_MB` 里留下一份没填过的图像。跑过的每个形状打印一次 `[fork T151] fp8 dgrad ran: experts=… n=… k=…`。
 
 `release` 的要求：`SUROGATE_FORK_FROZEN_BASE_STORAGE=quantized_resident` 或 `quantized_resident_lean`（因此要 LoRA，以及 fp8-hybrid 或 CUTLASS 的 nvfp4 配方）、`SUROGATE_FORK_MOE_EXPERT_GEMM=fp8_bs`、`SUROGATE_FP8_MOE_WEIGHT_CACHE=1`，没有 EP、没有 rollout parity，设备映像里有真正的 sm_120 分组 kernel。合格的权重：冻结、BF16、rank 3、每个专家一个槽位、两个维度都是 16 的倍数，编译后的图里只作为 gate_up/down 分组 GEMM 的权重操作数被读（前向的输入 1 要有 FP8 grouped 能力，反向的输入 2）。第一次编译时打印一行：`[fork T151] release: N stacked expert weights without BF16 (… MiB), FP8 forward and W^T images … MiB; kept BF16: …`，或 `[fork T151] release cannot act: <原因>; the BF16 experts stay`；没有打开冻结 base 存储（不设或 `bf16`）时同样打印这一行，原因是 `release needs SUROGATE_FORK_FROZEN_BASE_STORAGE=quantized_resident or quantized_resident_lean`。开关的启动行只说存储“可能”释放 BF16 专家，是否释放看这一行。不合格的专家在 arena 分配之前拿到存储，与 T113 的不合格权重一样。
 
@@ -4417,11 +4417,16 @@ nsys profile -t cuda --stats=true ...   # 两侧各一次：FP8 GEMM、quantize_
 
 ```bash
 csrc/build/integration-tests "[t151]"                                                # 先过这一项
-# A：fp8-hybrid + T112 + T113；B：再加 T151 release。B=2、GA=4，examples/sft/lfm2/lfm25-lora-fp8.yaml
+# A：fp8-hybrid + T112 + T113；B：再加 T151 release。examples/sft/lfm2/lfm25-lora-fp8.yaml 本身是稠密的
+# LFM2.5-350M（没有路由专家，开关不会起作用）：复制它，改 model: LiquidAI/LFM2-8B-A1B，max_steps 设 50（速度与
+# 显存）或 500（loss 对齐），B=2、GA=4 保持 YAML 原样，与卡片的两行相同。
+sed -e 's|^model: .*|model: LiquidAI/LFM2-8B-A1B|' -e 's|^max_steps: .*|max_steps: 50|' \
+    examples/sft/lfm2/lfm25-lora-fp8.yaml > config.yaml
+grep -q '^max_steps: 50' config.yaml || echo 'max_steps: 50' >> config.yaml
 export SUROGATE_FORK_MOE_EXPERT_GEMM=fp8_bs SUROGATE_FP8_MOE_WEIGHT_CACHE=1 SUROGATE_FP8_MOE_CACHE_BUDGET_MB=16384
 export SUROGATE_FORK_FROZEN_BASE_STORAGE=quantized_resident
-surogate sft examples/sft/lfm2/lfm25-lora-fp8.yaml                                   # A
-SUROGATE_FORK_MOE_FP8_DGRAD=release surogate sft examples/sft/lfm2/lfm25-lora-fp8.yaml  # B
+surogate sft config.yaml                                       # A
+SUROGATE_FORK_MOE_FP8_DGRAD=release surogate sft config.yaml   # B
 ```
 
-证实：B 的日志有 `[fork T151] release: 44 stacked expert weights without BF16` 与两行 `fp8 dgrad ran`（gate_up 与 down 各一个形状），没有 `BF16 dgrad kept` 与 `release cannot act`；显存峰值比 A 低约 7 GiB（7.75 GB 的 BF16 专家）；步时间更短；500 步的 loss 与 A 的曲线在 A 两次运行的波动之内。否定：峰值不降（专家没有被释放：看那一行的原因）；步时间不变或更长（看 T111 的 `moe` 行：分组 FP8 kernel 本身是否比 BF16 快，以及 nsys 里每层反向的 GemmGrouped 是否换成了 FP8）；loss 明显高于 A（per-tensor 的 dH scale 不够，dH 的行范数跨度超出约 1e4，需要按块或按行的 scale）。
+证实：B 的日志有 `[fork T151] release: 44 stacked expert weights without BF16` 与两行 `fp8 dgrad ran`（gate_up 与 down 各一个形状），没有 `BF16 dgrad kept` 与 `release cannot act`；显存峰值比 A 低约 7 GiB（释放 15.5 GB 的 BF16 专家，多出 7.75 GB 的 W^T 图像：约 −7.75 GB，即 7.2 GiB）；步时间更短；500 步的 loss 与 A 的曲线在 A 两次运行的波动之内。否定：峰值不降（专家没有被释放：看那一行的原因）；步时间不变或更长（看 T111 的 `moe` 行：分组 FP8 kernel 本身是否比 BF16 快，以及 nsys 里每层反向的 GemmGrouped 是否换成了 FP8）；loss 明显高于 A（per-tensor 的 dH scale 不够，dH 的行范数跨度超出约 1e4，需要按块或按行的 scale）。
