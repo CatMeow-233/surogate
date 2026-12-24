@@ -3897,23 +3897,30 @@ switch = "SUROGATE_FORK_GDN_KEEP=1|on (default unset, empty, 0 or off: T102's pa
 # L2 norm temporaries are not allocated); the backward op names its layer (fork_gdn_keep_backward_layer) before T102's
 # call, whose plan is plan_backward(kept_h) on the slot: the prefix without gdr_vl_fwd_h. The slot holds
 # [o | Ht | H | VNew]; H is sized for max(N, bound_documents()) documents (T102's capacity formula), so it keeps its
-# size while a micro-step's document count stays at most the graph cap. The bookkeeping (gdn_keep.h Keeper) is T117's
+# size while a micro-step's document count stays at most the graph cap; above the cap (the eager split-attention
+# forward passes the exact count) N is rounded up to a multiple of 64 and the too-small block, which no capture used,
+# is freed before the larger one is allocated (Book::release_too_small; "slot grown" in the log, "kept" only at the
+# first allocation of a layer). Review fix: GraphExecutor primes the decided FP8 W^T images before such a forward
+# (gdn_keep::may_keep next to T117's may_keep), and T93's recompute: auto does not probe with the switch, T102 and
+# LoRA on (its slots are on with recompute=false and take the probe's free memory down to the margin). The bookkeeping (gdn_keep.h Keeper) is T117's
 # Book plus the geometry key of each record: an evaluation invalidates, a capture that reaches the record point
 # without a slot or a forward without record a backward can follow poisons, a captured block never moves; slots are
 # allocated at the first training forward outside a capture (the eager warmup of train_step_graphed, or the eager GDN
 # op of the split-attention forward) while the margin stays free. With recompute off only the backward half applies.
 # T100's planner keeps the configured split, and native co-located GRPO drops the switch on the serve path with T117's
-# (surogate/_fork/keep_attention.py). Estimate, not measured: -0.10 to -0.20 s per 32k row of Qwen3.5-0.8B (6-9%),
-# -0.035 to -0.075 s with recompute off. Not done: keeping W and U as well (skips the whole prefix, +4.5 GiB for
+# (surogate/_fork/keep_attention.py). Estimate, not measured: -0.10 to -0.20 s per 32k row of Qwen3.5-0.8B with one
+# long document (6-9%; -0.035 to -0.075 s with recompute off); packed short documents (the card's GSM8K rows) have
+# almost no serial term because fwd_h's blocks run per document: -0.07 to -0.13 s per row (3-7%). Not done: keeping W and U as well (skips the whole prefix, +4.5 GiB for
 # chunk-parallel kernels). GPU-unverified.
 files = [
     "csrc/src/runtime/ops/gated_delta_rule.cpp",          # the restore call before the L2 norm and the layer call before T102's backward (shared with T102)
     "csrc/src/runtime/executor/compiled_ops.h",           # a forward declaration, the store and two layer members, five members (shared with T34, T36, T37, T102, T117, T130, T132)
-    "csrc/src/runtime/executor/graph_executor.cpp",       # the include and the switch check in init_compiled_execution (shared with T1, T17, T18, T35, T113, T117, T130, T131, T132)
+    "csrc/src/runtime/executor/graph_executor.cpp",       # the include, the switch check in init_compiled_execution and the W^T prime condition next to T117's (shared with T1, T17, T18, T35, T113, T117, T130, T131, T132)
 ]
 fork_files = [
     "fork/native/cmake/fork_native.cmake",
     "fork/native/include/surogate_fork/gdn_keep.h",
+    "fork/native/include/surogate_fork/keep_attention.h",  # Book::release_too_small (shared with T117)
     "fork/native/src/gdn_keep_dispatch.cpp",
     "fork/native/include/surogate_fork/gdn_varlen.h",      # plan_backward(kept_h) (shared with T102)
     "fork/native/src/gdn_varlen.cpp",                      # the slot binding in T102's executor (shared with T102)
@@ -3925,11 +3932,14 @@ fork_files = [
     "surogate/_fork/keep_attention.py",                    # the serve-path drop (shared with T117)
     "surogate/_fork/micro_batch_auto.py",                  # the T133 blocker (shared with T100, T117, T121, T130)
     "fork/patches/tests/native/test_micro_batch_auto.py",
+    "surogate/_fork/recompute_auto.py",                    # the T133 blocker (shared with T93, T121)
+    "fork/patches/tests/native/test_recompute_auto.py",
 ]
 tests = [
     "fork/patches/tests/native/test_gdn_keep.py",
     "fork/patches/tests/native/test_gdn_varlen.py",
     "fork/patches/tests/native/test_micro_batch_auto.py",
+    "fork/patches/tests/native/test_recompute_auto.py",
     "fork/patches/tests/grpo/test_keep_attention_colocate.py",
 ]
 conflict_history = []

@@ -1771,7 +1771,10 @@ void GraphExecutor::execute_forward(long B,
         if (fp8_weight_cache_enabled()) {
             prime_fp8_weight_cache({});
             // fork T117: kept attention slots fill free memory down to their margin during this forward
-            if (surogate_fork::keep_attention::may_keep(T, recompute_active)) prime_fp8_weight_cache_transposed({});
+            // (fork ledger T133: so do the kept GDN slots)
+            if (surogate_fork::keep_attention::may_keep(T, recompute_active) ||
+                surogate_fork::gdn_keep::may_keep(save_forward, mLoRAConfig != nullptr))
+                prime_fp8_weight_cache_transposed({});
         }
         if (!mWeightCachesPrimed) {
             prime_fp4_weight_cache({});
@@ -1789,7 +1792,10 @@ void GraphExecutor::execute_forward(long B,
         if (fp8_weight_cache_enabled()) {
             prime_fp8_weight_cache({});
             // fork T117: kept attention slots fill free memory down to their margin during this forward
-            if (surogate_fork::keep_attention::may_keep(T, recompute_active)) prime_fp8_weight_cache_transposed({});
+            // (fork ledger T133: so do the kept GDN slots)
+            if (surogate_fork::keep_attention::may_keep(T, recompute_active) ||
+                surogate_fork::gdn_keep::may_keep(save_forward, mLoRAConfig != nullptr))
+                prime_fp8_weight_cache_transposed({});
         }
         prime_fp4_weight_cache({});
         mWeightCachesPrimed = true;

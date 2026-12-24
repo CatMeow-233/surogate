@@ -5534,7 +5534,7 @@ primary = "step_ms"
 reads = ["step_ms", "tok_s", "peak_mib", "gdn_kept", "wall_s"]
 expect = [{ metric = "step_ms", verdict = "better" }]
 refute = [{ metric = "step_ms", verdict = "worse" }]
-pass = "检查全部通过（含 GPU 上 test_gpu_bits_qwen35_shapes 的 kept 一项，不能有跳过）；30 步 loss 与梯度范数逐位相同；gdn_kept = 18（GDN 层数）；步时间在噪声之外短于只开 T102（估计：32k 一行 −0.10 到 −0.20 s，这个配置每个 micro-step 只有 8192 token，约为其四分之一，未测量）；显存峰值多约 2.84 GiB（每层 161.5 MiB，按代码计算）而不 OOM。"
+pass = "检查全部通过（含 GPU 上 test_gpu_bits_qwen35_shapes 的 kept 一项，不能有跳过）；30 步 loss 与梯度范数逐位相同；gdn_kept = 18（GDN 层数）；步时间在噪声之外短于只开 T102（估计：打包的 32k 一行 −0.07 到 −0.13 s，这个配置每个 micro-step 只有 8192 token，约为其四分之一，未测量）；显存峰值多约 2.84 GiB（每层 161.5 MiB，按代码计算）而不 OOM。"
 refute_text = "loss 或梯度范数不逐位相同：回放没有重现 GDN 的输入，或卡上前向与反向的 fwd_h 不逐位相同（先看检查里 GPU 的 kept 一项），T133 在这个配方上不是逐位相同类；步时间不变短或变长：o 的两次复制与多出的显存抵掉了省下的 kernel，否定这里的估计；日志有 ran inside a CUDA graph capture 一行：第一次训练前向就被捕获了（没有即时预热），结论无效而不是否定；not kept 一行：余量不够，降低 SUROGATE_FORK_GDN_KEEP_MARGIN_MIB 再测。"
 reads_text = "nsys 中每个 micro-step 的 gdr_vl_fwd_h（每层 3 次应变 1 次）与 gdr_vl_fwd_o（2 次变 1 次）：人工。"
 priority = 3
@@ -5556,10 +5556,10 @@ b_expect = ['\[fork T133\] keep GDN: layer \d+ kept']
 b_reject = ['\[fork T133\] keep GDN: layer \d+ ran inside a CUDA graph capture', '\[fork T133\] keep GDN: off in this run', "run upstream's per-document loops"]
 primary = "step_ms"
 reads = ["step_ms", "tok_s", "peak_mib", "gdn_kept", "wall_s"]
-expect = [{ metric = "step_ms", max_delta = -300.0 }]
+expect = [{ metric = "step_ms", max_delta = -200.0 }]
 refute = [{ metric = "step_ms", verdict = "worse" }]
-pass = "30 步 loss 与梯度范数逐位相同；gdn_kept = 18；步时间每步至少 −300 ms（GA = 4，每行估计 −0.10 到 −0.20 s，取下端的 3/4，未测量）；显存峰值多出约 11.26 GiB（文档上限 256 时每层 H 为 767 个 chunk 槽 383.5 MiB，每层共 640.5 MiB，按代码计算）而不 OOM。GSM8K 的文档短，一行 32k 约 100 多个文档，所以两侧都把文档上限设为 256，T102 的栈预留也按它算。"
-refute_text = "loss 或梯度范数不逐位相同：同 T133-0.8b；步时间不变短或不到 −300 ms：否定 6–9% 的估计（记下串行 fwd_h 在 nsys 里的实际时间，它是估计里最不确定的输入）；日志有 not kept 的行：一部分层放不下（gdn_kept 少于 18），按保留的层数折算再比较，或降低余量再测；A 或 B 日志有 run upstream's per-document loops：文档数超过了 256 或栈不够，结论无效。"
+pass = "30 步 loss 与梯度范数逐位相同；gdn_kept = 18；步时间每步至少 −200 ms（GA = 4；GSM8K 的行是打包的短文档，fwd_h 的每个块只沿自己文档约 5 个 chunk 串行，串行项几乎没有，估计每行 −0.07 到 −0.13 s、每步 −0.27 到 −0.50 s，取下端的约 3/4，未测量）；显存峰值多出约 11.26 GiB（文档上限 256 时每层 H 为 767 个 chunk 槽 383.5 MiB，每层共 640.5 MiB，按代码计算）而不 OOM。GSM8K 的文档短，一行 32k 约 100 多个文档，所以两侧都把文档上限设为 256，T102 的栈预留也按它算。"
+refute_text = "loss 或梯度范数不逐位相同：同 T133-0.8b；步时间不变短或变长：否定打包情况 3–7% 的估计；变短但不到 −200 ms：低于估计的下端，记下 nsys 里回放的 GDN kernel 与反向 fwd_h 的实际时间再判断，不单独算否定（只有一个长文档的行才有串行项，这一行测不到）；日志有 not kept 的行：一部分层放不下（gdn_kept 少于 18），按保留的层数折算再比较，或降低余量再测；A 或 B 日志有 run upstream's per-document loops：文档数超过了 256 或栈不够，结论无效。"
 reads_text = "日志的 [fork T133] keep GDN: layer N kept 行里每层的 MiB 与 chunk 槽数；nsys 的 gdr_vl_fwd_h 次数与时间：人工。"
 priority = 3
 est_s = 1500

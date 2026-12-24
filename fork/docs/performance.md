@@ -3422,7 +3422,7 @@ T102 打开、重计算开启时，`chunk_gated_delta_rule` 的前向 6 个 kern
 
 结果：每个 micro-step 少一次完整的 GDN 前向（回放）与反向里的一次串行 fwd_h；串行递推从 4 次变成 2 次（前向的 h、反向的 dh）。重计算关闭时没有回放，只剩反向的那一半，o 不保留。
 
-槽：每个 GDN 层一块 `[o | Ht | H | VNew]`（每段 256 字节对齐），在第一次不在捕获中的训练前向（`train_step_graphed` 的即时预热，或 split-attention 前向里即时运行的 GDN op）`cudaMalloc`，前提是分配之后空闲显存仍不少于余量；放不下的层照旧重算（日志写 `not kept`，之后不再尝试）。H 按 max(N, `bound_documents()`) 个文档的 chunk 容量分配（T102 的公式 `min(tokens, ceil(tokens/64) + N − 1)`，默认上限 64 个文档，跟着 `SUROGATE_OUTER_CAPTURE_MAX_DOCS`），所以文档数不超过 graph 上限时槽的大小不随 micro-step 变化；文档更多时按 T117 的规则另分配一块（旧块保留，捕获用过的块不搬家）。槽的记账就是 T117 的 `Book`，另加每次记录的几何（B、T、H、K、V、N）：评估只让记录失效；捕获走到记录点却没有槽、或之后可能跟反向却不记录的前向（DPO 参考前向）在捕获里出现时，这一层在这次运行里不再保留（日志一行 `ran inside a CUDA graph capture`）；每次训练前向都写它放得下的那块，所以捕获的恢复与反向读到的总是最新的前向。
+槽：每个 GDN 层一块 `[o | Ht | H | VNew]`（每段 256 字节对齐），在第一次不在捕获中的训练前向（`train_step_graphed` 的即时预热，或 split-attention 前向里即时运行的 GDN op）`cudaMalloc`，前提是分配之后空闲显存仍不少于余量；放不下的层照旧重算（日志写 `not kept`，之后不再尝试）。H 按 max(N, `bound_documents()`) 个文档的 chunk 容量分配（T102 的公式 `min(tokens, ceil(tokens/64) + N − 1)`，默认上限 64 个文档，跟着 `SUROGATE_OUTER_CAPTURE_MAX_DOCS`），所以文档数不超过 graph 上限时槽的大小不随 micro-step 变化。文档更多时（split-attention 的即时前向传的是每个 micro-step 准确的文档数，GSM8K 一类的 32k 行有 100 多个文档），文档数向上取到 64 的倍数再分配：先 `cudaFree` 旧块（它会等正在读它的反向做完；没有捕获用过它），再分配新块，所以文档数上升时每层每多 64 个文档才重新分配一次（32k、H 16、K = V 128 时 H 多 32 MiB），显存里不会同时留着新旧两块；这时日志写 `slot grown`，`kept` 一行每层只在第一次分配时出现。捕获用过的块不搬家，这时按 T117 的规则这一层不再保留。文档数事先知道时把 `SUROGATE_OUTER_CAPTURE_MAX_DOCS` 设到它，槽从第一步起就是最终的大小。槽的记账就是 T117 的 `Book`，另加每次记录的几何（B、T、H、K、V、N）：评估只让记录失效；捕获走到记录点却没有槽、或之后可能跟反向却不记录的前向（DPO 参考前向）在捕获里出现时，这一层在这次运行里不再保留（日志一行 `ran inside a CUDA graph capture`）；每次训练前向都写它放得下的那块，所以捕获的恢复与反向读到的总是最新的前向。
 
 ### 结果是否相同
 
@@ -3438,7 +3438,12 @@ T102 打开、重计算开启时，`chunk_gated_delta_rule` 的前向 6 个 kern
 
 （按代码计算，`test_gdn_keep.py` 检查。）代价还有每层每个 micro-step 两次 128 MiB 的设备内复制（记录 o、恢复 o），18 层约 9 GB 读写，在 1.5–1.6 TB/s 下约 6 ms/行。
 
-时间（性能分析用 L-N3 的 q35 模型、审查更正后的数字，都是估计）：一次 GDN 前向约 0.028–0.057 s 的 FLOP（1.70e12，按 60–30 TF/s）、加上串行递推 18 × 384 × 2–4 µs = 0.014–0.028 s、加上约 0.025–0.044 s 的字节；跳过回放省一次完整的前向，跳过反向的 fwd_h 约省半次前向的 FLOP 与字节加一次串行递推。合计约 −0.10 到 −0.20 s 每个 32k 行，是 Qwen3.5-0.8B 在配置 B（1.72–2.36 s/行）的 6–9%；重计算关闭时约 −0.035 到 −0.075 s。0.8B 例子每个 micro-step 只有 8192 token，GDN 的工作按 token 线性，收益约为 32k 一行的四分之一。串行步时间 2–4 µs 是最不确定的输入。待 RTX 5090 实测。
+时间（性能分析用 L-N3 的 q35 模型、审查更正后的数字，都是估计）：一次 GDN 前向约 0.028–0.057 s 的 FLOP（1.70e12，按 60–30 TF/s）、加上约 0.025–0.044 s 的字节，长文档时再加上串行递推。`gdr_vl_fwd_h` 的网格是 (ceil(V/BV), N × H)，每个块只沿自己那个文档的 chunk 串行，所以串行项按最长的文档算，分两种情况：
+
+- 一行只有一个（或几个）长文档：串行递推 18 × 384 × 2–4 µs = 0.014–0.028 s。跳过回放省一次完整的前向，跳过反向的 fwd_h 约省半次前向的 FLOP 与字节加一次串行递推。合计约 −0.10 到 −0.20 s 每个 32k 行，是 Qwen3.5-0.8B 在配置 B（1.72–2.36 s/行）的 6–9%；重计算关闭时约 −0.035 到 −0.075 s。串行步时间 2–4 µs 是最不确定的输入。
+- 打包的短文档（卡上 T133-0.8b-32k 测的情况，GSM8K 的 32k 行约 100 多个文档，每条链约 5 个 chunk、约 6400 个块）：串行项几乎没有，只剩 FLOP 与字节。回放一次 0.053–0.101 s，反向的 fwd_h 约 37% 的 FLOP（0.010–0.021 s）加每层约 0.83 GB 的 H/VNew/k/u/w 读写（约 0.010 s），减去 o 的复制 0.006 s：约 −0.07 到 −0.13 s 每个 32k 行（3–7%），GA = 4 时每步 −0.27 到 −0.50 s；重计算关闭时约 −0.02 到 −0.03 s。
+
+0.8B 例子（打包，每个 micro-step 8192 token）：GDN 的工作按 token 线性，约为打包 32k 一行的四分之一。待 RTX 5090 实测。
 
 ### 与已有开关的组合
 
@@ -3446,7 +3451,9 @@ T102 打开、重计算开启时，`chunk_gated_delta_rule` 的前向 6 个 kern
 - T117（注意力的槽）与 T130（投影输出的槽）：三者都按自己的余量用空闲显存。T130 在第一次前向之前定计划、先分配；T117 与 T133 在前向中按层的顺序分配，先到先得，后面的层可能 `not kept`。三者一起时把余量调大或缩短行。
 - T100：开关、T102 与 LoRA 都开着时 micro-batch 规划保持配置的切分（探测会量到槽压下来的余量；`micro_batch_auto.blockers`）。
 - 原生 co-located GRPO 的 serve 路径：与 T117 一样在构建 trainer 之前删掉这个变量并打印一行 `[fork T133] ... is turned off`（`surogate/_fork/keep_attention.py`）。
-- T31：从不跳过 GDN op；打开 T133 时回放里这个 op 只做复制。T93：探测训练器同样走这条路径。
+- T31：从不跳过 GDN op；打开 T133 时回放里这个 op 只做复制。
+- T93（`recompute: auto`）：T133 在 recompute=false 时也开着（不保留 o），探测的第一次训练前向会把空闲显存压到 T133 的余量（与 T93 的默认余量相同），探测量到的就只是这个余量；开关每个进程只读一次，探测里关不掉，所以开关、T102 与 LoRA 都开着时 auto 不探测、直接选 true（`surogate/_fork/recompute_auto.py` 的 `blockers`，`test_kept_gdn_slots_with_lora_are_not_probed`）。要 recompute=false 时直接写 `recompute: false`。
+- T35（FP8 的 W^T 缓存，`fp8-hybrid` + LoRA）：W^T 图像在上游第一次反向时才分配。T133 的槽在第一次训练前向里把空闲显存压到余量，所以与 T117 一样，开关、T102 与 LoRA 都开着、前向要保存时，GraphExecutor 在前向之前先建好决定要建的 W^T 图像（`gdn_keep::may_keep`，`graph_executor.cpp` 里 T117 的那两行），槽只用剩下的显存。
 
 ### 没有做的部分
 
@@ -3456,7 +3463,7 @@ T102 打开、重计算开启时，`chunk_gated_delta_rule` 的前向 6 个 kern
 ### 本机检查
 
 - `fork/patches/tests/native/test_gdn_varlen.py`：Triton 解释器里在每个已有的布局上，先跑前向、再跑重算的反向，然后把除了 op 输入与 `cu_seqlens` 之外的缓冲全部重新填成 NaN/−7、只放回前向的 H 与 VNew，跑 `plan_backward(kept_h)`：dq、dk、dv、dg、dβ 与重算的反向逐位相同（启动数 8 / 12 / 11）；Qwen3.5-0.8B 形状下 kept 计划恰好是反向计划去掉 `gdr_vl_fwd_h` 那一步，被去掉的那次与前向的 fwd_h 只差第 7、10 个参数（Ht 指针、`ht_row`），去掉之后只有 `gdr_vl_bwd_dqkwg` 读 H 与 VNew。有 GPU 时 `test_gpu_bits_qwen35_shapes` 在张量核心上做同样的比较。
-- `fork/patches/tests/native/test_gdn_keep.py`：主机编译器编译 `gdn_keep.h`（探针 `fork/native/tests/host/gdn_keep_probe.cpp`）：开关与余量的取值与拒绝；上表的槽字节（与按公式的计算比较）、各段对齐且不重叠、chunk 容量覆盖 T102 的 NT_cap；路由表与 Python 的 oracle 相同；按执行器真实顺序驱动 `Keeper`（前向记录、回放恢复、反向读取，评估、不记录的前向、CUDA graph 捕获与重放；捕获的模型是“决定在捕获时定下、重放时不运行主机代码”）：即时的步每层都恢复并走 kept 反向，预热之后的整步捕获每层都保留，没有预热的捕获标记所有层，150 个随机顺序里从不读到不是最近一次训练前向写的块；hook 的位置与声明的固定。`test_micro_batch_auto.py` 与 `test_keep_attention_colocate.py` 覆盖 Python 一侧。
+- `fork/patches/tests/native/test_gdn_keep.py`：主机编译器编译 `gdn_keep.h`（探针 `fork/native/tests/host/gdn_keep_probe.cpp`）：开关与余量的取值与拒绝；上表的槽字节（与按公式的计算比较）、各段对齐且不重叠、chunk 容量覆盖 T102 的 NT_cap；路由表与 Python 的 oracle 相同；按执行器真实顺序驱动 `Keeper`（前向记录、回放恢复、反向读取，评估、不记录的前向、CUDA graph 捕获与重放；捕获的模型是“决定在捕获时定下、重放时不运行主机代码”）：即时的步每层都恢复并走 kept 反向，预热之后的整步捕获每层都保留，没有预热的捕获标记所有层；路由给了 Record 而 T102 随后不跑计划（栈不够，走上游的循环）时，这一层不恢复、不走 kept 反向（去掉 `forward_begin` 里的 `invalidate` 这一项就失败）；18 层、一行 32k、文档数 90、100、…、200 再降回 33、20 GiB 预算时每层一直保留，显存里始终只有每层一块（共 18 × 当时最大的槽），每层只分配三次、释放两次；150 个随机顺序（含 T102 不跑计划的步）里从不读到不是最近一次训练前向写的块；hook 的位置与声明的固定。`test_micro_batch_auto.py` 与 `test_keep_attention_colocate.py` 覆盖 Python 一侧。
 - 用 `compile_commands.json` 的真实命令编译了 `gdn_keep_dispatch.cpp`、`gdn_varlen.cpp`、`gated_delta_rule.cpp` 与 `graph_executor.cpp`（都通过）。没有链接整个库，也没有在 GPU 上运行。
 
 ### RTX 5090 上的检查
@@ -3470,4 +3477,4 @@ SUROGATE_GDN_VARLEN=1 SUROGATE_FORK_GDN_KEEP=1 surogate sft config.yaml
 nsys profile -t cuda --stats=true ...   # 两侧各一次：gdr_vl_* 的次数与时间
 ```
 
-确认：两个 pytest 文件全部通过、没有跳过（含 GPU 上的 kept 一项）；loss 与梯度范数逐位相同；日志有 `[fork T133] keep GDN: layer N kept` 的行，数目等于 GDN 层数（18），没有 `ran inside a CUDA graph capture`、`not kept` 与 `off in this run` 的行；nsys 中每个 micro-step 的 `gdr_vl_fwd_h` 从每层 3 次变成 1 次、`gdr_vl_fwd_o` 从 2 次变成 1 次；步时间在噪声之外变短（32k 一行估计 −0.10 到 −0.20 s，6–9%；例子配置约四分之一）；显存峰值多出上表的量而不 OOM。否定：loss 或梯度范数不逐位相同（回放没有重现 GDN 的输入，或前向与反向的 fwd_h 在卡上不确定：先看 `test_gpu_bits_qwen35_shapes` 的 kept 一项）；步时间不变短或变长（复制与额外显存压力抵掉了省下的 kernel，否定这里的估计）；nsys 里 fwd_h 的次数没有变（槽没有被用上，看日志里的 `not kept` 与捕获那一行）。日志有捕获那一行时结论无效而不是否定（第一次训练前向就被捕获了）。
+确认：两个 pytest 文件全部通过、没有跳过（含 GPU 上的 kept 一项）；loss 与梯度范数逐位相同；日志有 `[fork T133] keep GDN: layer N kept` 的行，数目等于 GDN 层数（18；文档数超过上限后槽变大时写的是 `slot grown`，不算在内），没有 `ran inside a CUDA graph capture`、`not kept` 与 `off in this run` 的行；nsys 中每个 micro-step 的 `gdr_vl_fwd_h` 从每层 3 次变成 1 次、`gdr_vl_fwd_o` 从 2 次变成 1 次；步时间在噪声之外变短（打包的 32k 一行估计 −0.07 到 −0.13 s，GA = 4 每步 −0.27 到 −0.50 s；只有一个长文档的 32k 行 −0.10 到 −0.20 s；例子配置约为打包 32k 一行的四分之一）；显存峰值多出上表的量而不 OOM。否定：loss 或梯度范数不逐位相同（回放没有重现 GDN 的输入，或前向与反向的 fwd_h 在卡上不确定：先看 `test_gpu_bits_qwen35_shapes` 的 kept 一项）；步时间不变短或变长（复制与额外显存压力抵掉了省下的 kernel，否定这里的估计）；nsys 里 fwd_h 的次数没有变（槽没有被用上，看日志里的 `not kept` 与捕获那一行）。日志有捕获那一行时结论无效而不是否定（第一次训练前向就被捕获了）。

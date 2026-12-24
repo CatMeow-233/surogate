@@ -23,7 +23,9 @@
 // afterwards (SUROGATE_FORK_GDN_KEEP_MARGIN_MIB, default max(2 GiB, 6% of the card), T93's and T117's rule; a number
 // of MiB, anything else throws when the executor is built): o B*T*H*V*2 (0 with recompute off), Ht B*H*K*V*4,
 // H cap*H*K*V*2 with cap the chunk slots of max(N, bound_documents()) documents (so the size does not change with a
-// micro-step's document count while it stays at most the graph cap, 64 by default), VNew B*T*H*V*2. Qwen3.5-0.8B at
+// micro-step's document count while it stays at most the graph cap, 64 by default; above it N is rounded up to a
+// multiple of 64 and the too-small block, which no capture used, is freed before the larger one is allocated),
+// VNew B*T*H*V*2. Qwen3.5-0.8B at
 // one 32k row (H 16, K = V 128): 128 + 1 + 287.5 + 128 MiB = 544.5 MiB per layer, 9.57 GiB over 18 GDN layers.
 // The stack temporaries of the plan stay as they are (H and VNew are still allocated, unused), so the stack the
 // warmup measures (T20's shrink) and T102's free-stack decision are the same as without the switch.
@@ -113,6 +115,13 @@ inline bool enabled() {
     return switches().on;
 }
 
+/// GraphExecutor primes the decided FP8 W^T images before a forward that may allocate slots (T117's may_keep does the
+/// same for its slots): the switch, T102 and LoRA on, and a forward that saves for a backward. Otherwise the first
+/// backward builds them (T35's decision) after the slots took the free memory down to the margin.
+inline bool may_keep(bool save_forward, bool lora) {
+    return save_forward && lora && enabled() && gdn_varlen::enabled();
+}
+
 /// Bytes that must stay free after a slot is allocated (T117's default rule).
 inline std::size_t margin_bytes(std::size_t total, long long margin_mib) {
     if (margin_mib >= 0) return static_cast<std::size_t>(margin_mib) << 20;
@@ -124,10 +133,23 @@ inline bool fits(std::size_t free_bytes, std::size_t total_bytes, std::size_t wa
     return free_bytes >= want && free_bytes - want >= margin;
 }
 
-/// Chunk slots of the kept H: T102's capacity for max(N, bound_documents()) documents, so that the slot of a layer
-/// keeps its size while a micro-step's document count stays at most the graph cap.
+/// Documents a slot grows by past the graph cap: the eager split-attention forward passes the exact document count of
+/// each micro-step, so a count above the cap is rounded up to a multiple of this and a rising count regrows a layer's
+/// slot once per 64 documents, not at every new maximum (32 MiB of H per regrowth for H 16, K = V 128).
+inline constexpr long kDocGrowth = 64;
+
+/// Documents the kept H of a geometry with `n` documents is sized for: the graph cap while n stays at most the cap,
+/// otherwise n rounded up to a multiple of kDocGrowth.
+inline long slot_documents(long n, long bound) {
+    if (n <= bound) return bound;
+    return (n + kDocGrowth - 1) / kDocGrowth * kDocGrowth;
+}
+
+/// Chunk slots of the kept H: T102's capacity for slot_documents(N, bound_documents()) documents, so that the slot of
+/// a layer keeps its size while a micro-step's document count stays at most the graph cap, and above it grows in
+/// steps of kDocGrowth documents.
 inline int slot_chunk_cap(const gdn_varlen::Geometry& g) {
-    const long docs = std::max<long>(g.N, gdn_varlen::bound_documents());
+    const long docs = slot_documents(g.N, gdn_varlen::bound_documents());
     return static_cast<int>(
         std::min<long>(g.tokens, gdn_varlen::cdiv(g.tokens, gdn_varlen::kChunk) + docs - 1));
 }
@@ -226,9 +248,13 @@ public:
     }
 
     /// The block T102's forward writes H and VNew into, or nullptr (then nothing is kept for this forward). `total` is
-    /// layout().total(); allocation through alloc(bytes) -> void* only outside a capture (T117's Book rules).
-    template <class Alloc>
-    keep_attention::Slot* record_slot(int layer, std::size_t total, bool capturing, Alloc&& alloc) {
+    /// layout().total(); allocation through alloc(bytes) -> void* only outside a capture (T117's Book rules). A block
+    /// too small for this geometry that no capture used is handed to release(void*) before the new block is
+    /// allocated (the dispatch frees it, so a regrowth does not hold both blocks and the margin sees the freed bytes);
+    /// T117's Book alone would keep it until the executor goes.
+    template <class Alloc, class Release>
+    keep_attention::Slot* record_slot(int layer, std::size_t total, bool capturing, Alloc&& alloc, Release&& release) {
+        if (void* old = book.release_too_small(layer, total, 0, capturing)) release(old);
         return book.slot_for_record(layer, total, 0, capturing, std::forward<Alloc>(alloc));
     }
 

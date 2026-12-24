@@ -132,6 +132,18 @@ std::byte* CompiledExecutor::fork_gdn_keep_record_slot(const gv::Geometry& geo) 
     gk::Store& store = *mForkGdnKeep;
     const int poisoned_before = store.keeper.book.poisoned_layers();
     const gk::Layout l = gk::layout(geo, mRecomputeEnabled);
+    const auto& slots = store.keeper.book.slots();
+    const std::size_t had = static_cast<std::size_t>(layer_idx) < slots.size() && slots[layer_idx].att
+                                ? slots[layer_idx].att_cap
+                                : 0;  // a regrowth: the layer already holds a (too small) block
+    bool released = false;
+    // The too-small block no capture used: cudaFree waits for the work in flight that reads it (the previous
+    // micro-step's backward), so the new block can take its place under the margin.
+    auto release = [&](void* old) {
+        CUDA_CHECK(cudaFree(old));
+        store.bytes -= had;
+        released = true;
+    };
     auto alloc = [&](std::size_t want) -> void* {
         std::size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return nullptr;
@@ -148,14 +160,22 @@ std::byte* CompiledExecutor::fork_gdn_keep_record_slot(const gv::Geometry& geo) 
             return nullptr;
         }
         store.bytes += want;
-        std::fprintf(stderr,
-                     "[fork T133] keep GDN: layer %d kept, %zu MiB (o %zu, H %zu, VNew %zu MiB; total %zu MiB, %d "
-                     "chunk slots)\n",
-                     layer_idx, want >> 20, l.o >> 20, l.h >> 20, l.vnew >> 20, store.bytes >> 20,
-                     gk::slot_chunk_cap(geo));
+        if (released) {  // not the "kept" line: that one is printed once per layer (the card counts it)
+            std::fprintf(stderr,
+                         "[fork T133] keep GDN: layer %d slot grown for %d documents, %zu MiB (was %zu MiB, freed; "
+                         "total %zu MiB, %d chunk slots)\n",
+                         layer_idx, geo.N, want >> 20, had >> 20, store.bytes >> 20, gk::slot_chunk_cap(geo));
+        } else {
+            std::fprintf(stderr,
+                         "[fork T133] keep GDN: layer %d kept, %zu MiB (o %zu, H %zu, VNew %zu MiB; total %zu MiB, %d "
+                         "chunk slots)\n",
+                         layer_idx, want >> 20, l.o >> 20, l.h >> 20, l.vnew >> 20, store.bytes >> 20,
+                         gk::slot_chunk_cap(geo));
+        }
         return p;
     };
-    ka::Slot* s = store.keeper.record_slot(layer_idx, l.total(), capturing(mRunState.MainStream), alloc);
+    ka::Slot* s =
+        store.keeper.record_slot(layer_idx, l.total(), capturing(mRunState.MainStream), alloc, release);
     note_poisoned(store, poisoned_before, layer_idx);
     if (s == nullptr) mForkGdnKeepRecordLayer = -1;
     return s ? static_cast<std::byte*>(s->att) : nullptr;

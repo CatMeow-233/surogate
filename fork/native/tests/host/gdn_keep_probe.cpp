@@ -4,13 +4,16 @@
 // usage: gdn_keep_probe layout B T H K V N recompute   -> JSON of the slot layout
 //        gdn_keep_probe routes                        -> JSON of the route of every input combination
 //        gdn_keep_probe switch <value|-> <margin|->    -> JSON {"on", "margin_mib"} or {"error"}
-//        gdn_keep_probe keeper <allocations>          -> reads commands from stdin, one answer line each:
+//        gdn_keep_probe keeper <allocations> [budget] -> reads commands from stdin, one answer line each:
 //            begin L replay training eval cap recompute varlen   -> route (0 Off, 1 Record, 2 Restore, 3 KeptBack)
 //            record L total cap                                  -> block id (allocated in order) or -1
 //            done L total key                                    -> ok
 //            lookup L total key cap                              -> block id or -1
 //            poisoned                                            -> poisoned layer count
-//        <allocations> is how many blocks the allocator grants before it refuses (the margin).
+//            live                                                -> {"live_bytes", "live_blocks", "allocs", "freed",
+//                                                                    "retired"}
+//        <allocations> is how many blocks the allocator grants before it refuses (the margin); [budget] (bytes,
+//        default unlimited) refuses an allocation that would take the live bytes above it (the free memory).
 #include "surogate_fork/gdn_keep.h"
 
 #include <cstdio>
@@ -67,10 +70,12 @@ static int switch_value(const char* on, const char* margin) {
     return 0;
 }
 
-static int keeper(long grants) {
+static int keeper(long grants, unsigned long long budget) {
     gk::Keeper k;
     std::unordered_map<void*, int> ids;
-    int next = 0;
+    std::unordered_map<void*, std::size_t> live;  // block -> bytes, what the device holds
+    unsigned long long live_bytes = 0;
+    int next = 0, allocs = 0, freed = 0;
     std::string line;
     auto id_of = [&](const void* p) { return p ? ids.at(const_cast<void*>(p)) : -1; };
     while (std::getline(std::cin, line)) {
@@ -88,13 +93,23 @@ static int keeper(long grants) {
             int L, cap;
             std::size_t total;
             is >> L >> total >> cap;
-            auto* s = k.record_slot(L, total, cap, [&](std::size_t) -> void* {
-                if (grants <= 0) return nullptr;
-                --grants;
-                void* p = std::malloc(1);
-                ids[p] = next++;
-                return p;
-            });
+            auto* s = k.record_slot(
+                L, total, cap,
+                [&](std::size_t want) -> void* {
+                    if (grants <= 0 || live_bytes + want > budget) return nullptr;
+                    --grants;
+                    void* p = std::malloc(1);
+                    ids[p] = next++;
+                    live[p] = want;
+                    live_bytes += want;
+                    ++allocs;
+                    return p;
+                },
+                [&](void* old) {
+                    live_bytes -= live.at(old);
+                    live.erase(old);
+                    ++freed;  // the id stays reserved: a block is never reused under the same id
+                });
             std::cout << (s ? id_of(s->att) : -1) << std::endl;
         } else if (cmd == "done") {
             int L, key;
@@ -108,6 +123,10 @@ static int keeper(long grants) {
             is >> L >> total >> key >> cap;
             const auto* s = k.lookup(L, total, gk::Key{1, key, 1, 1, 1, 1, true}, cap);
             std::cout << (s ? id_of(s->att) : -1) << std::endl;
+        } else if (cmd == "live") {
+            std::cout << "{\"live_bytes\": " << live_bytes << ", \"live_blocks\": " << live.size()
+                      << ", \"allocs\": " << allocs << ", \"freed\": " << freed
+                      << ", \"retired\": " << k.book.retired().size() << "}" << std::endl;
         } else if (cmd == "poisoned") {
             std::cout << k.book.poisoned_layers() << std::endl;
         } else {
@@ -121,7 +140,9 @@ int main(int argc, char** argv) {
     if (argc == 9 && std::strcmp(argv[1], "layout") == 0) return layout(argv + 2);
     if (argc == 2 && std::strcmp(argv[1], "routes") == 0) return routes();
     if (argc == 4 && std::strcmp(argv[1], "switch") == 0) return switch_value(argv[2], argv[3]);
-    if (argc == 3 && std::strcmp(argv[1], "keeper") == 0) return keeper(std::strtol(argv[2], nullptr, 10));
+    if ((argc == 3 || argc == 4) && std::strcmp(argv[1], "keeper") == 0)
+        return keeper(std::strtol(argv[2], nullptr, 10),
+                      argc == 4 ? std::strtoull(argv[3], nullptr, 10) : ~0ULL);
     std::fprintf(stderr, "usage: see the header comment\n");
     return 2;
 }

@@ -290,7 +290,10 @@ def test_fp8_transposed_images_primed_before_the_slots():
     fwd = fwd[: fwd.index("auto run_ops = [&]()")]
     hook = ("if (fp8_weight_cache_enabled()) {\n            prime_fp8_weight_cache({});\n"
             "            // fork T117: kept attention slots fill free memory down to their margin during this forward\n"
-            "            if (surogate_fork::keep_attention::may_keep(T, recompute_active)) prime_fp8_weight_cache_transposed({});")
+            "            // (fork ledger T133: so do the kept GDN slots)\n"
+            "            if (surogate_fork::keep_attention::may_keep(T, recompute_active) ||\n"
+            "                surogate_fork::gdn_keep::may_keep(save_forward, mLoRAConfig != nullptr))\n"
+            "                prime_fp8_weight_cache_transposed({});")
     assert fwd.count(hook) == 2
     assert fwd.index("const bool recompute_active =") < fwd.index(hook)
     assert '#include "surogate_fork/keep_attention.h"  // fork T117' in ge

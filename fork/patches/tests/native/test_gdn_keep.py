@@ -113,9 +113,12 @@ def test_slot_layout_qwen35_0_8b(probe):
     # recompute off: no replay, o is not kept
     off = run(probe, "layout", 1, T, H, K, V, 33, 0)
     assert off["o"] == 0 and off["total"] == total - want["o"]
-    # more documents than the cap: the slot grows with the plan's capacity (a new block, T117's Book rules)
+    # more documents than the cap: the slot grows with the plan's capacity, the count rounded up to a multiple of 64
     big = run(probe, "layout", 1, T, H, K, V, 100, 1)
-    assert big["slot_chunk_cap"] == big["nt_cap"] == T // 64 + 99
+    assert big["nt_cap"] == T // 64 + 99 and big["slot_chunk_cap"] == T // 64 + 127
+    for n in range(65, 300, 7):
+        got = run(probe, "layout", 1, T, H, K, V, n, 1)
+        assert got["slot_chunk_cap"] == T // 64 + -(-n // 64) * 64 - 1 and got["stack_h_elems"] * 2 <= got["h"]
     # the cap follows SUROGATE_OUTER_CAPTURE_MAX_DOCS as T102's stack bound does
     raised = run(probe, "layout", 1, T, H, K, V, 33, 1, env={"SUROGATE_OUTER_CAPTURE_MAX_DOCS": "256"})
     assert raised["slot_chunk_cap"] == T // 64 + 255 and raised["bound_documents"] == 256
@@ -159,9 +162,9 @@ def test_route_table(probe):
 class Keeper:
     """The probe's Keeper, one command at a time."""
 
-    def __init__(self, probe, grants):
-        self.p = subprocess.Popen([str(probe), "keeper", str(grants)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                  text=True)
+    def __init__(self, probe, grants, budget=None):
+        args = [str(probe), "keeper", str(grants)] + ([] if budget is None else [str(budget)])
+        self.p = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 
     def ask(self, *words):
         self.p.stdin.write(" ".join(map(str, words)) + "\n")
@@ -193,9 +196,11 @@ class Executor:
         return int(self.k.ask("begin", L, int(replay), int(training), int(evaluation), int(cap), int(self.recompute),
                               1))
 
-    def forward(self, cap, ops):
+    def forward(self, cap, ops, declined=()):
         for L in range(self.layers):
-            if self.begin(L, False, True, False, cap) == 1:
+            # Record, but T102's plan declines this call (gdn_varlen.h decide: the temporaries exceed the free stack)
+            # and upstream's loops run: neither record_slot nor record_done is called
+            if self.begin(L, False, True, False, cap) == 1 and L not in declined:
                 block = int(self.k.ask("record", L, TOTAL, int(cap)))
                 if block >= 0:
                     ops.append(("write", L, block))
@@ -221,9 +226,9 @@ class Executor:
                 self.kept_backward += op == "kept_backward"
                 self.stale += self.content.get(block) != self.step
 
-    def train(self, captured=False):
+    def train(self, captured=False, declined=()):
         ops = []
-        self.forward(captured, ops)
+        self.forward(captured, ops, declined)
         self.backward(captured, ops)
         if captured:
             self.graph = ops
@@ -293,14 +298,59 @@ def test_warmup_then_full_step_capture_keeps_every_layer(probe):
     ex.k.close()
 
 
+def test_a_record_t102_declines_leaves_no_record_behind(probe):
+    # fork_gdn_keep_restore answers Record before T102 decides; when T102 then runs upstream's loops, the slot still
+    # holds the previous micro-step with the same key (B, T, H, K, V, N carry no cu_seqlens): forward_begin's
+    # invalidate is what keeps the replay and the backward from reading it.
+    ex = Executor(probe, layers=4, grants=100)
+    ex.train()
+    assert ex.restored == ex.kept_backward == 4
+    ex.train(declined={1, 3})
+    assert ex.stale == 0 and ex.restored == ex.kept_backward == 4 + 2
+    ex.train()
+    assert ex.stale == 0 and ex.restored == ex.kept_backward == 4 + 2 + 4
+    ex.train(captured=True, declined={0})
+    ex.replay_graph()
+    assert ex.stale == 0
+    ex.k.close()
+
+
+def test_rising_document_counts_above_the_cap_free_the_old_block_and_stay_kept(probe):
+    # The eager split-attention forward passes the exact document count of every micro-step. Qwen3.5-0.8B, one 32k
+    # row, 18 GDN layers, 20 GiB above the margin, counts past the default cap of 64 that rise and fall again.
+    T, H, K, V, layers = 32768, 16, 128, 128, 18
+    counts = [90, 100, 120, 140, 160, 180, 200, 150, 120, 90, 33]
+    totals = {n: run(probe, "layout", 1, T, H, K, V, n, 1)["total"] for n in counts}
+    k = Keeper(probe, grants=10**6, budget=20 << 30)
+    biggest = 0
+    for n in counts:
+        biggest = max(biggest, totals[n])
+        for L in range(layers):
+            assert k.ask("begin", L, 0, 1, 0, 0, 1, 1) == "1"
+            assert int(k.ask("record", L, totals[n], 0)) >= 0, (n, L)
+            k.ask("done", L, totals[n], n)
+        for L in reversed(range(layers)):
+            assert int(k.ask("lookup", L, totals[n], n, 0)) >= 0, (n, L)
+        live = json.loads(k.ask("live"))
+        assert live["live_blocks"] == layers and live["live_bytes"] == layers * biggest, (n, live)
+        assert live["retired"] == 0
+    # three sizes (128, 192 and 256 documents): every layer allocates three times and frees twice
+    live = json.loads(k.ask("live"))
+    assert live["allocs"] == 3 * layers and live["freed"] == 2 * layers
+    assert abs(layers * biggest / (1 << 30) - 18 * (128 + 1 + (512 + 255) * 0.5 + 128) / 1024) < 1e-9
+    k.close()
+
+
 def test_random_orders_never_read_a_stale_block(probe):
     rng = random.Random(133)
     for trial in range(150):
         ex = Executor(probe, layers=3, grants=rng.choice([0, 2, 3, 100]), recompute=rng.random() < 0.8)
         for _ in range(12):
             r = rng.random()
-            if r < 0.35:
+            if r < 0.3:
                 ex.train()
+            elif r < 0.35:
+                ex.train(declined={L for L in range(3) if rng.random() < 0.5})
             elif r < 0.5:
                 ex.train(captured=True)
             elif r < 0.7:
@@ -378,6 +428,33 @@ def test_the_training_forward_is_t117s_reading():
     for cond in ("gv::enabled()", "mCuSeqlensGpu != nullptr", "mNumDocs > 0", "!sequence_chunk_active()",
                  "!initial_state", "!mOptions.MoeRolloutParity", "!decoding"):
         assert cond in src, cond
+
+
+def test_the_dispatch_frees_the_too_small_block_and_logs_kept_once_per_layer():
+    src = read("fork/native/src/gdn_keep_dispatch.cpp")
+    body = src[src.index("std::byte* CompiledExecutor::fork_gdn_keep_record_slot("):
+               src.index("void CompiledExecutor::fork_gdn_keep_record_done(")]
+    assert "CUDA_CHECK(cudaFree(old));" in body and "store.bytes -= had;" in body
+    assert "store.keeper.record_slot(layer_idx, l.total(), capturing(mRunState.MainStream), alloc, release)" in body
+    grown, kept = body.index("slot grown for %d documents"), body.index("layer %d kept, %zu MiB")
+    assert body.index("if (released) {") < grown < kept  # a regrowth never prints the line gdn_kept counts
+    book = read("fork/native/include/surogate_fork/keep_attention.h")
+    rel = book[book.index("void* release_too_small("):book.index("void mark_recorded(")]
+    assert "s.captured || s.poisoned || s.refused" in rel and "capturing" in rel.split("\n")[1]
+
+
+def test_the_wt_cache_is_primed_before_a_forward_that_may_allocate_slots():
+    src = read("csrc/src/runtime/executor/graph_executor.cpp")
+    hunk = ("            // fork T117: kept attention slots fill free memory down to their margin during this forward\n"
+            "            // (fork ledger T133: so do the kept GDN slots)\n"
+            "            if (surogate_fork::keep_attention::may_keep(T, recompute_active) ||\n"
+            "                surogate_fork::gdn_keep::may_keep(save_forward, mLoRAConfig != nullptr))\n"
+            "                prime_fp8_weight_cache_transposed({});\n")
+    assert src.count(hunk) == 2
+    assert "surogate_fork::keep_attention::may_keep(T, recompute_active)) prime_fp8" not in src
+    header = read("fork/native/include/surogate_fork/gdn_keep.h")
+    assert ("inline bool may_keep(bool save_forward, bool lora) {\n"
+            "    return save_forward && lora && enabled() && gdn_varlen::enabled();\n}") in header
 
 
 # ------------------------------------------------------------------------------------------- Python side

@@ -32,7 +32,10 @@ holds, so the choice is left to the user. ``recompute: auto`` makes it from a me
    makes the cache the same in both and lets ``auto`` probe (with ``off``, the evaluation graphs keep to it too once
    the probe has run: ``hold_fp8_cache_decision``). Likewise ``cpu_training`` with
    ``SUROGATE_FORK_CPU_GRAD_RESIDENT`` set (ledger T121): its accumulators take the free memory down to their own
-   margin at the probe's first step with GA > 1, so the probe would measure that margin.
+   margin at the probe's first step with GA > 1, so the probe would measure that margin. And
+   ``SUROGATE_FORK_GDN_KEEP`` with ``SUROGATE_GDN_VARLEN=1`` and LoRA (ledger T133): its GDN slots are on with
+   recompute=false too and take the free memory down to their own margin (the same default as this one) at the
+   probe's first training forward, so the probe would measure that margin.
 
 The decision is printed (``[recompute: auto] ...``) with the numbers it used. ``true`` and ``false`` are untouched:
 ``plan_recompute`` returns at once unless the config said ``auto``.
@@ -127,6 +130,13 @@ def blockers(config, env: dict | None = None) -> list[str]:
     if getattr(config, "cpu_training", False) and resident not in ("", "0"):
         reasons.append("cpu_training with SUROGATE_FORK_CPU_GRAD_RESIDENT (T121 sizes its device accumulators from "
                        "the free memory the probe would measure)")
+    # Fork ledger T133: its GDN slots (on with recompute=false, o left out) take free memory down to their own margin
+    # at the probe's first training forward; the switch is read once per process, so the probe cannot drop it.
+    if (env.get("SUROGATE_FORK_GDN_KEEP", "") in ("1", "on") and env.get("SUROGATE_GDN_VARLEN", "") == "1"
+            and getattr(config, "lora", False)):
+        reasons.append("SUROGATE_FORK_GDN_KEEP with SUROGATE_GDN_VARLEN=1 and LoRA (T133 keeps the gated delta "
+                       "rule's H and VNew down to its margin at the first training forward, so the probe would measure "
+                       "that margin)")
     return reasons
 
 

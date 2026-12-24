@@ -227,6 +227,19 @@ def test_cpu_training_with_resident_gradients_is_not_probed(monkeypatch):
     assert plan(cfg, fake, monkeypatch)[0].recompute is False and len(fake.built) == 1
 
 
+def test_kept_gdn_slots_with_lora_are_not_probed(monkeypatch):
+    # T133 is on with recompute=false and fills free memory down to its margin at the probe's first training forward.
+    for value in ("1", "on"):
+        cfg, fake = config(), FakeSurogate([20 * GIB])
+        decision, _ = plan(cfg, fake, monkeypatch, SUROGATE_FORK_GDN_KEEP=value, SUROGATE_GDN_VARLEN="1")
+        assert decision.recompute is True and "SUROGATE_FORK_GDN_KEEP" in decision.reason and fake.built == []
+    for env, lora in (({"SUROGATE_FORK_GDN_KEEP": "1", "SUROGATE_GDN_VARLEN": "0"}, True),
+                      ({"SUROGATE_FORK_GDN_KEEP": "0", "SUROGATE_GDN_VARLEN": "1"}, True),
+                      ({"SUROGATE_FORK_GDN_KEEP": "1", "SUROGATE_GDN_VARLEN": "1"}, False)):
+        cfg, fake = config(lora=lora), FakeSurogate([20 * GIB])
+        assert plan(cfg, fake, monkeypatch, **env)[0].recompute is False and len(fake.built) == 1, (env, lora)
+
+
 def test_fp8_hybrid_lora_with_auto_weight_cache_is_not_probed(monkeypatch):
     # The FP8 weight cache is decided at the first step from the free memory; recompute=false could lose it.
     monkeypatch.delenv("SUROGATE_ENABLE_FP8_WEIGHT_CACHE", raising=False)
