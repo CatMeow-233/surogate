@@ -20,6 +20,9 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import json
+import re
+import shutil
+import sys
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -38,6 +41,10 @@ class Interrupted(Exception):
 
 class BudgetExceeded(Exception):
     pass
+
+
+class DiskFull(Exception):
+    """The output file system has too little space left: the session stops (exit code 3), nothing is recorded."""
 
 
 def select(
@@ -97,6 +104,15 @@ def env_hash(env: dict) -> str:
     return hashlib.sha1(json.dumps(env, sort_keys=True).encode()).hexdigest()[:8]
 
 
+def blob_hash(obj) -> str:
+    return hashlib.sha1(json.dumps(obj, sort_keys=True, default=str).encode()).hexdigest()[:12]
+
+
+NOT_MEASURABLE = ("manual", "missing_input", "missing_build", "missing_tool", "missing_memory")
+# Free space (GiB) the output directory needs before a step starts; the catalog's defaults.min_free_gib overrides.
+MIN_FREE_GIB = 2.0
+
+
 class Session:
     def __init__(
         self,
@@ -134,6 +150,61 @@ class Session:
         self.prereq: dict[str, dict] = {}
         self.fake = fake_profile_data or {}
         self.card: str | None = M.fingerprint(journal.data.get("machine"))  # UUID every new step records
+        # The statistics (stats.py): looks of the sequential plan and the two-sided level of one test, Bonferroni
+        # over the rows of every session of this output directory and over the looks.
+        self.looks = max(1, int(cat.defaults.get("looks", 3)))
+        self.family_alpha = float(cat.defaults.get("family_alpha", 0.10))
+        self.rows = self.family_rows()
+        self.alpha = S.test_alpha(self.family_alpha, self.rows, self.looks)
+        self.recorded_prereq: dict | None = None  # report: the prerequisites as the sessions found them
+        self.errors: dict[str, str] = {}  # experiment id -> an error that stopped its analysis (not persisted)
+        self.stale: set[str] = set()  # experiments whose recorded steps no longer match what they run
+
+    def family_rows(self) -> int:
+        """The A/B rows judged in this output directory: the ones selected now and in every earlier session."""
+        ids = {e.id for e in self.selected}
+        for sx in self.j.data.get("sessions", []):
+            ids.update(sx.get("ids", []))
+        return max(1, sum(1 for e in self.cat.experiments if e.id in ids and e.mode == "ab" and e.primary))
+
+    def plan(self) -> list[int]:
+        return S.plan(self.repeats, self.looks)
+
+    # -- what a step runs -------------------------------------------------------------------------
+    def spec(self, e: C.Experiment, side: C.Side | None, extra: dict | None = None) -> str:
+        """A hash of everything that decides what a run of this side does: the workload, the variables, the
+        merged set, args and env, the model and the resolved inputs. A recorded step whose spec differs was
+        measured on something else (the catalog, a profile or an input changed) and is never reused."""
+        w = self.cat.workloads.get(e.workload or "", {})
+        model = (side.model if side and side.model else None) or e.model
+        material = [w, e.raw.get("set", {}), e.raw.get("args", []), list(C.merged_vars(self.cat, e).values())]
+        if side is not None:
+            material += [side.args, side.set, side.env]
+        need = sorted(
+            {ph[6:] for ph in C.placeholders(material) if ph.startswith("input.")} | ({model} if model else set())
+        )
+        return blob_hash(
+            {
+                "w": w,
+                "vars": C.merged_vars(self.cat, e),
+                "set": {**e.raw.get("set", {}), **(side.set if side else {})},
+                "args": list(e.raw.get("args", [])) + list(side.args if side else []),
+                "env": dict(side.env) if side else {},
+                "extra": dict(extra or {}),
+                "model": model,
+                "inputs": {i: self.ctx.inputs.get(i) for i in need},
+            }
+        )
+
+    def compare_spec_hash(self, e: C.Experiment) -> str:
+        return blob_hash({"a": self.spec(e, e.a), "b": self.spec(e, e.b, e.check_env_b), "cmp": self.compare_spec(e)})
+
+    def done(self, key: str, spec: str | None) -> dict | None:
+        """The journal record of key when it was measured with this spec, else None."""
+        r = self.j.done(key)
+        if r is None or (spec is not None and r.get("spec") != spec):
+            return None
+        return r
 
     # -- bookkeeping ----------------------------------------------------------------------------
     def time_left(self) -> float:
@@ -157,11 +228,19 @@ class Session:
         w = self.cat.workloads.get(e.workload or "", {})
         return float(e.est_s or w.get("est_s") or self.cat.defaults.get("est_s", 600))
 
-    def step(self, key: str, fn, est: float, e: C.Experiment | None = None) -> dict | None:
-        """Run fn() once unless the journal already has key; record the result."""
+    def step(self, key: str, fn, est: float, e: C.Experiment | None = None, spec: str | None = None) -> dict | None:
+        """Run fn() once unless the journal already has key (with the same spec); record the result."""
         done = self.j.done(key)
         if done is not None and self.card and done.get("card") not in (None, self.card):
             done = None  # measured on another card: never reused
+        if done is not None and spec is not None and done.get("spec") != spec:
+            if e is not None and e.id not in self.stale:
+                self.stale.add(e.id)
+                print(
+                    f"fork/dev card: {e.id} 运行的内容变了（目录表、profile 或输入），旧的步骤不再使用，重测。",
+                    file=sys.stderr,
+                )
+            done = None
         if done is not None and not (self.retry_failed and not done.get("ok", True)):
             return done
         if self.max_new_steps is not None and self.new_steps >= self.max_new_steps:
@@ -169,18 +248,101 @@ class Session:
         if est > self.time_left():
             self.skipped[key] = "超出时间预算"
             raise BudgetExceeded(key)
+        self.check_space(key)
         rec = fn()
+        if not rec.get("ok", True) and self.out_of_space(rec):
+            raise DiskFull(f"{key} 失败时输出目录 {self.ctx.out} 的空间不够；这一步不记录，腾出空间后续跑")
         if e is not None:
             rec["experiment"] = e.id
+        if spec is not None:
+            rec["spec"] = spec
         if self.card:
             rec["card"] = self.card
         self.new_steps += 1
-        self.j.record(key, rec)
+        try:
+            self.j.record(key, rec)
+        except OSError as err:
+            self.j.steps.pop(key, None)
+            raise DiskFull(f"写 state.json 失败（{err}）") from None
         return self.j.done(key)
 
+    def min_free(self) -> float:
+        return float(self.cat.defaults.get("min_free_gib", MIN_FREE_GIB)) * 2**30
+
+    def free_bytes(self) -> float | None:
+        try:
+            return float(shutil.disk_usage(self.ctx.out).free)
+        except OSError:
+            return None
+
+    def check_space(self, key: str) -> None:
+        free = self.free_bytes()
+        if free is not None and free < self.min_free():
+            raise DiskFull(
+                f"输出目录 {self.ctx.out} 只剩 {free / 2**30:.1f} GiB（需要至少 {self.min_free() / 2**30:.1f} GiB）"
+                f"，{key} 没有开始"
+            )
+
+    def out_of_space(self, rec: dict) -> bool:
+        """A failed run that failed because the disk is full: no space left now, or the error says so."""
+        free = self.free_bytes()
+        if free is not None and free < self.min_free():
+            return True
+        text = str(rec.get("error", ""))
+        d = self.ctx.out / rec.get("dir", "") if rec.get("dir") else None
+        if d is not None and d.is_dir():
+            text += X.logs_text(self.ctx.out, rec)[-20000:]
+        return "No space left on device" in text or "ENOSPC" in text
+
     # -- prerequisites --------------------------------------------------------------------------
+    def host_mem_need(self, e: C.Experiment) -> float | None:
+        """GiB of host memory the experiment needs, or None when the catalog says nothing.
+
+        An explicit host_mem_gib (experiment, then workload) wins. Otherwise a full-parameter cpu_training run
+        (the training config has cpu_training: true and no lora: true) of a model input with params_b needs
+        12 bytes a parameter (FP32 m and v of the CPU AdamW, BF16 master and BF16 gradients on the host,
+        fork/docs/performance.md T38) plus the catalog's host_mem_slack_gib for pinned staging and the rest.
+        """
+        if e.mode == "manual":
+            return None
+        w = self.cat.workloads.get(e.workload or "", {})
+        explicit = e.raw.get("host_mem_gib", w.get("host_mem_gib"))
+        if explicit is not None:
+            return float(explicit)
+        cfg = w.get("config")
+        model = self.cat.inputs.get(e.b.model or e.model or "", {})
+        if not cfg or "params_b" not in model:
+            return None
+        mp = {"root": str(self.ctx.root), **C.merged_vars(self.cat, e)}
+        try:
+            text = Path(X.substitute(cfg["from"], mp)).read_text(encoding="utf-8")
+        except (KeyError, OSError):
+            return None
+        sets = {**cfg.get("set", {}), **e.raw.get("set", {}), **e.a.set, **e.b.set}
+
+        def flag(name: str) -> bool:
+            if name in sets:
+                return str(sets[name]).strip().lower() == "true"
+            m = re.search(rf"^{name}:\s*(\S+)", text, re.MULTILINE)
+            return bool(m) and m.group(1).lower() == "true"
+
+        if not flag("cpu_training") or flag("lora"):
+            return None
+        slack = float(self.cat.defaults.get("host_mem_slack_gib", 8))
+        return round(float(model["params_b"]) * 1e9 * 12 / 2**30 + slack, 1)
+
+    def host_mem(self) -> float | None:
+        """GiB of host memory (MemTotal); the fake profile's host_mem_gib in a dry run."""
+        if self.ctx.dry_run:
+            v = self.fake.get("host_mem_gib", 256)
+            return float(v) if v is not None else None
+        return M.host_mem_gib()
+
     def prerequisites(self, e: C.Experiment) -> dict:
         if e.id in self.prereq:
+            return self.prereq[e.id]
+        if self.recorded_prereq is not None and e.id in self.recorded_prereq:
+            self.prereq[e.id] = self.recorded_prereq[e.id]
             return self.prereq[e.id]
         p = {"ok": True, "missing": []}
         if e.mode == "manual":
@@ -188,7 +350,8 @@ class Session:
         else:
             for iid in sorted(C.required_inputs(self.cat, e)):
                 if iid not in self.ctx.inputs:
-                    p["missing"].append(("input", iid))
+                    why = self.ctx.input_problems.get(iid)
+                    p["missing"].append(("input", f"{iid}（{why}）" if why else iid))
             w = self.cat.workloads[e.workload]
             tools = {ph[5:] for ph in C.placeholders([w, e.checks, e.compare]) if ph.startswith("tool.")}
             for t in sorted(tools):
@@ -206,13 +369,24 @@ class Session:
                 gone = need in self.fake.get("missing_builds", []) if self.ctx.dry_run else not path.exists()
                 if gone:
                     p["missing"].append(("build", need))
+            need, have = self.host_mem_need(e), self.host_mem()
+            if need is not None and have is not None and have < need:
+                p["missing"].append(("memory", f"主机内存 {have:.0f} GiB，需要约 {need:.0f} GiB"))
             if p["missing"]:
                 kinds = {k for k, _ in p["missing"]}
                 p["ok"] = False
                 p["status"] = (
-                    "missing_input" if "input" in kinds else "missing_tool" if "tool" in kinds else "missing_build"
+                    "missing_input"
+                    if "input" in kinds
+                    else "missing_tool"
+                    if "tool" in kinds
+                    else "missing_build"
+                    if "build" in kinds
+                    else "missing_memory"
                 )
-                p["why"] = "缺少 " + "、".join(f"{k} {v}" for k, v in p["missing"])
+                lacking = [f"{k} {v}" for k, v in p["missing"] if k != "memory"]
+                memory = [v for k, v in p["missing"] if k == "memory"]
+                p["why"] = "；".join((["缺少 " + "、".join(lacking)] if lacking else []) + memory)
         self.prereq[e.id] = p
         return p
 
@@ -230,7 +404,7 @@ class Session:
                 for e in ordered:
                     self.guard(self.correctness, e)
                 for e in ordered:
-                    if self.correct(e)["gate"]:
+                    if e.id not in self.errors and self.correct(e)["gate"]:
                         self.guard(self.speed, e)
                         if self.profile and e.all_on:
                             self.guard(self.profile_runs, e)
@@ -244,19 +418,43 @@ class Session:
                 self.guard(self.combined, None)
         except Interrupted:
             state = "interrupted"
+        except DiskFull as err:
+            print(f"fork/dev card: 磁盘空间不够，会话停止：{err}", file=sys.stderr)
+            self.skipped["disk"] = f"磁盘空间不够：{err}"
+            state = "disk_full"
         if any(v == "超出时间预算" for v in self.skipped.values()):
             state = "budget" if state == "done" else state
         return state
+
+    def finish(self, state: str) -> None:
+        """Record how the session ended and the prerequisites it found, for `report`."""
+        if not self.j.data.get("sessions") or self.j.data["sessions"][-1].get("ended"):
+            return
+        last = self.j.data["sessions"][-1]
+        last.update(state=state, ended=J.now(), skipped=dict(self.skipped), errors=dict(self.errors))
+        self.j.data.setdefault("prereq", {}).update(self.prereq)
+        try:
+            self.j.save()
+        except OSError as err:
+            print(f"fork/dev card: 写 state.json 失败：{err}", file=sys.stderr)
 
     def progress(self) -> None:
         if self.on_progress is not None:
             self.on_progress(self)
 
     def guard(self, fn, e):
+        """Run one phase of one experiment. A budget stop ends it; any other error is recorded for this
+        experiment (the page names it) and the session goes on with the next one."""
         try:
             fn(e) if e is not None else fn()
         except BudgetExceeded:
             pass
+        except (Interrupted, DiskFull, KeyboardInterrupt):
+            raise
+        except Exception as err:  # noqa: BLE001 - one bad run or reading must not stop the session
+            where = e.id if e is not None else "combined"
+            self.errors[where] = f"{type(err).__name__}: {err}"
+            print(f"fork/dev card: {where} 出错，跳过：{self.errors[where]}", file=sys.stderr)
 
     def machine(self) -> None:
         if self.j.data.get("machine") is None:
@@ -274,6 +472,14 @@ class Session:
             "quick": self.quick,
             "profile": self.profile,
             "counters": self.ctx.counters,
+            # What `report` reuses: the resolved inputs and tools, the catalog and the fake profile of this session.
+            "inputs": dict(self.ctx.inputs),
+            "tools": dict(self.runner.tools),
+            "catalog": str(self.cat.path),
+            "fake_profile": str(self.ctx.fake_profile) if self.ctx.fake_profile else None,
+            "rows": self.rows,
+            "alpha": self.alpha,
+            "looks": self.looks,
         }
         self.j.data["sessions"].append(session)
         self.j.data["dry_run"] = self.j.data.get("dry_run", False) or self.ctx.dry_run
@@ -301,9 +507,10 @@ class Session:
                 ),
                 est,
                 e,
+                self.spec(e, side, extra),
             )
         if isinstance(cmp, dict) and cmp.get("kind") == "command":
-            a, b = self.j.done(f"capture:{e.id}:A"), self.j.done(f"capture:{e.id}:B")
+            a, b = self.capture(e, "A"), self.capture(e, "B")
             if a and b and a.get("ok") and b.get("ok"):
                 key = f"compare:{e.id}"
                 self.step(
@@ -313,7 +520,14 @@ class Session:
                     ),
                     300,
                     e,
+                    self.compare_spec_hash(e),
                 )
+
+    def capture(self, e: C.Experiment, name: str) -> dict | None:
+        """The capture run of side A, A2 or B, when it was measured with what the experiment runs now."""
+        if name == "B":
+            return self.done(f"capture:{e.id}:B", self.spec(e, e.b, e.check_env_b))
+        return self.done(f"capture:{e.id}:{name}", self.spec(e, e.a))
 
     @staticmethod
     def check_key(chk: dict) -> str:
@@ -326,7 +540,17 @@ class Session:
         return cmp or None
 
     def correct(self, e: C.Experiment) -> dict:
-        """The correctness verdict, derived from the journal every time (never stored)."""
+        """The correctness verdict, derived from the journal every time (never stored). An error while judging
+        (a log that cannot be read or compared) is this experiment's verdict, never the session's end."""
+        if e.id in self.errors:
+            return {"gate": False, "status": "error", "why": f"内部错误：{self.errors[e.id]}"}
+        try:
+            return self._correct(e)
+        except Exception as err:  # noqa: BLE001
+            self.errors[e.id] = f"{type(err).__name__}: {err}"
+            return {"gate": False, "status": "error", "why": f"内部错误：{self.errors[e.id]}"}
+
+    def _correct(self, e: C.Experiment) -> dict:
         p = self.prerequisites(e)
         if not p["ok"]:
             return {"gate": False, "status": p["status"], "why": p.get("why", "")}
@@ -343,15 +567,13 @@ class Session:
                 }
         if e.mode == "record":
             return {"gate": True, "status": "pass", "why": "只记录，没有 A/B 对照"}
-        a, b = self.j.done(f"capture:{e.id}:A"), self.j.done(f"capture:{e.id}:B")
+        a, b = self.capture(e, "A"), self.capture(e, "B")
         if a is None or b is None:
             return {"gate": False, "status": "pending", "why": "对照运行未完成"}
         for name, r in (("A", a), ("B", b)):
             if not r.get("ok"):
                 return {"gate": False, "status": "fail", "why": f"{name} 侧运行失败：{r.get('error', '')}"}
         text_b = X.logs_text(self.ctx.out, b)
-        import re
-
         for pat in e.b_reject:
             if re.search(pat, text_b, re.MULTILINE):
                 return {"gate": False, "status": "fail", "why": f"B 侧输出中出现 /{pat}/（开关可能没有生效）"}
@@ -364,7 +586,7 @@ class Session:
             identical = None
             why.append("没有输出比较")
         elif cmp.get("kind") == "command":
-            r = self.j.done(f"compare:{e.id}")
+            r = self.done(f"compare:{e.id}", self.compare_spec_hash(e))
             if r is None:
                 return {"gate": False, "status": "pending", "why": "输出比较未运行"}
             identical = bool(r.get("ok"))
@@ -391,21 +613,30 @@ class Session:
         rtol = float(cmp.get("rtol", 0.0))
 
         def maxrel(x, y):
-            if x is None or y is None or len(x) != len(y) or not x:
+            """The largest relative difference of two series; inf where they differ in a value that is not a
+            finite number (a NaN or inf loss, written as a number or as the string "nan"), 0 where both hold
+            the same such value. None when a series is missing or the lengths differ."""
+            if x is None or y is None or not isinstance(x, list) or not isinstance(y, list) or len(x) != len(y):
+                return None
+            if not x:
                 return None
             worst = 0.0
             for u, v in zip(x, y):
                 if u is None or v is None:
                     return None
-                if u == v:
+                if S.finite(u) and S.finite(v):
+                    if u != v:
+                        worst = max(worst, abs(u - v) / abs(u) if u else float("inf"))
                     continue
-                worst = max(worst, abs(u - v) / abs(u) if u else float("inf"))
+                if str(u).lower() == str(v).lower():
+                    continue
+                worst = float("inf")
             return worst
 
         envelope = None
         status = None
         if cmp.get("baseline_twice"):
-            a2 = self.j.done(f"capture:{e.id}:A2")
+            a2 = self.capture(e, "A2")
             if a2 and a2.get("ok"):
                 diffs = [maxrel(a["values"].get(s), a2["values"].get(s)) for s in cmp["series"]]
                 if any(d is None for d in diffs):
@@ -431,12 +662,19 @@ class Session:
         return ok, "；".join(details), status
 
     def speed(self, e: C.Experiment) -> None:
+        """Noise, warm-up and the A B B A series of one experiment.
+
+        The series follows the sequential plan (stats.plan): repeats per side first; while the primary metric
+        is undecided with a change beyond the noise floor (wants_more), one more A B B A block per side, up to
+        `looks` judgements. A row whose change is inside the floor, or that is decided, gets no extra runs.
+        """
         w = self.cat.workloads[e.workload]
         est = self.estimate(e)
+        spec_a = self.spec(e, e.a)
         if e.mode == "record":
             for i in range(int(e.raw.get("repeats", 1)) if "repeats" in e.raw else 1):
                 key = f"record:{e.id}:{i}"
-                self.step(key, lambda key=key: self.runner.run(key, e, e.a, "A", "speed"), est, e)
+                self.step(key, lambda key=key: self.runner.run(key, e, e.a, "A", "speed"), est, e, spec_a)
             return
         g = group_key(self.cat, e)
         n = self.repeats
@@ -452,18 +690,33 @@ class Session:
                 },
                 est,
                 e,
+                spec_a,
             )
             if r and not r.get("ok"):
                 break
         for i in range(0 if self.quick else int(w.get("warmup_runs", self.cat.defaults.get("warmup_runs", 1)))):
             key = f"warm:{e.id}:{i}"
-            self.step(key, lambda key=key: self.runner.run(key, e, e.a, "A", "warmup"), est, e)
-        for i, side in enumerate(S.abba(n)):
-            key = f"speed:{e.id}:{i}:{side}"
-            sd = e.a if side == "A" else e.b
-            r = self.step(key, lambda key=key, sd=sd, side=side: self.runner.run(key, e, sd, side, "speed"), est, e)
-            if r and not r.get("ok"):
-                break
+            self.step(key, lambda key=key: self.runner.run(key, e, e.a, "A", "warmup"), est, e, spec_a)
+        specs = {"A": spec_a, "B": self.spec(e, e.b)}
+        plan = self.plan()
+        for look, n in enumerate(plan):
+            for i, side in enumerate(S.abba(n)):
+                key = f"speed:{e.id}:{i}:{side}"
+                sd = e.a if side == "A" else e.b
+                r = self.step(
+                    key,
+                    lambda key=key, sd=sd, side=side: self.runner.run(key, e, sd, side, "speed"),
+                    est,
+                    e,
+                    specs[side],
+                )
+                if r and not r.get("ok"):
+                    return
+            if look == len(plan) - 1:
+                return
+            pm = self.analyse(e)["metrics"].get(e.primary)
+            if not pm or not S.wants_more(pm, n, plan[-1]):
+                return
 
     def profile_runs(self, e: C.Experiment) -> None:
         """One run per side under nsys (--profile): the idle time and the gaps between kernels, never a speed result."""
@@ -480,6 +733,7 @@ class Session:
                 lambda key=key, sd=sd, side=side: self.runner.run(key, e, sd, side, "profile", profile=self.profile),
                 est,
                 e,
+                self.spec(e, sd),
             )
 
     # -- analysis -------------------------------------------------------------------------------
@@ -491,15 +745,19 @@ class Session:
             names.insert(0, e.primary)
         return {n: ms[n] for n in names}
 
-    def noise(self, g: str, specs: dict) -> dict:
-        runs = [r for k, r in self.j.steps.items() if k.startswith(f"noise:{g}:") and r.get("ok")]
+    def noise(self, g: str, specs: dict, spec_a: str | None = None) -> dict:
+        runs = [
+            r
+            for k, r in self.j.steps.items()
+            if k.startswith(f"noise:{g}:") and r.get("ok") and (spec_a is None or r.get("spec") == spec_a)
+        ]
         out = {}
         for name, spec in specs.items():
             mn = float(spec.get("min_noise", self.cat.defaults.get("min_noise", 0.01)))
             a1 = [r["values"].get(name) for r in runs if r.get("pseudo") == "A1"]
             a2 = [r["values"].get(name) for r in runs if r.get("pseudo") == "A2"]
-            a1 = [x for x in a1 if isinstance(x, (int, float))]
-            a2 = [x for x in a2 if isinstance(x, (int, float))]
+            a1 = S.clean(a1)
+            a2 = S.clean(a2)
             out[name] = (
                 S.noise_floor(a1, a2, mn) if a1 and a2 else {"floor": None, "reason": "没有 A/A 数据", "min_noise": mn}
             )
@@ -507,24 +765,23 @@ class Session:
 
     def analyse(self, e: C.Experiment, runs_prefix: str | None = None, g: str | None = None) -> dict:
         prefix = runs_prefix or f"speed:{e.id}:"
-        runs = [r for k, r in self.j.steps.items() if k.startswith(prefix)]
+        want = {"A": self.spec(e, e.a), "B": self.spec(e, e.b)}
+        runs = [r for k, r in self.j.steps.items() if k.startswith(prefix) and r.get("spec") == want.get(r.get("side"))]
         ok_runs = [r for r in runs if r.get("ok")]
         failed = [r for r in runs if not r.get("ok")]
         specs = self.metric_specs(e)
         g = g or group_key(self.cat, e)
-        noise = self.noise(g, specs)
+        noise = self.noise(g, specs, want["A"])
         metrics = {}
         for name, spec in specs.items():
-            a = [r["values"].get(name) for r in ok_runs if r.get("side") == "A"]
-            b = [r["values"].get(name) for r in ok_runs if r.get("side") == "B"]
-            a = [x for x in a if isinstance(x, (int, float))]
-            b = [x for x in b if isinstance(x, (int, float))]
+            a = S.clean(r["values"].get(name) for r in ok_runs if r.get("side") == "A")
+            b = S.clean(r["values"].get(name) for r in ok_runs if r.get("side") == "B")
             floor = noise[name].get("floor")
             floor_src = "A/A"
             if floor is None:
                 floor = S.own_floor(a, float(spec.get("min_noise", self.cat.defaults.get("min_noise", 0.01))))
                 floor_src = "A 侧自身的离散"
-            v = S.verdict(a, b, spec.get("better", "none"), floor, min_n=max(2, self.repeats))
+            v = S.verdict(a, b, spec.get("better", "none"), floor, min_n=max(2, self.repeats), alpha=self.alpha)
             v.update(
                 kind=spec.get("kind", "info"),
                 better=spec.get("better", "none"),
@@ -538,8 +795,11 @@ class Session:
         for kind, lst in (("expect", e.expect), ("refute", e.refute)):
             for rule in lst:
                 m = metrics.get(rule["metric"])
-                res = S.apply_rule(rule, m and m.get("a"), m and m.get("b"), m)
-                rules.append({"kind": kind, **rule, "holds": res})
+                res = S.apply_rule(
+                    rule, m and m.get("a"), m and m.get("b"), m, (m or {}).get("better") if kind == "expect" else None
+                )
+                decided = bool(m) and m.get("verdict") in ("better", "worse")
+                rules.append({"kind": kind, **rule, "holds": res, "decided": decided})
         exp_ok = [r["holds"] for r in rules if r["kind"] == "expect"]
         ref = [r["holds"] for r in rules if r["kind"] == "refute"]
         if any(x is True for x in ref):
@@ -576,7 +836,7 @@ class Session:
             if s.all_on or s.mode != "ab" or not within(switched_on(s), env):
                 continue
             c = self.correct(s)
-            if c["status"] in ("manual", "missing_input", "missing_build", "missing_tool"):
+            if c["status"] in NOT_MEASURABLE:
                 unmeasured.append({"id": s.id, "why": c.get("why", "")})
                 continue
             why = self.against_one(s, c)

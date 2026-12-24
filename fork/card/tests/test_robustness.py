@@ -1,0 +1,586 @@
+"""Tests of fork/dev card against what goes wrong on a real host: the statistics of few runs, resume after the
+catalog changed, report from the journal, NaN losses, signals, a second session, a full disk, a driver that
+rejects a field, paths that need quoting, the environment scrub and the interpreter choices.
+
+Most tests run real-mode sessions (no --dry-run) on a tiny catalog whose only workload is a Python script
+(tests/data/realmode.py) that writes a trainer-style JSON log; what it does is steered by T_* variables of
+the experiment's sides. Nothing here needs a GPU.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+CARD = Path(__file__).resolve().parents[1]
+ROOT = CARD.parents[1]
+sys.path.insert(0, str(CARD / "src"))
+
+from surogate_card import __main__ as cli  # noqa: E402
+from surogate_card import bisection as B  # noqa: E402
+from surogate_card import catalog as C  # noqa: E402
+from surogate_card import execute as X  # noqa: E402
+from surogate_card import machine as M  # noqa: E402
+from surogate_card import session as SS  # noqa: E402
+from surogate_card import simulate as SIM  # noqa: E402
+from surogate_card import stats as S  # noqa: E402
+
+SCRIPT = CARD / "tests" / "data" / "realmode.py"
+
+
+def catalog(tmp: Path, b_env: dict | None = None, extra: str = "", defaults: str = "") -> Path:
+    """A real-mode catalog: experiment `fast` (B sets b_env, default T_SPEED=1.08) and `same` (B identical)."""
+    b_env = {"T_SPEED": "1.08"} if b_env is None else b_env
+    env = ", ".join(f'{k} = "{v}"' for k, v in b_env.items())
+    text = f"""schema = 1
+[defaults]
+repeats = 3
+noise_repeats = 2
+warmup_runs = 0
+min_noise = 0.01
+port = 18680
+run_timeout_s = 120
+{defaults or "min_free_gib = 0"}
+[tool.py]
+candidates = [["{sys.executable}"]]
+[input.art]
+kind = "artifact"
+desc = "a local artifact"
+local = true
+[workload.cmd]
+kind = "command"
+desc = "a script that writes a train log"
+cmd = ["{{tool.py}}", "{SCRIPT}", "{{work}}", "{{model}}"]
+compare = {{ kind = "series", series = ["loss"], rtol = 0.0 }}
+warmup_runs = 0
+est_s = 1
+[workload.cmd.metrics]
+tok_s = {{ reader = "train_log", field = "tok_s", file = "{{work}}/train-log.json", better = "higher", kind = "speed" }}
+[workload.cmd.series]
+loss = {{ reader = "train_log", field = "loss", file = "{{work}}/train-log.json" }}
+
+[[experiment]]
+id = "fast"
+topic = "Y1"
+title = "B is faster"
+source = "test"
+workload = "cmd"
+model = "art"
+b = {{ env = {{ {env} }} }}
+primary = "tok_s"
+priority = 1
+
+[[experiment]]
+id = "same"
+topic = "Y2"
+title = "B is the same"
+source = "test"
+workload = "cmd"
+model = "art"
+b = {{ env = {{ T_NOTHING = "1" }} }}
+primary = "tok_s"
+priority = 1
+{extra}
+"""
+    p = tmp / "cat.toml"
+    p.write_text(text, encoding="utf-8")
+    return p
+
+
+def inputs(tmp: Path) -> Path:
+    art = tmp / "model.sinfer"
+    art.write_text("weights", encoding="utf-8")
+    p = tmp / "card-inputs.toml"
+    p.write_text(f'art = "{art}"\n', encoding="utf-8")
+    return p
+
+
+def real(cat: Path, out: Path, *extra: str, cmd: str = "run") -> int:
+    return cli.main(["--root", str(ROOT), "--catalog", str(cat), cmd, "--out", str(out), "--gpu", "", *extra])
+
+
+def results(out: Path) -> dict:
+    return json.loads((out / "results.json").read_text(encoding="utf-8"))
+
+
+def exp(res: dict, eid: str) -> dict:
+    return next(x for x in res["experiments"] if x["id"] == eid)
+
+
+# -- statistics (X5-2) ---------------------------------------------------------------------------------------
+def test_two_separated_runs_a_side_are_not_a_gain_by_themselves():
+    """With two runs a side, B beating A every time happens by chance in 1 of 6 comparisons: no verdict."""
+    alpha = S.test_alpha(0.10, 10, 3)
+    v = S.verdict([100.0, 101.0], [102.5, 103.5], "higher", 0.01, min_n=2, alpha=alpha)
+    assert v["verdict"] == "undecided" and "证据不够" in v["why"]
+    v = S.verdict([100.0, 100.3, 99.8, 100.1], [105.0, 105.2, 104.9, 105.3], "higher", 0.01, min_n=2, alpha=alpha)
+    assert v["verdict"] == "better" and v["p"] <= alpha
+
+
+def test_more_runs_only_where_they_can_decide():
+    floor = 0.01
+    inside = S.verdict([100.0, 101.0], [100.5, 101.2], "higher", floor, alpha=0.003)
+    beyond = S.verdict([100.0, 101.0], [103.0, 104.0], "higher", floor, alpha=0.003)
+    assert not S.wants_more(inside, 2, 6)  # in the noise: more runs cannot make it a gain
+    assert S.wants_more(beyond, 2, 6) and not S.wants_more(beyond, 6, 6)
+    assert S.plan(2, 3) == [2, 4, 6] and S.plan(3, 3) == [3, 5, 7]
+
+
+def test_student_t_matches_tables():
+    assert abs(S.t_two_sided(2.776, 4) - 0.05) < 1e-3
+    assert abs(S.t_two_sided(12.706, 1) - 0.05) < 1e-3
+    assert abs(S.t_two_sided(2.228, 10) - 0.05) < 1e-3
+
+
+def test_a_median_rule_that_claims_a_gain_needs_the_verdict():
+    a, b = {"median": 100.0}, {"median": 106.0}
+    rule = {"metric": "m", "min_ratio": 1.05}
+    assert S.apply_rule(rule, a, b, {"verdict": "undecided"}, "higher") is False
+    assert S.apply_rule(rule, a, b, {"verdict": "better"}, "higher") is True
+    assert S.apply_rule({"metric": "m", "min_ratio": 0.98}, a, b, {"verdict": "undecided"}, "higher") is True
+
+
+def test_the_simulated_false_positive_rate_is_small_and_stated(tmp_path):
+    """Through the real Session: 1% and 3% noise, no effect, ten quick rows. The old rule (two runs, no overlap)
+    called about 11-16% of such rows better."""
+    defaults = {"quick_repeats": 2, "looks": 3, "family_alpha": 0.10, "min_noise": 0.01}
+    path = tmp_path / "sim.toml"
+    path.write_text(SIM.catalog_text(10, defaults), encoding="utf-8")
+    cat = C.load(path)
+    for sigma in (0.01, 0.03):
+        r = SIM.simulate(cat, 10, True, sigma, 0.0, 150, "normal", seed=3)
+        assert r["better"] <= 0.01 and r["worse"] <= 0.01, r
+        assert r["fwer_better"] <= 0.08, r
+    r = SIM.simulate(cat, 10, True, 0.01, 0.10, 40, "normal", seed=3)
+    assert r["better"] >= 0.95, r  # a real 10% gain is still found
+    text = (ROOT / "fork/docs/card.md").read_text(encoding="utf-8")
+    assert "python3 -m surogate_card.simulate" in text and "误判" in text
+
+
+# -- the bisection of a one-switch row (X5-3) ----------------------------------------------------------------
+def test_a_lone_switch_that_is_only_not_better_is_not_named_the_cause(tmp_path):
+    out = tmp_path / "q"
+    code = cli.main(
+        [
+            "--root",
+            str(ROOT),
+            "run",
+            "--quick",
+            "--dry-run",
+            "--ids",
+            "ALL-qwen35-packed",
+            "--out",
+            str(out),
+            "--gpu",
+            "",
+        ]
+    )
+    assert code == 0
+    b = next(x for x in results(out)["bisections"] if x["row"] == "ALL-qwen35-packed")
+    assert b["kind"] == "speed" and b["state"] == "done"
+    assert b["culprits"] == [] and b["in_noise"] == ["SUROGATE_GDN_VARLEN"]
+    text = (out / "index.html").read_text(encoding="utf-8")
+    assert "让这一行变差的是" not in text and "不是这个开关拖慢了它" in text
+
+
+def test_a_lone_switch_that_fails_correctness_is_the_cause():
+    class Sess:
+        def correct(self, row):
+            return {"status": "fail", "gate": False, "why": "x"}
+
+        def capture(self, row, name):
+            return {"ok": True}
+
+    row = type("R", (), {"mode": "ab", "profile_vars": [object()]})()
+    kind, _ = B.trigger(Sess(), row)
+    assert kind == "correctness" and B.row_is_bad(Sess(), row, kind)
+
+
+# -- report from the journal (X5-4, X5-5) ---------------------------------------------------------------------
+def test_report_without_inputs_judges_from_the_journal(tmp_path):
+    cat = catalog(tmp_path)
+    out = tmp_path / "o"
+    assert real(cat, out, "--inputs", str(inputs(tmp_path))) == 0
+    before = results(out)
+    env_before = (out / "best.env").read_text(encoding="utf-8")
+    assert "export T_SPEED=1.08" in env_before
+    assert cli.main(["--root", str(ROOT), "report", "--out", str(out)]) == 0  # no --inputs, no --catalog
+    after = results(out)
+    assert after["not_measured"] == before["not_measured"] == []
+    assert exp(after, "fast")["speed"]["metrics"]["tok_s"]["verdict"] == "better"
+    assert "export T_SPEED=1.08" in (out / "best.env").read_text(encoding="utf-8")
+
+
+def test_report_of_a_dry_run_directory_stays_a_dry_run(tmp_path):
+    out = tmp_path / "d"
+    mini, fake = CARD / "tests/data/mini.toml", CARD / "tests/data/fake.toml"
+    args = ["--root", str(ROOT), "--catalog", str(mini), "run", "--dry-run", "--fake-profile", str(fake)]
+    assert cli.main([*args, "--out", str(out), "--gpu", "", "--ids", "good,noisy"]) == 0
+    before = results(out)
+    assert cli.main(["--root", str(ROOT), "report", "--out", str(out)]) == 0
+    after = results(out)
+    assert after["synthetic"] and after["not_measured"] == before["not_measured"]
+    assert [exp(after, i)["correctness"]["status"] for i in ("good", "noisy")] == ["pass", "pass"]
+
+
+def test_report_keeps_the_end_state_of_the_last_session(tmp_path):
+    cat = catalog(tmp_path)
+    out = tmp_path / "o"
+    assert real(cat, out, "--inputs", str(inputs(tmp_path)), "--max-new-steps", "9") == 3
+    assert results(out)["state"] == "interrupted"
+    assert cli.main(["--root", str(ROOT), "report", "--out", str(out)]) == 0
+    res = results(out)
+    assert res["state"] == "interrupted"
+    reasons = " ".join(n["reason"] for n in res["not_measured"])
+    assert "运行失败" not in reasons and "被中断" in reasons
+
+
+# -- resume after a change (X5-7) --------------------------------------------------------------------------
+def test_resume_reruns_an_experiment_whose_switch_changed(tmp_path, capsys):
+    out = tmp_path / "o"
+    inp = inputs(tmp_path)
+    assert real(catalog(tmp_path), out, "--inputs", str(inp), "--ids", "fast") == 0
+    assert exp(results(out), "fast")["speed"]["metrics"]["tok_s"]["verdict"] == "better"
+    assert real(catalog(tmp_path, {"T_SPEED": "0.90"}), out, "--inputs", str(inp), "--ids", "fast") == 0
+    m = exp(results(out), "fast")["speed"]["metrics"]["tok_s"]
+    assert m["verdict"] == "worse" and m["b"]["median"] < m["a"]["median"]
+    assert "运行的内容变了" in capsys.readouterr().err
+
+
+# -- NaN in a series (X5-6) ------------------------------------------------------------------------------------
+def test_a_nan_loss_fails_that_experiment_and_nothing_else(tmp_path):
+    cat = catalog(tmp_path, {"T_NAN": "1"})
+    out = tmp_path / "o"
+    assert real(cat, out, "--inputs", str(inputs(tmp_path))) == 0
+    res = results(out)
+    f = exp(res, "fast")["correctness"]
+    assert f["status"] == "fail" and "输出比较不通过" in f["why"]
+    assert exp(res, "same")["correctness"]["status"] == "pass"
+    json.loads((out / "results.json").read_text(encoding="utf-8"), parse_constant=lambda c: pytest.fail(c))
+    assert cli.main(["--root", str(ROOT), "report", "--out", str(out)]) == 0
+
+
+# -- one session per output directory (X5-8) -----------------------------------------------------------------
+def test_a_second_session_on_the_same_out_is_refused(tmp_path, capsys):
+    out = tmp_path / "o"
+    held, _ = cli.lock_out(out)
+    try:
+        assert real(catalog(tmp_path), out, "--inputs", str(inputs(tmp_path))) == 4
+        assert "另一个会话正在使用" in capsys.readouterr().err
+        assert cli.main(["--root", str(ROOT), "report", "--out", str(out)]) == 4
+    finally:
+        held.close()
+    assert real(catalog(tmp_path), out, "--inputs", str(inputs(tmp_path)), "--ids", "same") == 0
+
+
+# -- signals and leftovers (X5-10) ------------------------------------------------------------------------------
+def _card_process(tmp: Path, out: Path, piddir: Path) -> subprocess.Popen:
+    cat = catalog(tmp, {"T_SPEED": "1.08", "T_SLEEP": "60"})
+    env = {**os.environ, "PYTHONPATH": str(CARD / "src"), "T_PIDDIR": str(piddir)}
+    cmd = [
+        sys.executable,
+        "-B",
+        "-m",
+        "surogate_card",
+        "--root",
+        str(ROOT),
+        "--catalog",
+        str(cat),
+        "run",
+        "--out",
+        str(out),
+        "--gpu",
+        "",
+        "--ids",
+        "fast",
+        "--inputs",
+        str(inputs(tmp)),
+    ]
+    return subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+
+
+def _wait_pid(piddir: Path, timeout: float = 60) -> int:
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < timeout:
+        files = sorted(piddir.glob("pid-*"))
+        if files and files[0].read_text().strip():
+            return int(files[0].read_text())
+        time.sleep(0.1)
+    raise AssertionError("the run never started")
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    stat = Path(f"/proc/{pid}/stat")
+    return stat.exists() and stat.read_text().rsplit(")", 1)[-1].split()[0] != "Z"
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP])
+def test_sigterm_and_sighup_stop_the_children(tmp_path, sig):
+    piddir = tmp_path / "pids"
+    piddir.mkdir()
+    p = _card_process(tmp_path, tmp_path / "o", piddir)
+    child = _wait_pid(piddir)
+    p.send_signal(sig)
+    assert p.wait(timeout=60) == 130
+    time.sleep(0.2)
+    assert not _alive(child)
+
+
+def test_a_killed_session_leaves_nothing_running_after_the_next_start(tmp_path, capsys):
+    piddir = tmp_path / "pids"
+    piddir.mkdir()
+    out = tmp_path / "o"
+    p = _card_process(tmp_path, out, piddir)
+    child = _wait_pid(piddir)
+    p.kill()  # SIGKILL: no handler runs
+    p.wait(timeout=30)
+    assert _alive(child)
+    try:
+        assert real(catalog(tmp_path), out, "--inputs", str(inputs(tmp_path)), "--ids", "same") == 0
+        assert not _alive(child) and "上一个会话留下" in capsys.readouterr().err
+    finally:
+        if _alive(child):
+            os.killpg(child, signal.SIGKILL)
+
+
+# -- a full disk (X5-13) -----------------------------------------------------------------------------------------
+def test_a_full_disk_stops_the_session_without_recording(tmp_path, monkeypatch, capsys):
+    out = tmp_path / "o"
+    monkeypatch.setattr(SS.Session, "free_bytes", lambda self: 1024.0)
+    cat = catalog(tmp_path, defaults="min_free_gib = 1")
+    assert real(cat, out, "--inputs", str(inputs(tmp_path))) == 3
+    state = json.loads((out / "state.json").read_text(encoding="utf-8"))
+    assert state["steps"] == {} and state["sessions"][-1]["state"] == "disk_full"
+    assert "磁盘空间不够" in capsys.readouterr().err
+
+
+def test_a_run_that_failed_for_lack_of_space_is_not_journaled(tmp_path):
+    out = tmp_path / "o"
+    cat = catalog(tmp_path, {"T_SPEED": "1.08", "T_ENOSPC": "1"})
+    assert real(cat, out, "--inputs", str(inputs(tmp_path)), "--ids", "fast") == 3
+    state = json.loads((out / "state.json").read_text(encoding="utf-8"))
+    assert "capture:fast:B" not in state["steps"] and "capture:fast:A" in state["steps"]
+
+
+def test_write_json_leaves_no_partial_file(tmp_path, monkeypatch):
+    from surogate_card import journal as J
+
+    def boom(src, dst):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(J.os, "replace", boom)
+    with pytest.raises(OSError):
+        J.write_json(tmp_path / "x.json", {"a": 1})
+    monkeypatch.undo()
+    assert list(tmp_path.iterdir()) == []
+
+
+# -- the machine query (X5-11) -------------------------------------------------------------------------------
+def test_a_rejected_field_does_not_lose_the_uuid(tmp_path):
+    smi = tmp_path / "nvidia-smi"
+    smi.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "q = next((a.split('=', 1)[1] for a in sys.argv if a.startswith('--query-gpu=')), None)\n"
+        "if q is None:\n"
+        "    sys.exit(0)\n"
+        "if 'clocks_throttle_reasons.active' in q:\n"
+        "    print('Field \"clocks_throttle_reasons.active\" is not a valid field to query.')\n"
+        "    sys.exit(2)\n"
+        "f = q.split(',')\n"
+        "print(', '.join(f))\n"
+        "print(', '.join('GPU-aaaa' if x == 'uuid' else 'v' for x in f))\n",
+        encoding="utf-8",
+    )
+    smi.chmod(0o755)
+    cat = C.load(catalog(tmp_path))
+    ctx = X.Context(
+        root=ROOT,
+        out=tmp_path / "o",
+        gpu="",
+        dry_run=False,
+        fake_profile=None,
+        inputs={},
+        tool_override={"nvidia_smi": [str(smi)]},
+    )
+    runner = X.Runner(ctx, cat)
+    runner.tools["nvidia_smi"] = [str(smi)]
+    m = M.record(runner, dict(os.environ))
+    assert m.get("gpu", {}).get("uuid") == "GPU-aaaa", m
+    assert m["gpu_fields_rejected"] == ["clocks_throttle_reasons.active"]
+
+
+# -- paths that need quoting (X5-12) -----------------------------------------------------------------------------
+def test_yaml_values_that_need_quoting_are_quoted():
+    assert X.yaml_set("a: 1\n", "log_file", "/x/测试 dir #1/log.json") == 'a: 1\nlog_file: "/x/测试 dir #1/log.json"\n'
+    assert X.yaml_set("max_steps: 1\n", "max_steps", "20") == "max_steps: 20\n"
+    assert X.yaml_set("", "lora", "true").strip() == "lora: true"
+    assert X.yaml_set("", "model", "Qwen/Qwen3-0.6B").strip() == 'model: "Qwen/Qwen3-0.6B"'
+    yaml = pytest.importorskip("yaml")
+    cfg = yaml.safe_load(X.yaml_set("", "log_file", "/x/a dir #1/b: c"))
+    assert cfg["log_file"] == "/x/a dir #1/b: c"
+
+
+def test_the_documented_dry_run_works_in_a_directory_with_a_space(tmp_path):
+    out = tmp_path / "测试 dir #1"
+    code = cli.main(["--root", str(ROOT), "run", "--dry-run", "--ids", "T31-0.6b-bf16", "--out", str(out), "--gpu", ""])
+    assert code == 0
+    c = exp(results(out), "T31-0.6b-bf16")["correctness"]
+    assert c["gate"] and c["status"] in ("pass", "pass_within_baseline"), c
+
+
+# -- inputs (X4-1, X4-2) ---------------------------------------------------------------------------------------
+def test_list_names_a_given_path_that_does_not_exist(tmp_path, capsys):
+    p = tmp_path / "card-inputs.toml"
+    p.write_text('art = "/no/such/model.sinfer"\nnot-an-input = "x"\n', encoding="utf-8")
+    assert real(catalog(tmp_path), tmp_path / "o", "--inputs", str(p), cmd="list") == 0
+    text = capsys.readouterr().out
+    assert "给出的路径不存在：/no/such/model.sinfer" in text
+    assert "not-an-input 不是目录表里的输入 id" in text
+
+
+def test_a_cpu_training_row_is_skipped_on_a_small_host(tmp_path, capsys):
+    fake = tmp_path / "fake.toml"
+    fake.write_text("host_mem_gib = 64\n" + (CARD / "fake/profile.toml").read_text(encoding="utf-8"), "utf-8")
+    out = tmp_path / "o"
+    args = ["--root", str(ROOT), "list", "--quick", "--dry-run", "--fake-profile", str(fake), "--out", str(out)]
+    assert cli.main([*args, "--ids", "ALL-cpu-8b,ALL-lora-bf16-06b"]) == 0
+    listed = capsys.readouterr().out
+    assert "主机内存不够：主机内存 64 GiB，需要约 100 GiB" in listed
+    cat = C.load(CARD / "experiments.toml")
+    ctx = X.Context(root=ROOT, out=out, gpu="", dry_run=True, fake_profile=fake, inputs={"qwen3-8b": "Qwen/Qwen3-8B"})
+    import tomllib
+
+    sess = SS.Session(
+        cat,
+        ctx,
+        SS.J.Journal(out),
+        ids=["ALL-cpu-8b", "ALL-lora-bf16-06b"],
+        quick=True,
+        fake_profile_data=tomllib.loads(fake.read_text(encoding="utf-8")),
+    )
+    need = sess.host_mem_need(cat.experiment("ALL-cpu-8b"))
+    assert 95 <= need <= 105  # 12 bytes x 8.19B parameters + slack
+    p = sess.prerequisites(cat.experiment("ALL-cpu-8b"))
+    assert p["status"] == "missing_memory" and "主机内存 64 GiB" in p["why"]
+    assert sess.host_mem_need(cat.experiment("ALL-lora-bf16-06b")) is None
+
+
+def test_the_input_table_names_every_quick_and_first_session_input():
+    cat = C.load(CARD / "experiments.toml")
+    text = (ROOT / "fork/docs/card.md").read_text(encoding="utf-8")
+    table = text.split("### 输入从哪里来", 1)[1].split("\n## ", 1)[0]
+    for quick in (True, False):
+        for e in SS.select(cat, None, 1, quick):
+            for iid in C.required_inputs(cat, e):
+                if not cat.inputs[iid].get("hub"):
+                    assert f"`{iid}`" in table, iid
+    assert "Qwen3.6-27B" not in cat.inputs["s27b-nvfp4"]["desc"]
+
+
+# -- the environment and the interpreters (X8-3, X4-4, X8-2) --------------------------------------------------
+def test_the_scrub_keeps_paths_and_caches(monkeypatch):
+    monkeypatch.setenv("SUROGATE_SERVE_CACHE", "/big/cache")
+    monkeypatch.setenv("SUROGATE_SERVE_BIN", "/build/serve")
+    monkeypatch.setenv("SUROGATE_FORK_SOMETHING", "1")
+    ctx = X.Context(root=ROOT, out=Path("/nonexistent"), gpu="", dry_run=False, fake_profile=None, inputs={})
+    env = ctx.base_env()
+    assert env["SUROGATE_SERVE_CACHE"] == "/big/cache" and env["SUROGATE_SERVE_BIN"] == "/build/serve"
+    assert "SUROGATE_FORK_SOMETHING" not in env and "SUROGATE_FORK_SOMETHING" in ctx.scrubbed
+    assert "SUROGATE_SERVE_CACHE" in (ROOT / "fork/docs/card.md").read_text(encoding="utf-8")
+
+
+def test_a_python_without_pytest_is_a_missing_tool(tmp_path):
+    fake_py = tmp_path / "python"
+    fake_py.write_text("#!/bin/sh\necho 'No module named pytest' >&2\nexit 1\n", encoding="utf-8")
+    fake_py.chmod(0o755)
+    p = tmp_path / "c.toml"
+    p.write_text(
+        f'schema = 1\n[tool.check_pytest]\ncandidates = [["{fake_py}", "-m", "pytest"]]\nprobe = ["--version"]\n',
+        encoding="utf-8",
+    )
+    cat = C.load(p)
+    ctx = X.Context(root=ROOT, out=tmp_path, gpu="", dry_run=False, fake_profile=None, inputs={})
+    assert X.resolve_tool(ctx, cat, "check_pytest") is None
+    repo = C.load(CARD / "experiments.toml")
+    assert repo.probes.get("check_pytest") == ["--version"]
+
+
+def test_exp_venv_replaces_a_cpu_torch_when_cuda_is_asked_for(tmp_path):
+    root = tmp_path / "repo"
+    (root / "fork/.venv-experimental/bin").mkdir(parents=True)
+    (root / "fork/experimental").mkdir(parents=True)
+    (root / "fork/experimental/requirements-ci.txt").write_text("", encoding="utf-8")
+    (root / "fork/dev").write_text((ROOT / "fork/dev").read_text(encoding="utf-8"), encoding="utf-8")
+    (root / "fork/dev").chmod(0o755)
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    log = tmp_path / "uv.log"
+    (bindir / "uv").write_text(f'#!/bin/sh\necho "$@" >> {log}\n', encoding="utf-8")
+    (bindir / "uv").chmod(0o755)
+    py = root / "fork/.venv-experimental/bin/python"
+    for version, reinstall in (("2.11.0+cpu", True), ("2.11.0", False)):
+        py.write_text(
+            "#!/bin/sh\n"
+            f'case "$*" in *importlib.metadata*) case "{version}" in *+cpu) exit 0;; *) exit 1;; esac;; esac\n'
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        py.chmod(0o755)
+        log.write_text("", encoding="utf-8")
+        env = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}", "FORK_TORCH_INDEX": "pypi"}
+        r = subprocess.run(
+            ["bash", str(root / "fork/dev"), "exp-train", "x.yaml"],
+            env=env,
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert r.returncode == 0, r.stderr
+        assert ("--reinstall-package torch" in log.read_text()) == reinstall
+
+
+# -- catalog texts (T10-1, T16-2) and the first set-up (X4-3) -------------------------------------------------
+def test_t94_rejects_the_explicit_lane_count_line():
+    import re
+
+    cat = C.load(CARD / "experiments.toml")
+    line = "[colocate concurrency] serve path, 16 lanes, KV 98304 tokens: infer.max_num_seqs=16 is set and wins"
+    src = (ROOT / "surogate/_fork/colocate_concurrency.py").read_text(encoding="utf-8")
+    assert "is set and wins" in src
+    rows = [e for e in cat.experiments if e.topic == "T94" and e.workload == "grpo"]
+    assert rows
+    for e in rows:
+        assert any(re.search(p, line) for p in e.b_reject), e.id
+
+
+def test_t98_one_user_greedy_runs_one_request_at_a_time_and_says_output_may_differ():
+    e = C.load(CARD / "experiments.toml").experiment("T98-u1")
+    assert e.vars.get("greedy_conc") == "1"
+    assert "预期与 A 相同" not in e.reads_text and "2–63" in e.reads_text
+
+
+def test_the_first_set_up_lists_the_packages_the_release_build_installs():
+    import re
+
+    script = (ROOT / "fork/native/release/build-wheel.sh").read_text(encoding="utf-8")
+    block = script.split("apt-get install", 1)[1].split("echo", 1)[0]
+    packages = [w for w in block.split() if re.fullmatch(r"[a-z0-9][a-z0-9.+\-]+", w)]
+    readme = (ROOT / "fork/README.md").read_text(encoding="utf-8")
+    section = readme.split("### 全新 Ubuntu 主机（RTX 5090）", 1)[1].split("\n## ", 1)[0]
+    for pkg in packages:
+        assert pkg in section, pkg
+    for word in ("rustup", "cudnn", "SERVE_CUDA_ARCHS=120a", "card run --quick", "pytest"):
+        assert word in section, word

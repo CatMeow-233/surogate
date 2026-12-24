@@ -147,6 +147,11 @@ build() {
 exp_venv() {
     [ -x "$EXP_PY" ] || run uv --no-config venv --python 3.12 "$EXP_VENV"
     if [ "${FORK_TORCH_INDEX:-}" = pypi ]; then
+        # An installed 2.11.0+cpu satisfies ==2.11.0 under PEP 440, so uv would keep the CPU build: replace it.
+        if "$EXP_PY" -c 'import importlib.metadata as m, sys; sys.exit(0 if "+cpu" in m.version("torch") else 1)' \
+            2>/dev/null; then
+            run uv --no-config pip install --python "$EXP_PY" --reinstall-package torch torch==2.11.0
+        fi
         run uv --no-config pip install --python "$EXP_PY" torch==2.11.0
     else
         run uv --no-config pip install --python "$EXP_PY" torch==2.11.0+cpu \

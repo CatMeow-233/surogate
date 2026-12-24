@@ -39,11 +39,23 @@ def record(runner, env: dict) -> dict:
     if smi:
         code, text = _run(smi + sel + [f"--query-gpu={GPU_FIELDS}", "--format=csv"], env, ctx.root)
         (out / "gpu.csv").write_text(text, encoding="utf-8")
-        lines = [ln for ln in text.splitlines() if ln.strip()]
-        if code == 0 and len(lines) >= 2:
-            keys = [k.strip() for k in lines[0].split(",")]
-            vals = [v.strip() for v in lines[1].split(",")]
-            m["gpu"] = dict(zip(keys, vals))
+        gpu = _parse_csv(code, text)
+        if gpu is None:
+            # One field this driver rejects fails the whole query: ask field by field, so that the UUID (the
+            # card-change guard) and the rest are still recorded, and name the fields it rejected.
+            gpu, rejected = {}, []
+            for f in GPU_FIELDS.split(","):
+                c, t = _run(smi + sel + [f"--query-gpu={f}", "--format=csv"], env, ctx.root)
+                one = _parse_csv(c, t)
+                if one is None:
+                    rejected.append(f)
+                else:
+                    gpu.update(one)
+            if gpu:
+                m["gpu_fields_rejected"] = rejected
+                (out / "gpu.csv").write_text(",".join(gpu) + "\n" + ",".join(gpu.values()) + "\n", encoding="utf-8")
+        if gpu:
+            m["gpu"] = gpu
         else:
             m["gpu_error"] = text.strip()[-500:]
         code, text = _run(
@@ -81,6 +93,26 @@ def record(runner, env: dict) -> dict:
     except OSError:
         pass
     return m
+
+
+def _parse_csv(code: int, text: str) -> dict | None:
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if code != 0 or len(lines) < 2:
+        return None
+    keys = [k.strip() for k in lines[0].split(",")]
+    vals = [v.strip() for v in lines[1].split(",")]
+    if len(keys) != len(vals):
+        return None
+    return dict(zip(keys, vals))
+
+
+def host_mem_gib() -> float | None:
+    """MemTotal of this host in GiB, None when /proc/meminfo cannot be read."""
+    try:
+        mem = re.search(r"MemTotal:\s+(\d+)", Path("/proc/meminfo").read_text())
+    except OSError:
+        return None
+    return round(int(mem.group(1)) / 2**20, 1) if mem else None
 
 
 def fingerprint(m: dict | None) -> str | None:

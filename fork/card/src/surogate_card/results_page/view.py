@@ -21,6 +21,8 @@ STATUS_ZH = {
     "missing_input": "缺少模型或输入",
     "missing_tool": "缺少工具",
     "missing_build": "缺少构建",
+    "missing_memory": "主机内存不够",
+    "error": "判定出错",
     "pending": "未运行",
     "fail": "正确性未通过",
     "pass": "通过",
@@ -28,7 +30,7 @@ STATUS_ZH = {
     "pass_tolerance": "在容差内",
     "pass_within_baseline": "在基线自身差异之内",
 }
-NOT_RUN = ("manual", "missing_input", "missing_tool", "missing_build", "pending")
+NOT_RUN = ("manual", "missing_input", "missing_tool", "missing_build", "missing_memory", "pending")
 VERDICT_WORDS = {
     "speed": ("更快", "更慢"),
     "memory": ("更省", "更费"),
@@ -38,7 +40,13 @@ VERDICT_WORDS = {
 }
 OUTCOME_ZH = {"confirmed": "证实", "refuted": "否定", "undecided": "未定"}
 CLASS_ZH = {"identical": "逐位相同", "tolerance": "容差内", "different": "结果不同"}
-STATE_ZH = {"done": "完成", "interrupted": "被中断（可续跑）", "budget": "时间预算用完（可续跑）", "running": "进行中"}
+STATE_ZH = {
+    "done": "完成",
+    "interrupted": "被中断（可续跑）",
+    "budget": "时间预算用完（可续跑）",
+    "disk_full": "磁盘空间不够（腾出空间后可续跑）",
+    "running": "进行中",
+}
 ALL_PREFIX = "ALL-"
 
 
@@ -1262,6 +1270,12 @@ def bisect_view(row: dict) -> dict | None:
                 f"{_switch_names(row, s)} 的两半都没有超出噪声地变差：不更快是因为这些开关在这个负载上的收益在噪声内，"
                 "不是某一个开关拖慢了它。"
             )
+    in_noise = b.get("in_noise") or []
+    if in_noise:
+        lines.append(
+            f"{_switch_names(row, in_noise)} 是这一行唯一的开关，它没有被测出变差：这一行不更快是因为收益在噪声内"
+            "（或没有达到判定标准），不是这个开关拖慢了它。"
+        )
     if dropped and kind == "correctness":
         lines.append(f"下一次可以一起打开的组合不含 {_switch_names(row, dropped)}（相互作用里后加上的那个）。")
     if final and (culprits or dropped):
@@ -1278,7 +1292,7 @@ def bisect_view(row: dict) -> dict | None:
     best = b.get("best")
     if best and set(best.get("vars") or []) != {v.get("name") for v in row["switches"]}:
         lines.append(f"测过的组合里最好的是 {_switch_names(row, best['vars'])}：{_metric_text(best.get('metric'))}。")
-    if b.get("state") == "done" and not culprits and not pairs and not unexplained:
+    if b.get("state") == "done" and not culprits and not pairs and not unexplained and not in_noise:
         lines.append("二分没有找到原因。")
     steps, seen = [], {s.get("id") for s in b.get("steps") or []}
     for s in (b.get("steps") or []) + ([final] if final else []):

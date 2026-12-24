@@ -9,7 +9,7 @@ The search halves the row's switches (in the order of the profile files):
     compared with the row's A capture, or with A and A2 for training series), then, when the row was not
     better, its speed series (A B B A, the row's repeats);
   - a node is bad when its correctness fails, or when (speed) a run fails, its primary metric is worse or a
-    refute rule holds;
+    refute rule holds on a metric whose verdict passed the test (worse or better, see stats.py);
   - both halves of a bad set are evaluated and every bad half is halved again, down to single switches: the
     culprits. When neither half is bad:
       correctness: the switches fail only together, and a pair search follows (see pair()): the first half
@@ -18,6 +18,9 @@ The search halves the row's switches (in the order of the profile files):
       fails alone is recorded in `pairs`; otherwise the set stays in `unexplained` (more than two switches act
       together) with the switches found in `involved`. Either way x is dropped from the set to try next;
       speed: no half is measurably slower, so no single switch explains it; the set is recorded as unexplained;
+    a row of a single switch is that switch's own measurement: the switch is the cause only when the row is bad
+    (correctness, a failed B run, worse, a decided refute rule); a row that is only not better records it in
+    `in_noise`;
   - last, the row's switches without the culprits and the dropped switches are measured once more
     (correctness and speed): the set to try next.
 
@@ -64,7 +67,7 @@ def trigger(sess, row: C.Experiment) -> tuple[str | None, str]:
     if row.mode != "ab" or not row.profile_vars:
         return None, ""
     c = sess.correct(row)
-    a = sess.j.done(f"capture:{row.id}:A")
+    a = sess.capture(row, "A")
     if c["status"] == "fail":
         if a is not None and not a.get("ok"):
             return "baseline", c.get("why", "")
@@ -73,8 +76,9 @@ def trigger(sess, row: C.Experiment) -> tuple[str | None, str]:
         return ("waiting", "") if c["status"] == "pending" else (None, "")
     an = sess.analyse(row)
     if an["failed_runs"]:
+        spec_a = sess.spec(row, row.a)
         a_failed = any(
-            r.get("side") == "A" and not r.get("ok")
+            r.get("side") == "A" and not r.get("ok") and r.get("spec") == spec_a
             for k, r in sess.j.steps.items()
             if k.startswith(f"speed:{row.id}:")
         )
@@ -94,13 +98,14 @@ def trigger(sess, row: C.Experiment) -> tuple[str | None, str]:
 
 def _correct(sess, row: C.Experiment, n: C.Experiment, run: bool) -> dict:
     """The node's correctness against the row's A capture (and A2 for series)."""
-    a = sess.j.done(f"capture:{row.id}:A")
+    a = sess.capture(row, "A")
     if a is None or not a.get("ok"):
         return {"gate": False, "status": "pending", "why": "A 侧的对照运行没有完成"}
     key = f"capture:{n.id}:B"
+    spec_b = sess.spec(n, n.b)
     if run:
-        sess.step(key, lambda: sess.runner.run(key, n, n.b, "B", "capture", None), sess.estimate(row), n)
-    b = sess.j.done(key)
+        sess.step(key, lambda: sess.runner.run(key, n, n.b, "B", "capture", None), sess.estimate(row), n, spec_b)
+    b = sess.done(key, spec_b)
     if b is None:
         return {"gate": False, "status": "pending", "why": "对照运行未完成"}
     if not b.get("ok"):
@@ -110,6 +115,7 @@ def _correct(sess, row: C.Experiment, n: C.Experiment, run: bool) -> dict:
         return {"gate": True, "status": "unproven", "identical": None, "why": "没有输出比较"}
     if cmp.get("kind") == "command":
         k2 = f"compare:{n.id}"
+        spec_c = sess.compare_spec_hash(n)
         if run:
             sess.step(
                 k2,
@@ -118,8 +124,9 @@ def _correct(sess, row: C.Experiment, n: C.Experiment, run: bool) -> dict:
                 ),
                 300,
                 n,
+                spec_c,
             )
-        r = sess.j.done(k2)
+        r = sess.done(k2, spec_c)
         if r is None:
             return {"gate": False, "status": "pending", "why": "输出比较未运行"}
         identical, detail = bool(r.get("ok")), (r.get("output_tail") or "")[-400:]
@@ -162,9 +169,25 @@ def _evaluate(sess, row: C.Experiment, subset: list, speed: bool, run: bool, rol
         out.update(bad=True, reason="failed_runs")
     elif an["runs"] < 2 * sess.repeats:
         out["state"] = "pending"
-    elif an["outcome"] == "refuted" or (pm or {}).get("verdict") == "worse":
+    elif refuted_and_decided(an) or (pm or {}).get("verdict") == "worse":
         out.update(bad=True, reason="worse")
     return out
+
+
+def refuted_and_decided(an: dict) -> bool:
+    """A refute rule that holds on a metric whose verdict passed the test (stats.verdict): noise in the medians
+    alone never makes a set bad."""
+    return any(r["kind"] == "refute" and r["holds"] is True and r.get("decided") for r in an.get("rules", []))
+
+
+def row_is_bad(sess, row: C.Experiment, kind: str) -> bool:
+    """Whether the row itself was measured bad: its correctness failed, a B speed run failed, its primary metric
+    is worse, or a decided refute rule holds. A row that is only not better (undecided) is not bad."""
+    if kind == "correctness":
+        return True
+    an = sess.analyse(row)
+    pm = an["metrics"].get(row.primary) or {}
+    return bool(an["failed_runs"]) or pm.get("verdict") == "worse" or refuted_and_decided(an)
 
 
 def pair(sess, row: C.Experiment, s: list, halves: list, run: bool, steps: list) -> dict | None:
@@ -222,6 +245,7 @@ def bisect(sess, row: C.Experiment, run: bool) -> dict:
         "pairs": [],
         "involved": [],
         "dropped": [],
+        "in_noise": [],
         "final": None,
         "best": None,
         "switches": len(row.profile_vars),
@@ -233,10 +257,16 @@ def bisect(sess, row: C.Experiment, run: bool) -> dict:
     try:
         frontier = [list(row.profile_vars)]
         complete = True
+        row_bad = row_is_bad(sess, row, kind)
         while frontier:
             s = frontier.pop(0)
             if len(s) == 1:
-                out["culprits"].append(s[0].name)
+                # A single switch is the cause only when a measurement found it bad: every set put on the
+                # frontier after a split was; the row itself only when it is bad, not merely not better.
+                if len(row.profile_vars) == 1 and not row_bad:
+                    out["in_noise"].append(s[0].name)
+                else:
+                    out["culprits"].append(s[0].name)
                 continue
             halves = [s[: len(s) // 2], s[len(s) // 2 :]]
             results = []

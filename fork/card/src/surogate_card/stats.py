@@ -2,26 +2,46 @@
 
 Rules (also written in fork/docs/card.md):
 - A side's value is the median of its repeats; its spread is the range [min, max] and the relative
-  range (max - min) / |median|.
-- The noise floor of a metric comes from an A/A run: the baseline measured 2n times in the ABBA order,
-  split into its two pseudo-sides A1 and A2. floor = max(min_noise, |median(A1) - median(A2)| / |median(A)|,
-  relative range of A1 / 2, relative range of A2 / 2). Without an A/A run, the floor is the larger of
-  min_noise and half the relative range of the experiment's own A samples.
+  range (max - min) / |median|. Values that are not finite numbers (a NaN or inf in a log) are left out,
+  so such a run counts as a missing sample.
+- The noise floor of a metric is the smallest change worth reporting. It comes from an A/A run: the
+  baseline measured 2n times in the ABBA order, split into its two pseudo-sides A1 and A2.
+  floor = max(min_noise, |median(A1) - median(A2)| / |median(A)|, relative range of A1 / 2, relative range
+  of A2 / 2). Without an A/A run, the floor is the larger of min_noise and half the relative range of the
+  experiment's own A samples.
 - d = (median(B) - median(A)) / |median(A)|, signed so that d > 0 is better (for "lower is better"
-  metrics the sign is flipped). |d| <= floor: undecided ("in the noise"). Otherwise better (or worse)
-  only when every B sample is better (worse) than every A sample; overlapping samples: undecided.
-  A difference inside the noise is never called a gain.
+  metrics the sign is flipped). |d| <= floor: undecided ("in the noise").
+- Beyond the floor, better (or worse) needs a significance test as well: Welch's t-test on the logarithms
+  of the samples (relative effects; the raw values when one is not positive), two-sided p <= alpha, with
+  the mean difference pointing the same way as d. Otherwise: undecided. The session sets alpha so that
+  the chance of a false "better" (or "worse") in a session without real effects stays below its stated
+  family rate: alpha = family_alpha / (rows * looks) (Bonferroni over the rows of the session and over the
+  looks of the sequential plan, see plan()). Two sides without any spread (deterministic counts) differ
+  exactly: p = 0 when their values differ.
 - Fewer samples than the session's repeats on either side (a series that stopped at a failed run):
   undecided, whatever the numbers say.
+A difference inside the noise is never called a gain, and neither is one the test cannot tell from noise.
 """
 
 from __future__ import annotations
 
+import math
 import statistics
+
+# Two-sided level for one test when the caller gives none (a single comparison outside a session).
+DEFAULT_ALPHA = 0.01
+
+
+def finite(x) -> bool:
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+
+
+def clean(values) -> list[float]:
+    return [float(v) for v in values if finite(v)]
 
 
 def summary(values: list[float]) -> dict | None:
-    vals = [float(v) for v in values if v is not None]
+    vals = clean(values)
     if not vals:
         return None
     med = statistics.median(vals)
@@ -48,19 +68,151 @@ def own_floor(a: list[float], min_noise: float) -> float | None:
     return max(min_noise, s["rel_range"] / 2)
 
 
-def verdict(a: list[float], b: list[float], better: str, floor: float | None, min_n: int = 2) -> dict:
+# -- Student t -------------------------------------------------------------------------------------
+def _betacf(a: float, b: float, x: float) -> float:
+    """Continued fraction of the incomplete beta function (modified Lentz)."""
+    tiny = 1e-300
+    qab, qap, qam = a + b, a + 1.0, a - 1.0
+    c, d = 1.0, 1.0 - qab * x / qap
+    d = 1.0 / (d if abs(d) > tiny else tiny)
+    h = d
+    for m in range(1, 400):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        d = 1.0 / (d if abs(d) > tiny else tiny)
+        c = 1.0 + aa / c
+        c = c if abs(c) > tiny else tiny
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        d = 1.0 / (d if abs(d) > tiny else tiny)
+        c = 1.0 + aa / c
+        c = c if abs(c) > tiny else tiny
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < 1e-14:
+            break
+    return h
+
+
+def betainc(a: float, b: float, x: float) -> float:
+    """The regularized incomplete beta function I_x(a, b)."""
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    ln = math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b) + a * math.log(x) + b * math.log1p(-x)
+    if x < (a + 1.0) / (a + b + 2.0):
+        return math.exp(ln) * _betacf(a, b, x) / a
+    return 1.0 - math.exp(ln) * _betacf(b, a, 1.0 - x) / b
+
+
+def t_two_sided(t: float, df: float) -> float:
+    """P(|T| >= |t|) for Student's t with df degrees of freedom."""
+    if not math.isfinite(t):
+        return 0.0
+    return betainc(df / 2.0, 0.5, df / (df + t * t))
+
+
+def welch(a: list[float], b: list[float]) -> dict | None:
+    """Welch's t-test of mean(B) - mean(A), on logarithms when every value is positive.
+
+    Returns {"t", "df", "p", "diff", "scale"} or None with fewer than two samples on a side. Two sides
+    without spread: p = 0 when the means differ, else 1 (a deterministic count).
+    """
+    a, b = clean(a), clean(b)
+    if len(a) < 2 or len(b) < 2:
+        return None
+    log = all(v > 0 for v in a + b)
+    xa = [math.log(v) for v in a] if log else a
+    xb = [math.log(v) for v in b] if log else b
+    ma, mb = statistics.fmean(xa), statistics.fmean(xb)
+    va, vb = statistics.variance(xa), statistics.variance(xb)
+    diff = mb - ma
+    se2 = va / len(xa) + vb / len(xb)
+    scale = "log" if log else "raw"
+    if se2 <= 0.0:
+        return {
+            "t": math.copysign(math.inf, diff) if diff else 0.0,
+            "df": None,
+            "p": 0.0 if diff else 1.0,
+            "diff": diff,
+            "scale": scale,
+        }
+    t = diff / math.sqrt(se2)
+    den = (va / len(xa)) ** 2 / (len(xa) - 1) + (vb / len(xb)) ** 2 / (len(xb) - 1)
+    df = se2 * se2 / den if den > 0 else float(len(xa) + len(xb) - 2)
+    return {"t": t, "df": df, "p": t_two_sided(t, df), "diff": diff, "scale": scale}
+
+
+def plan(n0: int, looks: int, step: int = 2) -> list[int]:
+    """The sample sizes per side at which a comparison is judged: n0, n0 + step, ... (looks of them)."""
+    return [n0 + step * i for i in range(max(1, looks))]
+
+
+def test_alpha(family_alpha: float, rows: int, looks: int) -> float:
+    """The two-sided level of one test: Bonferroni over the rows of a session and the looks of the plan."""
+    return family_alpha / (max(1, rows) * max(1, looks))
+
+
+def t_critical(alpha: float, df: float) -> float:
+    """The t with P(|T| >= t) = alpha (bisection on t_two_sided)."""
+    lo, hi = 0.0, 1.0
+    while t_two_sided(hi, df) > alpha and hi < 1e6:
+        hi *= 2
+    for _ in range(80):
+        mid = (lo + hi) / 2
+        if t_two_sided(mid, df) > alpha:
+            lo = mid
+        else:
+            hi = mid
+    return hi
+
+
+# More runs are spent only when the series, continued to the end of the plan with the same means and spreads,
+# would reach at least this share of the critical t (a futility rule: it can only stop a series early, as
+# undecided, so it never adds a false verdict).
+FUTILITY = 0.5
+
+
+def wants_more(v: dict, n: int, n_max: int) -> bool:
+    """More runs can decide this comparison: it is undecided on a complete series, the change is beyond the
+    noise floor (favourable or not), the plan has another look left, and the t statistic projected to the end
+    of the plan (|t| * sqrt(n_max / n)) reaches FUTILITY times the critical t there. A change inside the floor
+    stays undecided whatever the next runs say, so it gets none."""
+    if n >= n_max or v.get("verdict") != "undecided" or v.get("floor") is None:
+        return False
+    if "gain" not in v or not finite(v["gain"]) or v.get("short"):
+        return False
+    if abs(v["gain"]) <= v["floor"]:
+        return False
+    t = v.get("t")
+    if not finite(t):
+        return True
+    need = FUTILITY * t_critical(v.get("alpha", DEFAULT_ALPHA), 2 * n_max - 2)
+    return abs(t) * math.sqrt(n_max / n) >= need
+
+
+def verdict(
+    a: list[float], b: list[float], better: str, floor: float | None, min_n: int = 2, alpha: float | None = None
+) -> dict:
     """min_n: samples each side needs before better or worse can be said (the session passes its repeats).
 
-    With one sample per side, "every B sample beats every A sample" holds by construction, so a series
-    that stopped early (a failed run) must not decide anything.
+    alpha: the two-sided level of the test (the session's test_alpha()); DEFAULT_ALPHA when None.
+    With one sample per side nothing can be said, so a series that stopped early (a failed run) must not
+    decide anything.
     """
+    alpha = DEFAULT_ALPHA if alpha is None else alpha
     sa, sb = summary(a), summary(b)
-    out = {"a": sa, "b": sb, "floor": floor}
+    out = {"a": sa, "b": sb, "floor": floor, "alpha": alpha}
     if not sa or not sb:
-        out.update(verdict="undecided", why="样本不足")
+        out.update(verdict="undecided", why="样本不足", short=True)
         return out
     if sa["n"] < min_n or sb["n"] < min_n:
-        out.update(verdict="undecided", why=f"样本不足：A {sa['n']} 次、B {sb['n']} 次（每侧需要 {min_n} 次）")
+        out.update(
+            verdict="undecided", why=f"样本不足：A {sa['n']} 次、B {sb['n']} 次（每侧需要 {min_n} 次）", short=True
+        )
         return out
     ma, mb = sa["median"], sb["median"]
     if ma == 0:
@@ -80,18 +232,22 @@ def verdict(a: list[float], b: list[float], better: str, floor: float | None, mi
     if abs(good) <= floor:
         out.update(verdict="undecided", why=f"差异 {good:+.2%} 在噪声底 ±{floor:.2%} 内")
         return out
-    if better == "higher":
-        all_better = min(sb["values"]) > max(sa["values"])
-        all_worse = max(sb["values"]) < min(sa["values"])
+    w = welch(sa["values"], sb["values"])
+    if w is None:
+        out.update(verdict="undecided", why="样本不足，不能检验")
+        return out
+    out["p"] = w["p"]
+    if finite(w["t"]):
+        out["t"] = w["t"]
+    same_way = (w["diff"] > 0) == (d > 0) and w["diff"] != 0
+    test = f"t 检验 p={w['p']:.2g}，需要 ≤ {alpha:.2g}"
+    if w["p"] <= alpha and same_way:
+        word = "better" if good > 0 else "worse"
+        out.update(verdict=word, why=f"{good:+.2%}，超出噪声底 ±{floor:.2%}，{test}")
+    elif not same_way:
+        out.update(verdict="undecided", why=f"{good:+.2%} 超出噪声底，但中位数与均值的方向不一致")
     else:
-        all_better = max(sb["values"]) < min(sa["values"])
-        all_worse = min(sb["values"]) > max(sa["values"])
-    if good > 0 and all_better:
-        out.update(verdict="better", why=f"{good:+.2%}，超出噪声底 ±{floor:.2%}，两侧样本不重叠")
-    elif good < 0 and all_worse:
-        out.update(verdict="worse", why=f"{good:+.2%}，超出噪声底 ±{floor:.2%}，两侧样本不重叠")
-    else:
-        out.update(verdict="undecided", why=f"{good:+.2%} 超出噪声底，但两侧样本重叠")
+        out.update(verdict="undecided", why=f"{good:+.2%} 超出噪声底，但证据不够（{test}）")
     return out
 
 
@@ -108,10 +264,30 @@ def abba(n: int) -> list[str]:
     return order
 
 
-def apply_rule(rule: dict, a: dict | None, b: dict | None, v: dict | None) -> bool | None:
-    """True/False when the rule can be evaluated on the medians, None when data is missing."""
+def claims_gain(rule: dict, better: str | None) -> bool:
+    """Whether a rule asks for an improvement in the metric's own direction (B faster, smaller or larger than
+    A by a margin), as opposed to a bound that says "not worse than"."""
+    if better not in ("higher", "lower"):
+        return False
+    up = better == "higher"
+    return (
+        ("min_ratio" in rule and rule["min_ratio"] > 1.0 and up)
+        or ("max_ratio" in rule and rule["max_ratio"] < 1.0 and not up)
+        or ("min_delta" in rule and rule["min_delta"] > 0 and up)
+        or ("max_delta" in rule and rule["max_delta"] < 0 and not up)
+    )
+
+
+def apply_rule(rule: dict, a: dict | None, b: dict | None, v: dict | None, better: str | None = None) -> bool | None:
+    """True/False when the rule can be evaluated on the medians, None when data is missing.
+
+    better: the metric's direction. A rule that claims an improvement on the medians (claims_gain) holds
+    only when the verdict is "better" as well, so that noise cannot confirm it.
+    """
     if b is None:
         return None
+    if claims_gain(rule, better) and (v is None or v.get("verdict") != "better"):
+        return False
     mb = b["median"]
     ok = True
     if "b_min" in rule:

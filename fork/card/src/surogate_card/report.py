@@ -16,6 +16,8 @@ STATUS_ZH = {
     "missing_input": "缺少模型或输入",
     "missing_tool": "缺少工具",
     "missing_build": "缺少构建",
+    "missing_memory": "主机内存不够",
+    "error": "判定出错",
     "pending": "未运行",
     "fail": "正确性未通过",
     "pass": "通过",
@@ -55,7 +57,15 @@ def build(session, state: str) -> dict:
             "checks": {chk["name"]: session.j.done(session.check_key(chk)) for chk in e.checks},
         }
         if c["gate"]:
-            an = session.analyse(e) if e.mode == "ab" else record_values(session, e)
+            try:
+                an = session.analyse(e) if e.mode == "ab" else record_values(session, e)
+            except Exception as err:  # noqa: BLE001 - one unreadable experiment must not lose the page
+                c = item["correctness"] = {
+                    "gate": False,
+                    "status": "error",
+                    "why": f"内部错误：{type(err).__name__}: {err}",
+                }
+                an = None
             item["speed"] = an
         reason = None
         if e.mode == "manual":
@@ -73,7 +83,16 @@ def build(session, state: str) -> dict:
                     else ""
                 )
                 + "；"
-                + {"done": "运行失败", "running": "会话还在进行"}.get(state, "时间预算用完或被中断")
+                + (
+                    "运行失败"
+                    if item["speed"]["failed_runs"]
+                    else {
+                        "running": "会话还在进行",
+                        "disk_full": "磁盘空间不够，会话停止",
+                        "budget": "时间预算用完",
+                        "interrupted": "被中断",
+                    }.get(state, "还没有测完")
+                )
             )
         if reason:
             not_measured.append({"id": e.id, "reason": reason})
@@ -98,6 +117,11 @@ def build(session, state: str) -> dict:
         "sessions": session.j.data.get("sessions", []),
         "repeats": session.repeats,
         "budget_s": session.budget_s,
+        "alpha": getattr(session, "alpha", None),
+        "family_alpha": getattr(session, "family_alpha", None),
+        "rows_tested": getattr(session, "rows", None),
+        "looks": getattr(session, "looks", None),
+        "errors": dict(getattr(session, "errors", {})),
         "skipped_steps": session.skipped,
         "experiments": exps,
         "combined": comb,
@@ -153,7 +177,8 @@ def drafts(cat, e, side) -> int | None:
 
 
 def record_values(session, e) -> dict:
-    runs = [r for k, r in session.j.steps.items() if k.startswith(f"record:{e.id}:")]
+    spec = session.spec(e, e.a)
+    runs = [r for k, r in session.j.steps.items() if k.startswith(f"record:{e.id}:") and r.get("spec") == spec]
     return {
         "record": True,
         "runs": len(runs),
