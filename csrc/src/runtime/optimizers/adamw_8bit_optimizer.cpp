@@ -168,6 +168,8 @@ struct AdamW8BitOptimizer::Impl {
     surogate_fork::cpu_adamw_checkpoint::CpuAdamWCheckpoint cpu_checkpoint;
     // The worker of the pipelined CPU step (fork ledger T122); declared after the state it writes, so it is joined first.
     std::unique_ptr<surogate_fork::cpu_step_pipeline::UpdatePipeline> fork_pipeline;
+    // Fork ledger T138: the device-resident moments of the first blocks; declared last, so it waits and frees first.
+    surogate_fork::cpu_resident_state::Holder fork_resident;
 
     /// Lays out and allocates the CPU step's moments over the masters it updates (fork ledger T21; a tied
     /// lm_head's master is the embedding's, T10, and is stepped once). The first CPU step and a resume both start
@@ -776,13 +778,17 @@ void AdamW8BitOptimizer::step_cpu_streaming(dsl::DslModel& model,
             mImpl->fork_pipeline =
                 std::make_unique<surogate_fork::cpu_step_pipeline::UpdatePipeline>(model.mGrads.get());
         }
+        const std::function<Tensor&(const std::string&)> master_of =
+            [&](const std::string& name) -> Tensor& { return model.mWeightManager->get_master(name); };
+        const std::function<const Tensor&(const std::string&)> grad_of =
+            [&](const std::string& name) -> const Tensor& { return model.mGrads->get_cpu_grad(name); };
+        const surogate_fork::cpu_step_pipeline::Hyper hyper{learning_rate, beta_1, beta_2, t, epsilon, weight_decay, grad_scale};
+        // Fork ledger T138 (surogate_fork/cpu_resident_state.h): the first blocks' moments on the card, stepped there.
+        surogate_fork::cpu_step_pipeline::step_resident(mImpl->fork_resident, mImpl->cpu_checkpoint, cpu_state, master_of,
+                                                        grad_of, hyper, surogate_fork::cpu_resident_state::make_cuda_device,
+                                                        stream);
         surogate_fork::cpu_step_pipeline::start_step(
-            *mImpl->fork_pipeline,
-            mImpl->cpu_checkpoint,
-            cpu_state,
-            [&](const std::string& name) -> Tensor& { return model.mWeightManager->get_master(name); },
-            [&](const std::string& name) -> const Tensor& { return model.mGrads->get_cpu_grad(name); },
-            {learning_rate, beta_1, beta_2, t, epsilon, weight_decay, grad_scale});
+            *mImpl->fork_pipeline, mImpl->cpu_checkpoint, cpu_state, master_of, grad_of, hyper);
         model.mWeightManager->invalidate();
         model.mWeightManager->sync_work_from_master(stream);
         record_event_if_not_capturing(rs.OptimizerDone, stream);

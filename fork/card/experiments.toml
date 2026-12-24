@@ -911,6 +911,7 @@ excluded = [
     "T50（评估打包）：packed 与默认相比是结果不同类（按 token 加权的 loss）",
     "T121（块梯度在卡上累加）：结果逐位相同，但 auto 在第一个 GA>1 的步占去当时的空闲显存、只留 2 GiB 余量，直到进程结束，之后的评估与晚分配的缓冲只剩余量；估计在 65 GB/s 的主机 DRAM 上只快 0.3%。它有自己的 T121 行",
     "T137（embedding 更新拆成两半）：逐位相同，作用于这个配置未绑定的 embedding，但余下的任务与反向的梯度 D2H、T123 的范数争主机 DRAM，默认关闭、未测；基线 ISA 带 FMA 的构建上它不起作用。单独测在 T137-ga1",
+    "T138（前几块的 AdamW 矩留在卡上）：逐位相同（FP32 NaN 的 payload 除外），但 auto 在第一个流水的优化器步占去当时的空闲显存、只留 2 GiB 余量，直到进程结束；设备 kernel 读写映射主机内存的速率未测；基线 ISA 带 FMA 的构建上它不起作用。单独测在 T138-ga1-8b 与 T138-ga1-4b",
 ]
 priority = 5
 est_s = 600
@@ -5057,6 +5058,56 @@ refute_text = "逐位不同（loss、梯度范数或 checkpoint 中权重与矩�
 reads_text = "nsys：最后一个反向 kernel 到下一步第一个前向 kernel 的空隙应比 A 短约 0.2 s；embedding 的拷贝从一次约 1.24 GB 的 H2D 变成一个读映射内存的 kernel：人工。"
 priority = 3
 est_s = 900
+
+[[experiment]]
+id = "T138-ga1-8b"
+topic = "T138"
+title = "cpu_training：前几块的 FP32 AdamW 矩留在卡上、由设备 kernel 更新，其余仍在 T122 的 worker 上，GA=1、每个 micro-step 16384 token（Qwen3-8B）"
+source = "fork/docs/performance.md#cpu_training-前几块的-adamw-矩留在卡上t138"
+workload = "sft"
+model = "qwen3-8b"
+class = "identical"
+vars = { base_yaml = "examples/training/cpu-offload.yaml", steps = "20" }
+set = { per_device_train_batch_size = "8", gradient_accumulation_steps = "1" }
+a = { env = { SUROGATE_FORK_CPU_STEP_PIPELINE = "1", SUROGATE_FORK_CPU_NORM_IN_BACKWARD = "1", SUROGATE_FORK_CPU_EMBED_SPLIT = "1" } }
+b = { env = { SUROGATE_FORK_CPU_STEP_PIPELINE = "1", SUROGATE_FORK_CPU_NORM_IN_BACKWARD = "1", SUROGATE_FORK_CPU_EMBED_SPLIT = "1", SUROGATE_FORK_CPU_RESIDENT_STATE = "auto" } }
+checks = [{ name = "integration-resident-state", cmd = ["{tool.integration_tests}", "[resident-state]"], reject = "No test cases matched|skipped" }]
+b_expect = ['\[surogate fork T138\] AdamW moments of blocks 0-[0-9]+ resident on the card', '\[surogate fork T122\] CPU AdamW update pipelined']
+b_reject = ['\[surogate fork T138\] nothing is resident', '\[surogate fork T138\] resident moments given back to the host', '\[surogate fork T138\] SUROGATE_FORK_CPU_RESIDENT_STATE is set but does nothing']
+primary = "step_ms"
+reads = ["step_ms", "tok_s", "peak_mib"]
+expect = [{ metric = "step_ms", min_ratio = 1.03 }]
+refute = [{ metric = "step_ms", verdict = "worse" }]
+pass = "integration-tests '[resident-state]' 通过；两侧每步 loss 与梯度范数逐位相同（FP32 NaN 的 payload 除外）；B 的步时间短约 0.4 s（估计 7.27 → 6.84 s at 180 TF、8.13 → 7.71 s at 150 TF，9 块常驻，约 6%）。日志的 T138 行写出常驻的块数与空闲显存，用它们重跑 model.py。A 侧放不下时把 per_device_train_batch_size 降到 4，两侧同样。"
+refute_text = "逐位不同（loss、梯度范数，或 save_steps: 10 时第 10 步 checkpoint 中权重与矩分片的 sha256）就否定 T138。B 不比 A 快 3% 以上：设备 kernel 读写映射主机内存太慢（nsys 中每块的 kernel 应短于一层前向），或与前向争 SM 让前向 GEMM 变慢；B 更慢就否定。"
+reads_text = "nsys：T138 的 stream 上每块一组 kernel，块 l 的 kernel 结束早于前向第 l 层的 gather；最后一个反向 kernel 到下一步第一个前向 kernel 的空隙应比 A 短：人工。"
+priority = 3
+est_s = 900
+
+[[experiment]]
+id = "T138-ga1-4b"
+topic = "T138"
+title = "cpu_training：前几块的 FP32 AdamW 矩留在卡上、由设备 kernel 更新，其余仍在 T122 的 worker 上，GA=1、每个 micro-step 16384 token（Qwen3-4B）"
+source = "fork/docs/performance.md#cpu_training-前几块的-adamw-矩留在卡上t138"
+workload = "sft"
+model = "qwen3-4b"
+class = "identical"
+vars = { base_yaml = "examples/training/cpu-offload.yaml", steps = "20" }
+set = { per_device_train_batch_size = "8", gradient_accumulation_steps = "1" }
+a = { env = { SUROGATE_FORK_CPU_STEP_PIPELINE = "1", SUROGATE_FORK_CPU_NORM_IN_BACKWARD = "1", SUROGATE_FORK_CPU_EMBED_SPLIT = "1" } }
+b = { env = { SUROGATE_FORK_CPU_STEP_PIPELINE = "1", SUROGATE_FORK_CPU_NORM_IN_BACKWARD = "1", SUROGATE_FORK_CPU_EMBED_SPLIT = "1", SUROGATE_FORK_CPU_RESIDENT_STATE = "auto" } }
+checks = [{ name = "integration-resident-state", cmd = ["{tool.integration_tests}", "[resident-state]"], reject = "No test cases matched|skipped" }]
+b_expect = ['\[surogate fork T138\] AdamW moments of blocks 0-[0-9]+ resident on the card', '\[surogate fork T122\] CPU AdamW update pipelined']
+b_reject = ['\[surogate fork T138\] nothing is resident', '\[surogate fork T138\] resident moments given back to the host', '\[surogate fork T138\] SUROGATE_FORK_CPU_RESIDENT_STATE is set but does nothing']
+primary = "step_ms"
+reads = ["step_ms", "tok_s", "peak_mib"]
+expect = [{ metric = "step_ms", min_ratio = 1.03 }]
+refute = [{ metric = "step_ms", verdict = "worse" }]
+pass = "integration-tests '[resident-state]' 通过；两侧每步 loss 与梯度范数逐位相同（FP32 NaN 的 payload 除外）；B 的步时间短约 0.3–0.6 s（估计 3.92 → 3.49 s at 180 TF、4.40 → 4.11 s at 150 TF，24 块常驻，约 7–11%）。日志的 T138 行写出常驻的块数与空闲显存，用它们重跑 model.py。A 侧放不下时把 per_device_train_batch_size 降到 4，两侧同样。"
+refute_text = "逐位不同（loss、梯度范数，或 save_steps: 10 时第 10 步 checkpoint 中权重与矩分片的 sha256）就否定 T138。B 不比 A 快 3% 以上：设备 kernel 读写映射主机内存太慢（nsys 中每块的 kernel 应短于一层前向），或与前向争 SM 让前向 GEMM 变慢；B 更慢就否定。"
+reads_text = "nsys：T138 的 stream 上每块一组 kernel，块 l 的 kernel 结束早于前向第 l 层的 gather；最后一个反向 kernel 到下一步第一个前向 kernel 的空隙应比 A 短：人工。"
+priority = 3
+est_s = 600
 
 [[experiment]]
 id = "T123"

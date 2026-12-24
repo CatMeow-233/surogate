@@ -56,6 +56,10 @@ function(surogate_fork_configure_common target)
     target_sources(${target} PRIVATE
         "${SUROGATE_FORK_NATIVE_DIR}/src/cpu_embed_split.cpp"
         "${SUROGATE_FORK_NATIVE_DIR}/src/cpu_embed_split.cu")
+    # T138: the device-resident AdamW moments of the first blocks (protocol and kernel)
+    target_sources(${target} PRIVATE
+        "${SUROGATE_FORK_NATIVE_DIR}/src/cpu_resident_state.cpp"
+        "${SUROGATE_FORK_NATIVE_DIR}/src/cpu_resident_state.cu")
     surogate_fork_add_cpu_step_kernels(${target})
     # T115: the integer-grid dQ backward of FA2 varlen (static library plus the backend source)
     surogate_fork_add_flash_intgrid(${target})
@@ -78,6 +82,7 @@ function(_surogate_fork_attach_tests)
             "${SUROGATE_FORK_NATIVE_DIR}/tests/test-fork-lmhead-passes.cu"
             "${SUROGATE_FORK_NATIVE_DIR}/tests/test-fork-flash-intgrid.cu"   # T115
             "${SUROGATE_FORK_NATIVE_DIR}/tests/test-fork-embed-split.cu"     # T137
+            "${SUROGATE_FORK_NATIVE_DIR}/tests/test-fork-resident-state.cu"  # T138
         )
     endif()
     if(TARGET dsl-run-state-tests)

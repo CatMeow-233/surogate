@@ -200,6 +200,11 @@ def blockers(config, env: dict | None = None) -> list[str]:
     if cpu_grad_resident(config, env):
         reasons.append("cpu_training with SUROGATE_FORK_CPU_GRAD_RESIDENT (T121 sizes its device accumulators from "
                        "the free memory the probes would measure)")
+    # Fork ledger T138: its device moments take the free memory down to their own margin at the probes' first
+    # pipelined optimizer step, so every probe would measure that margin.
+    if getattr(config, "cpu_training", False) and env.get("SUROGATE_FORK_CPU_RESIDENT_STATE", "") not in ("", "0"):
+        reasons.append("cpu_training with SUROGATE_FORK_CPU_RESIDENT_STATE (T138 sizes its device AdamW moments from "
+                       "the free memory the probes would measure)")
     return reasons
 
 

@@ -1,4 +1,4 @@
-"""Start-up check of fork switch values that the native code reads late (ledger T34-T37, T70, T92, T117, T122).
+"""Start-up check of fork switch values that the native code reads late (ledger T34-T37, T70, T92, T117, T122, T138).
 
 The native readers of these variables run at the first forward, the first backward or the first optimizer step,
 after the model is loaded (for cpu_training after the whole host load; for T70's seed inside the full-step capture).
@@ -48,6 +48,13 @@ def _choice(*words: str):
     return lambda value: value == "" or value in words
 
 
+def _blocks(value: str) -> bool:
+    """T138 (cpu_resident_state.cpp parse_mode): off, auto, or a positive block count up to INT_MAX."""
+    if value in ("", "0", "auto"):
+        return True
+    return _DECIMAL.fullmatch(value) is not None and 0 < int(value) <= 0x7FFFFFFF
+
+
 # variable -> (accepts(value), accepted values as the native refusal names them)
 SWITCHES = {
     # T34-T37 (fp8_frozen_weights.cpp env_on)
@@ -66,6 +73,9 @@ SWITCHES = {
     "SUROGATE_FORK_KEEP_ATTENTION_MARGIN_MIB": (_count(1 << 40), MIB),
     # T122 (cpu_step_pipeline.cpp parse_enabled)
     "SUROGATE_FORK_CPU_STEP_PIPELINE": (_flag, FLAG),
+    # T138 (cpu_resident_state.cpp parse_mode and parse_margin_bytes; the margin at most 2^40 MiB, as T117's)
+    "SUROGATE_FORK_CPU_RESIDENT_STATE": (_blocks, "0, auto or a positive block count (unset or empty is 0)"),
+    "SUROGATE_FORK_CPU_RESIDENT_STATE_MARGIN_MIB": (_count(1 << 40), MIB),
 }
 
 
