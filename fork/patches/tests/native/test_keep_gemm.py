@@ -871,6 +871,10 @@ def test_dispatch_contract():
     rec = d[d.index("void CompiledExecutor::fork_keep_gemm_record("):d.index("bool CompiledExecutor::fork_keep_gemm_restore(")]
     allowed = rec.index("if (!mForkKeepGemm && !run_allowed) return;")
     assert allowed < rec.index("std::make_shared<kg::Store>()") and "kg::record_needs_store(run_allowed, cap," in rec
+    # a decode variant executor never runs a training forward: no Store, so its captured token steps print no poison
+    # line claiming T130 lost its slots
+    decode = rec.index("if (!mForkKeepGemm && mExecutionRequest != nullptr && mExecutionRequest->decoding()) return;")
+    assert allowed < decode < rec.index("std::make_shared<kg::Store>()")
     note = d[d.index("static void note_poisoned_gemm("):d.index("static void fork_keep_gemm_make_plan(")]
     assert "static bool" not in note and "kg::poison_note_due(store->said_poisoned," in note
     assert "bool said_poisoned = false;" in d

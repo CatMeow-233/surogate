@@ -393,6 +393,9 @@ void CompiledExecutor::fork_keep_gemm_record(const CompiledOp& op, const Tensor&
     const bool run_allowed =
         kg::run_allows(fork_keep_gemm_run_facts(mRecipe, mRunState, mWeightManager, mCurrentGraph, true));
     if (!mForkKeepGemm && !run_allowed) return;
+    // A decode variant executor (one per (batch, sequence, limit)) only runs decode forwards: it never keeps a slot,
+    // so it creates no Store and its captured token steps print no poison line.
+    if (!mForkKeepGemm && mExecutionRequest != nullptr && mExecutionRequest->decoding()) return;
     if (!mForkKeepGemm && kg::record_needs_store(run_allowed, cap, r == ka::Route::Record)) {
         mForkKeepGemm = std::make_shared<kg::Store>();
     }
