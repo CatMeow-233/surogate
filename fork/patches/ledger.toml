@@ -4400,7 +4400,7 @@ conflict_history = []
 [[topic]]
 id = "T145"
 title = "serve: programmatic dependent launch of the one-token NVFP4 GEMVs, optionally with the weight codes prefetched to L2 before the wait"
-commits = ["87baffc8"]
+commits = ["87baffc8", "162452ef"]
 switch = "SUROGATE_FORK_SERVE_NVFP4_DECODE_PDL=1|2 (default off: unset, empty or 0 keep upstream's plain launches; read once per process at the first hook call, which the engine makes when it warms up or captures its first decode graph; any other value throws std::invalid_argument naming the variable; also off when SUROGATE_SERVE_NO_PDL is set or below sm_90; one stderr line [fork T145] when set). 1: the one-token NVFP4 GEMV kernels run as dependent twins that wait and trigger first; 2: the same, each warp issuing prefetch.global.L2 for the code bytes of its weight rows before the wait. Outputs bit-identical by construction (upstream's bodies, the SASS rules of T89), not yet confirmed on a GPU; no memory; speed unmeasured, gain expected only behind T89's norm twins (SUROGATE_FORK_SERVE_DECODE_PDL=1)"
 # Package P13, half S1i-4 (the T=1 part). Extends T89 (GGUF chain and norms) to the NVFP4 A16 decode route: every
 # launch of nvfp4_gemv_kernel at one token (launch_exact and launch_generic in nvfp4_gemv.cu, the attention, GDN and
