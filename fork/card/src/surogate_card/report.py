@@ -54,7 +54,7 @@ def build(session, state: str) -> dict:
             "combines": e.combines,
             "correctness": c,
             "speed": None,
-            "checks": {chk["name"]: session.j.done(session.check_key(chk)) for chk in e.checks},
+            "checks": {chk["name"]: session.j.done(session.check_step_key(chk, e)) for chk in e.checks},
             "build": session.row_build(e),
         }
         if c["gate"]:

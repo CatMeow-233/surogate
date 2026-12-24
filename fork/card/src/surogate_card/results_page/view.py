@@ -391,6 +391,8 @@ def _drawable(m: dict | None) -> bool:
 def _faster(x: dict) -> bool:
     """A single experiment whose primary metric is a speed judged better."""
     m = primary(x)
+    if count((x.get("speed") or {}).get("failed_runs")):
+        return False  # a series that stopped at a failed run is never a gain
     return comparable(m) and m.get("kind") == "speed" and verdict(m) == "better" and _drawable(m)
 
 
@@ -1106,8 +1108,12 @@ def all_on(res: dict) -> dict:
         c = x.get("correctness") or {}
         st = c.get("status")
         m = primary(x)
-        drawable = bool(m) and comparable(m) and _drawable(m) and not unstarted(x)
-        if drawable:
+        crashed = count((x.get("speed") or {}).get("failed_runs")) if is_ab(x) else 0
+        drawable = bool(m) and comparable(m) and _drawable(m) and not unstarted(x) and not crashed
+        if crashed and st != "fail":
+            # a series that stopped at a failed run is never a result, whatever its finished runs say
+            state, note = "worse", f"速度运行失败 {crashed} 次"
+        elif drawable:
             state, note = verdict(m), ""
         elif st == "fail":
             state, note = "fail", c.get("why", "")
@@ -1333,8 +1339,15 @@ def bisect_view(row: dict) -> dict | None:
     best = b.get("best")
     if best and set(best.get("vars") or []) != {v.get("name") for v in row["switches"]}:
         lines.append(f"测过的组合里最好的是 {_switch_names(row, best['vars'])}：{_metric_text(best.get('metric'))}。")
-    if b.get("state") == "done" and not culprits and not pairs and not unexplained and not in_noise:
+    if b.get("undecidable"):
+        lines.append(
+            f"{b['undecidable']}。下一步：用单项的条目（fork/dev card run --ids <topic>）分别测这些开关，"
+            "或者在一次完整会话里测（有 A/A 运行，精确检验的 p 能更小）。"
+        )
+    elif b.get("state") == "done" and not culprits and not pairs and not unexplained and not in_noise:
         lines.append("二分没有找到原因。")
+    if b.get("build") and (b.get("steps") or final):
+        lines.append(f"这一行与它的二分都只用构建 {b['build']} 的运行；别的构建的步骤不算。")
     steps, seen = [], {s.get("id") for s in b.get("steps") or []}
     for s in (b.get("steps") or []) + ([final] if final else []):
         c = s.get("correct") or {}

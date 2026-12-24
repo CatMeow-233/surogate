@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -1084,3 +1085,185 @@ def test_the_first_set_up_can_be_followed_in_one_shell():
     assert '. "$HOME/.cargo/env"' in section and "$HOME/.local/bin" in section
     assert "/usr/local/cuda/bin" in section
     assert section.index("git clone") < section.index("uv venv")
+
+
+# -- review CARD-r3 ------------------------------------------------------------------------------------------------
+def _sim_session(rows: int, k: int, runner, min_noise=None):
+    import tempfile
+    import tomllib
+
+    defaults = tomllib.loads(Path(SIM.REPO_CATALOG).read_text(encoding="utf-8")).get("defaults", {})
+    d = Path(tempfile.mkdtemp())
+    p = d / "s.toml"
+    p.write_text(SIM.catalog_text(rows, defaults, min_noise), encoding="utf-8")
+    cat = SIM.all_on_catalog(C.load(p), k)
+    ctx = X.Context(root=SIM.HERE, out=d, gpu="", dry_run=False, fake_profile=None, inputs={})
+    s = SS.Session(cat, ctx, SIM._Journal(d / "j"), quick=True)
+    s.runner = runner
+    return s
+
+
+def test_a_series_with_a_crashed_run_after_the_first_look_is_never_a_gain():
+    """B 5% faster with 1% noise; the first B run of the second look crashes. Before the fix about one trial in ten
+    judged the remaining 3 A and 2 B runs better, and the page headlined the crashed configuration as faster."""
+    import random
+
+    from surogate_card.results_page import view as V
+
+    rnd = random.Random(5)
+
+    class Crash(SIM._Runner):
+        def run(self, key, e, side, side_name, purpose, extra_env=None, timeout=None, profile=None):
+            self.calls += 1
+            if purpose == "speed" and key == f"speed:{e.id}:5:B":
+                return {"ok": False, "side": side_name, "purpose": purpose, "error": "B crashed", "values": {}, "dir": ""}
+            v = 1000.0 * (1.05 if side_name == "B" else 1.0) * (1 + 0.01 * rnd.gauss(0, 1))
+            return {"ok": True, "side": side_name, "purpose": purpose, "values": {"m": v}, "dir": ""}
+
+    crashed = 0
+    for _ in range(120):
+        s = _sim_session(10, 2, Crash(None))
+        e = s.selected[0]
+        s.speed(e)
+        an = s.analyse(e)
+        if not an["failed_runs"]:
+            continue
+        crashed += 1
+        m = an["metrics"]["m"]
+        assert m["verdict"] == "undecided" and "速度运行失败" in m["why"], m["why"]
+    assert crashed >= 30  # the second look was reached often enough to test it
+    # a results.json of the old code (a crashed series judged better) is not headlined either
+    better = {"verdict": "better", "gain": 0.06, "better": "higher", "kind": "speed", "label": "m", "unit": "",
+              "a": {"n": 3, "median": 1000.0, "min": 990.0, "max": 1010.0},
+              "b": {"n": 2, "median": 1060.0, "min": 1050.0, "max": 1070.0}}
+    x = {"id": "ALL-r0", "mode": "ab", "class": "identical", "primary": "m", "all_on": True, "model": "m0",
+         "speed": {"metrics": {"m": better}, "runs": 6, "failed_runs": 1, "errors": ["B crashed"]},
+         "correctness": {"status": "pass", "gate": True, "identical": True}, "switches": [{"name": "SIM_0"}]}
+    res = {"experiments": [x], "repeats": 2, "quick": True}
+    assert V.is_all_on(x)
+    ao = V.all_on(res)
+    row = ao["rows"][0]
+    assert row["state"] != "better" and "速度运行失败" in row["note"] and not row["drawable"]
+    head = V.all_on_headline(res, ao)
+    assert "快" not in head.split("：", 1)[1].split("；")[0] and "不更好" in head
+    assert all(f["state"] != "gain" for f in V.all_on_figures(res, ao))
+    assert not V._faster(x)
+
+
+def test_a_count_row_is_not_bisected_when_no_half_can_reach_its_level():
+    """The KV row: switch 0 lowers the count by exactly 5% on every run. The row is worse, but the exact test of a
+    half can never reach the half's level: before the fix the bisection spent 18 runs and named nothing."""
+
+    def draw(eid, b, env=None):
+        return 1000.0 * (0.95 if b and any(n.endswith("_0") for n in (env or {})) else 1.0)
+
+    s = _sim_session(10, 2, SIM._Runner(draw), min_noise=0.0)
+    e = s.selected[0]
+    s.correctness(e)
+    s.speed(e)
+    assert s.analyse(e)["metrics"]["m"]["verdict"] == "worse"
+    n0 = s.runner.calls
+    res = B.bisect(s, e, run=True)
+    assert s.runner.calls == n0, "no runs for a bisection that cannot decide"
+    assert res["state"] == "done" and not res["culprits"] and not res["unexplained"]
+    assert "判不出" in res["undecidable"]
+    from surogate_card.results_page import view as V
+
+    bv = V.bisect_view({"id": e.id, "switches": [{"name": v.name} for v in e.profile_vars], "bisect": res})
+    assert "判不出" in bv["next"] and "二分没有找到原因" not in bv["next"]
+    # the row itself: a count whose exact test cannot reach alpha even at the end of the plan gets no further runs
+    v = S.verdict([1000.0] * 2, [950.0] * 2, "higher", 0.0, alpha=1e-4, exact=True, n_max=6)
+    assert v["verdict"] == "undecided" and v.get("unreachable") and not S.wants_more(v, 2, 6)
+    v = S.verdict([1000.0] * 2, [950.0] * 2, "higher", 0.0, alpha=0.003, exact=True, n_max=6)
+    assert not v.get("unreachable") and S.wants_more(v, 2, 6)
+
+
+def test_a_bisection_never_explains_a_row_of_another_build(tmp_path, monkeypatch):
+    """The cpu_training row fails on the old build (the planted crash of T14); the session stops before its
+    bisection; the owner fixes the crash and rebuilds. The resume must re-measure the row on the new build before it
+    bisects, never report a culprit or an interaction from the new build against the old failure."""
+    out = tmp_path / "o"
+
+    def quick(*extra):
+        return cli.main(
+            ["--root", str(ROOT), "run", "--quick", "--dry-run", "--out", str(out), "--gpu", "", "--ids", "ALL-cpu-8b",
+             *extra]
+        )
+
+    assert quick("--max-new-steps", "3") == 3
+    st = json.loads((out / "state.json").read_text(encoding="utf-8"))["steps"]
+    assert not any("bisect-" in k for k in st) and not st["capture:ALL-cpu-8b:B"]["ok"]
+    old = st["capture:ALL-cpu-8b:A"]["build"]
+    fake = tmp_path / "fake.toml"
+    text = (CARD / "fake/profile.toml").read_text(encoding="utf-8")
+    crash = 'match = { SUROGATE_FORK_HOST_GRAD_ACCUM = "1" }\nfail = "run"'
+    assert crash in text
+    fake.write_text(text.replace(crash, crash.replace('"1"', '"fixed"')), encoding="utf-8")
+    real_identity = M.build_identity
+    monkeypatch.setattr(
+        M, "build_identity", lambda runner, env: {**real_identity(runner, env), "git_head": "f" * 40, "id": "newbuild0000"}
+    )
+    assert quick("--fake-profile", str(fake)) == 0
+    res = results(out)
+    b = next(x for x in res["bisections"] if x["row"] == "ALL-cpu-8b")
+    x = exp(res, "ALL-cpu-8b")
+    assert x["build"] == "newbuild0000" and b["build"] == "newbuild0000" and b["build"] != old
+    assert b["kind"] != "correctness" and not b["culprits"] and not b["dropped"] and not b["pairs"]
+    st = json.loads((out / "state.json").read_text(encoding="utf-8"))["steps"]
+    assert all(r["build"] == "newbuild0000" for k, r in st.items() if "ALL-cpu-8b" in k), {
+        k: r["build"] for k, r in st.items() if "ALL-cpu-8b" in k
+    }
+    text = re.sub(r"<[^>]+>", "", (out / "index.html").read_text(encoding="utf-8"))
+    assert "相互作用涉及两个以上的开关" not in text and "不含 T123" not in text
+
+
+def test_a_shared_check_of_another_build_is_run_again_for_a_row_of_this_build(tmp_path, monkeypatch):
+    extra = "".join(
+        f"""
+[[experiment]]
+id = "{i}"
+topic = "Y{n}"
+title = "a row with a shared check"
+source = "test"
+workload = "cmd"
+model = "art"
+b = {{ env = {{ T_NOTHING = "1" }} }}
+primary = "tok_s"
+priority = 1
+checks = [{{ name = "shared", cmd = ["{{tool.py}}", "-c", "print(1)"] }}]
+"""
+        for n, i in ((3, "c1"), (4, "c2"))
+    )
+    out = tmp_path / "o"
+    cat = catalog(tmp_path, extra=extra)
+    inp = inputs(tmp_path)
+    assert real(cat, out, "--inputs", str(inp), "--ids", "c1") == 0
+    old = json.loads((out / "state.json").read_text(encoding="utf-8"))["sessions"][0]["build"]["id"]
+    real_identity = M.build_identity
+    monkeypatch.setattr(
+        M, "build_identity", lambda runner, env: {**real_identity(runner, env), "git_head": "f" * 40, "id": "newbuild0000"}
+    )
+    assert real(cat, out, "--inputs", str(inp), "--ids", "c2") == 0
+    st = json.loads((out / "state.json").read_text(encoding="utf-8"))["steps"]
+    checks = {k: r["build"] for k, r in st.items() if k.startswith("check:shared:")}
+    assert sorted(checks.values()) == sorted([old, "newbuild0000"]), checks
+    assert any(k.endswith("@newbuild0000") for k in checks)
+    res = results(out)
+    assert exp(res, "c2")["checks"]["shared"]["build"] == "newbuild0000"
+    # the finished row of the old build keeps its own check and is not measured again
+    before = set(st)
+    assert real(cat, out, "--inputs", str(inp), "--ids", "c1") == 0
+    assert set(json.loads((out / "state.json").read_text(encoding="utf-8"))["steps"]) == before
+    assert exp(results(out), "c1")["checks"]["shared"]["build"] == old
+
+
+def test_the_input_commands_can_be_followed_after_the_first_set_up():
+    text = (ROOT / "fork/docs/card.md").read_text(encoding="utf-8")
+    table = text.split("### 输入从哪里来", 1)[1].split("\n## ", 1)[0]
+    cmds = re.findall(r"`([^`]*\bhf download[^`]*)`", table)
+    assert cmds and all(c.startswith(".venv/bin/hf ") for c in cmds), cmds
+    readme = (ROOT / "fork/README.md").read_text(encoding="utf-8")
+    section = readme.split("### 全新 Ubuntu 主机（RTX 5090）", 1)[1].split("\n## ", 1)[0]
+    if "/models" in table:
+        for t in (table, section):
+            assert 'sudo mkdir -p /models && sudo chown "$USER" /models' in t

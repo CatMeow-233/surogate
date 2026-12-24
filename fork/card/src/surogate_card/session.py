@@ -169,6 +169,8 @@ class Session:
         self.build: dict | None = None  # machine.build_identity() of this session (machine())
         self.build_id: str | None = None
         self.rebuilt: set[str] = set()  # experiments measured again on this build (RowRebuilt)
+        # bisection node id -> the id of its all-on row: a node is part of its row (one build, RowRebuilt)
+        self.parent: dict[str, str] = {}
 
     def family_ids(self) -> set[str]:
         ids = {e.id for e in self.selected}
@@ -213,6 +215,18 @@ class Session:
         share = self.family_alpha * self.bisect_share / max(1, self.splits)
         weight = 0.5 if role == "final" else 0.5 * size / k
         return share * weight / self.looks
+
+    def exact_reach(self, e: C.Experiment, metric: str | None = None) -> float | None:
+        """The smallest p the exact test of e's metric (default: its primary) can reach at the last look of the plan,
+        the A/A samples of its group included; None when the metric is not a deterministic count (stats.py)."""
+        name = metric or e.primary
+        specs = self.metric_specs(e)
+        spec = specs.get(name or "")
+        if spec is None or not S.deterministic(spec, float(self.cat.defaults.get("min_noise", 0.01))):
+            return None
+        pool = self.noise(group_key(self.cat, e), {name: spec}, self.spec(e, e.a), self.row_build(e))[name]
+        n_max = self.plan()[-1]
+        return S.separation_p(n_max + len(pool.get("samples") or []), n_max)
 
     def alpha_of(self, e: C.Experiment) -> float:
         return self.node_alpha.get(e.id, self.alpha)
@@ -291,23 +305,28 @@ class Session:
                     file=sys.stderr,
                 )
             done = None
+        owner = self.owner(e) if e is not None else None
         if (
             done is not None
-            and e is not None
-            and e.id in self.rebuilt
+            and owner is not None
+            and owner in self.rebuilt
             and done.get("build") not in (None, self.build_id)
         ):
-            done = None  # this row is measured again on this build
+            done = None  # this row (and its bisection) is measured again on this build
         if done is not None and not (self.retry_failed and not done.get("ok", True)):
             return done
-        if e is not None and self.build_id and e.id not in self.rebuilt and self.other_build(e):
-            self.rebuilt.add(e.id)
-            print(
-                f"fork/dev card: {e.id} 已有的步骤是另一个构建（{self.build_text(self.other_build(e))}）测的，"
-                f"这一行还没测完；整行用现在的构建（{self.build_text(self.build_id)}）重测，不把两个构建混在一次比较里。",
-                file=sys.stderr,
-            )
-            raise RowRebuilt(e.id)
+        if e is not None and self.build_id and owner not in self.rebuilt:
+            other = self.other_build(e) or (self.other_build_id(owner) if owner != e.id else None)
+            if other:
+                self.rebuilt.add(owner)
+                what = "这一行还没测完" if owner == e.id else "这一行的二分还没做完"
+                print(
+                    f"fork/dev card: {owner} 已有的步骤是另一个构建（{self.build_text(other)}）测的，"
+                    f"{what}；整行（连同二分）用现在的构建（{self.build_text(self.build_id)}）重测，"
+                    "不把两个构建混在一次比较里。",
+                    file=sys.stderr,
+                )
+                raise RowRebuilt(owner)
         if self.max_new_steps is not None and self.new_steps >= self.max_new_steps:
             raise Interrupted(f"已执行 {self.new_steps} 个新步骤（--max-new-steps）")
         if est > self.time_left():
@@ -335,10 +354,17 @@ class Session:
 
     def other_build(self, e: C.Experiment) -> str | None:
         """The build id of a recorded step of e that ran on another build than this session's, or None."""
+        return self.other_build_id(e.id)
+
+    def other_build_id(self, eid: str) -> str | None:
         for r in self.j.steps.values():
-            if r.get("experiment") == e.id and r.get("build") not in (None, self.build_id):
+            if r.get("experiment") == eid and r.get("build") not in (None, self.build_id):
                 return r["build"]
         return None
+
+    def owner(self, e: C.Experiment) -> str:
+        """The row a step of e belongs to: e itself, or for a bisection node its all-on row."""
+        return self.parent.get(e.id, e.id)
 
     def build_text(self, bid: str | None) -> str:
         for sx in self.j.data.get("sessions", []):
@@ -352,8 +378,11 @@ class Session:
         return f"构建 {bid}"
 
     def row_build(self, e: C.Experiment) -> str | None:
-        """The build the row is measured on: that of its capture of side A (None for steps of an older card)."""
-        return (self.j.done(f"capture:{e.id}:A") or {}).get("build")
+        """The build the row is measured on: that of its capture of side A (None for steps of an older card); for a
+        bisection node, its row's (a node is compared with the row's own A)."""
+        rid = self.owner(e)
+        r = self.j.done(f"capture:{rid}:A") or self.j.done(f"record:{rid}:0") or {}
+        return r.get("build")
 
     def noise_key(self, g: str, i: int) -> str:
         """The A/A step of group g: a second set under noise:<g>@<build> when the first ran on another build, so
@@ -550,7 +579,7 @@ class Session:
             if self.quick:
                 for e in self.selected:
                     if e.all_on:
-                        self.guard(lambda e: B.bisect(self, e, run=True), e)
+                        self.guard(self.bisect_row, e)
                         self.progress()
             else:
                 self.guard(self.combined, None)
@@ -563,6 +592,9 @@ class Session:
         if any(v == "超出时间预算" for v in self.skipped.values()):
             state = "budget" if state == "done" else state
         return state
+
+    def bisect_row(self, e: C.Experiment) -> dict:
+        return B.bisect(self, e, run=True)
 
     def finish(self, state: str) -> None:
         """Record how the session ended and the prerequisites it found, for `report`."""
@@ -592,10 +624,13 @@ class Session:
                 return
             self.rebuilt.add(e.id)
             self.guard(self.correctness, e)
-            if fn is self.correctness or e.id in self.errors or not self.correct(e)["gate"]:
+            if fn == self.correctness or e.id in self.errors:
                 return
-            self.guard(self.speed, e)
-            if fn is not self.speed:
+            gate = self.correct(e)["gate"]
+            if gate:
+                self.guard(self.speed, e)
+            # the bisection of a row runs after its re-measurement whatever the row's correctness now says
+            if fn != self.speed and (gate or fn == self.bisect_row):
                 self.guard(fn, e)
         except BudgetExceeded:
             pass
@@ -655,7 +690,7 @@ class Session:
             return
         est = self.estimate(e)
         for chk in e.checks:
-            key = self.check_key(chk)
+            key = self.check_step_key(chk, e)
             self.step(key, lambda chk=chk, key=key: self.runner.check(key, e, chk), min(est, 600), e)
         if e.mode != "ab":
             return
@@ -700,6 +735,18 @@ class Session:
         blob = json.dumps({k: chk.get(k) for k in ("cmd", "env", "expect", "reject")}, sort_keys=True)
         return f"check:{chk['name']}:{hashlib.sha1(blob.encode()).hexdigest()[:8]}"
 
+    def check_step_key(self, chk: dict, e: C.Experiment) -> str:
+        """The step of a shared check for row e: check_key(), or check_key()@<build> when the shared step ran on
+        another build than the one e is measured on (its captures' build, or this session's when e is measured anew),
+        so that a row is never gated by a check of another build and the rows of the old build keep theirs."""
+        base = self.check_key(chk)
+        rb = None if self.owner(e) in self.rebuilt else self.row_build(e)
+        target = rb or self.build_id
+        r = self.j.done(base)
+        if target is None or r is None or r.get("build") in (None, target):
+            return base
+        return f"{base}@{target}"
+
     def compare_spec(self, e: C.Experiment):
         cmp = self.cat.workloads[e.workload].get("compare") if e.compare == "inherit" else e.compare
         return cmp or None
@@ -721,7 +768,7 @@ class Session:
             return {"gate": False, "status": p["status"], "why": p.get("why", "")}
         why, status = [], "pass"
         for chk in e.checks:
-            r = self.j.done(self.check_key(chk))
+            r = self.j.done(self.check_step_key(chk, e))
             if r is None:
                 return {"gate": False, "status": "pending", "why": f"检查 {chk['name']} 未运行"}
             if not r.get("ok"):
@@ -992,6 +1039,8 @@ class Session:
                 alpha=self.alpha_of(e),
                 exact=S.deterministic(spec, mn),
                 pool_a=noise[name].get("samples"),
+                failed=len(failed),
+                n_max=self.plan()[-1],
             )
             v.update(
                 kind=spec.get("kind", "info"),

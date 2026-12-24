@@ -101,6 +101,11 @@ def trigger(sess, row: C.Experiment) -> tuple[str | None, str]:
     return None, ""
 
 
+def same_build(r: dict, a: dict) -> bool:
+    """Whether a node's step ran on the build of the row's A capture (steps without a build: an older card)."""
+    return r.get("build") is None or a.get("build") is None or r.get("build") == a.get("build")
+
+
 def _correct(sess, row: C.Experiment, n: C.Experiment, run: bool) -> dict:
     """The node's correctness against the row's A capture (and A2 for series)."""
     a = sess.capture(row, "A")
@@ -111,6 +116,8 @@ def _correct(sess, row: C.Experiment, n: C.Experiment, run: bool) -> dict:
     if run:
         sess.step(key, lambda: sess.runner.run(key, n, n.b, "B", "capture", None), sess.estimate(row), n, spec_b)
     b = sess.done(key, spec_b)
+    if b is not None and not same_build(b, a):
+        b = None  # measured on another build than the row's A: not compared with it
     if b is None:
         return {"gate": False, "status": "pending", "why": "对照运行未完成"}
     if not b.get("ok"):
@@ -132,6 +139,8 @@ def _correct(sess, row: C.Experiment, n: C.Experiment, run: bool) -> dict:
                 spec_c,
             )
         r = sess.done(k2, spec_c)
+        if r is not None and not same_build(r, a):
+            r = None
         if r is None:
             return {"gate": False, "status": "pending", "why": "输出比较未运行"}
         identical, detail = bool(r.get("ok")), (r.get("output_tail") or "")[-400:]
@@ -146,6 +155,7 @@ def _correct(sess, row: C.Experiment, n: C.Experiment, run: bool) -> dict:
 
 def _evaluate(sess, row: C.Experiment, subset: list, speed: bool, run: bool, role: str) -> dict:
     n = node(row, subset)
+    sess.parent[n.id] = row.id  # the node is part of the row: the row's build, the row's re-measurement
     a = sess.bisect_alpha(row, len(subset), role)
     sess.node_alpha[n.id] = min(a, sess.node_alpha.get(n.id, a))  # a set measured twice keeps the stricter level
     out = {
@@ -265,6 +275,25 @@ def bisect(sess, row: C.Experiment, run: bool) -> dict:
         return out
     speed = kind == "speed"
     names = {v.name: v for v in row.profile_vars}
+    out["build"] = sess.row_build(row)
+    if speed and len(row.profile_vars) >= 2:
+        # A deterministic count (the KV capacity) is judged by the exact test, whose smallest p at the last look of the
+        # plan may be above the level of every node: such a bisection could never find anything, so it runs nothing.
+        an = sess.analyse(row)
+        reach = sess.exact_reach(row)
+        k = len(row.profile_vars)
+        level = sess.bisect_alpha(row, k - k // 2, "half")  # the largest half has the loosest level of the tree
+        if reach is not None and reach > level and not an["failed_runs"] and an["outcome"] != "refuted":
+            out.update(
+                state="done",
+                undecidable=(
+                    f"主指标是确定性的计数，用精确检验判定；每侧测满 {sess.plan()[-1]} 次时 p 最小是 {reach:.2g}，"
+                    f"二分里最宽的一层也要 ≤ {level:.2g}：哪一半都判不出，所以不二分，也不花运行次数"
+                ),
+                alpha_half=level,
+            )
+            out["culprit_topics"], out["pair_topics"] = [], []
+            return out
     try:
         frontier = [list(row.profile_vars)]
         complete = True

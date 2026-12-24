@@ -23,8 +23,11 @@ Rules (also written in fork/docs/card.md):
   (p = 1/3) never decide; the A/A samples of the same baseline count as A samples (p = 1 when one of them is not
   on A's side of B). For any other metric (a sampled memory peak, a quantised timing) equal samples on each side say
   nothing about the spread, so the comparison stays undecided and the plan may add runs.
-- Fewer samples than the session's repeats on either side (a series that stopped at a failed run):
-  undecided, whatever the numbers say.
+- Fewer samples than the session's repeats on either side, or any failed run in the series (a series that
+  stopped at a failed run, also after a look that added runs): undecided, whatever the numbers say.
+- A deterministic count whose exact test cannot reach alpha even at the last look of the plan (n_max: separation_p of
+  n_max a side, the A/A samples included, is larger than alpha) is undecided and marked unreachable: more runs
+  cannot decide it, so the plan adds none (wants_more).
 A difference inside the noise is never called a gain, and neither is one the test cannot tell from noise.
 """
 
@@ -201,7 +204,7 @@ def wants_more(v: dict, n: int, n_max: int) -> bool:
     stays undecided whatever the next runs say, so it gets none."""
     if n >= n_max or v.get("verdict") != "undecided" or v.get("floor") is None:
         return False
-    if "gain" not in v or not finite(v["gain"]) or v.get("short"):
+    if "gain" not in v or not finite(v["gain"]) or v.get("short") or v.get("unreachable"):
         return False
     if abs(v["gain"]) <= v["floor"]:
         return False
@@ -221,6 +224,8 @@ def verdict(
     alpha: float | None = None,
     exact: bool = False,
     pool_a: list[float] | None = None,
+    failed: int = 0,
+    n_max: int | None = None,
 ) -> dict:
     """min_n: samples each side needs before better or worse can be said (the session passes its repeats).
 
@@ -230,6 +235,12 @@ def verdict(
     alpha: the two-sided level of the test (the session's test_alpha()); DEFAULT_ALPHA when None.
     With one sample per side nothing can be said, so a series that stopped early (a failed run) must not
     decide anything.
+
+    failed: failed runs of the series. Any of them makes the comparison undecided (the series stopped there, and a
+    crash says nothing about the speed of the runs that finished).
+
+    n_max: the samples per side at the last look of the plan. A deterministic count that the exact test could not
+    decide even there is marked unreachable (see the module text).
     """
     alpha = DEFAULT_ALPHA if alpha is None else alpha
     sa, sb = summary(a), summary(b)
@@ -254,6 +265,14 @@ def verdict(
         return out
     good = d if better == "higher" else -d
     out["gain"] = good
+    if failed:
+        out.update(
+            verdict="undecided",
+            why=f"速度运行失败 {failed} 次：这一串在失败处停下，不判定",
+            short=True,
+            failed=failed,
+        )
+        return out
     if floor is None:
         out.update(verdict="undecided", why="没有噪声底")
         return out
@@ -271,6 +290,18 @@ def verdict(
         )
         return out
     out["p"] = w["p"]
+    if w["df"] is None and n_max is not None and w["p"] > alpha:
+        reach = separation_p(n_max + len(clean(pool_a or [])), n_max)
+        if reach > alpha:
+            out.update(
+                verdict="undecided",
+                unreachable=True,
+                why=(
+                    f"{good:+.2%} 超出噪声底，但这个计数的精确检验即使测满计划的每侧 {n_max} 次，"
+                    f"p 最小也只有 {reach:.2g}，达不到 ≤ {alpha:.2g}：这一层的检验判不出，不再加测"
+                ),
+            )
+            return out
     if finite(w["t"]):
         out["t"] = w["t"]
     same_way = (w["diff"] > 0) == (d > 0) and w["diff"] != 0
