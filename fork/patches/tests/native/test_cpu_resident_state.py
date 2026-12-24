@@ -51,6 +51,7 @@ HOST_CHECK_NAMES = [
     "resident_state_steps_equal_serial_fp32_master_bf16_grads",
     "resident_state_steps_equal_serial_fp32_master_fp32_grads",
     "resident_state_steps_equal_serial_with_every_block_resident",
+    "resident_state_more_than_ten_blocks_step_every_resident_slot_once",
     "resident_state_a_resume_uploads_the_loaded_moments",
     "resident_state_nothing_fits_leaves_every_slot_on_the_host",
     "resident_state_only_the_owning_optimizer_skips_its_slots",
@@ -259,6 +260,8 @@ MUTANTS = {
     "no_download": (CORE, "        download_locked(*r, r->m == data, r->v == data);", "        (void)data;"),
     # a resume's moments reach the device
     "no_reupload_after_load": (CORE, "        r->needs_upload = true;", "        (void)r;"),
+    # the plan lists the resident slots by block, not in slot order (sorted names put blocks[10] before blocks[1])
+    "slots_in_slot_order": (CORE, "    // plan.slots stays grouped by block", "    std::sort(plan.slots.begin(), plan.slots.end());\n    // plan.slots stays grouped by block"),
     # start_step leaves the resident slots out (otherwise they take two steps)
     "slot_stepped_twice": (SLOT, "            if (cpu_resident_state::owns_slot(&checkpoint, name)) continue;", ""),
     # gather_block's copy is ordered after the block's kernel

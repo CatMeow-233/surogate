@@ -322,7 +322,7 @@ struct Run {
 // wait_master_for_copy in forward order, then wait_master for the rest), and each master is compared right after its
 // wait. Returns "" or what differed.
 std::string run_steps(ETensorDType master, ETensorDType grad, int layers, const Run& run, int* resident_out = nullptr,
-                      HostDevice** device_out = nullptr) {
+                      HostDevice** device_out = nullptr, int* kernels_out = nullptr) {
     Model md = make_model(master, grad, layers, 11);
     Model ref = make_model(master, grad, layers, 11);
     ck::CpuAdamWCheckpoint cp;
@@ -411,11 +411,13 @@ std::string run_steps(ETensorDType master, ETensorDType grad, int layers, const 
     }
     if (resident_out) *resident_out = rs::resident_layers();
     if (device_out) *device_out = device;
+    if (kernels_out) *kernels_out = device ? device->kernels : 0;
     return why;
 }
 
-std::size_t block_bytes(ETensorDType master, ETensorDType grad, int layer) {
-    Model md = make_model(master, grad, layer + 1, 11);
+// Block `layer`'s device bytes in a model of `layers` blocks (the sizes follow the sorted name order; 0: layer + 1).
+std::size_t block_bytes(ETensorDType master, ETensorDType grad, int layer, int layers = 0) {
+    Model md = make_model(master, grad, layers > 0 ? layers : layer + 1, 11);
     std::size_t b = 0;
     for (const auto& name : md.names)
         if (rs::block_layer(name) == layer) b += rs::slot_bytes(md.sizes[name]);
@@ -608,6 +610,27 @@ int run_checks() {
         const std::string why = run_steps(ETensorDType::BF16, ETensorDType::BF16, 4, run, &resident);
         if (!why.empty()) return why;
         return resident == 4 ? std::string() : "resident " + std::to_string(resident);
+    });
+
+    check("resident_state_more_than_ten_blocks_step_every_resident_slot_once", [] {
+        // 24 blocks in DslParamStore's sorted name order (blocks[0], blocks[10], ..., blocks[19], blocks[1], ...): 12 and
+        // then all 24 resident. Every resident slot is launched once a step, and the masters and moments equal the serial
+        // loop's bit for bit (a block left unlaunched keeps its old master and moments).
+        for (int want : {12, 24}) {
+            Run run;
+            for (int l = 0; l < want; ++l)
+                run.free_for_blocks += block_bytes(ETensorDType::BF16, ETensorDType::BF16, l, 24);
+            run.free_for_blocks += 16;
+            int resident = -1;
+            int kernels = -1;
+            const std::string why =
+                run_steps(ETensorDType::BF16, ETensorDType::BF16, 24, run, &resident, nullptr, &kernels);
+            if (!why.empty()) return std::to_string(want) + " resident: " + why;
+            if (resident != want) return "resident " + std::to_string(resident) + ", expected " + std::to_string(want);
+            if (kernels != run.steps * 4 * want)
+                return "kernels " + std::to_string(kernels) + ", expected " + std::to_string(run.steps * 4 * want);
+        }
+        return std::string();
     });
 
     check("resident_state_a_resume_uploads_the_loaded_moments", [] {

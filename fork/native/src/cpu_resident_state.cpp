@@ -116,7 +116,9 @@ Plan plan_layers(const std::vector<SlotInfo>& slots,
         plan.slots.insert(plan.slots.end(), idx.begin(), idx.end());
         ++plan.layers;
     }
-    std::sort(plan.slots.begin(), plan.slots.end());
+    // plan.slots stays grouped by block in ascending block order (slot order within a block): T21's slot order follows
+    // the sorted names (blocks[0], blocks[10], ..., blocks[1], ...), and launch() records block l's event after the
+    // run of slots of block l, so a slot-ordered list would leave blocks 1-9 unlaunched once more than ten are resident.
     return plan;
 }
 
@@ -428,6 +430,7 @@ void step(Holder& holder,
         }
         r.needs_upload = false;
     }
+    // r.slots is grouped by block in ascending order (plan_layers); the check below throws rather than skip a block.
     std::size_t i = 0;
     for (int l = 0; l < r.layers; ++l) {
         for (; i < r.slots.size() && r.slots[i].layer == l; ++i) {
@@ -442,6 +445,7 @@ void step(Holder& holder,
         }
         r.device->end_layer(l);
     }
+    if (i != r.slots.size()) throw std::logic_error("cpu_resident_state: the resident slots are not grouped by block");
     r.launched = true;
     r.m_device_newer = true;
     r.v_device_newer = true;

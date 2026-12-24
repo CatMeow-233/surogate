@@ -5080,7 +5080,7 @@ expect = [{ metric = "step_ms", min_ratio = 1.03 }]
 refute = [{ metric = "step_ms", verdict = "worse" }]
 pass = "integration-tests '[resident-state]' 通过；两侧每步 loss 与梯度范数逐位相同（FP32 NaN 的 payload 除外）；B 的步时间短约 0.4 s（估计 7.27 → 6.84 s at 180 TF、8.13 → 7.71 s at 150 TF，9 块常驻，约 6%）。日志的 T138 行写出常驻的块数与空闲显存，用它们重跑 model.py。A 侧放不下时把 per_device_train_batch_size 降到 4，两侧同样。"
 refute_text = "逐位不同（loss、梯度范数，或 save_steps: 10 时第 10 步 checkpoint 中权重与矩分片的 sha256）就否定 T138。B 不比 A 快 3% 以上：设备 kernel 读写映射主机内存太慢（nsys 中每块的 kernel 应短于一层前向），或与前向争 SM 让前向 GEMM 变慢；B 更慢就否定。"
-reads_text = "nsys：T138 的 stream 上每块一组 kernel，块 l 的 kernel 结束早于前向第 l 层的 gather；最后一个反向 kernel 到下一步第一个前向 kernel 的空隙应比 A 短：人工。"
+reads_text = "nsys：T138 的 stream 上每块一组 kernel，块 l 的 kernel 结束早于前向第 l 层的 gather；最后一个反向 kernel 到下一步第一个前向 kernel 的空隙应比 A 短；与 T138 的 kernel 重叠的前向第 0..k−1 层的 GEMM 不应比 A 的同一层明显变长（kernel 的块与它们共用 SM）：人工。"
 priority = 3
 est_s = 900
 
@@ -5105,7 +5105,7 @@ expect = [{ metric = "step_ms", min_ratio = 1.03 }]
 refute = [{ metric = "step_ms", verdict = "worse" }]
 pass = "integration-tests '[resident-state]' 通过；两侧每步 loss 与梯度范数逐位相同（FP32 NaN 的 payload 除外）；B 的步时间短约 0.3–0.6 s（估计 3.92 → 3.49 s at 180 TF、4.40 → 4.11 s at 150 TF，24 块常驻，约 7–11%）。日志的 T138 行写出常驻的块数与空闲显存，用它们重跑 model.py。A 侧放不下时把 per_device_train_batch_size 降到 4，两侧同样。"
 refute_text = "逐位不同（loss、梯度范数，或 save_steps: 10 时第 10 步 checkpoint 中权重与矩分片的 sha256）就否定 T138。B 不比 A 快 3% 以上：设备 kernel 读写映射主机内存太慢（nsys 中每块的 kernel 应短于一层前向），或与前向争 SM 让前向 GEMM 变慢；B 更慢就否定。"
-reads_text = "nsys：T138 的 stream 上每块一组 kernel，块 l 的 kernel 结束早于前向第 l 层的 gather；最后一个反向 kernel 到下一步第一个前向 kernel 的空隙应比 A 短：人工。"
+reads_text = "nsys：T138 的 stream 上每块一组 kernel，块 l 的 kernel 结束早于前向第 l 层的 gather；最后一个反向 kernel 到下一步第一个前向 kernel 的空隙应比 A 短；与 T138 的 kernel 重叠的前向第 0..k−1 层的 GEMM 不应比 A 的同一层明显变长（kernel 的块与它们共用 SM）：人工。"
 priority = 3
 est_s = 600
 

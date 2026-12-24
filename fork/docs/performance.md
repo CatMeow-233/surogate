@@ -3290,7 +3290,7 @@ T38 的 8-bit 状态（10.25 B/参数）时：8B GA=4 基线 8.61 s，T121+T122+
 ### 做了什么
 
 1. 计划：第一个流水的优化器步（`step_cpu_streaming` 的 T122 分支，此时已经跑过一次前向与反向，`cudaMemGetInfo` 看得到各 arena）里，`plan_layers` 从块 0 开始依次取块，条件是块的每个张量都是受支持的 dtype 组合（FP32 master + FP32 或 BF16 梯度、BF16 master + BF16 梯度，即上游三个 FP32 矩分支），矩（每张量两个 FP32 数组，各按 256 B 对齐）放得进“空闲 − 余量”，且没超过 N。第一个不满足的块结束选择：只有前向顺序的前缀能缩短主机队列的前端。选中的块的矩先从主机数组拷上卡（第一步是零，续训时是读进来的值），之后卡上的副本是最新的。
-2. 每一步：`step_resident`（`cpu_step_slot.cpp`）在 `start_step` 之前运行。它先按 `start_step` 的检查核对每个槽（大小、dtype 组合）；然后在 MainStream 上记一个事件，在自己的 stream 上等它，按块的顺序给每个常驻张量发一个 kernel，每块之后记一个事件。kernel 经 `cudaHostAllocMapped` 的映射指针读主机的梯度与 master（cpu_training 的 master 与主机梯度都是这样分配的），读写卡上的矩，把新 master 写回主机的 pinned master。之后 `start_step` 跳过这些槽（`owns_slot`，按优化器的 checkpoint 对象区分，避免同名的探测训练器混淆），其余照 T122 进 worker。
+2. 每一步：`step_resident`（`cpu_step_slot.cpp`）在 `start_step` 之前运行。它先按 `start_step` 的检查核对每个槽（大小、dtype 组合）；然后在 MainStream 上记一个事件，在自己的 stream 上等它，按块的顺序（块 0、1、2、……；不是 T21 的槽顺序，那是排序后的名字，`blocks[10]` 排在 `blocks[1]` 之前）给每个常驻张量发一个 kernel，每块之后记一个事件。kernel 的网格最多 32 个块、每块 256 线程（RTX 5090 有 170 个 SM）。kernel 经 `cudaHostAllocMapped` 的映射指针读主机的梯度与 master（cpu_training 的 master 与主机梯度都是这样分配的），读写卡上的矩，把新 master 写回主机的 pinned master。之后 `start_step` 跳过这些槽（`owns_slot`，按优化器的 checkpoint 对象区分，避免同名的探测训练器混淆），其余照 T122 进 worker。
 3. 读者：主机上的 master 仍是所有人读的那一份。`gather_block` 的 T122 那一行改调 `wait_master_for_copy(master, stream)`：T122 的任务照旧在主机上等，常驻块只让拷贝的 stream 等这块的事件（rank 线程不阻塞；stream 正在被捕获时改为主机等）。其他主机读者（`get_master`、权重的 `iterate_tensors`、`synchronize_master`……）经 `wait_master` 在主机上等这块的事件；每个 drain（`start_micro_step`、`offload_non_block_grads`、`wait_all_offloads`、T21 的容器）等 T138 的 stream。这些都是 T122 已经调用的入口，T138 只是在 `cpu_step_pipeline` 里登记了外部等待（`set_external_waits`）。下一步反向里块 l 梯度的 D2H 排在块 l 的前向之后，而前向等过 kernel。
 4. checkpoint：T21 的 `MomentContainer::iterate_tensors` 在交出张量之前先把常驻槽的矩从卡上拷回它的主机数组（`moments_to_host`）；`begin_load`/`finish_load` 先拷回、再把主机数组标成较新的一份，下一步重新上传。一个槽后来与计划不符（大小或 dtype 变了）时，矩先拷回主机、释放显存，这个优化器之后全部走主机，`start_step` 抛出上游的错误、留下上游的前缀。
 
@@ -3322,7 +3322,7 @@ kernel 对每个元素做 `adamw_elem`：上游 `cpu_adamw.cpp` 三个循环的�
 | 4B，150 TF，65 GB/s | 4.40 s | 4.11 s（−0.29 s） |
 | 4B，180 TF，DRAM 55 / 75 GB/s | 4.19 / 3.72 s | 3.57 / 3.44 s（−0.62 / −0.28 s） |
 
-GA=4（C8，150 TF）：8B 9.63 → 9.20 s，4B 5.07 → 4.48 s。工作包的估计是 8B −0.34 s、4B −0.57 s（12 B/参数，放得下的参数少些）。8-bit 状态（T38）没有收益（不起作用）。模型没有计入：kernel 读映射主机内存能达到的速率（模型按 PCIe 的满速算）、kernel 与前向共用 SM 时前向是否变慢、实际的空闲显存（决定 k）。
+GA=4（C8，150 TF）：8B 9.63 → 9.20 s，4B 5.07 → 4.48 s。工作包的估计是 8B −0.34 s、4B −0.57 s（12 B/参数，放得下的参数少些）。8-bit 状态（T38）没有收益（不起作用）。模型没有计入：kernel 读映射主机内存能达到的速率（模型按 PCIe 的满速算）、kernel 与前向共用 SM 时前向是否变慢（kernel 的 32 个块在整个受 PCIe 限制的运行期间各占一个 SM 的约 16K 寄存器与 8 个 warp，同时前向在算第 0..k−1 层；模型只计 PCIe 与主机 DRAM，SM 代价按零算）、实际的空闲显存（决定 k）。
 
 ### 在 RTX 5090 上检查（未验证）
 

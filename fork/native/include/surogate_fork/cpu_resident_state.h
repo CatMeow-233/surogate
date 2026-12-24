@@ -126,7 +126,7 @@ inline std::size_t slot_bytes(std::size_t n) {
 struct Plan {
     int layers = 0;          // blocks 0 .. layers-1 are resident
     std::size_t bytes = 0;   // their slot_bytes
-    std::vector<std::size_t> slots;  // indices into the slot list, in slot order
+    std::vector<std::size_t> slots;  // indices into the slot list, by block 0, 1, ... (slot order within a block)
     const char* stop = "";   // why the choice ended (log)
 };
 
