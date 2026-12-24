@@ -3742,7 +3742,7 @@ conflict_history = []
 [[topic]]
 id = "T144"
 title = "serve: the fused Gated DeltaNet prefill split over two value-row strips a head"
-commits = []
+commits = ["deff8428"]
 switch = "SUROGATE_FORK_SERVE_GDN_FUSED_STRIPS=2 (default unset, empty or 1: upstream's fused kernel; any other value throws std::invalid_argument naming the variable at the first chunked prefill; read once per process): wherever the fused route runs (SUROGATE_SERVE_GDN_PREFILL=fused, or upstream's auto rule 2 H_v >= SMs) and 2 H_v <= SMs, chunked/launch.cu launches strips_kernel (fork/native/serve/gdn_fused_strips.cu): 2 CTAs of 4 warps a value head, each owning 64 value rows and recomputing the chunk's T and Q K^T; otherwise upstream's kernel; the staged route ignores the switch; one log line when on; outputs and end state bit-identical to upstream's fused kernel by construction (value rows never mix, T and Q K^T from upstream's own device functions); off until measured, because one warp a sub-partition may hide latency worse than two"
 # Package P12 of the 5090 limit study (idea S3i-D1 with the reviewers' correction: 2 strips x 4 warps, not 4 x 2;
 # 4 x 2 reaches only 2 of 4 sub-partitions a SM and is capped near 1.2x). Extends serve roadmap R19, whose
