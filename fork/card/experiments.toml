@@ -4750,7 +4750,7 @@ primary = "tok_s"
 reads = ["tok_s", "step_ms", "peak_mib"]
 expect = [{ metric = "tok_s", min_ratio = 1.015 }]
 refute = [{ metric = "tok_s", verdict = "worse" }]
-pass = "loss 在 1% 内；tok/s 至少快 1.5%（路线图 #5 的 2k 目标；按字节数估计只省约 0.1–1.3%：4 份 dQ 副本共 138 MB 的清零与转换读取，扣去整数网格的一份、预处理、cap-and-pad 下空的线程块与捕获中的 d_qkv 清零；未测量）。"
+pass = "loss 在 1% 内；tok/s 至少快 1.5%（路线图 #5 的 2k 目标；按字节数估计只省约 0.05–2%：4 份 dQ 副本共 138 MB 的清零与转换读取，扣去整数网格的一份、预处理与 cap-and-pad 下空的线程块；未测量）。"
 refute_text = "变慢：短文档时整数网格的空线程块（cap × T/64 × Hq）比省下的清零更贵；这个负载用 auto（不选它）。"
 priority = 3
 est_s = 400
