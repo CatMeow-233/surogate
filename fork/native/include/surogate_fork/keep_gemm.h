@@ -235,10 +235,24 @@ struct RunFacts {
     bool fp8_delayed_scaling = false;
     bool weight_manager = false;
     bool tiled_mlp = false;
+    /// No LoRA: a full fine-tune allocates its optimizer state (8 B per parameter for AdamW) and the backward arenas
+    /// after the first forward, so slots planned down to the margin before it would leave no room for them.
+    bool full_finetune = false;
 };
 
 inline bool run_allows(const RunFacts& r) {
-    return !r.fp8_or_fp4_forward && !r.fp8_delayed_scaling && !r.weight_manager && !r.tiled_mlp;
+    return !r.fp8_or_fp4_forward && !r.fp8_delayed_scaling && !r.weight_manager && !r.tiled_mlp &&
+           !r.full_finetune;
+}
+
+/// Whether the prepare step before a forward must hand slot `s` (nullptr = none yet) to Book::slot_for_record for
+/// `want` bytes. A block that already fits is left alone, as are refused, poisoned and captured slots:
+/// slot_for_record clears `valid`, and a captured split-attention segment replays its copy without the host record,
+/// so nothing would set it again and every later restore would miss (the outputs silently recomputed).
+template <class SlotT>
+inline bool prepare_needs_block(const SlotT* s, std::size_t want) {
+    if (s == nullptr) return true;
+    return !((s->att && s->att_cap >= want) || s->refused || s->poisoned || s->captured);
 }
 
 /// Slot bytes every live executor of the process keeps (a Store's destructor takes its bytes off). T121 reads it

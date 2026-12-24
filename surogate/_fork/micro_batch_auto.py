@@ -171,6 +171,12 @@ def blockers(config, env: dict | None = None) -> list[str]:
     if keep > 0 and getattr(config, "recompute", True) is not False and int(config.sequence_len or 0) >= keep:
         reasons.append(f"SUROGATE_FORK_KEEP_ATTENTION with rows of {keep} tokens or more and recompute on (T117 keeps "
                        "attention slots down to its margin where the probes' forward would keep none or the same)")
+    # Fork ledger T130: before the first training forward, the probes' warmup included, its slots take free memory
+    # down to its own margin (T100's default); it is on only with LoRA (keep_gemm.h RunFacts::full_finetune).
+    if (env.get("SUROGATE_FORK_KEEP_GEMM", "") in ("1", "on") and getattr(config, "recompute", True) is not False
+            and getattr(config, "lora", False)):
+        reasons.append("SUROGATE_FORK_KEEP_GEMM with LoRA and recompute on (T130 keeps projection outputs down to "
+                       "its margin before the first forward, so every probe would measure that margin)")
     if cpu_grad_resident(config, env):
         reasons.append("cpu_training with SUROGATE_FORK_CPU_GRAD_RESIDENT (T121 sizes its device accumulators from "
                        "the free memory the probes would measure)")

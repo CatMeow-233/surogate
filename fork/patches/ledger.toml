@@ -3755,7 +3755,12 @@ switch = "SUROGATE_FORK_KEEP_GEMM=1|on (default unset, 0 or off: upstream; read 
 # training forward. The slots and their graph rules are T117's Book (eval invalidates; a capture that reaches a record
 # point without recording, including one before the plan exists, poisons the output; a captured block never moves).
 # Off (upstream path): recompute false, sequence chunks, MoE rollout parity, FP8/FP4 forward recipes, FP8 delayed
-# scaling, a weight manager, tiled MLP, matmuls with a bias, separate gate projections, grouped LoRA slices.
+# scaling, a weight manager, tiled MLP, matmuls with a bias, separate gate projections, grouped LoRA slices, and a
+# run without LoRA (one log line): a full fine-tune allocates its optimizer state (8 B per parameter for AdamW) and
+# sizes the backward arenas after the first forward, into the memory the slots fill down to the margin. The prepare
+# pass leaves a fitting block alone (prepare_needs_block): handing it to the Book clears `valid`, and the captured
+# split-attention segments replay their copies without the host record, so every later restore would miss. T100's
+# micro-batch planner keeps the configured split while the switch applies (its probes would measure the margin).
 # Not done from the package: N2's per-layer lean save set for fp8-hybrid (needs the norm and SwiGLU rebuild in the
 # backward, a layer-dependent share policy in the buffer plan before capture, and FP8 recipes; see performance.md).
 # The forward-side copy stays (writing the GEMM straight into the slot needs that share policy). GPU-unverified.
@@ -3771,6 +3776,8 @@ fork_files = [
     "fork/native/include/surogate_fork/keep_gemm.h",
     "fork/native/src/keep_gemm_dispatch.cpp",
     "fork/patches/tests/native/test_keep_gemm.py",
+    "surogate/_fork/micro_batch_auto.py",                # the T130 blocker (shared with T100, T117, T121)
+    "fork/patches/tests/native/test_micro_batch_auto.py",
 ]
-tests = ["fork/patches/tests/native/test_keep_gemm.py"]
+tests = ["fork/patches/tests/native/test_keep_gemm.py", "fork/patches/tests/native/test_micro_batch_auto.py"]
 conflict_history = []

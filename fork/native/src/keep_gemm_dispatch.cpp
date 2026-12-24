@@ -136,6 +136,7 @@ static ka::Route fork_keep_gemm_route(const RuntimeOptions& options,
     r.fp8_delayed_scaling = rs.has_fp8_delayed_scaling();
     r.weight_manager = weight_manager != nullptr;
     r.tiled_mlp = graph != nullptr && !graph->mlp_tile_groups.empty();
+    r.full_finetune = !lora_configured;
     if (!kg::run_allows(r)) return ka::Route::Off;
     ka::RouteInputs in;
     in.min_row_len = 1;
@@ -238,6 +239,16 @@ static void* fork_keep_gemm_alloc(kg::Store& store, int layer, int kind, std::si
 // still record: the Book only refuses to allocate inside a capture, a fitting block is written there and pinned.
 void CompiledExecutor::fork_keep_gemm_prepare(const CompiledGraph& graph, long T) {
     if (!kg::enabled() || mInReplay || capturing(mRunState.MainStream)) return;
+    if (mLoRAConfig == nullptr) {
+        static bool said = false;
+        if (!said) {
+            said = true;
+            std::fprintf(stderr,
+                         "[fork T130] keep GEMM: off in this run: no LoRA (a full fine-tune allocates its optimizer "
+                         "state after the first forward, into the memory the slots would take)\n");
+        }
+        return;
+    }
     if (fork_keep_gemm_route(mOptions, mExecutionRequest, mRecipe, mRunState, mWeightManager, &graph,
                              mLoRAConfig != nullptr, mLoRARunState != nullptr, mRecomputeEnabled, mInReplay,
                              sequence_chunk_active(), T) != ka::Route::Record) {
@@ -253,10 +264,9 @@ void CompiledExecutor::fork_keep_gemm_prepare(const CompiledGraph& graph, long T
         const std::size_t want = ref_bytes(op.outputs[static_cast<std::size_t>(kg::kept_output(f))]);
         if (want == 0) continue;
         const auto& slots = store.book.slots();
-        if (static_cast<std::size_t>(idx) < slots.size()) {
-            const ka::Slot& s = slots[static_cast<std::size_t>(idx)];
-            if ((s.att && s.att_cap >= want) || s.refused || s.poisoned || s.captured) continue;
-        }
+        const ka::Slot* s =
+            static_cast<std::size_t>(idx) < slots.size() ? &slots[static_cast<std::size_t>(idx)] : nullptr;
+        if (!kg::prepare_needs_block(s, want)) continue;
         const int kind = kg::keepable_kind(f);
         const int layer = op.attrs.layer_idx;
         store.book.slot_for_record(idx, want, 0, false,
@@ -265,7 +275,8 @@ void CompiledExecutor::fork_keep_gemm_prepare(const CompiledGraph& graph, long T
 }
 
 void CompiledExecutor::fork_keep_gemm_record(const CompiledOp& op, const Tensor& out) {
-    if (!kg::enabled() || mInReplay) return;
+    // A full fine-tune never keeps a slot (RunFacts::full_finetune): nothing to invalidate or poison.
+    if (!kg::enabled() || mInReplay || mLoRAConfig == nullptr) return;
     const int kind = kg::keepable_kind(op_facts(op));
     if (kind < 0) return;
     const int layer = op.attrs.layer_idx;

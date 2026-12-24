@@ -112,6 +112,7 @@ int main() {
     { auto x = r; x.fp8_delayed_scaling = true; EXPECT(!kg::run_allows(x)); }
     { auto x = r; x.weight_manager = true; EXPECT(!kg::run_allows(x)); }
     { auto x = r; x.tiled_mlp = true; EXPECT(!kg::run_allows(x)); }
+    { auto x = r; x.full_finetune = true; EXPECT(!kg::run_allows(x)); }  // optimizer state comes after the forward
     // T117's route with the switch as minimum row length 1.
     ka::RouteInputs in; in.min_row_len = 1; in.row_len = 1; in.recompute = true; in.training_forward = true;
     EXPECT(ka::route(in) == ka::Route::Record);
@@ -299,6 +300,45 @@ int main() {
             }
         }
         EXPECT(blocks.size() == 9 && b35.poisoned_layers() == 0);
+        // Later steps: the prepare pass runs before every eager forward, then the captured segments replay their
+        // copies without the host record (no slot_for_record, no mark_recorded). Prepare must leave the fitting
+        // blocks alone, or it clears `valid` and every restore misses from here on.
+        for (int step = 2; step < 4; ++step) {
+            for (std::size_t i = 0; i < ops.size(); ++i) {  // prepare: not capturing
+                if (!p35.keeps_slot(slots[i])) continue;
+                const auto& bs = b35.slots();
+                const ka::Slot* s =
+                    static_cast<std::size_t>(slots[i]) < bs.size() ? &bs[static_cast<std::size_t>(slots[i])] : nullptr;
+                EXPECT(s != nullptr && !kg::prepare_needs_block(s, ops[i].bytes));
+                if (kg::prepare_needs_block(s, ops[i].bytes)) b35.slot_for_record(slots[i], ops[i].bytes, 0, false, alloc_tag);
+            }
+            for (std::size_t i = 0; i < ops.size(); ++i) {  // forward: graph replay of the segments, device copy only
+                if (!p35.keeps_slot(slots[i])) continue;
+                *static_cast<char*>(b35.slots()[static_cast<std::size_t>(slots[i])].att) = static_cast<char>(ops[i].tag + step);
+            }
+            for (std::size_t i = ops.size(); i-- > 0;) {  // replay, backward order (a graph replay, no host call)
+                if (slots[i] < 0) continue;
+                const ka::Slot* s = b35.slot_for_restore(slots[i], ops[i].bytes, 0, true);
+                EXPECT(s != nullptr);
+                if (s) EXPECT(*static_cast<const char*>(s->att) == static_cast<char>(ops[i].tag + step));
+            }
+        }
+        EXPECT(blocks.size() == 9 && b35.poisoned_layers() == 0);
+        // A slot not yet allocated, refused, poisoned or captured: prepare hands only the first to the Book.
+        {
+            ka::Slot none_yet, refused, small;
+            refused.refused = true;
+            small.att = blocks[0].data(); small.att_cap = 1;
+            EXPECT(kg::prepare_needs_block<ka::Slot>(nullptr, 8));
+            EXPECT(kg::prepare_needs_block(&none_yet, 8));
+            EXPECT(!kg::prepare_needs_block(&refused, 8));
+            EXPECT(kg::prepare_needs_block(&small, 8));
+            EXPECT(!kg::prepare_needs_block(&small, 1));
+            small.captured = true;
+            EXPECT(!kg::prepare_needs_block(&small, 8));
+            small.captured = false; small.poisoned = true;
+            EXPECT(!kg::prepare_needs_block(&small, 8));
+        }
         // Without the prepare step (the first record inside the segment capture), every output is poisoned.
         ka::Book late;
         for (std::size_t i = 0; i < ops.size(); ++i) {
@@ -445,6 +485,13 @@ def test_prepare_runs_before_the_forward_outside_capture():
     assert "capturing(mRunState.MainStream)) return;" in prep
     assert "!= ka::Route::Record" in prep and "fork_keep_gemm_make_plan(store, graph, T, mRecomputeEnabled)" in prep
     assert "store.book.slot_for_record(idx, want, 0, false," in prep
+    # a fitting block is skipped (the probe's later steps check why), and a full fine-tune is off with one log line
+    assert "if (!kg::prepare_needs_block(s, want)) continue;" in prep
+    assert prep.index("prepare_needs_block") < prep.index("store.book.slot_for_record(")
+    assert prep.index("if (mLoRAConfig == nullptr) {") < prep.index("fork_keep_gemm_make_plan(")
+    assert '"[fork T130] keep GEMM: off in this run: no LoRA' in prep
+    assert "r.full_finetune = !lora_configured;" in d
+    assert "if (!kg::enabled() || mInReplay || mLoRAConfig == nullptr) return;" in d
     # record and restore key the Book by the op's own slot, never by (layer, kind) alone
     rec = d.split("void CompiledExecutor::fork_keep_gemm_record(", 1)[1]
     assert "op_slot(*mForkKeepGemm, mCurrentGraph, op)" in rec
