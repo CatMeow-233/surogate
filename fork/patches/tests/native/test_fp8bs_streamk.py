@@ -152,6 +152,9 @@ def probe(tmp_path_factory):
     ):
         pytest.skip("the known answers are CUTLASS v4.6.1's (csrc/CMakeLists.txt GIT_TAG)")
     binary = tmp_path_factory.mktemp("fp8bs_probe") / "probe"
+    # The toolkit's runtime need not be on the loader's path (CUDA_HOME alone finds nvcc).
+    libs = [d for d in (nvcc.resolve().parent.parent / n for n in ("lib64", "lib")) if (d / "libcudart.so").exists()]
+    rpath = [a for d in libs for a in ("-Xlinker", f"-rpath={d}")]
     # run.sh's command line (the probe compiles upstream's fp8_block_sm120_gemm.cuh, as the serve build does).
     build = subprocess.run(
         [
@@ -173,6 +176,7 @@ def probe(tmp_path_factory):
             str(cutlass / "tools/util/include"),
             str(PROBE),
             "-lcudart",
+            *rpath,
             "-o",
             str(binary),
         ],
