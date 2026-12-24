@@ -43,6 +43,10 @@
 
 namespace ck = surogate_fork::cpu_adamw_checkpoint;
 
+// The on-disk format numbers are part of the checkpoint format: files written so far hold these.
+static_assert(ck::kFormatVersion == 1, "the FP32-moment checkpoint format number changed");
+static_assert(ck::kFormatVersion8 == 2, "the 8-bit checkpoint format number changed");
+
 namespace {
 
 int g_failures = 0;
@@ -570,7 +574,8 @@ int run_checks() {
         checkpoint.initialize(state, model.params(), ck::Codec::kFlash8);
         checkpoint.begin_load();
         load_safetensors(saved.m_file, *checkpoint.momentum(), false);
-        if (checkpoint.momentum()->format() != ck::kFormatVersion8) return std::string("the tag is not 2");
+        // The number itself, not the constant: checkpoints written so far hold 2 (and format 1 the FP32 moments).
+        if (checkpoint.momentum()->format() != 2) return std::string("the tag is not 2");
         return std::string();
     });
 
@@ -626,11 +631,12 @@ int run_checks() {
     });
 
     check("flash8_step_dispatches_by_dtype_to_the_fork_loop", [&] {
-        // One step of the BF16 master and an FP32 master through step_8bit against the fork loop
+        // One step of a BF16 master, an FP32 master and an FP32 master with a BF16 gradient (cpu_training's usual
+        // pairing) through step_8bit against the fork loop
         // (fork/native/src/cpu_adamw8bit.cpp) called directly; test_cpu_adamw8bit_device.py compares that loop with
         // the GPU kernel.
-        std::vector<std::uint16_t> p16(44), g16(44);
-        std::vector<float> p32(16), g32(16);
+        std::vector<std::uint16_t> p16(44), g16(44), gk16(16);
+        std::vector<float> p32(16), g32(16), pk32(16);
         for (std::size_t i = 0; i < 44; ++i) {
             p16[i] = static_cast<std::uint16_t>(0x3c00 + i);  // BF16 values near 0.0078
             g16[i] = static_cast<std::uint16_t>((i % 2 ? 0xbf80 : 0x3f80) + i);
@@ -638,6 +644,8 @@ int run_checks() {
         for (std::size_t i = 0; i < 16; ++i) {
             p32[i] = 0.01f * static_cast<float>(i);
             g32[i] = (i % 3 ? -1.0f : 2.0f) * static_cast<float>(i + 1);
+            pk32[i] = -0.02f * static_cast<float>(i) + 0.5f;
+            gk16[i] = static_cast<std::uint16_t>((i % 2 ? 0x3f00 : 0xbe80) + 3 * i);  // BF16 near +-0.5 and -0.25
         }
         std::vector<float> wide(44);
         Tensor emb = Tensor::from_pointer(reinterpret_cast<std::byte*>(p16.data()),
@@ -656,17 +664,26 @@ int run_checks() {
                                              -1,
                                              ETensorDType::FP32,
                                              std::array<long, 2>{4, 4});
-        const std::vector<ck::Param> params = {{"embedding", &emb}, {"blocks[0].q_weight", &q}};
+        Tensor k = Tensor::from_pointer(reinterpret_cast<std::byte*>(pk32.data()),
+                                        -1,
+                                        ETensorDType::FP32,
+                                        std::array<long, 2>{4, 4});
+        Tensor k_grad = Tensor::from_pointer(reinterpret_cast<std::byte*>(gk16.data()),
+                                             -1,
+                                             ETensorDType::BF16,
+                                             std::array<long, 2>{4, 4});
+        const std::vector<ck::Param> params = {{"embedding", &emb}, {"blocks[0].q_weight", &q}, {"blocks[0].k_weight", &k}};
         optimizers::CPUAdamWState state;
         ck::CpuAdamWCheckpoint checkpoint;
         checkpoint.initialize(state, params, ck::Codec::kFlash8);
         std::vector<std::uint16_t> p16_ref = p16;
-        std::vector<float> p32_ref = p32;
-        std::vector<std::int8_t> m(60);
-        std::vector<std::uint8_t> v(60);
-        std::vector<std::uint16_t> ms(3), vs(3);
+        std::vector<float> p32_ref = p32, pk32_ref = pk32;
+        std::vector<std::int8_t> m(76);
+        std::vector<std::uint8_t> v(76);
+        std::vector<std::uint16_t> ms(4), vs(4);
         surogate_fork::flash8_init({m.data(), v.data(), ms.data(), vs.data()}, 44);
         surogate_fork::flash8_init({m.data() + 44, v.data() + 44, ms.data() + 2, vs.data() + 2}, 16);
+        surogate_fork::flash8_init({m.data() + 60, v.data() + 60, ms.data() + 3, vs.data() + 3}, 16);
         const float bc1 = 1.0f - std::pow(0.9f, 1.0f), bc2 = 1.0f - std::pow(0.999f, 1.0f);
         const surogate_fork::Flash8Step s{1e-3f, 0.9f, 0.999f, bc1, bc2, 1e-8f, 0.1f, 0.5f};
         surogate_fork::flash8_step_bf16_param(p16_ref.data(),
@@ -679,12 +696,22 @@ int run_checks() {
                                        {m.data() + 44, v.data() + 44, ms.data() + 2, vs.data() + 2},
                                        16,
                                        s);
+        surogate_fork::flash8_step_bf16_grad(pk32_ref.data(),
+                                             gk16.data(),
+                                             {m.data() + 60, v.data() + 60, ms.data() + 3, vs.data() + 3},
+                                             16,
+                                             s);
         checkpoint.step_8bit(checkpoint.slots()[0], emb, emb_grad, 1e-3f, 0.9f, 0.999f, 1, 1e-8f, 0.1f, 0.5f);
         checkpoint.step_8bit(checkpoint.slots()[1], q, q_grad, 1e-3f, 0.9f, 0.999f, 1, 1e-8f, 0.1f, 0.5f);
+        checkpoint.step_8bit(checkpoint.slots()[2], k, k_grad, 1e-3f, 0.9f, 0.999f, 1, 1e-8f, 0.1f, 0.5f);
         if (p16 != p16_ref) return std::string("BF16 master differs from the fork loop's");
         if (std::memcmp(p32.data(), p32_ref.data(), 16 * sizeof(float)) != 0) {
             return std::string("FP32 master differs from the fork loop's");
         }
+        if (std::memcmp(pk32.data(), pk32_ref.data(), 16 * sizeof(float)) != 0) {
+            return std::string("FP32 master with a BF16 gradient differs from the fork loop's");
+        }
+        if (pk32[3] == -0.06f + 0.5f) return std::string("no update of the FP32 master with a BF16 gradient");
         const auto& st = checkpoint.flash8_moments();
         if (st.m != m || st.v != v || st.m_scales != ms || st.v_scales != vs) return std::string("state differs");
         if (p16 == std::vector<std::uint16_t>(p16.size(), 0) || p32[5] == 0.05f) return std::string("no update");

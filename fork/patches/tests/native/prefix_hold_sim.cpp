@@ -112,6 +112,8 @@ static void unit_tests() {
     CHECK(ph::leader_fits(2, 1, 4, 10, 90, 100));
     CHECK(!ph::leader_fits(2, 1, 4, 11, 90, 100));
     CHECK(!ph::leader_fits(0, 0, 4, 101, 0, 100));
+    CHECK(ph::leader_fits(0, 0, 4, 100, 0, 100));    // a prefix of exactly the budget fits
+    CHECK(ph::leader_fits(0, 0, 4, 60, 40, 100));    // so does one that fills the budget beside the captures
     CHECK(!ph::leader_fits(0, 0, 4, 0, 0, 100));
     // page_budget.
     CHECK(ph::page_budget(1000, nullptr) == 125);
@@ -312,6 +314,24 @@ static void cache_view_tests() {
                              64, settings) == 0);
         CHECK(open2.size() == 1);
         CHECK(ph::newest_id(queued, 0, id_of) == 6 && ph::newest_id(queued, 9, id_of) == 9);
+        // The threshold is ceil(min_tokens / page) whole pages, on both sides of a page boundary: an arrival
+        // sharing exactly two pages elects at 128 tokens (two pages), not at 129 (three).
+        const std::vector<Q> two{{5, {1, 2, 9}}};
+        for (const std::uint32_t min_tokens : {64U, 128U, 129U, 192U}) {
+            const std::string raw = std::to_string(min_tokens);
+            const auto s = ph::parse("1", raw.c_str(), nullptr, nullptr);
+            std::vector<ph::OpenLane> lane{{3, 1, prompt}};
+            plans.clear();
+            const bool expect = min_tokens <= 128;
+            CHECK(ph::elect_late(lane, two, 0, hashes_of, id_of, plan, 64, s) == (expect ? 1U : 0U));
+            CHECK(plans.size() == (expect ? 1U : 0U) && lane.size() == (expect ? 0U : 1U));
+            if (expect && !plans.empty()) {
+                CHECK(plans[0].first == 3 && plans[0].second.pages == 2 && plans[0].second.followers == 1);
+            }
+            // leader_for at admission: the same threshold over the queue behind the leader.
+            const auto choice = ph::leader_for(prompt, 1, two, hashes_of, id_of, 64, s);
+            CHECK(choice.pages == (expect ? 2U : 0U) && choice.followers == (expect ? 1U : 0U));
+        }
     }
 }
 

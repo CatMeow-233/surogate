@@ -76,7 +76,8 @@ void DslGradStore::fork_init_streaming() {
     (void)surogate_fork::nonblock_reuse::mode();  // T92: a wrong value fails here too, on any number of GPUs
     // Both need one GPU: the per-layer NCCL reduce (reduce_layer_grads) and ZeRO keep upstream's path.
     if (mConfig.num_shards != 1) return;
-    if (surogate_fork::cpu_norm_partials::enabled() && !mForkNormPartials) {
+    if (surogate_fork::cpu_norm_partials::should_build(surogate_fork::cpu_norm_partials::enabled(),
+                                                       mForkNormPartials != nullptr)) {
         mForkNormPartials = std::make_shared<surogate_fork::cpu_norm_partials::NormPartials>(this);
         for (std::size_t layer = 0; layer < mLayerGradNames.size(); ++layer) {
             std::vector<std::pair<std::string, Tensor>> host;
@@ -107,17 +108,14 @@ void DslGradStore::fork_plan_resident(int total_steps) {
     if (!rg::should_plan(mForkResidentState, mode.enabled, mConfig.num_shards, total_steps)) return;
     mForkResidentState.planned = true;
     const std::size_t layers = mLayerGradNames.size();
-    std::vector<std::size_t> bytes(layers, 0);
-    std::vector<bool> eligible(layers, true);
-    for (std::size_t l = 0; l < layers; ++l) {
-        for (const auto& name : mLayerGradNames[l]) {
-            auto it = mGrads.find(name);
-            if (it == mGrads.end()) continue;
-            const Tensor& g = it->second;
-            if (g.DType != ETensorDType::BF16 && g.DType != ETensorDType::FP32) eligible[l] = false;
-            bytes[l] += surogate_fork::cpu_grad_resident::aligned_bytes(g.bytes());
-        }
-    }
+    std::vector<std::size_t> bytes;
+    std::vector<bool> eligible;
+    rg::layer_plan_inputs(
+        mLayerGradNames,
+        mGrads,
+        [](const Tensor& g) { return g.DType == ETensorDType::BF16 || g.DType == ETensorDType::FP32; },
+        bytes,
+        eligible);
     std::size_t free_bytes = 0;
     std::size_t total_bytes = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
@@ -215,11 +213,8 @@ void DslGradStore::fork_after_final_host_write(int layer_idx, GradBufferSlot& sl
 void DslGradStore::fork_flush_resident(cudaStream_t stream) {
     if (!mForkResidentState.flush_pending) return;
     // `stream` already waits for every pending copy-stream event, so the accumulators hold this step's sum.
-    std::vector<rg::Entry> all;
-    for (std::size_t layer = 0; layer < mForkResident.size(); ++layer) {
-        const auto e = resident_entries(mLayerGradNames[layer], mGrads, mForkResident[layer], mCpuGrads);
-        all.insert(all.end(), e.begin(), e.end());
-    }
+    const std::vector<rg::Entry> all = rg::all_entries(
+        mLayerGradNames, mGrads, mForkResident, mCpuGrads, [](const Tensor& g) { return g.DType == ETensorDType::BF16; });
     rg::flush(mForkResidentState, all, [&](void* host, const void* acc, std::size_t bytes) {
         CUDA_CHECK(cudaMemcpyAsync(host, acc, bytes, cudaMemcpyDeviceToHost, stream));
     });

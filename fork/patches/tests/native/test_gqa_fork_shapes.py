@@ -11,7 +11,9 @@ and the fork header, with host stubs for the dtype enum and the block mask, and 
 on. So these tests check the routing production compiles, not a copy of it: the registry carries the shapes, the
 switch off leaves every shape as it was before (32q8 and 40q8 on the generic kernel and the KV geometry's prompt
 dispatch, the multi-head shape refused because its KV pair is withheld), on accepts the multi-head shape, sends a
-BF16 or e4m3 cache to the registered kernels and keeps int8 on the generic kernel, and no other shape moves. The GPU half (kernels, numerics, speed) is
+BF16 or e4m3 cache to the registered kernels and keeps int8 on the generic kernel, and no other shape moves; the
+KV-pair withholding itself (gqa_kv_pair_registered_without_fork, gqa_fork_kv_pair_withheld) runs over every registered
+pair and its neighbours with the switch off and on, so only (128, 32) is withheld and only with the switch off. The GPU half (kernels, numerics, speed) is
 sinfer_gqa_fork_shapes_test (fork/native/tests/test-fork-gqa-shapes.cpp), upstream's sinfer_gqa_attention_test run
 with the switch on as well, and the bench in fork/docs/performance.md; the last tests here pin their wiring.
 """
@@ -53,6 +55,9 @@ REFUSED = [(96, 16, 8), (128, 32, 6)]
 #: An unregistered query group over the KV pair only the fork's multi-head shape carries: it follows that pair's
 #: acceptance (refused with the switch off, the generic route with it on).
 FORK_KV_PAIR = [(128, 64, 32)]
+#: (head dim, KV heads) pairs no registered shape carries, next to registered ones: another KV count at a registered
+#: width, a registered KV count at another width, and the fork's KV count at the other widths.
+KV_PAIR_EXTRAS_LIST = [(128, 64), (128, 1), (96, 8), (64, 2), (256, 32), (512, 32), (64, 32), (128, 6)]
 
 
 def definition(path: Path, signature: str) -> str:
@@ -85,6 +90,7 @@ def probe_source() -> str:
     generic = definition(WRAPPER, r"bool generic_takes\(")
     shapes = UPSTREAM_REGISTERED + UNREGISTERED + REFUSED + FORK_KV_PAIR + list(FORK_SHAPES.values())
     rows = ", ".join("{%d, %d, %d}" % shape for shape in shapes)
+    KV_PAIR_EXTRAS = ", ".join("{%d, %d}" % pair for pair in KV_PAIR_EXTRAS_LIST)  # noqa: N806
     return f"""
 // Host stand-ins for the CUDA qualifiers the registry header puts on one device helper.
 #define __device__
@@ -134,6 +140,18 @@ int run() {{
     // The append kernels dispatch on (head dim, KV heads) and take the first registered match.
     gqa_dispatch_kv_geometry(128, 8, []<typename G>() {{ std::printf("append 128 8 %d\\n", G::QHeads); }});
     std::printf("enabled %d\\n", surogate_fork::gqa_fork_shapes_enabled() ? 1 : 0);
+    // The fork's KV-pair withholding, over every registered (head dim, KV heads) pair and pairs next to them.
+    auto kvpair = [](long dim, long kv) {{
+        std::printf("kvpair %ld %ld registered=%d upstream=%d withheld=%d\\n", dim, kv,
+                    gqa_kv_shape_is_registered(dim, kv) ? 1 : 0,
+                    surogate_fork::gqa_kv_pair_registered_without_fork(dim, kv) ? 1 : 0,
+                    surogate_fork::gqa_fork_kv_pair_withheld(dim, kv) ? 1 : 0);
+    }};
+#define SINFER_PROBE_KV_PAIR(Name) kvpair(Name::HeadDim, Name::KVHeads);
+    SINFER_GQA_FOR_EACH_GEOMETRY(SINFER_PROBE_KV_PAIR)
+#undef SINFER_PROBE_KV_PAIR
+    const long kv_pair_extras[][2] = {{{KV_PAIR_EXTRAS}}};
+    for (const auto& extra : kv_pair_extras) kvpair(extra[0], extra[1]);
     const int shapes[][3] = {{{rows}}};
     const DType dtypes[] = {{DType::BF16, DType::FP8_E4M3FN, DType::I8}};
     const char* names[] = {{"BF16", "FP8_E4M3FN", "I8"}};
@@ -241,6 +259,32 @@ def test_with_the_switch_off_the_fork_shapes_keep_their_old_routes(probe, switch
         for dtype in DTYPES:
             row = table[(*shape, dtype)]
             assert not row["accepted"] and not row["kv_accepted"], (shape, dtype, row)
+
+
+def kv_pairs(lines: list[str]) -> dict[tuple[int, int], dict[str, bool]]:
+    table = {}
+    for line in lines:
+        if line.startswith("kvpair "):
+            _, dim, kv, *fields = line.split()
+            table[(int(dim), int(kv))] = {k: v == "1" for k, v in (f.split("=") for f in fields)}
+    return table
+
+
+@pytest.mark.parametrize("switch", [None, "1"])
+def test_only_the_fork_only_kv_pair_is_withheld_and_only_with_the_switch_off(probe, switch):
+    # gqa_kv_pair_registered_without_fork and gqa_fork_kv_pair_withheld, run over the real registry: every pair an
+    # upstream shape carries is upstream's and never withheld; (128, 32), carried only by Gqa128_32q32, is not
+    # upstream's and is withheld exactly when the switch is off; a pair no shape carries is neither.
+    lines = run_probe(probe, switch)
+    registry = [tuple(map(int, line.split()[2:])) for line in lines if line.startswith("registry ")]
+    upstream = {(dim, kv) for dim, q, kv in registry if (dim, q, kv) not in FORK_SHAPES.values()}
+    assert (256, 64) in upstream and (128, 16) in upstream and (128, 32) not in upstream
+    table = kv_pairs(lines)
+    assert set(table) == {(dim, kv) for dim, _, kv in registry} | set(KV_PAIR_EXTRAS_LIST)
+    for pair, row in table.items():
+        assert row["registered"] == (pair in {(dim, kv) for dim, _, kv in registry}), (pair, row)
+        assert row["upstream"] == (pair in upstream), (pair, row)
+        assert row["withheld"] == (switch is None and pair == (128, 32)), (pair, row)
 
 
 def test_with_the_switch_on_bf16_and_e4m3_take_the_registered_route_and_int8_does_not(probe):

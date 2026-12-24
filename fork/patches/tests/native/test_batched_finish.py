@@ -2,7 +2,8 @@
 
 With SUROGATE_FORK_SERVE_BATCHED_FINISH=1 the executor hands every staged prompt whose last chunk has run to
 Program::finish_staged_prompts, which samples the first token of those that qualify in one head pass when at least
-two do. The probe compiles the fork header and checks the eligibility rule over every input and the switch; the
+two do. The probe compiles the fork header and checks the eligibility rule over every input and the switch, and the
+layout of the step's row buffer (configs, positions, tokens, log-probabilities: offsets and size per capacity); the
 pins check the premises the batched step relies on (a mixed round never samples, the zero-suffix step is one head
 column, the sampler's draw is keyed by seed, position and purpose, not by row) and that the twinned bookkeeping is
 still upstream's (digests of the upstream bodies; when one changes, compare the twin in
@@ -171,8 +172,29 @@ def test_program_calls_the_tested_host_half():
         ".round = runtime::GeneratedRound{.tokens = token, .logprobs = logprob},",
     ):
         assert statement in body, statement
+    # The row buffer: allocated and sliced by the layout the probe checks (layout_tests), nothing hand-computed.
+    for statement in (
+        "const surogate_fork::batched_finish::RowLayout layout = surogate_fork::batched_finish::row_layout(capacity, "
+        "kConfig); if (surogate_fork::batched_finish::rows_need_allocation(static_cast<bool>(batched_finish_rows), "
+        "batched_finish_row_capacity, capacity)) { void* memory = nullptr; if (cudaMalloc(&memory, layout.bytes) "
+        "!= cudaSuccess) {",
+        "batched_finish_row_capacity = capacity;",
+        "auto* configs = reinterpret_cast<ops::SamplingConfig*>(base + layout.configs);",
+        "auto* positions_ptr = reinterpret_cast<std::int32_t*>(base + layout.positions);",
+        "auto* tokens_ptr = reinterpret_cast<std::int32_t*>(base + layout.tokens);",
+        "auto* logprob_ptr = reinterpret_cast<float*>(base + layout.logprobs);",
+        # the copies back read n rows of each region
+        "CUDA_CHECK(cudaMemcpyAsync(batched_finish_host_tokens.data(), tokens_ptr, finished.size() * sizeof(TokenId), "
+        "cudaMemcpyDeviceToHost, device.stream));",
+        "CUDA_CHECK(cudaMemcpyAsync(batched_finish_host_logprobs.data(), logprob_ptr, finished.size() * sizeof(float), "
+        "cudaMemcpyDeviceToHost, device.stream));",
+        "batched_finish_host_tokens.resize(finished.size()); batched_finish_host_logprobs.resize(finished.size());",
+    ):
+        assert statement in body, statement
+    assert "capacity *" not in body.replace("finished.size() *", "") and "* capacity" not in body
     # The gathered rows feed the head, the sampler and the copies back, n of them.
     assert "Tensor hidden = io.ordinary->hidden.slice(1, 0, n);" in body
+    assert "Tensor logits = io.ordinary->logits.slice(1, 0, n);" in body
     assert "Tensor positions(positions_ptr, DType::I32, {n});" in body
     assert "const auto n = static_cast<std::int32_t>(finished.size());" in body
     # No second path: no hand-written gather or per-row result left in the program.

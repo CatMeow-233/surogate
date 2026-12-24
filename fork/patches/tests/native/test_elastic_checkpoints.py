@@ -294,6 +294,11 @@ int main() {
         planes = projected;
         g_free -= projected;
         CHECK(ec::derived_outstanding(0) == 0 && grant_all(true) == 1);
+        // Planes partly derived: the reserve is what is still to come.
+        planes = projected / 3;
+        CHECK(ec::derived_outstanding(0) == projected - projected / 3);
+        planes = projected - 1;
+        CHECK(ec::derived_outstanding(0) == 1);
         // Planes past the projection saturate at zero; a projection of zero is no reserve at all.
         planes = projected + 64 * MiB;
         CHECK(ec::derived_outstanding(0) == 0);
