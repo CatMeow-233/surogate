@@ -276,6 +276,42 @@ def test_a_row_judged_only_by_a_refute_rule_cannot_confirm_on_its_primary_alone(
         assert S.apply_rule(e.expect[0], None, good["b"], {"verdict": "undecided"}) is None  # A missing: not confirmed
 
 
+# Rows whose one user comes from a matrix axis (users = "{u}" with u = 1, 2, 8, ...): the primary metric cannot
+# change with the axis. They are of priority 4 to 6, in neither the quick session nor the first full one.
+WINDOW_COUNT_ROWS = ("P0-3-", "P0-5-u1", "R4-")
+
+
+def test_one_user_serve_rows_are_not_judged_on_a_throughput_counted_in_whole_requests(tmp_path):
+    """serve_http_bench's decode_tok_s is completion tokens of the requests that END inside the window / window_s:
+    every request has output_tokens tokens, so the reading moves in steps of output_tokens / window_s (128 / 45 s =
+    2.8 tok/s, 3.4 % of the 27B GGUF row). With one user a run's count changes only when its speed crosses a step,
+    each side mostly repeats one value and no test is possible. Those rows are judged on the server's per-request
+    rate (serve_tok_s from requests.jsonl), which is not on a grid; decode_tok_s stays a read for BENCHMARKS.md."""
+    cat = C.load(CARD / "experiments.toml")
+    ms = cat.workloads["serve-board"]["metrics"]
+    assert ms["serve_tok_s"]["reader"] == "jsonl" and ms["serve_tok_s"]["better"] == "higher"
+    one_user = []
+    for e in cat.experiments:
+        if e.workload != "serve-board" or e.mode != "ab" or C.merged_vars(cat, e).get("users") != "1":
+            continue
+        one_user.append(e.id)
+        if e.id.startswith(WINDOW_COUNT_ROWS):
+            continue
+        assert e.primary != "decode_tok_s", e.id
+        assert all(r["metric"] != "decode_tok_s" for r in e.expect + e.refute), e.id
+        assert "decode_tok_s" in e.reads, e.id
+    for eid in ("ALL-gguf-27b-mtp1", "ALL-gguf-9b-mtp1", "ALL-nvfp4-27b-mtp1", "ALL-ring-06b", "T58-d1-m1"):
+        assert eid in one_user and cat.experiment(eid).primary == "serve_tok_s", eid
+    # the reader: completion tokens over the requests' total seconds, the first two (warm-up) requests left out
+    rows = [{"event": "request_start"}] + [
+        {"event": "request_done", "result": {"completion_tokens": 128}, "timings_seconds": {"total": t}}
+        for t in (9.0, 9.0, 1.0, 1.0, 2.0)
+    ]
+    (tmp_path / "requests.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    spec = {**ms["serve_tok_s"], "file": str(tmp_path / "requests.jsonl")}
+    assert RD.read(tmp_path, spec, {}) == pytest.approx(3 * 128 / 4.0)
+
+
 def test_priority_one_is_the_first_session_in_the_documented_order():
     """Priority 1 runs in catalog order: the 27B one-user rows, then serving memory at 128 lanes, then training."""
     cat = C.load(CARD / "experiments.toml")
@@ -400,12 +436,13 @@ def test_passing_switches_are_measured_with_abba_and_a_noise_floor(full_run):
     good = exp(res, "good")
     assert good["correctness"]["status"] == "pass" and good["correctness"]["identical"] is True
     m = good["speed"]["metrics"]["tok_s"]
-    assert m["verdict"] == "better" and m["a"]["n"] == 3 and m["b"]["n"] == 3
+    # the first look (three a side) only screens: a clear gain is decided at the next look, five a side
+    assert m["verdict"] == "better" and m["a"]["n"] == 5 and m["b"]["n"] == 5
     assert m["floor_source"] == "A/A" and m["floor"] >= 0.01
     assert m["a"]["median"] == pytest.approx(10000, rel=0.02)  # the leaked CARD_TEST_GOOD=1 did not reach A
     steps = json.loads((out / "state.json").read_text(encoding="utf-8"))["steps"]
     sides = [k.split(":")[3] for k in steps if k.startswith("speed:good:")]
-    assert sides == ["A", "B", "B", "A", "A", "B"]
+    assert sides == ["A", "B", "B", "A", "A", "B", "B", "A", "A", "B"]
     assert any(k.startswith("warm:good:") for k in steps)
 
 

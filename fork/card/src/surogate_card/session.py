@@ -1057,17 +1057,42 @@ class Session:
             out[name]["samples"] = a1 + a2
         return out
 
+    def planned_runs(self, items: list[tuple[str, dict]], prefix: str) -> tuple[list[dict], int]:
+        """The runs of a series up to its last complete look of the plan, and how many later runs are left out.
+
+        speed() judges a series only after a look of the plan (stats.plan: n runs a side, the first 2n steps of the
+        A B B A order). A session stopped inside a round (time budget, Ctrl-C, kill -9, power cut) leaves runs of a
+        look that was never completed; judged with them the series would decide at a look the plan does not budget
+        for (3 or 5 runs a side in a quick session, an extra share of alpha). So those runs wait until the round is
+        complete. A series with a failed run, or with fewer runs than the first look, is returned whole: it is
+        undecided anyway (stats.verdict)."""
+        runs = [r for _, r in items]
+        index = {}
+        for k, r in items:
+            head = k[len(prefix) :].split(":", 1)[0]
+            if not head.isdigit():
+                return runs, 0
+            index[int(head)] = r
+        if any(not r.get("ok") for r in runs):
+            return runs, 0
+        done = [n for n in self.plan() if all(i in index for i in range(2 * n))]
+        if not done:
+            return runs, 0
+        keep = [r for i, r in sorted(index.items()) if i < 2 * done[-1]]
+        return keep, len(runs) - len(keep)
+
     def analyse(self, e: C.Experiment, runs_prefix: str | None = None, g: str | None = None) -> dict:
         prefix = runs_prefix or f"speed:{e.id}:"
         want = {"A": self.spec(e, e.a), "B": self.spec(e, e.b)}
         rb = self.row_build(e)  # one comparison, one build: runs of another build are left out
-        runs = [
-            r
+        items = [
+            (k, r)
             for k, r in self.j.steps.items()
             if k.startswith(prefix)
             and r.get("spec") == want.get(r.get("side"))
             and (rb is None or r.get("build") in (None, rb))
         ]
+        runs, partial = self.planned_runs(items, prefix)
         ok_runs = [r for r in runs if r.get("ok")]
         failed = [r for r in runs if not r.get("ok")]
         specs = self.metric_specs(e)
@@ -1102,6 +1127,12 @@ class Session:
                 floor_source=floor_src,
                 label=spec.get("label", name),
             )
+            if partial:
+                v["why"] = (
+                    f"{v.get('why', '')}（另有 {partial} 次运行属于没测完的一轮，不计入：只在计划的轮次判定，"
+                    "续跑时补齐这一轮）"
+                )
+                v["partial_runs"] = partial
             metrics[name] = v
         contended = sum(1 for r in ok_runs if r.get("contended"))
         rules = []
@@ -1144,6 +1175,7 @@ class Session:
             "metrics": metrics,
             "runs": len(runs),
             "failed_runs": len(failed),
+            "partial_runs": partial,
             "contended_runs": contended,
             "rules": rules,
             "outcome": outcome,

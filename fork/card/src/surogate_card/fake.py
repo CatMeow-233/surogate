@@ -359,12 +359,16 @@ def serve(args: list[str]) -> int:
     log = arg(args, "--request-log-jsonl")
     if log:
         acc = value("acceptance", prof)
+        # the per-request rate (serve_tok_s) is the client's decode_tok_s of the same run (same draw)
+        total = 128 / value("decode_tok_s", prof)
         with open(log, "w", encoding="utf-8") as fh:
-            for _ in range(4):
+            for _ in range(6):
                 fh.write(
                     json.dumps(
                         {
                             "event": "request_done",
+                            "result": {"completion_tokens": 128},
+                            "timings_seconds": {"total": total},
                             "speculative": {"drafted_tokens": 1000, "accepted_tokens": round(1000 * acc)},
                         }
                     )

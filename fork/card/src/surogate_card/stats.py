@@ -20,8 +20,8 @@ Rules (also written in fork/docs/card.md):
   same way as d. Otherwise: undecided. The session sets alpha so that the chance of a false "better" (or
   "worse") in a session stays below its stated family rate: alpha = family_alpha / (rows * deciding looks)
   (Bonferroni over the rows of the session and over the looks of the sequential plan that decide, see plan() and
-  decision_looks(): a look of two runs a side only decides whether to add runs). Two sides without any spread
-  can be tested only for a metric declared deterministic (min_noise = 0 or deterministic = true: counts such as
+  decision_looks(): a look of fewer than DECIDE_N = 4 runs a side only decides whether to add runs). Two sides
+  without any spread can be tested only for a metric declared deterministic (min_noise = 0 or deterministic = true: counts such as
   the KV capacity), and then by the exact permutation test of complete separation: p = 2 / C(nA + nB, nB), which holds whatever the noise
   (a count that follows free device memory and sometimes moves by a page included), so two runs a side
   (p = 1/3) never decide; the A/A samples of the same baseline count as A samples (p = 1 when one of them is not
@@ -273,9 +273,13 @@ def plan(n0: int, looks: int, step: int = 2) -> list[int]:
 
 # The fewest runs a side at which a look of the plan decides. With two a side the t test has one or two degrees of
 # freedom: it can hardly decide anything at the session's levels (a critical t of 25 or more), and the
-# Satterthwaite df is far too liberal there (worst at spread ratios of 50 to 300), so such a look only decides
-# whether to add runs (wants_more) and gets no share of the level.
-DECIDE_N = 3
+# Satterthwaite df is far too liberal there (worst at spread ratios of 50 to 300). With three a side (the first look
+# of a full session) the calibrated factor is small (k = 0.21 at alpha 0.0026: an effective level of about 5e-4 with
+# 2 to 4 df), so that look decides only gains of 10 % or more, which the next look decides as well; its share of
+# alpha is worth more on the later looks (simulated, full session at 1 % noise: a true 2 % gain found in 42 % of rows
+# instead of 35 %, 2 % noise and +5 %: 68 % instead of 61 %, the same runs per row). So a look of fewer than four
+# runs a side only decides whether to add runs (wants_more) and gets no share of the level.
+DECIDE_N = 4
 
 
 def decision_looks(plan_: list[int]) -> list[int]:

@@ -166,7 +166,6 @@ def test_the_simulated_false_positive_rate_is_small_and_stated(tmp_path):
     assert "python3 -m surogate_card.simulate" in text and "误判" in text
 
 
-
 def test_the_t_test_keeps_its_level_when_only_the_spread_changes():
     """A switch that adds jitter but does not move the mean. With the Welch-Satterthwaite df at the level itself
     the test is liberal (about 2 alpha at 4 runs a side and the worst spread ratio, about 7); at the calibrated
@@ -210,11 +209,56 @@ def test_the_calibration_table_is_what_the_quadrature_gives():
         assert S.K_TABLE[n][i] == SIM._round_down(k * S.K_MARGIN), (n, i, k)
         mid = math.sqrt(S.K_ALPHAS[i] * S.K_ALPHAS[i + 1])
         assert S.k_factor(mid, n) <= SIM.calibrate(mid, n), (n, mid)
-    # a look of two runs a side decides nothing when the plan goes further
-    assert S.decision_looks([2, 4, 6]) == [4, 6] and S.decision_looks([3, 5, 7]) == [3, 5, 7]
-    assert S.decision_looks([2]) == [2]
+    # a look of two or three runs a side decides nothing when the plan goes further: the full session's first look
+    # (three a side) only screens, like the quick session's first look (two a side)
+    assert S.decision_looks([2, 4, 6]) == [4, 6] and S.decision_looks([3, 5, 7]) == [5, 7]
+    assert S.decision_looks([2]) == [2] and S.decision_looks([3]) == [3] and S.decision_looks([4, 6]) == [4, 6]
     v = S.verdict([100.0, 100.1], [140.0, 140.1], "higher", 0.01, alpha=0.004, n_max=6)
     assert v["verdict"] == "undecided" and v.get("screen") and S.wants_more(v, 2, 6), v
+    v = S.verdict([100.0, 100.1, 100.05], [140.0, 140.1, 140.05], "higher", 0.01, alpha=0.004, n_max=7)
+    assert v["verdict"] == "undecided" and v.get("screen") and S.wants_more(v, 3, 7), v
+    v = S.verdict([100.0, 100.1, 100.05], [140.0, 140.1, 140.05], "higher", 0.01, alpha=0.004, n_max=3)
+    assert v["verdict"] == "better", v  # a plan of one look decides at its only look
+
+
+def test_a_round_stopped_halfway_is_not_judged_until_it_is_complete(tmp_path):
+    """A quick row stopped inside its third A B B A round (five runs a side recorded: budget, Ctrl-C, kill -9) is
+    judged at its last complete look (four a side), never at five, a look the plan gives no share of alpha; the
+    resumed session completes the round, and the verdict is then taken at six a side."""
+    import random
+
+    defaults = {"quick_repeats": 2, "looks": 3, "family_alpha": 0.10, "min_noise": 0.01}
+    path = tmp_path / "sim.toml"
+    path.write_text(SIM.catalog_text(1, defaults), encoding="utf-8")
+    cat = C.load(path)
+    ctx = X.Context(root=SIM.HERE, out=tmp_path, gpu="", dry_run=False, fake_profile=None, inputs={})
+    for seed in range(40):  # the first seed whose row wants a third round (the stop needs one)
+        rnd = random.Random(seed)
+        runner = SIM._Runner(
+            lambda eid, b, env=None, rnd=rnd: 1000.0 * (1.02 if b else 1.0) * (1 + 0.01 * rnd.gauss(0, 1))
+        )
+        j = SIM._Journal(tmp_path / f"j{seed}")
+        sx = SS.Session(cat, ctx, j, quick=True, ids=["r0"], max_new_steps=10)
+        sx.runner = runner
+        try:
+            sx.speed(sx.selected[0])
+        except SS.Interrupted:
+            break
+    else:
+        raise AssertionError("no seed reached the third round")
+    e = sx.selected[0]
+    an = sx.analyse(e)
+    m = an["metrics"]["m"]
+    assert m["a"]["n"] == 4 and m["b"]["n"] == 4 and an["partial_runs"] == 2 and an["runs"] == 8, m
+    assert "没测完的一轮" in m["why"], m["why"]
+    resumed = SS.Session(cat, ctx, j, quick=True, ids=["r0"])
+    resumed.runner = runner
+    calls = runner.calls
+    resumed.speed(e)
+    an = resumed.analyse(e)
+    m = an["metrics"]["m"]
+    assert m["a"]["n"] == 6 and m["b"]["n"] == 6 and an["partial_runs"] == 0 and "没测完" not in m["why"], m
+    assert runner.calls == calls + 2  # only the two missing runs of the round
 
 
 def test_a_noisier_b_side_without_a_mean_change_stays_within_the_stated_rate(tmp_path):
@@ -265,14 +309,26 @@ def test_a_row_bad_only_by_one_crashed_b_run_is_not_called_worse_or_slower(tmp_p
     assert an["failed_runs"] == 1 and an["metrics"]["m"]["verdict"] == "undecided"
     b = B.bisect(s, e, run=True)
     assert b["row_bad"] and b["row_crashed"] and b["unexplained"], b
-    row = {"id": e.id, "switches": [{"name": v.name, "topic": v.topic, "value": v.value} for v in e.profile_vars],
-           "bisect": b, "state": "crashed"}
+    row = {
+        "id": e.id,
+        "switches": [{"name": v.name, "topic": v.topic, "value": v.value} for v in e.profile_vars],
+        "bisect": b,
+        "state": "crashed",
+    }
     text = V.bisect_view(row)["next"]
     assert "判为更差，但" not in text and "变慢" not in text and "失败" in text, text
     # the all-on tally of the same row: its own state, not counted as worse
-    x = {"id": e.id, "mode": "ab", "class": "identical", "primary": "m", "all_on": True, "model": "m0",
-         "speed": {"metrics": {"m": an["metrics"]["m"]}, "runs": an["runs"], "failed_runs": 1, "errors": ["crash"]},
-         "correctness": {"status": "pass", "gate": True, "identical": True}, "switches": row["switches"]}
+    x = {
+        "id": e.id,
+        "mode": "ab",
+        "class": "identical",
+        "primary": "m",
+        "all_on": True,
+        "model": "m0",
+        "speed": {"metrics": {"m": an["metrics"]["m"]}, "runs": an["runs"], "failed_runs": 1, "errors": ["crash"]},
+        "correctness": {"status": "pass", "gate": True, "identical": True},
+        "switches": row["switches"],
+    }
     res = {"experiments": [x], "repeats": 2, "quick": True, "bisections": [b]}
     ao = V.all_on(res)
     assert ao["rows"][0]["state"] == "crashed"
@@ -326,6 +382,7 @@ def test_a_refute_bound_crossed_by_the_medians_alone_does_not_refute(tmp_path):
     assert not S.refute_tested({"metric": "m", "max_ratio": 1.05}, {"better": "higher", "verdict": "undecided"})
     assert not S.refute_tested({"metric": "m", "max_ratio": 1.05}, {"better": "higher", "verdict": "worse"})
     assert S.refute_tested({"metric": "t", "min_ratio": 1.03}, {"better": "lower", "verdict": "worse"})
+
 
 # -- the bisection of a one-switch row (X5-3) ----------------------------------------------------------------
 def test_a_lone_switch_that_is_only_not_better_is_not_named_the_cause(tmp_path):
@@ -961,7 +1018,6 @@ def test_report_of_a_directory_without_a_session_writes_nothing(tmp_path, capsys
     assert not (root / "build" / "card" / "run").exists()
 
 
-
 # -- review CARD-r4 ------------------------------------------------------------------------------------------------
 def _comparable(res: dict) -> dict:
     """results.json without what differs between two writes of the same journal: the time it was written and the
@@ -1037,14 +1093,29 @@ def test_report_without_options_rewrites_the_dry_run_it_judged(tmp_path, capsys)
     does not create build/card/dry-run."""
     root = tmp_path / "root"
     run = root / "build" / "card" / "run"
-    code = cli.main(["--root", str(root), "--catalog", str(ROOT / "fork/card/experiments.toml"), "run", "--dry-run",
-                     "--ids", "T31-0.6b-bf16", "--out", str(run), "--gpu", ""])
+    code = cli.main(
+        [
+            "--root",
+            str(root),
+            "--catalog",
+            str(ROOT / "fork/card/experiments.toml"),
+            "run",
+            "--dry-run",
+            "--ids",
+            "T31-0.6b-bf16",
+            "--out",
+            str(run),
+            "--gpu",
+            "",
+        ]
+    )
     assert code == 0
     (run / "index.html").unlink()
     capsys.readouterr()
     assert cli.main(["--root", str(root), "--catalog", str(ROOT / "fork/card/experiments.toml"), "report"]) == 0
     assert (run / "index.html").exists()
     assert not (root / "build" / "card" / "dry-run").exists()
+
 
 # -- review CARD-r2 ------------------------------------------------------------------------------------------------
 def test_a_count_that_sometimes_moves_by_a_page_is_rarely_called_better(tmp_path):
@@ -1369,7 +1440,14 @@ def test_a_series_with_a_crashed_run_after_the_first_look_is_never_a_gain():
         def run(self, key, e, side, side_name, purpose, extra_env=None, timeout=None, profile=None):
             self.calls += 1
             if purpose == "speed" and key == f"speed:{e.id}:5:B":
-                return {"ok": False, "side": side_name, "purpose": purpose, "error": "B crashed", "values": {}, "dir": ""}
+                return {
+                    "ok": False,
+                    "side": side_name,
+                    "purpose": purpose,
+                    "error": "B crashed",
+                    "values": {},
+                    "dir": "",
+                }
             v = 1000.0 * (1.05 if side_name == "B" else 1.0) * (1 + 0.01 * rnd.gauss(0, 1))
             return {"ok": True, "side": side_name, "purpose": purpose, "values": {"m": v}, "dir": ""}
 
@@ -1386,12 +1464,27 @@ def test_a_series_with_a_crashed_run_after_the_first_look_is_never_a_gain():
         assert m["verdict"] == "undecided" and "速度运行失败" in m["why"], m["why"]
     assert crashed >= 30  # the second look was reached often enough to test it
     # a results.json of the old code (a crashed series judged better) is not headlined either
-    better = {"verdict": "better", "gain": 0.06, "better": "higher", "kind": "speed", "label": "m", "unit": "",
-              "a": {"n": 3, "median": 1000.0, "min": 990.0, "max": 1010.0},
-              "b": {"n": 2, "median": 1060.0, "min": 1050.0, "max": 1070.0}}
-    x = {"id": "ALL-r0", "mode": "ab", "class": "identical", "primary": "m", "all_on": True, "model": "m0",
-         "speed": {"metrics": {"m": better}, "runs": 6, "failed_runs": 1, "errors": ["B crashed"]},
-         "correctness": {"status": "pass", "gate": True, "identical": True}, "switches": [{"name": "SIM_0"}]}
+    better = {
+        "verdict": "better",
+        "gain": 0.06,
+        "better": "higher",
+        "kind": "speed",
+        "label": "m",
+        "unit": "",
+        "a": {"n": 3, "median": 1000.0, "min": 990.0, "max": 1010.0},
+        "b": {"n": 2, "median": 1060.0, "min": 1050.0, "max": 1070.0},
+    }
+    x = {
+        "id": "ALL-r0",
+        "mode": "ab",
+        "class": "identical",
+        "primary": "m",
+        "all_on": True,
+        "model": "m0",
+        "speed": {"metrics": {"m": better}, "runs": 6, "failed_runs": 1, "errors": ["B crashed"]},
+        "correctness": {"status": "pass", "gate": True, "identical": True},
+        "switches": [{"name": "SIM_0"}],
+    }
     res = {"experiments": [x], "repeats": 2, "quick": True}
     assert V.is_all_on(x)
     ao = V.all_on(res)
@@ -1439,8 +1532,20 @@ def test_a_bisection_never_explains_a_row_of_another_build(tmp_path, monkeypatch
 
     def quick(*extra):
         return cli.main(
-            ["--root", str(ROOT), "run", "--quick", "--dry-run", "--out", str(out), "--gpu", "", "--ids", "ALL-cpu-8b",
-             *extra]
+            [
+                "--root",
+                str(ROOT),
+                "run",
+                "--quick",
+                "--dry-run",
+                "--out",
+                str(out),
+                "--gpu",
+                "",
+                "--ids",
+                "ALL-cpu-8b",
+                *extra,
+            ]
         )
 
     assert quick("--max-new-steps", "3") == 3
@@ -1454,7 +1559,9 @@ def test_a_bisection_never_explains_a_row_of_another_build(tmp_path, monkeypatch
     fake.write_text(text.replace(crash, crash.replace('"1"', '"fixed"')), encoding="utf-8")
     real_identity = M.build_identity
     monkeypatch.setattr(
-        M, "build_identity", lambda runner, env: {**real_identity(runner, env), "git_head": "f" * 40, "id": "newbuild0000"}
+        M,
+        "build_identity",
+        lambda runner, env: {**real_identity(runner, env), "git_head": "f" * 40, "id": "newbuild0000"},
     )
     assert quick("--fake-profile", str(fake)) == 0
     res = results(out)
@@ -1494,7 +1601,9 @@ checks = [{{ name = "shared", cmd = ["{{tool.py}}", "-c", "print(1)"] }}]
     old = json.loads((out / "state.json").read_text(encoding="utf-8"))["sessions"][0]["build"]["id"]
     real_identity = M.build_identity
     monkeypatch.setattr(
-        M, "build_identity", lambda runner, env: {**real_identity(runner, env), "git_head": "f" * 40, "id": "newbuild0000"}
+        M,
+        "build_identity",
+        lambda runner, env: {**real_identity(runner, env), "git_head": "f" * 40, "id": "newbuild0000"},
     )
     assert real(cat, out, "--inputs", str(inp), "--ids", "c2") == 0
     st = json.loads((out / "state.json").read_text(encoding="utf-8"))["steps"]
