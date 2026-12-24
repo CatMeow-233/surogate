@@ -322,6 +322,7 @@ void CompiledExecutor::dispatch_matmul_swiglu(const CompiledOp& op, const module
         }
         (*mForwardPlan)[static_cast<std::size_t>(op.attrs.layer_idx)].mlp_up = plan;
     }
+    fork_keep_gemm_record(op, up_out);  // fork ledger T130: no-op unless switched on
 }
 
 void CompiledExecutor::dispatch_matmul_swiglu_backward(const CompiledOp& op, const modules::BackwardHook* hook) {

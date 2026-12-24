@@ -3729,3 +3729,41 @@ fork_files = [
 ]
 tests = ["fork/patches/tests/native/test_prompt_tile_order.py"]
 conflict_history = []
+
+[[topic]]
+id = "T130"
+title = "recompute replay: the qkv, attention-output and gate/up projection outputs kept from the forward"
+commits = []
+switch = "SUROGATE_FORK_KEEP_GEMM=1|on (default unset, 0 or off: upstream; read once per process, any other value throws std::invalid_argument naming the variable at the first matmul); SUROGATE_FORK_KEEP_GEMM_MARGIN_MIB (default max(2 GiB, 6% of the card); not a number of MiB: throws). Bit-identical where the replay reproduces the forward's GEMM outputs (the recompute contract T117 also relies on): the kept bytes are what the replay's GEMMs and LoRA slices would compute. Costs the kept outputs (Qwen3-0.6B at one 32k row: 64 MiB att_out, 256 MiB qkv, 384 MiB gate/up per layer) and one device copy each per micro-step, so it stays off by default until measured. BF16 forward only"
+# Package P04 (ideas N3i-1, N2i-1). Under recompute qkv, att_out and the fused gate/up output `up` are share_policy
+# when_recomputed (attention.py, mlp.py, pinned), so replay_layer_forward reruns three of a dense layer's four frozen
+# GEMMs (T31 drops the dead down GEMM): 2.31e13 FLOP per 32k row for Qwen3-0.6B (estimate). With the switch, the
+# first eager training forward plans the kept set (surogate_fork/keep_gemm.h: greedy by FLOP per byte = 2 x
+# in_features / element size, ties by layer then projection; budget = free - margin - T117's slots when T117 can
+# keep them): for Qwen3-0.6B at 16.75 GiB, att_out on all 28 layers and qkv + gate/up on layers 0-23, 88% of the
+# replay GEMM FLOP. dispatch_matmul and dispatch_matmul_swiglu copy the planned output (after the LoRA slices) into
+# a per-(layer, projection) slot; replay_layer_forward calls fork_keep_gemm_restore before each op, which stores a
+# tensor on the slot's block as the op's output (zero-copy) and rebinds the block-activation slot as dispatch_matmul
+# does; for the fused matmul+SwiGLU it also rebuilds the activation with dispatch_matmul_swiglu's swiglu_forward
+# call. The replay's persist pass skips tensors on a slot (fork_keep_gemm_owns): the slot is written only by the next
+# training forward. The slots and their graph rules are T117's Book (eval invalidates; a capture that reaches a record
+# point without recording, including one before the plan exists, poisons the output; a captured block never moves).
+# Off (upstream path): recompute false, sequence chunks, MoE rollout parity, FP8/FP4 forward recipes, FP8 delayed
+# scaling, a weight manager, tiled MLP, matmuls with a bias, separate gate projections, grouped LoRA slices.
+# Not done from the package: N2's per-layer lean save set for fp8-hybrid (needs the norm and SwiGLU rebuild in the
+# backward, a layer-dependent share policy in the buffer plan before capture, and FP8 recipes; see performance.md).
+# The forward-side copy stays (writing the GEMM straight into the slot needs that share policy). GPU-unverified.
+files = [
+    "csrc/src/runtime/ops/matmul.cpp",                   # the record call after the LoRA slices (shared with T4, T34-T37, T113, T114)
+    "csrc/src/runtime/ops/matmul_swiglu.cpp",            # the record call at the end (shared with T27)
+    "csrc/src/runtime/executor/compiled_ops_execute.cpp", # the restore call in the replay loop and the persist skip (shared with T31)
+    "csrc/src/runtime/executor/compiled_ops.h",          # a forward declaration, the store member and three members (shared with T34, T36, T37, T102, T117)
+]
+fork_files = [
+    "fork/native/cmake/fork_native.cmake",
+    "fork/native/include/surogate_fork/keep_gemm.h",
+    "fork/native/src/keep_gemm_dispatch.cpp",
+    "fork/patches/tests/native/test_keep_gemm.py",
+]
+tests = ["fork/patches/tests/native/test_keep_gemm.py"]
+conflict_history = []

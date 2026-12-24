@@ -43,6 +43,7 @@
 | [宽采样行的有界 top-128 与证书](#宽采样行的有界-top-128-与证书ledger-t127) | T127 |
 | [不截断采样行拆到多个 CTA](#不截断采样行拆到多个-ctaledger-t128) | T128 |
 | [prompt 注意力的 tile 从最长的开始](#prompt-注意力的-tile-从最长的开始ledger-t129) | T129 |
+| [回放直接用前向保留的 qkv、注意力输出投影与 gate/up](#回放直接用前向保留的-qkv注意力输出投影与-gateupledger-t130) | T130 |
 
 尚未实现的改进项、要先在 5090 上跑的零代码实验和研究中发现的缺陷见[性能路线图](perf-roadmap/README.md)（2026 年 10 月无 GPU 的效率研究，按收益排序，标出各项在本分支的状态）。
 
@@ -3269,3 +3270,50 @@ done; done
 ```
 
 确认：ctest 通过；d128-h32-kv8 与 d256-h16-kv2（尾部模型都估计为 0.77 倍）在 2,048 个新 token、无缓存时 kernel 时间至少快 5%（路线图的成功标准），缓存 2,048 的续写块不变慢；贪心输出逐字相同。否定：无缓存时快不到 2%，或续写块变慢超出噪声。
+
+## 回放直接用前向保留的 qkv、注意力输出投影与 gate/up（ledger T130）
+
+ledger T130，开关 `SUROGATE_FORK_KEEP_GEMM=1`（也认 `on`），默认不设（`0`、`off` 同样是关，上游的路径；每个进程读一次；别的取值在第一个 matmul 处抛出 `std::invalid_argument`，消息里写出变量名）。余量 `SUROGATE_FORK_KEEP_GEMM_MARGIN_MIB`，默认 max(2 GiB, 卡的 6%)（T93、T117 的规则），不是 MiB 整数时同样抛出。来源：性能分析的工作包 P04（想法 N3i-1，以及 N2i-1 的一部分，见下面“没有做的部分”）。
+
+### 做什么，为什么
+
+重计算开启时，`qkv`、`att_out` 与融合 gate/up 的输出 `up` 的共享策略是 `when_recomputed`（`surogate/dsl/modules/attention.py`、`mlp.py`，测试 pin 住），所以 `replay_layer_forward` 在每层反向之前重跑稠密层四个冻结 GEMM 中的三个（T31 已经去掉了没人读的 down GEMM），连同它们的 LoRA 前向。Qwen3-0.6B 一行 32k：2 × 12.58M 参数 × 28 层 × 32,768 token = 2.31e13 FLOP/行（估计）。T117 只保留注意力输出与 LSE，T31 只去掉死的 GEMM，这三个 GEMM 的输出是活的，两者都不处理。
+
+开关打开时，第一次不在捕获中的训练前向先定一个保留计划（`fork/native/include/surogate_fork/keep_gemm.h`）：前向图中每个可以保留的 matmul（普通的 qkv、att_out、up matmul，以及生产融合 `matmul_swiglu` 的 `up` 输出）是一个候选，按“每保留一字节省下的 GEMM FLOP”（2 × 输入特征数 ÷ 元素字节）从大到小贪心地放进预算，相同时按层、再按投影的顺序；放不下的跳过，较小的仍然试。预算 = 当时的空闲显存 − 余量 − T117 可以保留时它的槽（注意力前向每字节值得更多，先留给它）。Qwen3-0.6B 一行 32k、预算 16.75 GiB 时：28 层的 att_out 全部（输入 2048，每层 64 MiB，共 1.75 GiB），再是第 0–23 层的 qkv 与 gate/up（输入 1024，每层 256 + 384 MiB，共 15 GiB），去掉回放 GEMM FLOP 的 88%（2.03e13）。日志打印一行计划：`[fork T130] keep GEMM: plan keeps N of M projection outputs, X MiB (free …, margin …, reserved for T117 …, T=…)`。
+
+之后 `dispatch_matmul` 与 `dispatch_matmul_swiglu` 在 GEMM 与 LoRA slice 之后把计划中的输出复制进这一（层，投影）的槽；槽在这一层第一次记录时 `cudaMalloc`，前提是分配之后空闲显存仍不少于余量（不够时打印 `not kept`，照旧重算，之后不再尝试）。回放时 `replay_layer_forward` 在每个 op 之前调用 `fork_keep_gemm_restore`：槽里是这一层这次前向的记录时，把指向槽的张量存为这个 op 的输出（零复制：回放后面的 op 与反向都直接读槽），并像 `dispatch_matmul` 那样把这一层的 block 激活槽指过去，然后跳过这个 op（不跑 GEMM，也不跑 LoRA 前向）。融合的 `matmul_swiglu` 只保留 `up`，激活用 `dispatch_matmul_swiglu` 里同一个 `swiglu_forward` 调用、同样的形状从槽重建。回放的 persist 一步不再复制指向槽的已保存张量（`fork_keep_gemm_owns`）：槽只会被下一次训练前向改写，那时这一层的反向早已结束。
+
+槽的记账与 graph 规则就是 T117 的 `Book`（`keep_attention.h`），索引是 层 × 3 + 投影：评估前向只让记录失效；捕获走到记录点却没有记录（包括计划还不存在时的捕获）的输出在这次运行里不再保留（日志打印一次）；捕获用过的块不搬家。所以和 T117 一样，只有 matmul 即时运行（不用执行器 graph，或 split-attention 模式下的分段）时才起作用；第一次训练前向就是整段捕获时一个也不保留。
+
+### 结果是否相同
+
+逐位相同，前提与 T117 相同（重计算的约定）：回放的 GEMM 用前向的输入、同样的 kernel 重新算这些输出，保留的字节就是它会算出的字节；LoRA 的反向从保存的输入重新算 x·A（`backward_lora_layer`），跳过的 LoRA 前向没有留下后面要读的东西；dropout 的种子只取决于层、目标与 micro-step。cuBLASLt 在前向与回放中为同一形状选了不同算法时，回放本来就不逐位重现前向，这时反向读到的是前向自己的字节。
+
+不起作用（上游路径）：`recompute: false`、sequence chunk、MoE rollout parity、FP8 或 FP4 的前向配方（它们在 GEMM 里量化并记录 amax，所以 fp8-hybrid 的 Qwen3-8B 不受影响）、FP8 delayed scaling、有权重管理器（offload、streaming、分片）、tiled MLP、带 bias 的 matmul、单独的 gate 投影、分组（MoE）LoRA slice、后面不跟反向的前向。
+
+### 显存与收益（估计，未在 RTX 5090 上测量）
+
+显存：多出保留的输出（上面的 16.75 GiB 是 0.6B 一行 32k 时的上限；实际按空闲显存与余量定）。分析给的配置 B（T117 + T115 + T31 + T107）峰值约 10.5–11 GiB，加上之后约 27–27.5 GiB；kept 的层不再需要回放 qkv、gate/up、SwiGLU 的临时缓冲（约 0.8 GiB）。
+
+时间：去掉的 2.03e13 FLOP 在 190–215 TF/s 下约 0.095–0.107 s/行，加上 rank-16 LoRA 前向的 slice 约 0.01–0.02 s；前向一侧的复制（16.75 GiB 读一次写一次，约 36 GB）在 1.5–1.6 TB/s 下约 0.022–0.024 s 要扣掉（让 GEMM 直接写进槽需要缓冲计划里按层的共享策略，没有做）。净收益约 0.07–0.10 s/行，是配置 B（2.31–3.35 s/行）的 2–4%。这是按 FLOP 与带宽的估计，待 RTX 5090 实测。
+
+### 没有做的部分
+
+工作包里 N2 的部分（fp8-hybrid 的 Qwen3-8B LoRA：按层选“回放 / 精简保存 / 完整保存”、精简集合在反向里用前向的 kernel 重建两个 RMSNorm 与 SwiGLU、计划在第一次捕获之前写进缓冲计划）没有做：它需要在上游的缓冲计划里引入按层的共享策略、在反向中加 norm 与 SwiGLU 的重建 op，并且要在 FP8 配方上逐配方核对量化与 amax，改动面远大于这里，没有 GPU 无法验证。按 FLOP 的估计（−65 到 −115 ms/micro-step，分析的数字）记在这里供以后参考。
+
+### 本机检查
+
+- `fork/patches/tests/native/test_keep_gemm.py`（`fork/dev test patches`，不需要 GPU）：用主机编译器编译 `keep_gemm.h` 与 T117 的 `keep_attention.h`，检查开关与余量拒绝错误取值；哪些 op 可以保留；贪心计划在一组预算上从不超出预算、预算变大不会保留得更少、att_out 先于 qkv/up；0.6B 一行 32k、16.75 GiB 时恰好是 28 层 att_out 加 24 层 qkv + gate/up、去掉 88% 的 2.31e13 FLOP；按真实顺序的一次运行（前向按图的顺序记录、回放按反向顺序恰好恢复计划中的输出、评估使记录失效、下一次前向重新记录、计划之前的捕获使之不再保留、被拒绝的分配不再尝试）。另外 pin 住 `matmul.cpp`、`matmul_swiglu.cpp`、`compiled_ops_execute.cpp`、`compiled_ops.h` 与 CMake 中的改动位置，以及三个输出的共享策略。
+- 用 `compile_commands.json` 的真实命令编译了 `keep_gemm_dispatch.cpp`、`matmul.cpp`、`matmul_swiglu.cpp`、`compiled_ops_execute.cpp`（都通过）。没有链接整个库，也没有在 GPU 上运行。
+
+### RTX 5090 上的测量
+
+```bash
+# 长文档 LoRA（与 T117-long 相同的 longdoc-sft 配置：Qwen3-0.6B，sequence_len 32768，recompute 默认），两侧都开 T117。
+fork/dev card run --ids T130-long --inputs card-inputs.toml
+# 手动：同一配置跑两次，只差 SUROGATE_FORK_KEEP_GEMM。
+SUROGATE_FORK_KEEP_ATTENTION=auto surogate sft config.yaml
+SUROGATE_FORK_KEEP_ATTENTION=auto SUROGATE_FORK_KEEP_GEMM=1 surogate sft config.yaml
+```
+
+确认：30 步的 loss 与梯度范数逐位相同；日志有 `[fork T130] keep GEMM: plan keeps` 一行，没有 `ran inside a CUDA graph capture` 一行；步时间在噪声之外短于只开 T117（估计 2–4%）；显存峰值多出计划的 MiB 而不 OOM。否定：loss 不逐位相同（回放没有重现前向的 GEMM，或这一配方不该开）；或步时间不变短、变长（复制的代价超过省下的 GEMM）。日志有捕获那一行时开关在这次运行里没有起作用，结论无效而不是否定。

@@ -1,0 +1,324 @@
+"""Ledger topic T130 (keep the qkv, attention-output and gate/up projection outputs for the recompute replay), no GPU.
+
+With SUROGATE_FORK_KEEP_GEMM=1 the training forward copies the outputs of the planned projections into per-layer
+slots, and replay_layer_forward binds them as the ops' outputs instead of running those GEMMs and their LoRA
+forwards (surogate_fork/keep_gemm.h; the executor side is fork/native/src/keep_gemm_dispatch.cpp).
+
+The probe compiles the header (with T117's Book, which keeps the slots) and checks:
+- the switch and the margin variable refuse malformed values; the margin rule is T93's/T117's;
+- which ops are keepable (plain qkv/att_out/up matmuls and the fused matmul+SwiGLU's `up`, not the gate, the down,
+  matmuls with a bias, grouped LoRA, ops without tensor ids), and the run conditions (BF16 forward only);
+- the greedy plan: never over the budget for a sweep of budgets, the order by FLOP per byte (att_out first for
+  Qwen3-0.6B), and the Qwen3-0.6B one-row-32k case: 16.75 GiB keeps att_out on all 28 layers and qkv + gate/up on
+  24 (the analysis' numbers), which removes 88% of the replay's GEMM FLOP (2.31e13 per row; estimate);
+- a real-order run: the first training forward plans and records layer by layer in graph order, the replay
+  restores in reverse order exactly the planned outputs, an evaluation invalidates, the next training forward
+  records again, a capture before the first record poisons, a refused allocation stays recomputed.
+The pins check the hunks in matmul.cpp, matmul_swiglu.cpp, compiled_ops_execute.cpp, compiled_ops.h, the CMake
+line and the DSL premise (the three outputs are share_policy when_recomputed). Step time, memory and bit-identical
+gradients are GPU-unverified: the 5090 check is fork/card/experiments.toml T130-long.
+"""
+
+import os
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[4]
+INCLUDE = REPO / "fork/native/include"
+MATMUL = REPO / "csrc/src/runtime/ops/matmul.cpp"
+MATMUL_SWIGLU = REPO / "csrc/src/runtime/ops/matmul_swiglu.cpp"
+EXECUTE = REPO / "csrc/src/runtime/executor/compiled_ops_execute.cpp"
+COMPILED_OPS_H = REPO / "csrc/src/runtime/executor/compiled_ops.h"
+DISPATCH = REPO / "fork/native/src/keep_gemm_dispatch.cpp"
+CMAKE = REPO / "fork/native/cmake/fork_native.cmake"
+ATTENTION_PY = REPO / "surogate/dsl/modules/attention.py"
+MLP_PY = REPO / "surogate/dsl/modules/mlp.py"
+
+PROBE = r"""
+#include <cstdio>
+#include <stdexcept>
+#include <vector>
+#include "surogate_fork/keep_attention.h"
+#include "surogate_fork/keep_gemm.h"
+namespace ka = surogate_fork::keep_attention;
+namespace kg = surogate_fork::keep_gemm;
+static int bad = 0;
+#define EXPECT(c) do { if (!(c)) { std::printf("FAIL line %d: %s\n", __LINE__, #c); ++bad; } } while (0)
+static bool throws_switch(const char* v) { try { kg::parse_switch(v); } catch (const std::invalid_argument&) { return true; } return false; }
+static bool throws_margin(const char* v) { try { kg::margin_bytes(1, v); } catch (const std::invalid_argument&) { return true; } return false; }
+
+// Qwen3-0.6B: hidden 1024, 16 q heads and 8 kv heads of 128, intermediate 3072, 28 layers; one 32k row.
+static std::vector<kg::Candidate> qwen3_06b(long BT) {
+    std::vector<kg::Candidate> c;
+    for (int L = 0; L < 28; ++L) {  // graph order: qkv, att_out, up
+        c.push_back({L, kg::kQKV, std::size_t(BT) * 4096 * 2, 1024, 2});
+        c.push_back({L, kg::kAttnOut, std::size_t(BT) * 1024 * 2, 2048, 2});
+        c.push_back({L, kg::kMLPUp, std::size_t(BT) * 6144 * 2, 1024, 2});
+    }
+    return c;
+}
+
+int main() {
+    const std::size_t G = std::size_t(1) << 30, M = std::size_t(1) << 20;
+    EXPECT(!kg::parse_switch(nullptr));
+    EXPECT(!kg::parse_switch(""));
+    EXPECT(!kg::parse_switch("0"));
+    EXPECT(!kg::parse_switch("off"));
+    EXPECT(kg::parse_switch("1"));
+    EXPECT(kg::parse_switch("on"));
+    EXPECT(throws_switch("auto"));
+    EXPECT(throws_switch("true"));
+    EXPECT(throws_switch("2"));
+    EXPECT(throws_switch(" 1"));
+    EXPECT(kg::margin_bytes(32 * G, nullptr) == 2 * G);
+    EXPECT(kg::margin_bytes(80 * G, nullptr) == 80 * G / 100 * 6);
+    EXPECT(kg::margin_bytes(32 * G, "512") == 512 * M);
+    EXPECT(kg::margin_bytes(32 * G, "0") == 0);
+    EXPECT(throws_margin("-1"));
+    EXPECT(throws_margin("2GiB"));
+    EXPECT(kg::fits(6 * G, 3 * G, 2 * G));
+    EXPECT(!kg::fits(4 * G, 3 * G, 2 * G));
+    EXPECT(kg::budget(10 * G, 2 * G, 3 * G) == 5 * G);
+    EXPECT(kg::budget(4 * G, 2 * G, 3 * G) == 0);
+
+    // Keepable ops.
+    kg::OpFacts f; f.plain_matmul = true; f.outputs = 1; f.layer = 3;
+    for (int k = 0; k < 3; ++k) { auto x = f; x.matmul_op = k; EXPECT(kg::keepable_kind(x) == k); EXPECT(kg::kept_output(x) == 0); }
+    { auto x = f; x.matmul_op = -1; EXPECT(kg::keepable_kind(x) == -1); }               // down, LM head, router
+    { auto x = f; x.matmul_op = kg::kMLPUp; x.gate_weight = true; EXPECT(kg::keepable_kind(x) == -1); }
+    { auto x = f; x.matmul_op = kg::kQKV; x.grouped_lora = true; EXPECT(kg::keepable_kind(x) == -1); }
+    { auto x = f; x.matmul_op = kg::kQKV; x.outputs = -1; EXPECT(kg::keepable_kind(x) == -1); }
+    { auto x = f; x.matmul_op = kg::kQKV; x.layer = -1; EXPECT(kg::keepable_kind(x) == -1); }
+    { auto x = f; x.matmul_op = kg::kQKV; x.plain_matmul = false; EXPECT(kg::keepable_kind(x) == -1); }  // MatmulBias
+    kg::OpFacts sw; sw.fused_swiglu = true; sw.outputs = 2; sw.layer = 0; sw.matmul_op = kg::kMLPUp;
+    EXPECT(kg::keepable_kind(sw) == kg::kMLPUp);
+    EXPECT(kg::kept_output(sw) == 1);
+    { auto x = sw; x.matmul_op = kg::kQKV; EXPECT(kg::keepable_kind(x) == -1); }
+    { auto x = sw; x.outputs = 1; EXPECT(kg::keepable_kind(x) == -1); }
+    kg::RunFacts r;
+    EXPECT(kg::run_allows(r));
+    { auto x = r; x.fp8_or_fp4_forward = true; EXPECT(!kg::run_allows(x)); }
+    { auto x = r; x.fp8_delayed_scaling = true; EXPECT(!kg::run_allows(x)); }
+    { auto x = r; x.weight_manager = true; EXPECT(!kg::run_allows(x)); }
+    { auto x = r; x.tiled_mlp = true; EXPECT(!kg::run_allows(x)); }
+    // T117's route with the switch as minimum row length 1.
+    ka::RouteInputs in; in.min_row_len = 1; in.row_len = 1; in.recompute = true; in.training_forward = true;
+    EXPECT(ka::route(in) == ka::Route::Record);
+    { auto x = in; x.in_replay = true; EXPECT(ka::route(x) == ka::Route::Restore); }
+    { auto x = in; x.recompute = false; EXPECT(ka::route(x) == ka::Route::Off); }
+    { auto x = in; x.chunked = true; EXPECT(ka::route(x) == ka::Route::Off); }
+    { auto x = in; x.parity = true; EXPECT(ka::route(x) == ka::Route::Off); }
+    { auto x = in; x.training_forward = false; EXPECT(ka::route(x) == ka::Route::Off); }
+
+    // The plan never exceeds its budget and is greedy by FLOP per byte.
+    const long BT = 32768;
+    const auto cands = qwen3_06b(BT);
+    std::size_t prev_total = 0;
+    for (std::size_t b = 0; b <= 24 * G; b += 64 * M) {
+        const auto keep = kg::plan(cands, b);
+        std::size_t total = 0; int att = 0;
+        for (std::size_t i = 0; i < cands.size(); ++i) if (keep[i]) { total += cands[i].bytes; att += cands[i].kind == kg::kAttnOut; }
+        EXPECT(total <= b);
+        EXPECT(total >= prev_total);  // more budget never keeps less
+        prev_total = total;
+        // att_out (2*2048/2 FLOP per byte) is taken before any qkv/up (2*1024/2) while it fits
+        if (b >= 28 * cands[1].bytes) EXPECT(att == 28);
+    }
+    {
+        // Ties by layer then kind: with room for one layer of qkv + up after att_out, it is layer 0.
+        const auto keep = kg::plan(cands, 28 * cands[1].bytes + cands[0].bytes + cands[2].bytes);
+        EXPECT(keep[0] && keep[2] && !keep[3] && !keep[5]);
+    }
+    const std::size_t budget = G * 1675 / 100;  // 16.75 GiB
+    const auto keep = kg::plan(cands, budget);
+    kg::Plan plan; plan.set(cands, keep);
+    int qkv = 0, att = 0, up = 0, last_qkv_layer = -1;
+    double flop_all = 0, flop_kept = 0;
+    for (std::size_t i = 0; i < cands.size(); ++i) {
+        const double fl = 2.0 * cands[i].in_features * (cands[i].bytes / 2);  // 2*K per output element
+        flop_all += fl;
+        if (!keep[i]) continue;
+        flop_kept += fl;
+        if (cands[i].kind == kg::kQKV) { ++qkv; last_qkv_layer = cands[i].layer; }
+        if (cands[i].kind == kg::kAttnOut) ++att;
+        if (cands[i].kind == kg::kMLPUp) ++up;
+    }
+    EXPECT(plan.planned());
+    EXPECT(plan.keeps(0, kg::kAttnOut) && plan.keeps(27, kg::kAttnOut));
+    EXPECT(plan.keeps(23, kg::kQKV) && plan.keeps(23, kg::kMLPUp) && !plan.keeps(24, kg::kQKV) && !plan.keeps(24, kg::kMLPUp));
+    std::printf("plan06 att=%d qkv=%d up=%d last_qkv_layer=%d bytes=%zu count=%d\n", att, qkv, up, last_qkv_layer,
+                plan.bytes(), plan.count());
+    std::printf("flop06 all=%.6e kept=%.6e\n", flop_all, flop_kept);
+
+    // A real-order run, as keep_gemm_dispatch.cpp drives the Book (index = slot_index(layer, kind)).
+    ka::Book book;
+    std::size_t allocated = 0;
+    std::vector<char> block(1);  // host stand-in for the device blocks
+    auto alloc_ok = [&](std::size_t want) -> void* { allocated += want; return block.data(); };
+    auto alloc_refused = [&](std::size_t) -> void* { return nullptr; };
+    auto forward = [&](bool capturing, bool eval) {
+        for (const auto& c : cands) {  // graph order
+            const int idx = kg::slot_index(c.layer, c.kind);
+            if (eval) { book.eval_forward(idx); continue; }
+            if (!plan.keeps(c.layer, c.kind)) continue;
+            ka::Slot* s = book.slot_for_record(idx, c.bytes, 0, capturing, alloc_ok);
+            if (s) book.mark_recorded(*s, c.bytes, 0);
+        }
+    };
+    auto replay_restores = [&]() {
+        int n = 0;
+        for (auto it = cands.rbegin(); it != cands.rend(); ++it) {  // backward: last layer first
+            const ka::Slot* s = book.slot_for_restore(kg::slot_index(it->layer, it->kind), it->bytes, 0, false);
+            EXPECT((s != nullptr) == plan.keeps(it->layer, it->kind));
+            n += s != nullptr;
+        }
+        return n;
+    };
+    forward(false, false);
+    EXPECT(allocated == plan.bytes());
+    EXPECT(replay_restores() == plan.count());
+    forward(false, true);  // an evaluation
+    int after_eval = 0;
+    for (const auto& c : cands) after_eval += book.slot_for_restore(kg::slot_index(c.layer, c.kind), c.bytes, 0, false) != nullptr;
+    EXPECT(after_eval == 0);
+    forward(false, false);
+    EXPECT(allocated == plan.bytes());  // the blocks are reused
+    EXPECT(replay_restores() == plan.count());
+    // A capture before any slot exists records nothing and poisons: never restored afterwards.
+    ka::Book book2;
+    ka::Slot* s0 = book2.slot_for_record(kg::slot_index(0, kg::kQKV), cands[0].bytes, 0, true, alloc_ok);
+    EXPECT(s0 == nullptr);
+    s0 = book2.slot_for_record(kg::slot_index(0, kg::kQKV), cands[0].bytes, 0, false, alloc_ok);
+    EXPECT(s0 == nullptr);  // a poisoned output gets no block later either
+    EXPECT(book2.slot_for_restore(kg::slot_index(0, kg::kQKV), cands[0].bytes, 0, false) == nullptr);
+    EXPECT(book2.poisoned_layers() == 1);
+    // A refused allocation is not retried: the output stays recomputed.
+    ka::Book book3;
+    EXPECT(book3.slot_for_record(kg::slot_index(1, kg::kMLPUp), cands[5].bytes, 0, false, alloc_refused) == nullptr);
+    EXPECT(book3.slot_for_record(kg::slot_index(1, kg::kMLPUp), cands[5].bytes, 0, false, alloc_ok) == nullptr);
+    // Slot indices of different (layer, kind) never collide.
+    EXPECT(kg::slot_index(1, 0) == kg::slot_index(0, 2) + 1);
+
+    std::printf("enabled %d\n", kg::enabled() ? 1 : 0);
+    std::printf("bad %d\n", bad);
+    return bad == 0 ? 0 : 1;
+}
+"""
+
+
+@pytest.fixture(scope="module")
+def probe(tmp_path_factory):
+    cxx = os.environ.get("CXX") or shutil.which("g++") or shutil.which("c++") or shutil.which("clang++")
+    if not cxx:
+        pytest.skip("no C++ compiler to build the T130 probe")
+    work = tmp_path_factory.mktemp("keep_gemm")
+    (work / "probe.cpp").write_text(PROBE, encoding="utf-8")
+    build = subprocess.run([cxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", f"-I{INCLUDE}", str(work / "probe.cpp"),
+                            "-o", str(work / "probe")], capture_output=True, text=True, timeout=120)
+    assert build.returncode == 0, build.stderr[-3000:]
+    return work / "probe"
+
+
+def run(probe, env=None):
+    environ = {k: v for k, v in os.environ.items() if not k.startswith("SUROGATE_FORK_KEEP_")}
+    environ.update(env or {})
+    return subprocess.run([str(probe)], capture_output=True, text=True, timeout=30, env=environ)
+
+
+def test_header_checks(probe):
+    r = run(probe)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "bad 0" in r.stdout
+    assert "enabled 0" in r.stdout
+
+
+def test_qwen3_06b_plan_matches_the_analysis(probe):
+    out = run(probe).stdout
+    m = re.search(r"plan06 att=(\d+) qkv=(\d+) up=(\d+) last_qkv_layer=(\d+) bytes=(\d+) count=(\d+)", out)
+    assert m, out
+    att, qkv, up, last, nbytes, count = map(int, m.groups())
+    assert (att, qkv, up, last, count) == (28, 24, 24, 23, 76)
+    assert nbytes == int(16.75 * 2**30)  # 1.75 GiB of att_out + 24 x 0.625 GiB
+    f = re.search(r"flop06 all=(\S+) kept=(\S+)", out)
+    flop_all, flop_kept = float(f.group(1)), float(f.group(2))
+    # 2 x 12.58M parameters x 28 layers x 32768 tokens (qkv 1024x4096, o 2048x1024, gate/up 1024x6144)
+    assert flop_all == pytest.approx(2 * (1024 * 4096 + 2048 * 1024 + 1024 * 6144) * 28 * 32768)
+    assert flop_all == pytest.approx(2.31e13, rel=0.005)
+    assert flop_kept == pytest.approx(2.03e13, rel=0.005)
+    assert flop_kept / flop_all == pytest.approx(0.88, abs=0.005)
+
+
+def test_switch_values(probe):
+    assert "enabled 1" in run(probe, {"SUROGATE_FORK_KEEP_GEMM": "1"}).stdout
+    assert "enabled 1" in run(probe, {"SUROGATE_FORK_KEEP_GEMM": "on"}).stdout
+    assert "enabled 0" in run(probe, {"SUROGATE_FORK_KEEP_GEMM": "off"}).stdout
+    r = run(probe, {"SUROGATE_FORK_KEEP_GEMM": "auto"})
+    assert r.returncode != 0 and "SUROGATE_FORK_KEEP_GEMM" in r.stderr
+
+
+def test_estimate_printed_not_measured():
+    # The gain is an estimate from FLOP counts at an assumed BF16 GEMM rate; nothing here ran on a GPU.
+    flop_kept = 2.03e13
+    for rate_tf in (190, 215):
+        s = flop_kept / (rate_tf * 1e12)
+        assert 0.09 < s < 0.11
+    copy_bytes = 2 * int(16.75 * 2**30)  # the forward's one copy into the slots (read + write)
+    for bw in (1.5e12, 1.6e12):
+        assert 0.02 < copy_bytes / bw < 0.025
+
+
+def test_dsl_premise_when_recomputed():
+    att = ATTENTION_PY.read_text(encoding="utf-8")
+    mlp = MLP_PY.read_text(encoding="utf-8")
+    for name in ("qkv", "att_out"):
+        m = re.search(r'register_activation\(\s*"%s",.*?share_policy="(\w+)"' % name, att, re.S)
+        assert m and m.group(1) == "when_recomputed", name
+    m = re.search(r'register_activation\(\s*"up",.*?share_policy="(\w+)"', mlp, re.S)
+    assert m and m.group(1) == "when_recomputed"
+
+
+def test_upstream_hunks():
+    matmul = MATMUL.read_text(encoding="utf-8")
+    body = matmul.split("void CompiledExecutor::dispatch_matmul(const CompiledOp& op", 1)[1].split(
+        "void CompiledExecutor::dispatch_matmul_backward", 1)[0]
+    tail = body.rsplit("apply_lora_forward_payload(&lora_apply_ctx);", 1)[1]
+    assert "fork_keep_gemm_record(op, out);  // fork ledger T130" in tail  # after the LoRA slices
+    sw = MATMUL_SWIGLU.read_text(encoding="utf-8")
+    body = sw.split("void CompiledExecutor::dispatch_matmul_swiglu(const CompiledOp& op", 1)[1].split(
+        "void CompiledExecutor::dispatch_matmul_swiglu_backward", 1)[0]
+    assert "fork_keep_gemm_record(op, up_out);  // fork ledger T130" in body
+    assert body.index("fork_keep_gemm_record") > body.index("apply_lora_forward_payload(&lora_apply_ctx);")
+    ex = EXECUTE.read_text(encoding="utf-8")
+    loop = ex.split("for (std::size_t idx = start; idx < end && idx < fwd_graph.ops.size(); ++idx) {\n        const auto& op", 1)[1]
+    i_t31 = loop.index("fork T31: a dead op is skipped")
+    i_keep = loop.index("if (fork_keep_gemm_restore(op)) continue;")
+    i_tile = loop.index("execute_tiled_mlp(")
+    i_fn = loop.index("op.fn(*this, op")
+    assert i_t31 < i_keep < i_tile < i_fn
+    persist = ex.split("for (auto& [name, tensor] : *mSaved) {", 1)[1][:400]
+    assert "if (fork_keep_gemm_owns(tensor.Data)) continue;  // fork ledger T130" in persist
+    h = COMPILED_OPS_H.read_text(encoding="utf-8")
+    for decl in ("std::shared_ptr<surogate_fork::keep_gemm::Store> mForkKeepGemm;",
+                 "void fork_keep_gemm_record(const CompiledOp& op, const Tensor& out);",
+                 "bool fork_keep_gemm_restore(const CompiledOp& op);",
+                 "bool fork_keep_gemm_owns(const std::byte* ptr) const;"):
+        assert decl in h, decl
+    assert "src/keep_gemm_dispatch.cpp" in CMAKE.read_text(encoding="utf-8")
+
+
+def test_dispatch_contract():
+    d = DISPATCH.read_text(encoding="utf-8")
+    # BF16 forward only, T117's route and Book, plan before the first record and never inside a capture
+    assert "recipe->uses_fp8_forward() || recipe->uses_fp4_forward()" in d
+    assert "ka::route(in)" in d and "keep_attention::Book book;" in d
+    assert "if (cap || mCurrentGraph == nullptr)" in d
+    # the fused op rebuilds its activation with dispatch_matmul_swiglu's call
+    assert "swiglu_forward(out_3d, up_3d, nullptr, static_cast<int>(mB), static_cast<int>(mT), static_cast<int>(D)," in d
+    sw = MATMUL_SWIGLU.read_text(encoding="utf-8")
+    assert "swiglu_forward(out_3d,\n                   up_3d,\n                   nullptr," in sw
+    # one log line with the plan
+    assert d.count('"[fork T130] keep GEMM: plan keeps') == 1

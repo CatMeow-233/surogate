@@ -395,6 +395,9 @@ void CompiledExecutor::replay_layer_forward(int layer_idx,
             continue;
         }
 
+        // fork ledger T130: a kept projection output is bound from its slot (no GEMM, no LoRA forward)
+        if (fork_keep_gemm_restore(op)) continue;
+
         // Tile MLP during replay — produces correct output without full intermediates.
         // The backward tiled execution will recompute intermediates per-chunk.
         if (!replay_tile_groups.empty()) {
@@ -546,6 +549,7 @@ void CompiledExecutor::replay_layer_forward(int layer_idx,
         std::size_t trace_current_bytes=0,trace_other_bytes=0,trace_global_bytes=0,trace_current_count=0,trace_other_count=0,trace_global_count=0;
         for (auto& [name, tensor] : *mSaved) {
             if (!tensor.Data) continue;
+            if (fork_keep_gemm_owns(tensor.Data)) continue;  // fork ledger T130: a kept slot outlives the replay
             const bool stack_backed = mRunState.Stack.owns(tensor.Data);
             const bool temp_backed = replay_temp_backed(tensor);
             const bool slot_requires_persist = replay_saved_slot_requires_persist(name);

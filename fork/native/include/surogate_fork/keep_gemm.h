@@ -1,0 +1,215 @@
+// Fork-owned (ledger T130). Keep the outputs of a layer's qkv, attention-output and gate/up projections from the
+// training forward, so that the recompute replay binds them instead of running those GEMMs and their LoRA forwards
+// a second time (the per-GEMM keep set beside T117).
+//
+// Upstream (282f9901): with recompute on, qkv, att_out and the fused gate/up output `up` are share_policy
+// "when_recomputed" (surogate/dsl/modules/attention.py, mlp.py), so CompiledExecutor::replay_layer_forward reruns
+// three of a dense layer's four frozen GEMMs before every layer's backward (T31 already drops the dead down GEMM).
+// For Qwen3-0.6B at one 32k row that is 2 x 12.58M x 28 x 32768 = 2.31e13 FLOP per row (estimate).
+//
+// SUROGATE_FORK_KEEP_GEMM=1|on (read once per process; unset, "0" or "off" = off; any other value throws
+// std::invalid_argument naming the variable at the first matmul): at the first training forward that is not being
+// captured, a plan picks which (layer, projection) outputs to keep from the free memory minus the margin
+// (SUROGATE_FORK_KEEP_GEMM_MARGIN_MIB, default max(2 GiB, 6% of the card), T93's and T117's rule) minus what T117
+// would keep when it is on. The plan is greedy by FLOP saved per byte kept (2 x in_features / element size), ties
+// by layer then projection: for Qwen3-0.6B every layer's attention-output projection first (in 2048), then whole
+// layers of qkv and gate/up (in 1024). Every slot is then allocated with cudaMalloc at its layer's first record only
+// while the margin still stays free (a refused one stays recomputed). The training forward copies the matmul's
+// output (after its LoRA slices) into the slot; the replay stores a tensor on the slot's block as the op's output
+// (zero-copy: the downstream replay ops and the backward read the slot, and the replay's persist pass does not copy
+// it again) instead of running the GEMM and the LoRA forward. A fused matmul+SwiGLU (the production fusion of
+// gate/up and SwiGLU) keeps its `up` output and the replay rebuilds the activation from the slot with the same
+// swiglu_forward call and launch shape as dispatch_matmul_swiglu.
+//
+// Bits: the replay's GEMM recomputes these outputs from the replayed inputs, which the recompute contract makes the
+// forward's, with the same kernels; the kept bytes are what it would produce. The LoRA backward recomputes x*A from
+// the saved input (backward_lora_layer), so nothing of the skipped LoRA forward is read later.
+// Not used (upstream path): recompute off, sequence chunks, MoE rollout parity, FP8 or FP4 forward recipes (they
+// quantize inside the GEMM and keep amax histories), FP8 delayed scaling, a weight manager (offload, streaming,
+// sharding: the GEMM's weight may move), tiled MLP, matmuls with a bias, separate gate
+// projections, grouped (MoE) LoRA slices, forwards no backward follows (Eval invalidates the slot, any other
+// non-recording forward poisons it inside a capture) -- the slot bookkeeping and its graph rules are T117's Book.
+#pragma once
+
+#include <algorithm>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace surogate_fork::keep_gemm {
+
+inline constexpr const char* kSwitch = "SUROGATE_FORK_KEEP_GEMM";
+inline constexpr const char* kMarginSwitch = "SUROGATE_FORK_KEEP_GEMM_MARGIN_MIB";
+
+enum Kind : int { kQKV = 0, kAttnOut = 1, kMLPUp = 2, kKinds = 3 };
+
+inline const char* kind_name(int k) {
+    switch (k) {
+        case kQKV: return "qkv";
+        case kAttnOut: return "att_out";
+        case kMLPUp: return "up";
+        default: return "?";
+    }
+}
+
+/// The switch: nullptr, "", "0", "off" = off; "1", "on" = on; anything else throws.
+inline bool parse_switch(const char* value) {
+    if (value == nullptr) return false;
+    const std::string_view v(value);
+    if (v.empty() || v == "0" || v == "off") return false;
+    if (v == "1" || v == "on") return true;
+    throw std::invalid_argument(std::string(kSwitch) + "='" + std::string(v) +
+                                "' is not one of 0, off, 1, on (fork ledger T130)");
+}
+
+inline bool enabled() {
+    static const bool on = parse_switch(std::getenv(kSwitch));
+    return on;
+}
+
+/// Bytes that must stay free after a slot is allocated: the margin variable in MiB (a non-negative integer, else
+/// it throws), or max(2 GiB, 6% of the card).
+inline std::size_t margin_bytes(std::size_t total, const char* env_mib) {
+    if (env_mib != nullptr && *env_mib != '\0') {
+        const std::string_view v(env_mib);
+        std::size_t mib = 0;
+        for (char c : v) {
+            if (c < '0' || c > '9' || mib > (std::size_t(1) << 40)) {
+                throw std::invalid_argument(std::string(kMarginSwitch) + "='" + std::string(v) +
+                                            "' is not a number of MiB (fork ledger T130)");
+            }
+            mib = mib * 10 + static_cast<std::size_t>(c - '0');
+        }
+        return mib << 20;
+    }
+    const std::size_t pct = total / 100 * 6;
+    const std::size_t floor = std::size_t(2) << 30;
+    return pct > floor ? pct : floor;
+}
+
+inline bool fits(std::size_t free_bytes, std::size_t want, std::size_t margin) {
+    return free_bytes >= want && free_bytes - want >= margin;
+}
+
+/// Index of a (layer, kind) slot in the Book.
+inline int slot_index(int layer, int kind) { return layer * kKinds + kind; }
+
+/// One keepable matmul of the forward graph.
+struct Candidate {
+    int layer = -1;
+    int kind = -1;
+    std::size_t bytes = 0;  ///< the output, B*T*out_features*element size
+    long in_features = 0;   ///< K: the GEMM does 2*K FLOP per output element
+    int elem_bytes = 2;
+};
+
+/// FLOP of the GEMM a kept byte saves (2*K per output element of elem_bytes).
+inline double flop_per_byte(const Candidate& c) {
+    return c.elem_bytes > 0 ? 2.0 * static_cast<double>(c.in_features) / c.elem_bytes : 0.0;
+}
+
+/// What the replay keeps: true per candidate (same order). Greedy by FLOP per byte, ties by layer then kind; a
+/// candidate that does not fit the remaining budget is skipped and smaller ones are still tried.
+inline std::vector<char> plan(const std::vector<Candidate>& cands, std::size_t budget) {
+    std::vector<std::size_t> order(cands.size());
+    for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
+    std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+        const double fa = flop_per_byte(cands[a]), fb = flop_per_byte(cands[b]);
+        if (fa != fb) return fa > fb;
+        if (cands[a].layer != cands[b].layer) return cands[a].layer < cands[b].layer;
+        return cands[a].kind < cands[b].kind;
+    });
+    std::vector<char> keep(cands.size(), 0);
+    std::size_t left = budget;
+    for (std::size_t i : order) {
+        if (cands[i].bytes == 0 || cands[i].bytes > left) continue;
+        left -= cands[i].bytes;
+        keep[i] = 1;
+    }
+    return keep;
+}
+
+/// The plan's budget: free memory minus the margin minus what is reserved for others (T117's slots), 0 if negative.
+inline std::size_t budget(std::size_t free_bytes, std::size_t margin, std::size_t reserved) {
+    const std::size_t need = margin + reserved;
+    return free_bytes > need ? free_bytes - need : 0;
+}
+
+/// Planned keep flags by slot index.
+class Plan {
+public:
+    void set(const std::vector<Candidate>& cands, const std::vector<char>& keep) {
+        planned_ = true;
+        flags_.clear();
+        bytes_ = 0;
+        count_ = 0;
+        for (std::size_t i = 0; i < cands.size() && i < keep.size(); ++i) {
+            if (!keep[i]) continue;
+            const int idx = slot_index(cands[i].layer, cands[i].kind);
+            if (idx < 0) continue;
+            if (static_cast<std::size_t>(idx) >= flags_.size()) flags_.resize(static_cast<std::size_t>(idx) + 1, 0);
+            flags_[static_cast<std::size_t>(idx)] = 1;
+            bytes_ += cands[i].bytes;
+            ++count_;
+        }
+    }
+    bool planned() const { return planned_; }
+    bool keeps(int layer, int kind) const {
+        const int idx = slot_index(layer, kind);
+        return idx >= 0 && static_cast<std::size_t>(idx) < flags_.size() && flags_[static_cast<std::size_t>(idx)];
+    }
+    std::size_t bytes() const { return bytes_; }
+    int count() const { return count_; }
+
+private:
+    bool planned_ = false;
+    std::vector<char> flags_;
+    std::size_t bytes_ = 0;
+    int count_ = 0;
+};
+
+/// Whether a matmul of the forward graph may be kept (the executor fills in what it read from the op).
+struct OpFacts {
+    bool plain_matmul = false;     ///< CompiledOpType::Matmul (no bias)
+    bool fused_swiglu = false;     ///< CompiledOpType::MatmulSwiGLU: outputs {act, up}; `up` is kept, act rebuilt
+    int matmul_op = -1;            ///< kind of modules::MatmulOp mapped to Kind, -1 = another projection
+    bool gate_weight = false;      ///< a separate gate projection (non-fused gated MLP)
+    bool grouped_lora = false;     ///< a grouped (MoE) LoRA slice
+    int outputs = 0;               ///< outputs, all with a tensor id (else -1)
+    int layer = -1;
+};
+
+inline int keepable_kind(const OpFacts& f) {
+    if (f.gate_weight || f.grouped_lora || f.layer < 0) return -1;
+    if (f.plain_matmul && f.outputs == 1) return (f.matmul_op >= 0 && f.matmul_op < kKinds) ? f.matmul_op : -1;
+    if (f.fused_swiglu && f.outputs == 2) return f.matmul_op == kMLPUp ? kMLPUp : -1;
+    return -1;
+}
+
+/// The output of the op that is kept: the GEMM's own result (`up` of the fused op, its second output).
+inline int kept_output(const OpFacts& f) { return f.fused_swiglu ? 1 : 0; }
+
+/// Run-level conditions on top of T117's route (keep_attention::route with the switch as min_row_len 1).
+struct RunFacts {
+    bool fp8_or_fp4_forward = false;
+    bool fp8_delayed_scaling = false;
+    bool weight_manager = false;
+    bool tiled_mlp = false;
+};
+
+inline bool run_allows(const RunFacts& r) {
+    return !r.fp8_or_fp4_forward && !r.fp8_delayed_scaling && !r.weight_manager && !r.tiled_mlp;
+}
+
+/// Slot bytes every live executor of the process keeps (a Store's destructor takes its bytes off).
+inline std::atomic<std::size_t>& kept_bytes_total() {
+    static std::atomic<std::size_t> n{0};
+    return n;
+}
+
+}  // namespace surogate_fork::keep_gemm

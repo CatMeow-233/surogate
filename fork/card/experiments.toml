@@ -4674,6 +4674,25 @@ priority = 3
 est_s = 1500
 
 [[experiment]]
+id = "T130-long"
+topic = "T130"
+title = "回放直接用前向保留的 qkv、注意力输出投影与 gate/up（Qwen3-0.6B LoRA，32k 长文档行，两侧都开 T117）"
+source = "fork/docs/performance.md#回放直接用前向保留的-qkv注意力输出投影与-gateupledger-t130"
+workload = "sft-own"
+class = "identical"
+a = { env = { SUROGATE_FORK_KEEP_ATTENTION = "auto" } }
+b = { env = { SUROGATE_FORK_KEEP_ATTENTION = "auto", SUROGATE_FORK_KEEP_GEMM = "1" } }
+b_expect = ['\[fork T130\] keep GEMM: plan keeps [1-9]\d* of']
+primary = "step_ms"
+reads = ["step_ms", "tok_s", "peak_mib", "kept_layers"]
+expect = [{ metric = "step_ms", verdict = "better" }]
+refute = [{ metric = "step_ms", verdict = "worse" }]
+pass = "30 步 loss 与梯度范数逐位相同；日志的计划行保留的输出个数大于 0，没有 '[fork T130] keep GEMM: layer N ... ran inside a CUDA graph capture' 一行；步时间在噪声之外短于只开 T117（按 FLOP 与带宽的估计 2–4%，0.07–0.10 s/行，未测量）；显存峰值多出计划行写的 MiB 而不 OOM。"
+refute_text = "loss 或梯度范数不逐位相同：回放没有重现前向的 GEMM（记下配方与 cuBLASLt 版本），T130 在这个配方上不是逐位相同类；步时间不变短或变长：前向一侧的复制（约 36 GB/行）抵掉了省下的 GEMM，否定这里的估计。日志有捕获那一行时 matmul 被整段捕获、计划之前没有记录，T130 在这次运行里不起作用，结论无效而不是否定；计划行写 0 个时空闲显存不够，降低 SUROGATE_FORK_KEEP_GEMM_MARGIN_MIB 或缩短行再测。"
+priority = 4
+est_s = 1500
+
+[[experiment]]
 id = "ALL-lora-long-0.6b"
 topic = "ALL"
 title = "长文档 LoRA：全部逐位相同的开关一起（Qwen3-0.6B，32k 行）"

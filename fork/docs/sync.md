@@ -663,6 +663,13 @@ git log --oneline HEAD..MERGE_HEAD -- <文件>                # 上游改了什�
 - 解决：以上游为准，再放回这几处。kernel 中除了那两行不得再读 `blockIdx.x`/`blockIdx.y`（`test_prompt_tile_order.py` 检查）：上游新增读它们的地方时，改成读 `q_block`/`q_head`；上游新增 bf16 kernel 的启动点时，也传 `tile_order()`；上游改变 grid 的维度含义（例如把头放到 x）时，相应修改 `tile_of()`。上游自己改了启动顺序时，删去 T129。
 - 测试：`fork/patches/tests/native/test_prompt_tile_order.py`（`fork/dev test patches`，不需要 GPU）；GPU 上的 `ctest -R '^sinfer_gqa_attention(_prompt_lpt)?_test$'`。
 
+### T130 回放直接用前向保留的 qkv、注意力输出投影与 gate/up（`SUROGATE_FORK_KEEP_GEMM=1`，默认关闭）
+
+- 文件：`csrc/src/runtime/ops/matmul.cpp`，`dispatch_matmul` 末尾、LoRA slice 之后一行 `fork_keep_gemm_record(op, out)`；`csrc/src/runtime/ops/matmul_swiglu.cpp`，`dispatch_matmul_swiglu` 末尾一行 `fork_keep_gemm_record(op, up_out)`；`csrc/src/runtime/executor/compiled_ops_execute.cpp`，`replay_layer_forward` 的 op 循环中 T31 跳过死 op 之后、tiled MLP 之前一行 `if (fork_keep_gemm_restore(op)) continue;`，以及 persist 循环开头一行 `fork_keep_gemm_owns`；`csrc/src/runtime/executor/compiled_ops.h`，一个前向声明、存储成员与三个成员声明（紧跟 T117 的成员）。成员定义在 `fork/native/src/keep_gemm_dispatch.cpp`。原因与 5090 检查见 [performance.md](performance.md#回放直接用前向保留的-qkv注意力输出投影与-gateupledger-t130)。
+- 反向回放：还没有做；照“测量依据”的方法补上，记进 T130 的 `conflict_history`。
+- 解决：以上游为准，再放回这几处。record 必须在 LoRA slice 之后（保留的是加上 LoRA 的输出）；restore 必须在 T31 的死 op 跳过之后、tiled MLP 与 `op.fn` 之前。上游改了 `qkv`、`att_out`、`up` 的共享策略（`attention.py`、`mlp.py`，pin 住）、改了 `dispatch_matmul_swiglu` 里 `swiglu_forward` 的调用（pin 住；restore 要用同一个调用重建激活）、改了 block 激活槽的重新指向（`forward_hook_point` 的 switch），或让回放的 persist 一步之外的地方复制已保存张量时，重新判断逐位相同与零复制。上游自己保留这些输出时删去 T130。
+- 测试：`fork/patches/tests/native/test_keep_gemm.py`（`fork/dev test patches`，不需要 GPU）。
+
 ### 移动过的上游笔记与删除的文件
 
 - 上游修改已移动的笔记：没有冲突，修改合入 `docs/upstream-notes/` 中的文件。
