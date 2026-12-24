@@ -4085,7 +4085,7 @@ switch = "SUROGATE_FORK_KEEP_GEMM=1|on (default unset, 0 or off: upstream; read 
 # GraphExecutor::execute_forward calls fork_keep_gemm_prepare outside any capture before the first training forward
 # runs; it plans the kept set (surogate_fork/keep_gemm.h: greedy by FLOP per byte = 2 x
 # in_features / element size, ties by layer then projection; budget = free - margin - T117's slots when T117 can
-# keep them): for Qwen3-0.6B at 16.75 GiB, att_out on all 28 layers and qkv + gate/up on layers 0-23, 88% of the
+# keep them - T133's GDN slots when T133 can keep this forward, gdn_keep::slot_bytes per layer at its document count): for Qwen3-0.6B at 16.75 GiB, att_out on all 28 layers and qkv + gate/up on layers 0-23, 88% of the
 # replay GEMM FLOP, and allocates every planned slot there, so that matmuls running inside a capture (the captured
 # split-attention segments of a document-masked packed row under train_step_graphed's warmup, the full-step capture)
 # record into existing blocks (planning at the first record left every output poisoned in that configuration).
@@ -4351,7 +4351,9 @@ switch = "SUROGATE_FORK_GDN_KEEP=1|on (default unset, empty, 0 or off: T102's pa
 # call, whose plan is plan_backward(kept_h) on the slot: the prefix without gdr_vl_fwd_h. The slot holds
 # [o | Ht | H | VNew]; H is sized for max(N, bound_documents()) documents (T102's capacity formula), so it keeps its
 # size while a micro-step's document count stays at most the graph cap; above the cap (the eager split-attention
-# forward passes the exact count) N is rounded up to a multiple of 64 and the too-small block, which no capture used,
+# forward passes the exact count) N is rounded up to a power of two (the cap train_step_graphed raises itself to
+# without SUROGATE_OUTER_CAPTURE_MAX_DOCS, so the eager warmup's slot holds the padded capture; a multiple of 64 did
+# not, and the capture poisoned every layer) and the too-small block, which no capture used,
 # is freed before the larger one is allocated (Book::release_too_small; "slot grown" in the log, "kept" only at the
 # first allocation of a layer). Review fix: GraphExecutor primes the decided FP8 W^T images before such a forward
 # (gdn_keep::may_keep next to T117's may_keep), and T93's recompute: auto does not probe with the switch, T102 and
@@ -4360,8 +4362,8 @@ switch = "SUROGATE_FORK_GDN_KEEP=1|on (default unset, empty, 0 or off: T102's pa
 # without a slot or a forward without record a backward can follow poisons, a captured block never moves; slots are
 # allocated at the first training forward outside a capture (the eager warmup of train_step_graphed, or the eager GDN
 # op of the split-attention forward) while the margin stays free. With recompute off only the backward half applies.
-# T100's planner keeps the configured split, and native co-located GRPO drops the switch on the serve path with T117's
-# (surogate/_fork/keep_attention.py). Estimate, not measured: -0.10 to -0.20 s per 32k row of Qwen3.5-0.8B with one
+# T100's planner keeps the configured split, and native co-located GRPO drops the switch on both execution paths (serve and
+# training, for T117's reasons) with T117's (surogate/_fork/keep_attention.py). Estimate, not measured: -0.10 to -0.20 s per 32k row of Qwen3.5-0.8B with one
 # long document (6-9%; -0.035 to -0.075 s with recompute off); packed short documents (the card's GSM8K rows) have
 # almost no serial term because fwd_h's blocks run per document: -0.07 to -0.13 s per row (3-7%). Not done: keeping W and U as well (skips the whole prefix, +4.5 GiB for
 # chunk-parallel kernels). GPU-unverified.
@@ -4375,6 +4377,8 @@ fork_files = [
     "fork/native/include/surogate_fork/gdn_keep.h",
     "fork/native/include/surogate_fork/keep_attention.h",  # Book::release_too_small (shared with T117)
     "fork/native/src/gdn_keep_dispatch.cpp",
+    "fork/native/src/keep_gemm_dispatch.cpp",              # T130's plan reserves the GDN slots (shared with T130)
+    "fork/patches/tests/native/test_keep_gemm.py",         # the reservation's place in T130's plan (shared with T130)
     "fork/native/include/surogate_fork/gdn_varlen.h",      # plan_backward(kept_h) (shared with T102)
     "fork/native/src/gdn_varlen.cpp",                      # the slot binding in T102's executor (shared with T102)
     "fork/native/tests/host/gdn_keep_probe.cpp",
@@ -4382,7 +4386,7 @@ fork_files = [
     "fork/patches/tests/native/gdn_varlen_oracle.py",      # runs the kept backward (shared with T102)
     "fork/patches/tests/native/test_gdn_keep.py",
     "fork/patches/tests/native/test_gdn_varlen.py",        # the kept-backward bits (shared with T102)
-    "surogate/_fork/keep_attention.py",                    # the serve-path drop (shared with T117)
+    "surogate/_fork/keep_attention.py",                    # the drop on both co-located paths (shared with T117)
     "surogate/_fork/micro_batch_auto.py",                  # the T133 blocker (shared with T100, T117, T121, T130)
     "fork/patches/tests/native/test_micro_batch_auto.py",
     "surogate/_fork/recompute_auto.py",                    # the T133 blocker (shared with T93, T121)

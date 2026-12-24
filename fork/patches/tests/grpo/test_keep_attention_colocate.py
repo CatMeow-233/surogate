@@ -82,10 +82,13 @@ def test_without_env_it_edits_the_process_environment(monkeypatch, caplog):
     """grpo_native_colocate passes no env: the switch is removed from os.environ itself."""
     import os
 
-    monkeypatch.setenv(kc.ENV, "auto")
-    with caplog.at_level(logging.WARNING, logger="t117-colocate"):
-        assert kc.disable_under_sleeping_server("serve", LOG)
-    assert kc.ENV not in os.environ
-    monkeypatch.setenv(kc.ENV, "auto")
+    # the call edits os.environ itself: keep T133's switch of the caller's environment out of its reach
+    monkeypatch.delenv(kc.GDN_KEEP_ENV, raising=False)
+    for execution in ("serve", "training"):
+        monkeypatch.setenv(kc.ENV, "auto")
+        with caplog.at_level(logging.WARNING, logger="t117-colocate"):
+            assert kc.disable_under_sleeping_server(execution, LOG)
+        assert kc.ENV not in os.environ
+    monkeypatch.setenv(kc.ENV, "0")
     assert not kc.disable_under_sleeping_server("training", LOG)
-    assert os.environ[kc.ENV] == "auto"
+    assert os.environ[kc.ENV] == "0"

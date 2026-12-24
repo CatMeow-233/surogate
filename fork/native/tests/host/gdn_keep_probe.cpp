@@ -2,6 +2,7 @@
 // bookkeeping) from fork/patches/tests/native/test_gdn_keep.py. Host only, no CUDA.
 //
 // usage: gdn_keep_probe layout B T H K V N recompute   -> JSON of the slot layout
+//        gdn_keep_probe slot_bytes B T H K V N recompute -> {"slot_bytes"} (what T130's plan reserves; 0: refused)
 //        gdn_keep_probe routes                        -> JSON of the route of every input combination
 //        gdn_keep_probe switch <value|-> <margin|->    -> JSON {"on", "margin_mib"} or {"error"}
 //        gdn_keep_probe keeper <allocations> [budget] -> reads commands from stdin, one answer line each:
@@ -44,6 +45,15 @@ static int layout(char** a) {
                 "\"stack_h_elems\": %ld}\n",
                 l.o, l.ht, l.h, l.vnew, l.total(), l.ht_off(), l.h_off(), l.vnew_off(), gk::slot_chunk_cap(g),
                 g.NT_cap, gv::bound_documents(), gv::buffer_spec(gv::Buf::H, g).elems);
+    return 0;
+}
+
+static int slot_bytes(char** a) {
+    long v[6];
+    for (int i = 0; i < 6; ++i)
+        v[i] = std::strtol(a[i], nullptr, 10);
+    std::printf("{\"slot_bytes\": %zu}\n",
+                gk::slot_bytes(v[0], v[1], v[2], v[3], v[4], static_cast<int>(v[5]), std::strcmp(a[6], "1") == 0));
     return 0;
 }
 
@@ -138,6 +148,7 @@ static int keeper(long grants, unsigned long long budget) {
 
 int main(int argc, char** argv) {
     if (argc == 9 && std::strcmp(argv[1], "layout") == 0) return layout(argv + 2);
+    if (argc == 9 && std::strcmp(argv[1], "slot_bytes") == 0) return slot_bytes(argv + 2);
     if (argc == 2 && std::strcmp(argv[1], "routes") == 0) return routes();
     if (argc == 4 && std::strcmp(argv[1], "switch") == 0) return switch_value(argv[2], argv[3]);
     if ((argc == 3 || argc == 4) && std::strcmp(argv[1], "keeper") == 0)

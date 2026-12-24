@@ -113,15 +113,26 @@ def test_slot_layout_qwen35_0_8b(probe):
     # recompute off: no replay, o is not kept
     off = run(probe, "layout", 1, T, H, K, V, 33, 0)
     assert off["o"] == 0 and off["total"] == total - want["o"]
-    # more documents than the cap: the slot grows with the plan's capacity, the count rounded up to a multiple of 64
+    # more documents than the cap: the slot grows with the plan's capacity, the count rounded up to a power of two
+    # (the cap train_step_graphed raises itself to)
     big = run(probe, "layout", 1, T, H, K, V, 100, 1)
     assert big["nt_cap"] == T // 64 + 99 and big["slot_chunk_cap"] == T // 64 + 127
     for n in range(65, 300, 7):
         got = run(probe, "layout", 1, T, H, K, V, n, 1)
-        assert got["slot_chunk_cap"] == T // 64 + -(-n // 64) * 64 - 1 and got["stack_h_elems"] * 2 <= got["h"]
+        assert got["slot_chunk_cap"] == T // 64 + (1 << (n - 1).bit_length()) - 1 and got["stack_h_elems"] * 2 <= got["h"]
     # the cap follows SUROGATE_OUTER_CAPTURE_MAX_DOCS as T102's stack bound does
     raised = run(probe, "layout", 1, T, H, K, V, 33, 1, env={"SUROGATE_OUTER_CAPTURE_MAX_DOCS": "256"})
     assert raised["slot_chunk_cap"] == T // 64 + 255 and raised["bound_documents"] == 256
+
+
+def test_slot_bytes_is_the_layout_t130_reserves(probe):
+    T, H, K, V = 32768, 16, 128, 128
+    for n, recompute in ((1, 1), (33, 1), (64, 0), (100, 1), (300, 0)):
+        got = run(probe, "slot_bytes", 1, T, H, K, V, n, recompute)["slot_bytes"]
+        assert got == run(probe, "layout", 1, T, H, K, V, n, recompute)["total"] > 0
+    # no documents, or a geometry T102 refuses (N x H above the grid's 65535): nothing is kept, nothing reserved
+    assert run(probe, "slot_bytes", 1, T, H, K, V, 0, 1)["slot_bytes"] == 0
+    assert run(probe, "slot_bytes", 1, T, H, K, V, 5000, 1)["slot_bytes"] == 0
 
 
 def test_layout_offsets_are_aligned_and_disjoint(probe):
@@ -334,11 +345,33 @@ def test_rising_document_counts_above_the_cap_free_the_old_block_and_stay_kept(p
         live = json.loads(k.ask("live"))
         assert live["live_blocks"] == layers and live["live_bytes"] == layers * biggest, (n, live)
         assert live["retired"] == 0
-    # three sizes (128, 192 and 256 documents): every layer allocates three times and frees twice
+    # two sizes (128 and 256 documents): every layer allocates twice and frees once
     live = json.loads(k.ask("live"))
-    assert live["allocs"] == 3 * layers and live["freed"] == 2 * layers
+    assert live["allocs"] == 2 * layers and live["freed"] == 1 * layers
     assert abs(layers * biggest / (1 << 30) - 18 * (128 + 1 + (512 + 255) * 0.5 + 128) / 1024) < 1e-9
     k.close()
+
+
+def test_eager_warmup_above_the_cap_then_capture_at_the_raised_cap_stays_kept(probe):
+    # train_step_graphed without SUROGATE_OUTER_CAPTURE_MAX_DOCS: the eager warmup passes each micro-step's exact
+    # document count n, then the capture pads to the raised cap round_up_pow2(n) (py_train.cpp's auto-raise and
+    # capture_doc_cap). The warmup's slot must already hold the capture's geometry, which cannot allocate.
+    T, H, K, V, layers = 32768, 16, 128, 128, 4
+    for n in (65, 100, 130, 150, 192, 200, 260, 300, 448, 500):
+        cap = 1 << (n - 1).bit_length()
+        eager = run(probe, "layout", 1, T, H, K, V, n, 1)["total"]
+        captured = run(probe, "layout", 1, T, H, K, V, cap, 1)["total"]
+        assert eager == captured, (n, cap)
+        k = Keeper(probe, grants=10**6, budget=40 << 30)
+        for total, N, capturing in ((eager, n, 0), (captured, cap, 1)):
+            for L in range(layers):
+                assert k.ask("begin", L, 0, 1, 0, capturing, 1, 1) == "1"
+                assert int(k.ask("record", L, total, capturing)) >= 0, (n, L, capturing)
+                k.ask("done", L, total, N)
+            for L in reversed(range(layers)):
+                assert int(k.ask("lookup", L, total, N, capturing)) >= 0, (n, L, capturing)
+        assert k.ask("poisoned") == "0" and json.loads(k.ask("live"))["allocs"] == layers, n
+        k.close()
 
 
 def test_random_orders_never_read_a_stale_block(probe):
