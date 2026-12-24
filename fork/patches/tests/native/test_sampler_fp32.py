@@ -18,7 +18,7 @@ What runs here:
    negative control. Skipped without a C++17 compiler.
 2. fork/native/tests/host/sampler_fp32_device_check.cpp: the device functions themselves (upstream's sampling_sorted
    and sampling_untruncated_exact, the fork's sampling_sorted_fp32 and sampling_untruncated_fp32, and the upstream
-   helpers they call), cut out of the sources and run on 256 host threads with a barrier for __syncthreads. It places
+   helpers they call), cut out of the sources and run as 256 fibers with a barrier for __syncthreads. It places
    the nucleus boundary in the first, second and third 256-element chunk of its segment at 128,256 and 151,936 tokens
    and drives the unreached-target fallback; four mutants of the rescan must each make it fail. Skipped without a
    C++20 compiler and standard library.
@@ -123,7 +123,7 @@ def test_host_check(host_checks, name):
 
 # ============================================================================================ device-code check
 # fork/native/tests/host/sampler_fp32_device_check.cpp runs the device functions as they stand in the sources (cut out
-# below) on 256 host threads. Unlike the replay above it exercises the block rescan of sampling_sorted_fp32 itself,
+# below) as 256 fibers. Unlike the replay above it exercises the block rescan of sampling_sorted_fp32 itself,
 # with the nucleus boundary in the second and third 256-element chunk of its segment and with the unreached-target
 # fallback. The mutation tests show that it catches a broken rescan.
 DEVICE_CHECK = REPO / "fork/native/tests/host/sampler_fp32_device_check.cpp"

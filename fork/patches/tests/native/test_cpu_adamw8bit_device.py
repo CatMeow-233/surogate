@@ -4,8 +4,8 @@ Two kinds of tests:
 
 - The device comparison: kFlashAdamW8bitKernel, inverse_softsign and softsign_transform are cut out of
   csrc/src/runtime/optimizers/flash_adamw_8bit.cu as they stand and compiled as host C++ with IEEE arithmetic
-  (-ffp-contract=off): one block of 256 std::threads, __syncthreads a std::barrier, the shared absmax arrays shared
-  by those threads, atomicMax a compare-and-swap loop, FP16 through _Float16. The probe links the production
+  (-ffp-contract=off): one block of 256 fibers (probe_fibers.h), __syncthreads their barrier, the shared absmax arrays
+  shared by them, atomicMax a compare-and-swap loop, FP16 through _Float16. The probe links the production
   fork/native/src/cpu_adamw8bit.cpp with its flags and runs both on the same state and gradients: one step from a
   random state, and 200 steps from the initial state with each keeping its own state. The CPU port replaces the
   kernel's divisions by per-call and per-group constants with reciprocal multiplications (surogate_fork/
@@ -76,17 +76,16 @@ def line_matching(path: Path, pattern: str) -> str:
 PRELUDE = r"""
 #include <algorithm>
 #include <atomic>
-#include <barrier>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <thread>
 #include <vector>
 
+#include "probe_fibers.h"
 #include "surogate_fork/cpu_adamw8bit.h"
 
-// ---- CUDA host stubs: one block of real threads ---------------------------------------------------------------
+// ---- CUDA host stubs: one block of 256 fibers - ---------------------------------------------------------------
 #define __global__
 #define __device__
 #define __host__
@@ -94,10 +93,10 @@ PRELUDE = r"""
 #define __launch_bounds__(...)
 #define __shared__ static
 struct probe_dim3 { unsigned int x, y, z; };
-static thread_local probe_dim3 threadIdx{0, 0, 0};
+static probe_dim3 threadIdx{0, 0, 0};
 static probe_dim3 blockIdx{0, 0, 0}, gridDim{1, 1, 1}, blockDim{256, 1, 1};
-static std::barrier<>* g_barrier = nullptr;
-static inline void __syncthreads() { g_barrier->arrive_and_wait(); }
+static surogate_fork::probe::FiberBarrier g_barrier{256};
+static inline void __syncthreads() { g_barrier.arrive_and_wait(); }
 static inline int atomicMax(int* address, int value) {
     std::atomic_ref<int> cell(*address);
     int old = cell.load();
@@ -154,18 +153,12 @@ PROBE_MAIN = r"""
 template <class T>
 static void device_step(T* p, T* g, std::int8_t* m8, std::uint8_t* v8, std::uint16_t* ms, std::uint16_t* vs, int n,
                         float lr, float b1, float b2, float eps, int step, float wd, float gscale) {
-    std::barrier<> barrier(256);
-    g_barrier = &barrier;
-    std::vector<std::thread> threads;
-    for (unsigned t = 0; t < 256; ++t) {
-        threads.emplace_back([&, t] {
-            threadIdx.x = t;
-            kFlashAdamW8bitKernel<T>(p, g, reinterpret_cast<signed char*>(m8), v8, reinterpret_cast<half*>(ms),
-                                     reinterpret_cast<half*>(vs), b1, b2, eps, step, lr, wd, nullptr, nullptr,
-                                     &gscale, n);
-        });
-    }
-    for (auto& th : threads) th.join();
+    static surogate_fork::probe::Fibers block{threadIdx.x};
+    block.run([&] {
+        kFlashAdamW8bitKernel<T>(p, g, reinterpret_cast<signed char*>(m8), v8, reinterpret_cast<half*>(ms),
+                                 reinterpret_cast<half*>(vs), b1, b2, eps, step, lr, wd, nullptr, nullptr,
+                                 &gscale, n);
+    });
 }
 
 static std::uint64_t mix(std::uint64_t h) {
@@ -390,9 +383,10 @@ def run_probe(work: Path, exact: bool) -> dict:
             "-O2",
             "-ffp-contract=off",
             "-fopenmp",
-            "-pthread",
             "-I",
             include,
+            "-I",
+            str(FORK / "tests/host"),
             str(source),
             str(port_obj),
             "-o",

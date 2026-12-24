@@ -5,7 +5,7 @@
 // fork/patches/tests/native/test_sampler_bounded.py.
 //
 // The device bodies of surogate_fork/sampler_bounded.cuh (maxima_unit, threshold_row, collect_unit, finish_row) run as
-// they stand in the header, on 256 host threads (sampler_block_probe.h), against upstream's own route: every token's
+// they stand in the header, as 256 fibers (sampler_block_probe.h), against upstream's own route: every token's
 // key as sampling_sort_tiles_kernel forms it, the whole row sorted, then upstream's sampling_sorted (or T42's
 // sampling_sorted_fp32) over the full sorted row, as sampling_wide_kernel calls it. The test cuts those upstream and
 // T42 definitions out of the sources into sampler_bounded_device_extract.inc (after the stand-ins, before the fork

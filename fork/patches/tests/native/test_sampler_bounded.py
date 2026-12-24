@@ -10,7 +10,7 @@ sort, whose configs mark the served rows as done.
 What runs here:
 
 1. fork/native/tests/host/sampler_bounded_device_check.cpp: the fork's device bodies as they stand in the header and
-   upstream's sampling_sorted / T42's sampling_sorted_fp32 (cut out of the sources below) on 256 host threads. Every
+   upstream's sampling_sorted / T42's sampling_sorted_fp32 (cut out of the sources below) as 256 fibers. Every
    certified draw must be upstream's token over the full sort; rows the route must serve are served, rows it must leave
    are left; nucleus targets placed 1e-12 .. 1e-3 of the total from a cumulative step draw upstream's token or fall
    back; crafted rows for top_k in (128, count) with top_p < 1 and for a token at the lower rounding of the min_p
@@ -145,7 +145,7 @@ def run_check(build: Path, mutant: str | None = None, args: tuple[str, ...] = ()
     return outcomes, result.stdout
 
 
-# The full device check runs for minutes on a 4-vCPU host (256 host threads), longer than fork/dev's per-test limit
+# The full device check can run for minutes on a busy host (one thread, 256 fibers), longer than fork/dev's limit per test
 # (FORK_TEST_TIMEOUT, default 120 s, which counts the module fixture's setup in the first test that needs it): the
 # tests that build and run it carry their own limit (pytest-timeout's marker wins over --timeout).
 DEVICE_CHECK_TIMEOUT = pytest.mark.timeout(1800)

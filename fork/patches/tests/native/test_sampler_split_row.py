@@ -9,7 +9,7 @@ winners, so the token is the same.
 What runs here:
 
 1. fork/native/tests/host/sampler_split_row_device_check.cpp: the fork's max_unit and draw_unit as they stand in the
-   header, unit by unit in a shuffled order, on 256 host threads, against upstream's sampling_full_vocab_kernel itself
+   header, unit by unit in a shuffled order, as 256 fibers, against upstream's sampling_full_vocab_kernel itself
    (cut out of csrc/src/serve/ops/kernel/sampling.cuh below, __shared__ arrays as function statics): the same token and
    the same token_counts on Gaussian, tied, flat, non-finite, all -inf, grammar-masked, biased and penalised rows, with
    and without min_p, at 4,096 to 262,144 tokens, every chunk size, with the 16-byte load path and without it. Mutants
@@ -123,7 +123,7 @@ def run_check(build: Path, mutant: str | None = None, args: tuple[str, ...] = ()
     return outcomes, result.stdout
 
 
-# The full device check runs for minutes on a 4-vCPU host (256 host threads), longer than fork/dev's per-test limit
+# The full device check can run for minutes on a busy host (one thread, 256 fibers), longer than fork/dev's limit per test
 # (FORK_TEST_TIMEOUT, default 120 s, which counts the module fixture's setup in the first test that needs it): the
 # tests that build and run it carry their own limit (pytest-timeout's marker wins over --timeout).
 DEVICE_CHECK_TIMEOUT = pytest.mark.timeout(1800)

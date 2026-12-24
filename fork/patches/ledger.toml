@@ -1756,7 +1756,7 @@ switch = "SUROGATE_SERVE_SAMPLER_FP32=1 (default off, read once per process): nu
 # exp2f modelled at +-2 ulp: term 3.6e-7 relative, total 6e-7 relative, probability 1.1e-6 absolute where the nucleus
 # boundary agrees with the exact one (it can differ only inside the decision band; then p can differ by a whole
 # term's share). fork/native/tests/host/sampler_fp32_device_check.cpp runs the device functions themselves, cut out of
-# the sources, on 256 host threads: boundary in the second and third 256-element chunk of its segment at 128,256 and
+# the sources, as 256 fibers: boundary in the second and third 256-element chunk of its segment at 128,256 and
 # 151,936 tokens, the unreached-target fallback, and mutants of the rescan that must fail it. Compiled for
 # sm_120a (nvcc 13.5) without a GPU; static SASS: no FP64 instruction in either per-token mass loop. Speed, the
 # runtime FP64 count and end-to-end sampling statistics are GPU-unverified (5090 checks in fork/docs/performance.md).
@@ -3671,7 +3671,7 @@ switch = "SUROGATE_SERVE_SAMPLER_BOUNDED=1 (default off, read once per process):
 # row; T78 and MTP verify rounds use speculative_round.cu, which this does not change; logprobs read the same tokens.
 # Not done: freeing the sort workspace (fallback rows still need it; 2 x V x columns x 8 B, 537 MB at 262,144 x 128);
 # the speculative verify columns. Host check (fork/native/tests/host/sampler_bounded_device_check.cpp): the device
-# bodies on 256 host threads against upstream's sampling_sorted / T42's over the full sort, token and support, with the
+# bodies as 256 fibers against upstream's sampling_sorted / T42's over the full sort, token and support, with the
 # device exp2f modelled +2 ulp; crafted rows for top_k in (128, count) with top_p < 1 and for a token at the lower
 # rounding of the min_p floor must stay on the sort; mutants of the threshold, the prefix route, the margin, the
 # survivor tail, the top_k-below-count fallback and the two floor guards fail it.
@@ -3682,6 +3682,8 @@ fork_files = [
     "fork/native/include/surogate_fork/sampler_bounded.h",
     "fork/native/include/surogate_fork/sampler_bounded.cuh",
     "fork/native/tests/host/sampler_block_probe.h",
+    "fork/native/tests/host/probe_fibers.h",   # the block emulator, shared with T38, T42, T127, T128
+    "fork/patches/tests/native/test_probe_fibers.py",
     "fork/native/tests/host/sampler_bounded_device_check.cpp",
     "fork/native/tests/test-fork-sampler-bounded.cu",
     "fork/native/cmake/fork_native.cmake",   # _surogate_fork_attach_serve: the GPU test and three ctest entries (shared with T128, T129 and the topics listed at T16)
@@ -3710,7 +3712,7 @@ switch = "SUROGATE_SERVE_SAMPLER_SPLIT_ROW=1 (default off, read once per process
 # scale as FMUL, the Gumbel add fused as FFMA(lg2, -ln2, x), the floor as FFMA(lg2(min_p), ln2, max)
 # (fork/docs/performance.md T128). Not done: the log-sum-exp for sampled_logprob (estimated at most 10-16 us a round,
 # under 1 % of a GRPO round, and it would change logprobs in the low bits), the group Gumbel draw, the route kernels.
-# Host check fork/native/tests/host/sampler_split_row_device_check.cpp: max_unit and draw_unit on 256 host threads,
+# Host check fork/native/tests/host/sampler_split_row_device_check.cpp: max_unit and draw_unit as 256 fibers,
 # units in a shuffled order, against upstream's sampling_full_vocab_kernel itself; mutants of the reduction, the floor
 # and the vector path fail it. Compiled for sm_120a: 64 registers, no spills.
 files = ["csrc/src/serve/ops/launcher/sampling.cu"]   # shared with T42, T127
@@ -3718,6 +3720,8 @@ fork_files = [
     "fork/native/include/surogate_fork/sampler_split_row.h",
     "fork/native/include/surogate_fork/sampler_split_row.cuh",
     "fork/native/tests/host/sampler_block_probe.h",
+    "fork/native/tests/host/probe_fibers.h",   # the block emulator, shared with T38, T42, T127, T128
+    "fork/patches/tests/native/test_probe_fibers.py",
     "fork/native/tests/host/sampler_split_row_device_check.cpp",
     "fork/native/tests/test-fork-sampler-bounded.cu",
     "fork/native/cmake/fork_native.cmake",   # the GPU test is T127's target (shared with T127, T129 and the topics listed at T16)

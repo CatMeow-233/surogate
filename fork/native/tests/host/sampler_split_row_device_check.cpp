@@ -5,7 +5,7 @@
 // fork/patches/tests/native/test_sampler_split_row.py.
 //
 // The fork's device bodies (surogate_fork/sampler_split_row.cuh: max_unit, draw_unit) run as they stand in the header,
-// unit by unit, on 256 host threads (sampler_block_probe.h). The reference is upstream's sampling_full_vocab_kernel
+// unit by unit, as 256 fibers (sampler_block_probe.h). The reference is upstream's sampling_full_vocab_kernel
 // itself: the test cuts its definition out of csrc/src/serve/ops/kernel/sampling.cuh (with the helpers it calls) into
 // sampler_split_row_device_extract.inc, where __global__ is empty and __shared__ arrays are function statics, which
 // the 256 threads of the block share as a CTA's threads share shared memory. Both write `out` and token_counts; both

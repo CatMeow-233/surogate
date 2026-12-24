@@ -3,9 +3,9 @@
 
 // CUDA stand-ins and a 256-thread block runner for the host checks that run sampler device code as it stands in the
 // sources (ledger T127, sampler_bounded_device_check.cpp; T128, sampler_split_row_device_check.cpp). A block is 256
-// host threads, __syncthreads a std::barrier, the atomics std::atomic_ref, and the warp primitives the fork headers
-// call (warp_max_key, warp_append) are defined over shared state by the check that includes this file. Upstream's
-// sampling_block_max_key (warp shuffles) is a block maximum through shared memory, as in T42's
+// fibers on one host thread (probe_fibers.h), __syncthreads their barrier, the atomics std::atomic_ref, and the warp
+// primitives the fork headers call (warp_max_key, warp_append) are defined over shared state by the check that includes
+// this file. Upstream's sampling_block_max_key (warp shuffles) is a block maximum through shared memory, as in T42's
 // sampler_fp32_device_check.cpp. Compile with -ffp-contract=off so that the host rounds every operation once.
 //
 // Include order in a check: this file, then the extracted upstream definitions (the test writes them), then the fork
@@ -15,7 +15,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <barrier>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -26,9 +25,10 @@
 #include <memory>
 #include <random>
 #include <string>
-#include <thread>
 #include <type_traits>
 #include <vector>
+
+#include "probe_fibers.h"
 
 #define __device__
 #define __host__
@@ -41,13 +41,13 @@
 struct ProbeDim3 {
     unsigned int x, y, z;
 };
-inline thread_local ProbeDim3 threadIdx{0, 0, 0};
-inline thread_local ProbeDim3 blockIdx{0, 0, 0};
+inline ProbeDim3 threadIdx{0, 0, 0};  // the running fiber's
+inline ProbeDim3 blockIdx{0, 0, 0};
 inline const ProbeDim3 blockDim{256, 1, 1};
-inline std::barrier<>* g_block_barrier = nullptr;
+inline surogate_fork::probe::FiberBarrier g_block_barrier{256};
 
 inline void __syncthreads() {
-    g_block_barrier->arrive_and_wait();
+    g_block_barrier.arrive_and_wait();
 }
 inline void __threadfence() {}
 inline int atomicAdd(int* address, int value) {
@@ -122,47 +122,16 @@ inline unsigned long long sampling_block_max_key(unsigned long long key, unsigne
 }
 }  // namespace sinfer::ops
 
-/// 256 threads that live for the whole check and run one block at a time.
+/// Runs one block at a time: body on every one of its 256 threads.
 class ProbeBlock {
 public:
-    ProbeBlock() {
-        g_block_barrier = &sync_;
-        threads_.reserve(256);
-        for (unsigned int t = 0; t < 256; ++t) {
-            threads_.emplace_back([this, t] {
-                threadIdx.x = t;
-                for (;;) {
-                    start_.arrive_and_wait();
-                    if (quit_) {
-                        return;
-                    }
-                    blockIdx = block_;
-                    (*body_)();
-                    done_.arrive_and_wait();
-                }
-            });
-        }
-    }
-    ~ProbeBlock() {
-        quit_ = true;
-        start_.arrive_and_wait();
-        for (auto& thread : threads_) {
-            thread.join();
-        }
-    }
     void run(const std::function<void()>& body, ProbeDim3 block = {0, 0, 0}) {
-        body_ = &body;
-        block_ = block;
-        start_.arrive_and_wait();
-        done_.arrive_and_wait();
+        blockIdx = block;
+        fibers_.run(body);
     }
 
 private:
-    std::barrier<> sync_{256}, start_{257}, done_{257};
-    std::vector<std::thread> threads_;
-    const std::function<void()>* body_ = nullptr;
-    ProbeDim3 block_{0, 0, 0};
-    bool quit_ = false;
+    surogate_fork::probe::Fibers fibers_{threadIdx.x};
 };
 
 inline void run_block(const std::function<void()>& body, ProbeDim3 block = {0, 0, 0}) {

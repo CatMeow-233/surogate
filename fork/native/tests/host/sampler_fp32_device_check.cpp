@@ -16,8 +16,8 @@
 //   ops/kernel/sampling_sorted.cuh   SortedSamplingScratch, sampling_sorted
 //   surogate_fork/sampler_fp32.cuh   SortedFp32Scratch, sampling_untruncated_fp32, sampling_sorted_fp32
 //
-// What CUDA would supply comes from here: a block is 256 host threads, __syncthreads is a std::barrier, atomicMin
-// works on std::atomic_ref, and sampling_block_max_key (upstream's warp-shuffle reduction, the same code on both
+// What CUDA would supply comes from here: a block is 256 fibers on one host thread (probe_fibers.h), __syncthreads
+// their barrier, atomicMin works on std::atomic_ref, and sampling_block_max_key (upstream's warp-shuffle reduction, the same code on both
 // sides) is a block maximum through shared memory. Only thread 0's results are read, as the kernels read them.
 // Compiled with -ffp-contract=off, so the host rounds what the device rounds; the device exp2f (2 ulp) is modelled as
 // in sampler_fp32_check.cpp, plus a "split" model that perturbs the first pass of the nucleus route by +2 ulp and its
@@ -34,7 +34,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <barrier>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -45,8 +44,9 @@
 #include <memory>
 #include <random>
 #include <string>
-#include <thread>
 #include <vector>
+
+#include "probe_fibers.h"
 
 // ---------------------------------------------------------------------------------------------- CUDA stand-ins
 #define __device__
@@ -59,12 +59,12 @@
 struct ProbeDim3 {
     unsigned int x, y, z;
 };
-inline thread_local ProbeDim3 threadIdx{0, 0, 0};
+inline ProbeDim3 threadIdx{0, 0, 0};  // the running fiber's
 inline const ProbeDim3 blockDim{256, 1, 1};
-inline std::barrier<>* g_block_barrier = nullptr;
+inline surogate_fork::probe::FiberBarrier g_block_barrier{256};
 
 inline void __syncthreads() {
-    g_block_barrier->arrive_and_wait();
+    g_block_barrier.arrive_and_wait();
 }
 inline int atomicMin(int* address, int value) {
     std::atomic_ref<int> ref(*address);
@@ -132,9 +132,12 @@ enum class ExpModel {
     split
 };
 static ExpModel g_model = ExpModel::exact;
-static thread_local long t_calls = 0;
-static thread_local long t_first_pass = 0;  // split: this thread's first-pass calls (+2 ulp); later calls -2 ulp
-static thread_local std::uint64_t t_random = 1;
+struct ExpState {
+    long calls = 0;
+    long first_pass = 0;  // split: this thread's first-pass calls (+2 ulp); later calls -2 ulp
+    std::uint64_t random = 1;
+};
+static ExpState g_exp[256];  // one per device thread
 
 static float step_ulps(float v, int ulps) {
     for (; ulps > 0; --ulps) {
@@ -148,7 +151,8 @@ static float step_ulps(float v, int ulps) {
 
 float surogate_fork::sampler::exp2_device(float x) {
     const float v = std::exp2(x);
-    const long call = t_calls++;
+    ExpState& state = g_exp[threadIdx.x];
+    const long call = state.calls++;
     if (!(v > 0.0f) || !std::isfinite(v)) {
         return v;
     }
@@ -157,9 +161,9 @@ float surogate_fork::sampler::exp2_device(float x) {
         case ExpModel::up2: return step_ulps(v, 2);
         case ExpModel::down2: return step_ulps(v, -2);
         case ExpModel::random:
-            t_random = t_random * 6364136223846793005ULL + 1442695040888963407ULL;
-            return step_ulps(v, static_cast<int>((t_random >> 33) % 5) - 2);
-        case ExpModel::split: return step_ulps(v, call < t_first_pass ? 2 : -2);
+            state.random = state.random * 6364136223846793005ULL + 1442695040888963407ULL;
+            return step_ulps(v, static_cast<int>((state.random >> 33) % 5) - 2);
+        case ExpModel::split: return step_ulps(v, call < state.first_pass ? 2 : -2);
     }
     return v;
 }
@@ -183,52 +187,21 @@ struct Result {
     double normalizer = 0;
 };
 
-// 256 threads that live for the whole check and run one block at a time, so that a case costs no thread creation.
+// Runs one block at a time: body on every one of its 256 threads.
 class Block {
 public:
-    Block() {
-        g_block_barrier = &sync_;
-        threads_.reserve(256);
-        for (unsigned int t = 0; t < 256; ++t) {
-            threads_.emplace_back([this, t] {
-                threadIdx.x = t;
-                for (;;) {
-                    start_.arrive_and_wait();
-                    if (quit_) {
-                        return;
-                    }
-                    t_calls = 0;
-                    t_first_pass = first_pass_->empty() ? 0 : (*first_pass_)[t];
-                    t_random = 0x9E3779B97F4A7C15ull * (t + 1);
-                    out_[t] = (*body_)();
-                    done_.arrive_and_wait();
-                }
-            });
-        }
-    }
-    ~Block() {
-        quit_ = true;
-        start_.arrive_and_wait();
-        for (auto& thread : threads_) {
-            thread.join();
-        }
-    }
-    // Runs body on every thread; first_pass[t] (split model) is thread t's first-pass exp2f count. Thread 0's result.
+    // first_pass[t] (split model) is thread t's first-pass exp2f count. Returns thread 0's result.
     Result run(const std::function<Result()>& body, const std::vector<long>& first_pass) {
-        body_ = &body;
-        first_pass_ = &first_pass;
-        start_.arrive_and_wait();
-        done_.arrive_and_wait();
+        for (unsigned int t = 0; t < 256; ++t) {
+            g_exp[t] = {0, first_pass.empty() ? 0 : first_pass[t], 0x9E3779B97F4A7C15ull * (t + 1)};
+        }
+        fibers_.run([&] { out_[threadIdx.x] = body(); });
         return out_[0];
     }
 
 private:
-    std::barrier<> sync_{256}, start_{257}, done_{257};
-    std::vector<std::thread> threads_;
-    const std::function<Result()>* body_ = nullptr;
-    const std::vector<long>* first_pass_ = nullptr;
+    surogate_fork::probe::Fibers fibers_{threadIdx.x};
     Result out_[256];
-    bool quit_ = false;
 };
 
 static Result run_block(const std::function<Result()>& body, const std::vector<long>& first_pass = {}) {
@@ -571,15 +544,15 @@ int main(int argc, char** argv) {
         const sf::ExpScale scale = sf::exp_scale(cfg.temperature);
         g_model = ExpModel::split;
         double first = 0, rescan = 0, total = 0;
-        t_calls = 0;
-        t_first_pass = LONG_MAX;  // +2 ulp
+        g_exp[threadIdx.x].calls = 0;
+        g_exp[threadIdx.x].first_pass = LONG_MAX;  // +2 ulp
         for (int i = 0; i < full.filtered; ++i) {
             const double term = sf::mass_term(sinfer::ops::sampling_key_float(keys[i]), full.maximum, scale);
             total += term;
             first += i < segment ? term : 0.0;
         }
-        t_calls = 0;
-        t_first_pass = 0;  // -2 ulp
+        g_exp[threadIdx.x].calls = 0;
+        g_exp[threadIdx.x].first_pass = 0;  // -2 ulp
         for (int i = 0; i < segment; ++i) {
             rescan += sf::mass_term(sinfer::ops::sampling_key_float(keys[i]), full.maximum, scale);
         }
