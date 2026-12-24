@@ -416,6 +416,7 @@ ttft_p50_ms = { reader = "json", source = "client", key = "ttft_p50_ms", better 
 ttft_p99_ms = { reader = "json", source = "client", key = "ttft_p99_ms", better = "lower", kind = "speed", unit = "ms", label = "TTFT p99" }
 latency_p50_ms = { reader = "json", source = "client", key = "latency_p50_ms", better = "lower", kind = "speed", unit = "ms", label = "请求延迟 p50" }
 kv_tokens = { reader = "regex", source = "server", pattern = 'KV capacity \S+ resolved=(\d+)', better = "higher", kind = "capacity", unit = "token", label = "KV 容量", min_noise = 0.0 }
+free_weights_mib = { reader = "regex", source = "server", pattern = 'KV capacity .*? free-after-weights=([\d.]+) (MiB|GiB)', unit_group = 2, better = "higher", kind = "memory", unit = "MiB", label = "权重之后的空闲显存（KV capacity 一行的 free-after-weights）", min_noise = 0.0 }
 runtime_mib = { reader = "regex", source = "server", pattern = 'KV capacity .*? runtime=([\d.]+) (MiB|GiB)', unit_group = 2, better = "lower", kind = "memory", unit = "MiB", label = "runtime 预留", min_noise = 0.0 }
 peak_mib = { reader = "gpu", field = "peak_mib", better = "lower", kind = "memory", unit = "MiB", label = "显存峰值（nvidia-smi）", min_noise = 0.003 }
 acceptance = { reader = "jsonl", file = "{work}/requests.jsonl", where = { event = "request_done" }, num = "speculative.accepted_tokens", den = "speculative.drafted_tokens", agg = "ratio_of_sums", better = "higher", kind = "quality", unit = "", label = "草稿接受率（accepted/drafted）" }
@@ -6285,6 +6286,7 @@ est_s = 180
 started = { reader = "run", field = "ready", better = "higher", kind = "capacity", label = "能否启动（1/0）", min_noise = 0.0 }
 guard_refused = { reader = "regex", source = "server", pattern = '\[fork T153\] --offload-embeddings refused', agg = "count", better = "higher", kind = "info", label = "T153 拒绝的行数（多于 A 侧即拒绝了）", min_noise = 0.0 }
 kv_tokens = { reader = "regex", source = "server", pattern = 'KV capacity \S+ resolved=(\d+)', better = "higher", kind = "capacity", unit = "token", label = "KV 容量", min_noise = 0.0 }
+free_weights_mib = { reader = "regex", source = "server", pattern = 'KV capacity .*? free-after-weights=([\d.]+) (MiB|GiB)', unit_group = 2, better = "higher", kind = "memory", unit = "MiB", label = "权重之后的空闲显存（KV capacity 一行的 free-after-weights）", min_noise = 0.0 }
 peak_mib = { reader = "gpu", field = "peak_mib", better = "lower", kind = "memory", unit = "MiB", label = "显存峰值", min_noise = 0.003 }
 
 # 1 个用户的草稿深度：27B nvfp4-all，MTP 3–5 个草稿对 MTP 1 个（快速路径 ALL-nvfp4-27b-mtp1 与 BENCHMARKS.md 那一行的设置）。
@@ -6433,7 +6435,7 @@ est_s = 900
 [[experiment]]
 id = "ARM-offload-emb-u1-{m}"
 topic = "ARM"
-title = "--offload-embeddings 在 1 个用户的解码上：KV 容量更大，生成 tok/s 不变（{m}）"
+title = "--offload-embeddings 在 1 个用户的解码上：权重之后的空闲显存多出 embedding 表，生成 tok/s 不变（{m}）"
 source = "fork/docs/perf-roadmap/serve.md"
 workload = "serve-board"
 model = "{m}"
@@ -6442,12 +6444,14 @@ matrix = { m = ["s27b-nvfp4", "q8b-w8"] }
 id_format = "ARM-offload-emb-u1-{m}"
 vars = { lanes = "1", users = "1", greedy_conc = "1", window_s = "45" }
 b = { args = ["--offload-embeddings"] }
-primary = "serve_tok_s"
-reads = ["serve_tok_s", "decode_tok_s", "kv_tokens", "runtime_mib", "ttft_p50_ms", "peak_mib"]
-expect = [{ metric = "kv_tokens", verdict = "better" }, { metric = "serve_tok_s", min_ratio = 0.99 }]
+primary = "free_weights_mib"
+reads = ["serve_tok_s", "decode_tok_s", "free_weights_mib", "kv_tokens", "runtime_mib", "ttft_p50_ms", "peak_mib"]
+# 1 lane: the KV capacity is capped at --max-model-len on both sides (minimum = maximum = one lane of pages),
+# so the freed table shows in free-after-weights, not in kv_tokens.
+expect = [{ metric = "free_weights_mib", min_delta = 256.0 }, { metric = "serve_tok_s", min_ratio = 0.99 }]
 refute = [{ metric = "serve_tok_s", verdict = "worse" }, { metric = "ttft_p50_ms", verdict = "worse" }]
-pass = "KV 容量更大（P0-2 的计算：27B 约 1.18 GiB，8B 约 1.16 GiB；包 P01 估计 27B 多 22k–39k 个 KV token），greedy 输出逐字相同，1 个用户的生成 tok/s 与 TTFT 不变差。两个模型的输出头都是单独的对象（不是 tied），T153 不拒绝。"
-refute_text = "生成 tok/s 或 TTFT 在噪声之外变差：每个 token 读一行主机内存的代价在 1 个用户时看得见；服务以 [fork T153] 拒绝启动：这个 artifact 的输出头是 tied 的，换一个模型或同时加 --offload-output-head（那就是另一个实验）。"
+pass = "权重之后的空闲显存（KV capacity 一行的 free-after-weights）多出约一张 embedding 表（P0-2 的计算：27B 约 1.18 GiB，8B 约 1.16 GiB；规则要求至少多 256 MiB），greedy 输出逐字相同，1 个用户的生成 tok/s 与 TTFT 不变差。两个模型的输出头都是单独的对象（不是 tied），T153 不拒绝。1 个 lane 时 KV 容量两侧都封顶在 --max-model-len（4096 token），省下的显存在这一行不变成 KV token（多 lane 的 P0-2 才看得到）。"
+refute_text = "free-after-weights 不多：embedding 表仍在显存里（看 server.log 里 --offload-embeddings 是否生效）；生成 tok/s 或 TTFT 在噪声之外变差：每个 token 读一行主机内存的代价在 1 个用户时看得见；服务以 [fork T153] 拒绝启动：这个 artifact 的输出头是 tied 的，换一个模型或同时加 --offload-output-head（那就是另一个实验）。"
 priority = 5
 est_s = 240
 
@@ -6480,11 +6484,13 @@ model = "qwen35-0_8b"
 class = "different"
 b = { args = ["--offload-embeddings", "--offload-output-head"] }
 b_reject = ['\[fork T153\] --offload-embeddings refused']
-primary = "kv_tokens"
-reads = ["started", "guard_refused", "kv_tokens", "peak_mib"]
-expect = [{ metric = "started", b_min = 1.0 }, { metric = "kv_tokens", verdict = "better" }]
-pass = "B 启动、没有拒绝的一行，KV 容量更大（共享的词表不在显存里）。"
-refute_text = "B 被拒绝：T153 的判断错了（它应该只在没有 --offload-output-head 时拒绝），按缺陷处理；KV 容量不变：上游没有把共享的表放进主机内存。"
+primary = "free_weights_mib"
+reads = ["started", "guard_refused", "free_weights_mib", "kv_tokens", "peak_mib"]
+# 8 lanes x 4096: the KV capacity is capped at 32768 tokens on both sides (far below what 32 GB allows for 0.8B),
+# so the freed table shows in free-after-weights, not in kv_tokens.
+expect = [{ metric = "started", b_min = 1.0 }, { metric = "free_weights_mib", min_delta = 256.0 }]
+pass = "B 启动、没有拒绝的一行，权重之后的空闲显存（free-after-weights）多出约一张共享的词表（248320 × 1024 BF16 约 485 MiB；规则要求至少多 256 MiB）。KV 容量两侧都封顶在 8 × 4096 = 32768 token，不用来判断。"
+refute_text = "B 被拒绝：T153 的判断错了（它应该只在没有 --offload-output-head 时拒绝），按缺陷处理；free-after-weights 不多：共享的表仍在显存里（看 server.log 里两个 offload 开关是否生效）。"
 priority = 5
 est_s = 180
 
@@ -6554,7 +6560,7 @@ mode = "record"
 workload = "ncu-t115"
 reads = ["upstream_bwd_ns", "intgrid_ns", "upstream_sm_pct", "intgrid_sm_pct", "intgrid_dram_pct", "rows"]
 pass = "记录：每个（kernel、grid）的 gpu__time_duration、SM 与 DRAM 吞吐。整数网格 kernel 的 SM 吞吐低而 DRAM 也低：受延迟限制（P07 的 FA2 反向改写有空间）；SM 吞吐接近峰值：算力受限，改写收益小。与 T115-bench 的毫秒数对照。"
-refute_text = "rows 为 0：ncu 没有权限读计数器（ERR_NVGPUCTRPERM：用 sudo 运行，或设 options nvidia NVreg_RestrictProfilingToAdminUsers=0 后重启），或 kernel 名字的过滤没有匹配（看 ncu.csv）。"
+refute_text = "运行失败（退出码不是 0），stderr 有 profile_reads ncu: no metric rows … ERR_NVGPUCTRPERM? 一行：ncu 没有权限读计数器（用 sudo 运行，或设 options nvidia NVreg_RestrictProfilingToAdminUsers=0 后重启，再用 --retry-failed 重跑），或 kernel 名字的过滤没有匹配（看 ncu.csv）。"
 reads_text = "stdout 的 NCU 行按 grid 分开（split 与 atomic 两条上游路径的 grid 不同）；ncu.csv 是 ncu 的原始输出：人工。"
 priority = 3
 est_s = 900

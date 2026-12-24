@@ -372,7 +372,7 @@ def serve(args: list[str]) -> int:
     runtime = value("runtime_mib", prof)
     print(
         f"KV capacity auto resolved={kv:.0f} tokens pages=1/1 runtime={runtime / 1024:.2f} GiB "
-        f"free-after-weights=1.00 GiB free-after-startup=0.50 GiB headroom=1.00 GiB slack=0.10 GiB "
+        f"free-after-weights={value('free_weights_mib', prof) / 1024:.2f} GiB free-after-startup=0.50 GiB headroom=1.00 GiB slack=0.10 GiB "
         f"graphs={value('graphs_mib', prof):.2f} MiB/64.00 MiB turn-checkpoints=1x76.00 MiB",
         flush=True,
     )

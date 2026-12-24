@@ -61,6 +61,17 @@ def test_every_arm_ab_row_has_a_rule_a_switch_without_effect_cannot_meet():
         assert False in held, f"{e.id}: a switch that does nothing meets every expect rule {e.expect}"
 
 
+def list_hours(ids: str) -> float:
+    """The total `fork/dev card list --dry-run --gpu '' --ids IDS` prints, in hours."""
+    import contextlib
+    import io
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        assert cli.main(["--root", str(ROOT), "list", "--dry-run", "--gpu", "", "--ids", ids]) == 0
+    return float(re.search(r"合计约 ([\d.]+) 小时", buf.getvalue()).group(1))
+
+
 def test_card_md_names_only_arms_that_exist_in_its_order():
     cat, rows = arms()
     ids = {e.id for e in rows}
@@ -71,6 +82,10 @@ def test_card_md_names_only_arms_that_exist_in_its_order():
     assert len(steps) == 5, steps
     for pat, budget, hours in steps:
         assert float(hours) <= float(budget), (pat, budget, hours)
+        # the written hours are what `card list` estimates for exactly the listed ids
+        listed = list_hours(pat)
+        assert abs(listed - float(hours)) < 0.05, (pat, hours, listed)
+        assert listed <= float(budget), (pat, budget, listed)
         for p in pat.split(","):
             rx = re.compile("^" + re.escape(p).replace(r"\*", ".*") + "$")
             assert any(rx.match(i) for i in every), p
@@ -84,7 +99,7 @@ def test_card_md_names_only_arms_that_exist_in_its_order():
 
 DRY_IDS = (
     "ARM-mtp-text-d3,ARM-dflash-board-d3,ARM-rounds-q8b-nvfp4-l32,ARM-nsys-gaps-nvfp4-mtp1,ARM-ncu-t115,"
-    "ARM-host-stream,ARM-T153-refuses,ARM-T153-opt-out"
+    "ARM-host-stream,ARM-T153-refuses,ARM-T153-opt-out,ARM-offload-emb-u1-q8b-w8"
 )
 
 
@@ -125,6 +140,68 @@ def test_the_t153_rows_see_the_refusal_and_the_opt_out(dry):
     assert refuses["correctness"]["status"] != "fail", refuses["correctness"]
     assert refuses["correctness"].get("effect_checked") is True
     assert row(dry, "ARM-T153-opt-out")["correctness"]["status"] != "fail"
+
+
+def kv_cap(cat: C.Catalog, e: C.Experiment) -> tuple[int, int]:
+    """(lanes, max_len) of a serve row: the automatic KV capacity is at most lanes x max_len tokens
+    (layouts_impl.h: maximum pages = max_concurrency x pages of one context; one lane: minimum = maximum)."""
+    v = {**cat.workloads[e.workload].get("vars", {}), **e.raw.get("vars", {})}
+    return int(v["lanes"]), int(v["max_len"])
+
+
+def test_no_arm_claims_more_kv_tokens_where_the_capacity_is_capped_on_both_sides():
+    """At one lane the KV capacity is --max-model-len on both sides, so a kv_tokens gain can never hold; the rows
+    whose switch frees device memory judge free-after-weights instead."""
+    cat, rows = arms()
+    for e in rows:
+        if e.mode != "ab" or "lanes" not in {**cat.workloads[e.workload].get("vars", {}), **e.raw.get("vars", {})}:
+            continue
+        lanes, _ = kv_cap(cat, e)
+        for r in e.expect:
+            if r["metric"] == "kv_tokens" and lanes == 1:
+                assert not S.claims_gain(r, "higher"), (e.id, r)
+    for e in rows:
+        if e.id.startswith("ARM-offload-emb-u1-") or e.id == "ARM-T153-opt-out":
+            assert not any(r["metric"] == "kv_tokens" for r in e.expect), e.id
+            rule = next(r for r in e.expect if r["metric"] == "free_weights_mib")
+            assert rule.get("min_delta", 0) > 0, (e.id, rule)
+            assert "KV token" not in e.raw["pass"].split("不变成 KV token")[0], e.id
+            assert "上游没有把共享的表放进主机内存" not in e.raw.get("refute_text", ""), e.id
+    assert kv_cap(cat, next(e for e in rows if e.id == "ARM-T153-opt-out")) == (8, 4096)
+
+
+def test_free_after_weights_is_read_from_the_server_line_in_mib(tmp_path):
+    cat = C.load(CARD / "experiments.toml")
+    line = ("KV capacity auto resolved=4096 tokens pages=64/64 runtime=1.50 GiB free-after-weights=12.25 GiB "
+            "free-after-startup=9.00 GiB headroom=1.00 GiB slack=0.10 GiB graphs=40.00 MiB/64.00 MiB")
+    from surogate_card import readers as RD
+
+    (tmp_path / "server.log").write_text(line + "\n", encoding="utf-8")
+    for w in ("serve-board", "serve-startup-t153"):
+        spec = cat.workloads[w]["metrics"]["free_weights_mib"]
+        got = RD.read(tmp_path, spec, {})
+        assert got == pytest.approx(12.25 * 1024), (w, got)
+
+
+def test_the_freed_table_rows_are_confirmed_on_the_fake_tools(dry):
+    for eid in ("ARM-T153-opt-out", "ARM-offload-emb-u1-q8b-w8"):
+        r = row(dry, eid)
+        assert r["speed"]["outcome"] == "confirmed", (eid, r["speed"])
+
+
+def test_ncu_without_metric_rows_fails_the_run_and_the_docs_say_so(tmp_path):
+    fake_ncu = tmp_path / "ncu.sh"
+    fake_ncu.write_text("#!/bin/sh\necho '==ERROR== ERR_NVGPUCTRPERM'\n", encoding="utf-8")
+    fake_ncu.chmod(0o755)
+    script = CARD / "src/surogate_card/profile_reads.py"
+    r = subprocess.run([sys.executable, "-I", str(script), "ncu", "--csv", str(tmp_path / "n.csv"), "--ncu",
+                        str(fake_ncu), "--", "true"], capture_output=True, text=True, timeout=60)
+    assert r.returncode != 0 and "ERR_NVGPUCTRPERM?" in r.stderr, (r.returncode, r.stderr)
+    cat = C.load(CARD / "experiments.toml")
+    e = next(x for x in cat.experiments if x.id == "ARM-ncu-t115")
+    assert "运行失败" in e.raw["refute_text"] and "rows 为 0" not in e.raw["refute_text"]
+    doc = (ROOT / "fork/docs/card.md").read_text(encoding="utf-8")
+    assert "rows 为 0" not in doc and "ERR_NVGPUCTRPERM?" in doc
 
 
 def test_the_gaps_helper_reads_the_kernel_trace_of_the_fake_nsys(tmp_path):
