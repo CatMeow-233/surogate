@@ -351,7 +351,7 @@ def t_critical(alpha: float, df: float) -> float:
 FUTILITY = 0.5
 
 
-def wants_more(v: dict, n: int, n_max: int) -> bool:
+def wants_more(v: dict, n: int, n_max: int, judged: bool = True) -> bool:
     """More runs can decide this comparison: it is undecided on a complete series, the change is beyond the
     noise floor (favourable or not), the plan has another look left, and the t statistic projected to the end
     of the plan (|t| * sqrt(n_max / n), the Satterthwaite df scaled to n_max runs a side) reaches FUTILITY times the
@@ -359,7 +359,9 @@ def wants_more(v: dict, n: int, n_max: int) -> bool:
     none. An infinite change (A's median 0, B's not: a count such as a refusal line that only B prints) wants runs
     only where the exact test of two sides without spread judged it (rule "exact") with A and B separated (p < 1):
     that test decides with more runs whatever the size of the change, and the screen look of a plan with deciding
-    looks must lead to one."""
+    looks must lead to one. judged=False (Session.primary_judged): nothing of the row reads the primary's tested
+    verdict (its rules on the primary are bounds on B alone), so an infinite change, whose medians the next runs do
+    not move, gets no runs."""
     if n >= n_max or v.get("verdict") != "undecided" or v.get("floor") is None:
         return False
     if "gain" not in v or v.get("short") or v.get("unreachable"):
@@ -367,7 +369,7 @@ def wants_more(v: dict, n: int, n_max: int) -> bool:
     if not finite(v["gain"]):
         g = v["gain"]
         exact = v.get("rule") == "exact" and finite(v.get("p")) and v["p"] < 1.0
-        return isinstance(g, float) and math.isinf(g) and exact
+        return judged and isinstance(g, float) and math.isinf(g) and exact
     if abs(v["gain"]) <= v["floor"]:
         return False
     t = v.get("t")

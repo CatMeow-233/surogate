@@ -232,6 +232,20 @@ def test_the_t153_refusal_is_confirmed_with_the_full_session_plan(tmp_path):
     assert sp["runs"] > 6, sp["runs"]
 
 
+def test_a_row_judged_on_b_alone_stops_at_the_screen_look(tmp_path):
+    """T68-l128: A (the upstream default) cannot start at 128 lanes, so started is 0 on A and its change is infinite,
+    but its rules are bounds on B alone: more runs cannot change them or the outcome, and the full plan's screen look
+    (3 a side) ends the series."""
+    out = tmp_path / "dry"
+    code = cli.main(["--root", str(ROOT), "run", "--dry-run", "--out", str(out), "--gpu", "", "--ids", "T68-l128"])
+    assert code == 0
+    res = json.loads((out / "results.json").read_text(encoding="utf-8"))
+    sp = row(res, "T68-l128")["speed"]
+    assert sp["outcome"] == "confirmed", sp
+    assert sp["runs"] == 6, sp["runs"]
+    assert all(r["holds"] is True for r in sp["rules"]), sp["rules"]
+
+
 def test_the_freed_table_rows_are_confirmed_on_the_fake_tools(dry):
     for eid in ("ARM-T153-opt-out", "ARM-offload-emb-u1-q8b-w8"):
         r = row(dry, eid)

@@ -9,6 +9,7 @@ the experiment's sides. Nothing here needs a GPU.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import math
 import os
@@ -150,6 +151,24 @@ def test_an_infinite_change_of_a_count_runs_on_to_a_deciding_look():
     # equal samples of a metric that is not a deterministic count cannot be tested: no runs for an infinite change
     sampled = S.verdict([0.0] * 3, [1.0] * 3, "higher", 0.0, min_n=3, alpha=0.01, n_max=7)
     assert sampled.get("p") is None and not S.wants_more(sampled, 3, 7)
+
+
+def test_an_infinite_change_gets_no_runs_when_no_rule_reads_the_primary_verdict():
+    """A row whose rules on the primary are bounds on B alone (T68-l128: A cannot start) cannot change its rules or its
+    outcome with more runs of an infinite change, so the series stops at the screen look; rows that read the verdict
+    (a verdict or margin rule on the primary, no expect rules, an all-on row) still run on."""
+    kw = dict(min_n=3, alpha=0.01, exact=True, n_max=7, alpha_end=0.01)
+    v = S.verdict([0.0] * 3, [1.0] * 3, "higher", 0.0, **kw)
+    assert S.wants_more(v, 3, 7) and not S.wants_more(v, 3, 7, judged=False)
+    by = {e.id: e for e in C.load(CARD / "experiments.toml").experiments}
+    judged = SS.Session.primary_judged
+    assert not judged(by["T68-l128"])
+    assert judged(by["ARM-T153-refuses"])  # expect guard_refused verdict = "better"
+    assert judged(by["P0-1-l128"])  # refute kv_tokens verdict = "worse"
+    assert judged(by["ALL-kv-q8b-w8"])
+    t68 = by["T68-l128"]
+    assert judged(dataclasses.replace(t68, expect=[]))  # confirmed by the primary verdict alone
+    assert judged(dataclasses.replace(t68, refute=[{"metric": t68.primary, "verdict": "better"}]))
 
 
 def test_student_t_matches_tables():
