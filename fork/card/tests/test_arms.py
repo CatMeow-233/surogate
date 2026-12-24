@@ -72,6 +72,34 @@ def list_hours(ids: str) -> float:
     return float(re.search(r"合计约 ([\d.]+) 小时", buf.getvalue()).group(1))
 
 
+def certain_extra_hours(cat: C.Catalog, pattern: str) -> float:
+    """The runs `card list` leaves out that a step needs whenever its switches act: an A/B row whose primary is a
+    deterministic count judged by a test (the exact permutation test) cannot decide at a screen look (fewer than
+    DECIDE_N runs a side), so it runs on to a deciding look of the full session's plan: the first one when the step
+    runs alone, the last one when it shares the --out of the earlier steps (more rows, a smaller alpha; the dry run
+    of all arms takes 7 a side). The bound counts the last one."""
+    repeats, looks = int(cat.defaults.get("repeats", 3)), int(cat.defaults.get("looks", 3))
+    plan = S.plan(repeats, looks)
+    assert S.decision_looks(plan)[0] > repeats  # the first look only screens
+    extra_a_side = plan[-1] - repeats
+    mn = float(cat.defaults.get("min_noise", 0.01))
+    rxs = [re.compile("^" + re.escape(p).replace(r"\*", ".*") + "$") for p in pattern.split(",")]
+    total = 0.0
+    for e in cat.experiments:
+        if e.mode != "ab" or not e.primary or not any(rx.match(e.id) for rx in rxs):
+            continue
+        spec = cat.workloads[e.workload]["metrics"][e.primary]
+        better = spec.get("better")
+        tested = any(
+            r["metric"] == e.primary and (r.get("verdict") in ("better", "worse") or S.tested_gain(r, better))
+            for r in e.expect
+        )
+        if S.deterministic(spec, mn) and tested:
+            est = float(e.est_s or cat.workloads[e.workload].get("est_s") or cat.defaults.get("est_s", 600))
+            total += 2 * extra_a_side * est
+    return total / 3600
+
+
 def test_card_md_names_only_arms_that_exist_in_its_order():
     cat, rows = arms()
     ids = {e.id for e in rows}
@@ -86,6 +114,12 @@ def test_card_md_names_only_arms_that_exist_in_its_order():
         listed = list_hours(pat)
         assert abs(listed - float(hours)) < 0.05, (pat, hours, listed)
         assert listed <= float(budget), (pat, budget, listed)
+        # the runs that are certain beyond card list's first round must fit the budget as well, and be stated
+        extra = certain_extra_hours(cat, pat)
+        assert listed + extra <= float(budget), (pat, budget, listed, extra)
+        if extra:
+            step = section.split(f"`--ids '{pat}'", 1)[1].split("\n", 1)[0]
+            assert f"合计约 {listed + extra:.1f} h" in step, (pat, listed + extra)
         for p in pat.split(","):
             rx = re.compile("^" + re.escape(p).replace(r"\*", ".*") + "$")
             assert any(rx.match(i) for i in every), p
@@ -181,6 +215,21 @@ def test_free_after_weights_is_read_from_the_server_line_in_mib(tmp_path):
         spec = cat.workloads[w]["metrics"]["free_weights_mib"]
         got = RD.read(tmp_path, spec, {})
         assert got == pytest.approx(12.25 * 1024), (w, got)
+
+
+def test_the_t153_refusal_is_confirmed_with_the_full_session_plan(tmp_path):
+    """guard_refused is 0 on A, so its change is infinite: with the full plan (3, 5, 7 a side) the 3-a-side look only
+    screens, and the row must run on to a deciding look instead of stopping undecided there."""
+    out = tmp_path / "dry"
+    code = cli.main(
+        ["--root", str(ROOT), "run", "--dry-run", "--out", str(out), "--gpu", "", "--ids", "ARM-T153-refuses"]
+    )
+    assert code == 0
+    res = json.loads((out / "results.json").read_text(encoding="utf-8"))
+    sp = row(res, "ARM-T153-refuses")["speed"]
+    assert sp["outcome"] == "confirmed", sp
+    assert sp["metrics"]["guard_refused"]["verdict"] == "better", sp["metrics"]["guard_refused"]
+    assert sp["runs"] > 6, sp["runs"]
 
 
 def test_the_freed_table_rows_are_confirmed_on_the_fake_tools(dry):

@@ -135,6 +135,23 @@ def test_more_runs_only_where_they_can_decide():
     assert S.plan(2, 3) == [2, 4, 6] and S.plan(3, 3) == [3, 5, 7]
 
 
+def test_an_infinite_change_of_a_count_runs_on_to_a_deciding_look():
+    """A count that is 0 on A and 1 on B (a refusal line only B prints): its change is infinite, and with the full
+    plan the 3-a-side look only screens, so more runs must follow where the exact test can decide."""
+    kw = dict(min_n=3, alpha=0.01, exact=True, n_max=7, alpha_end=0.01)
+    v = S.verdict([0.0] * 3, [1.0] * 3, "higher", 0.0, **kw)
+    assert v["verdict"] == "undecided" and v.get("screen") and math.isinf(v["gain"])
+    assert S.wants_more(v, 3, 7) and not S.wants_more(v, 7, 7)
+    done = S.verdict([0.0] * 5, [1.0] * 5, "higher", 0.0, **kw)
+    assert done["verdict"] == "better"
+    # an A/A sample on B's side: the exact test says p = 1 whatever the runs, so no runs are added
+    stuck = S.verdict([0.0] * 3, [1.0] * 3, "higher", 0.0, pool_a=[1.0, 0.0], **kw)
+    assert stuck["p"] == 1.0 and not S.wants_more(stuck, 3, 7)
+    # equal samples of a metric that is not a deterministic count cannot be tested: no runs for an infinite change
+    sampled = S.verdict([0.0] * 3, [1.0] * 3, "higher", 0.0, min_n=3, alpha=0.01, n_max=7)
+    assert sampled.get("p") is None and not S.wants_more(sampled, 3, 7)
+
+
 def test_student_t_matches_tables():
     assert abs(S.t_two_sided(2.776, 4) - 0.05) < 1e-3
     assert abs(S.t_two_sided(12.706, 1) - 0.05) < 1e-3

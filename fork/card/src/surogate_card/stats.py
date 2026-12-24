@@ -356,11 +356,18 @@ def wants_more(v: dict, n: int, n_max: int) -> bool:
     noise floor (favourable or not), the plan has another look left, and the t statistic projected to the end
     of the plan (|t| * sqrt(n_max / n), the Satterthwaite df scaled to n_max runs a side) reaches FUTILITY times the
     critical t of the test there. A change inside the floor stays undecided whatever the next runs say, so it gets
-    none."""
+    none. An infinite change (A's median 0, B's not: a count such as a refusal line that only B prints) wants runs
+    only where the exact test of two sides without spread judged it (rule "exact") with A and B separated (p < 1):
+    that test decides with more runs whatever the size of the change, and the screen look of a plan with deciding
+    looks must lead to one."""
     if n >= n_max or v.get("verdict") != "undecided" or v.get("floor") is None:
         return False
-    if "gain" not in v or not finite(v["gain"]) or v.get("short") or v.get("unreachable"):
+    if "gain" not in v or v.get("short") or v.get("unreachable"):
         return False
+    if not finite(v["gain"]):
+        g = v["gain"]
+        exact = v.get("rule") == "exact" and finite(v.get("p")) and v["p"] < 1.0
+        return isinstance(g, float) and math.isinf(g) and exact
     if abs(v["gain"]) <= v["floor"]:
         return False
     t = v.get("t")
