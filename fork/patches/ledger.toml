@@ -3733,7 +3733,7 @@ conflict_history = []
 [[topic]]
 id = "T137"
 title = "cpu_training: opt-in split of the untied embedding's pipelined CPU update, the next forward's rows first, the rest deferred into the next backward"
-commits = []
+commits = ["94320ce6"]
 switch = "SUROGATE_FORK_CPU_EMBED_SPLIT=1 (default unset or 0: T122 unchanged); needs SUROGATE_FORK_CPU_STEP_PIPELINE=1 (inert without it); any other value throws std::invalid_argument naming the variable; read once per process; one stderr line at the first split. Only the primary untied embedding under cpu_training (not sharded, not capturing), FP32 moments (not T38's 8-bit state), and a build whose baseline ISA has no fused multiply-add (cpu_adamw_simd_supported(); otherwise one stderr line and no split). Results are bit-identical to the serial step (masters, moments, norm, checkpoints); off by default because the deferred remainder shares host DRAM with the next backward's gradient copies and T123's norm pass, and the row copy is a kernel reading mapped host memory; unmeasured"
 # Package P09 of the 2026-12 hardware-limit study (idea N4i-4). T122 runs the embedding's update first and
 # DslGradStore::start_micro_step(0) waits for every job, so the whole 13.7 GB (Qwen3-8B, 22 B/param) stands in the
