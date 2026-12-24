@@ -144,3 +144,18 @@ def test_cycle_records_stage_boundaries_and_excludes_checkpointing(
     assert clock.seconds > row["train/cycle_duration_ms"] / 1000 + 19
     trainer.trainer.set_grad_accumulation.assert_called_once_with(1)
     trainer.trainer.export_adapter.assert_called_once()
+
+
+def test_both_train_loops_log_the_cycle_line_with_its_arguments_in_order(monkeypatch, source_block):
+    """The two log_cycle_summary calls of GRPOTrainer.train (dispatch-PP and the micro-batch loop), executed from
+    the checkout: (step, logging_steps, cycle_metrics), the order the summary gates its line on."""
+    calls = []
+    monkeypatch.setattr(grpo_cycle_timing, "log_cycle_summary", lambda *args: calls.append(args))
+    metrics = {"train/cycle_duration_ms": 1.0}
+    sites = None
+    for occurrence in (0, 1):
+        ns = dict(step=6, config=SimpleNamespace(logging_steps=3), cycle_metrics=metrics)
+        _, sites = source_block("surogate/grpo/trainer.py", "train",
+                                "from surogate._fork.grpo_cycle_timing import log_cycle_summary",
+                                "log_cycle_summary(", ns, occurrence)
+    assert sites == 2 and calls == [(6, 3, metrics)] * 2

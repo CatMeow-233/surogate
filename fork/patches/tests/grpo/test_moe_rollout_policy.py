@@ -312,7 +312,18 @@ def test_wrapper_forgets_released_prefixes_and_sessions():
     w.release_decode_sessions([8])
     w.release_decode_prefixes([100])
     assert w._prefix_rows == {} and w._session_base == {} and native.prefixes == {}
+    assert 8 not in native.sessions  # the release reached the native trainer, which frees the session there
     assert not w.restore_decode_prefix(100, 9) and 9 not in w._session_base
+
+
+def test_forget_all_drops_restored_session_bases():
+    native = RoutingTrainer()
+    w = pr.PrefixRoutingTrainer(native)
+    w.decode_batch_logits(np.array([7], dtype=np.int64), np.array([1, 2, 3], dtype=np.int32),
+                          np.array([0, 3], dtype=np.int32), np.array([1], dtype=np.int32))
+    assert w.cache_decode_prefix(7, 100) and w.restore_decode_prefix(100, 8) and 8 in w._session_base
+    w.forget_all()
+    assert w._prefix_rows == {} and w._session_base == {}
 
 
 def test_begin_training_drops_the_rows_of_invalidated_prefixes():
@@ -446,6 +457,32 @@ def test_multi_turn_samples_fill_each_earlier_turns_final_token(monkeypatch):
             "                        take |= self.rows[lo:hi, 0, 0] < 0\n") in source
 
 
+def test_expert_zero_is_a_recorded_row(monkeypatch):
+    # Expert id 0 is valid: only a negative id marks a position without a row. Turn 1's completion rows (expert 0)
+    # stay its own under r3_corrected; only its final sampled token, which never ran, takes turn 2's prefill row.
+    from surogate.grpo.routing_replay import SampleRouting
+
+    monkeypatch.setenv(mp.ENV, "r3_corrected")
+    s = SampleRouting()
+    s.add_step(10, 5, payload(0, 14, 0))
+    s.add_step(18, 4, payload(0, 21, 2))
+    rows = np.frombuffer(s.result()[0], dtype="<i2").reshape(-1, LAYERS, TOP_K)
+    assert (rows[10:14] == 0).all() and rows[14, 0, 0] == 2 and rows[21, 0, 0] < 0
+
+
+def test_the_gate_sums_its_counts_over_micro_batches(monkeypatch):
+    pos = np.arange(22)
+    mask = np.zeros(22, dtype=int)
+    mask[10:15] = 1
+    mask[18:22] = 1
+    upstream = two_turns(monkeypatch, {})  # 1 of 21 routable tokens without a row
+    gate = mp.RoutingCoverage(0.1)
+    stub = SimpleNamespace(_r3_num_layers=LAYERS, _r3_moe_layers=None, _r3_stats={})
+    for _ in range(2):
+        gate.observe(stub, {"routed_experts": upstream, "position_ids": pos, "loss_mask": mask})
+    assert stub._r3_stats == {"train/r3_routable_tokens": 42.0, "train/r3_unrouted_tokens": 2.0}
+
+
 def test_check_step_stops_on_bad_rows():
     gate = mp.RoutingCoverage(0.01)
     gate.check_step({"train/r3_bad_rows": 0.0, "train/r3_shape_mismatches": 0.0})
@@ -454,3 +491,13 @@ def test_check_step_stops_on_bad_rows():
     # The premise: the replay kernel leaves such rows on the trainer's choice and only counts them.
     kernel = read("csrc/src/kernels/moe/moe_topk.cu")
     assert "if (bad_rows) atomicAdd(bad_rows, 1);" in kernel
+
+
+def test_install_without_env_reads_the_process_environment(monkeypatch):
+    """native_colocate calls install without env: the policy comes from os.environ."""
+    log = logging.getLogger("t118")
+    t = SimpleNamespace()
+    monkeypatch.setenv(mp.ENV, "r3_corrected")
+    assert isinstance(mp.install(t, MOE, log), mp.RoutingCoverage) and t.fork_r3_coverage is not None
+    monkeypatch.delenv(mp.ENV)
+    assert mp.install(t, MOE, log) is None and t.fork_r3_coverage is None

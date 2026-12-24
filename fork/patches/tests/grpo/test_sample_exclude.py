@@ -317,3 +317,23 @@ def test_filter_boundaries_match_thor(monkeypatch):
     rewards = [float(i % 2) for i in range(len(responses))]
     kept = assert_matches_thor(responses, [1] * len(responses), rewards, len(responses))
     assert [i in kept for i in range(len(responses))] == expected
+
+
+def test_orchestrate_computes_and_excludes_with_the_hook_as_written(monkeypatch, source_block):
+    """The advantage block of orchestrate(), executed from the checkout with stand-ins for its inputs."""
+    batch = [rollout(7, r, x) for r, x in [(1, 0), (0, 0), (1, 1), (0, 1)]]
+    config = SimpleNamespace(rollouts_per_example=4, advantage=CUSTOM)
+    expected = compute_advantages([r["reward"] for r in batch], [10] * 4, 4, CUSTOM)
+
+    def run():
+        ns = dict(train_rollouts=batch, config=config, compute_advantages=compute_advantages,
+                  get_completion_len=lambda r: 10)
+        ns, _ = source_block("surogate/grpo/orchestrator/grpo_orch.py", "orchestrate",
+                             "example_ids = [r['example_id']", "advantages, excluded = exclude_samples(", ns)
+        return ns["advantages"], ns["excluded"]
+
+    monkeypatch.delenv(exclusion.SWITCH, raising=False)
+    assert run() == (expected, [False] * 4)  # off: upstream's advantages
+    monkeypatch.setenv(exclusion.SWITCH, "1")
+    monkeypatch.setenv(exclusion.MIN_KEPT, "0.5")
+    assert run() == exclusion.exclude_samples(batch, expected, 4, CUSTOM)

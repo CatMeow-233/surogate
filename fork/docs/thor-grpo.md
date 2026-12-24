@@ -141,13 +141,14 @@ buffer:
 
 ```bash
 .venv/bin/python -m pytest -q fork/patches/tests/models/test_qwen2_spec.py
-THOR_ROOT=<THOR 检出目录> .venv/bin/python -m pytest -q fork/patches/tests/grpo/test_sample_exclude.py fork/patches/tests/grpo/test_thor_env.py fork/patches/tests/grpo/test_thor_env_pool.py
+THOR_ROOT=<THOR 检出目录> .venv/bin/python -m pytest -q fork/patches/tests/grpo/test_sample_exclude.py fork/patches/tests/grpo/test_thor_env.py fork/patches/tests/grpo/test_thor_env_pool.py fork/patches/tests/grpo/test_thor_env_units.py
 ```
 
 - Qwen2 声明：Qwen2.5-Math-7B 的配置映射为 128 宽的头、q/k/v 偏置、无 q/k norm，28 个 `matmul_bias`；编译出的 IR 由一个 fp64 解释器按顺序执行，权重经 IR 自己的 `hf_mapping` 从 transformers 的随机 2 层 `Qwen2ForCausalLM` 取得，logits 与 transformers 的差小于 1e-10（tie 与不 tie 两种）；把偏置置零，差超过 1e-3。这检查的是声明、配置映射和权重映射，不检查 CUDA kernel；解释器假定的算子语义来自 kernel 源码（`csrc/src/kernels/swiglu.cu` 的 `[up, gate]`、`csrc/src/kernels/rope.cu` 的 `(i, i + D/2)` 配对）。
 - 排除：在合成的 THOR 批次上（6 个种子，每个 24 组 × 16，代码失败、长度、`\boxed` 结尾随机变化），保留集合与 THOR 自己的过滤代码（`generate_sequences` 中的过滤块，从检出目录执行）加平组规则完全相同，优势与 THOR 的 `compute_grpo_outcome_advantage` 逐位相同。关闭时两个钩子都返回原对象。
 - 排除的边界：确定的一组 16 条，有效长度 149、150、151 和无 EOS 的 152，`\boxed` 起点距末尾 100 与 101 个 token；保留与否与 THOR 的过滤代码相同（150 排除、151 保留，100 在窗口内、101 不在）。只剩 1 个保留样本的组被两个钩子都丢弃，不产生 NaN；`drop_excluded` 去掉被排除 rollout 的样本，`grpo_orch.py` 的语法树检查确认它在打包循环之前调用。
 - 环境：8 个场景（纯文本、先开围栏再写代码、工具次数用完、长度截断、预算截断观察、截断之后执行失败、执行失败、stdout 为空），`generate_past_cut` 两种设置各跑一次。THOR 的 `_tir_generate` 用脚本化引擎从检出目录执行，得到回答 id、观察 mask 和执行结果；移植版从 parquet 加载环境，经 Verifiers 的 `run_group`、HTTP、真实的 `SharedModelServer`（假训练器按位置重放 THOR 的模型 token）、本地沙盒、进程池奖励和编排器的 `interleave_rollout`，得到的训练样本 id 和 mask 与 THOR 逐 token 相同，奖励相同，沙盒请求体相同。“截断之后执行失败”场景中 THOR 的 `execution_pass` 为 0：`generate_past_cut: true` 时移植版的 `thor_code_ok` 也是 0，默认设置下是 1（第 3 节“长度”的差异）。奖励进程池：工作进程死掉后进程池被重建，调用重试一次（`fork/patches/tests/grpo/test_thor_env_pool.py`）。分词器是一字符一 token 的，所以 THOR 的重新分词是恒等的，比较是精确的；用 BPE 分词器时两边的差别就是第 3 节第一条。
+- 上面的场景里，预算截断都发生在一步的开头（那一步整个被删掉），没有一个模型回合跨过 `max_response_length`，沙盒也总能连上。`fork/patches/tests/grpo/test_thor_env_units.py` 直接检查这些部分（几秒钟，大多不需要 THOR 检出目录）：`generate_past_cut: true` 时跨过截断点的回合只保留截断点之前的 token 并标记 `is_truncated`，截断点之前结束的回合不变，正好在截断点结束的回合完整保留、下一步删掉；服务端返回 `length` 时回合标记为截断，返回 `stop` 时不标记；沙盒拒绝连接时得到 `{"error": "unknown"}`，有 `THOR_ROOT` 时再确认 THOR 把它写成 `UnknownError` 观察并按执行失败结束样本；`rounds` 每次请求加一，`max_rounds` 和预算两种结束方式都生效。
 
 ## 6. 要在 RTX 5090 上做的测量
 

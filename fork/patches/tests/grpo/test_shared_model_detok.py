@@ -389,6 +389,105 @@ def test_the_byte_level_window_decodes_o1_ids_per_step(tokenizers_):
     assert Counting.decoded <= 2 * len(completion)
 
 
+def _counting_window_server(tokenizers_, monkeypatch):
+    """A server whose tokenizer and ByteLevel backend count the ids they decode, and the tails it builds."""
+    import surogate._fork.grpo_detok as detok
+
+    inner = tokenizers_["byte_level"]
+    backend = detok.byte_level_backend(inner)
+    assert backend is not None
+    tokenizer = CountingTokenizer(inner)
+
+    class CountingBackend:
+        calls = decoded = 0
+
+        def decode(self, ids, skip):
+            CountingBackend.calls += 1
+            CountingBackend.decoded += len(ids)
+            return backend.decode(ids, skip)
+
+    tails = []
+
+    class RecordingTail(detok._ByteLevelTail):
+        __slots__ = ()
+
+        def __init__(self, *args):
+            super().__init__(*args)
+            tails.append(self)
+
+    # The CountingTokenizer is not a stock fast tokenizer; stand in the real one's backend for it.
+    monkeypatch.setattr(detok, "byte_level_backend", lambda tok: CountingBackend() if tok is tokenizer else None)
+    monkeypatch.setattr(detok, "_ByteLevelTail", RecordingTail)
+    monkeypatch.setenv("SUROGATE_GRPO_DETOK", "incremental")
+    trainer = SimpleNamespace(
+        batch_size=1,
+        seq_length=4096,
+        decode_batch_sample=None,
+        get_shared_base_weights=lambda: dict(w=torch.zeros(8, dtype=torch.bfloat16)),
+    )
+    server = SharedModelServer(
+        trainer,
+        tokenizer,
+        dict(vocab_size=len(inner)),
+        dict(host="127.0.0.1", port=0, model="base", max_context=4096, max_concurrency=2),
+    )
+    return server, inner, tokenizer, CountingBackend, tails
+
+
+def _run_scripted(server, inner, completion, stop):
+    request = server.prepare(
+        dict(model="base", tokens=inner.encode("Question:", add_special_tokens=False), max_tokens=len(completion), stop=stop)
+    )
+    server.tokenizer.decoded = server.tokenizer.calls = 0
+    script = iter(completion)
+    return server._generate(
+        request, None, lambda *args: dict(status=0, token=next(script), logprob=-1.0, top_ids=[], top_logprobs=[])
+    )
+
+
+def test_incremental_mode_checks_stop_strings_through_the_window_in_generate(tokenizers_, monkeypatch):
+    """SUROGATE_GRPO_DETOK=incremental through `_generate`: the stop check decodes O(1) ids per step.
+
+    Fails when completion_view stops building the window (incremental would equal final), when
+    CompletionEnd.ends drops the window's answer, or when the committed text keeps being re-joined.
+    """
+    server, inner, tokenizer, backend, tails = _counting_window_server(tokenizers_, monkeypatch)
+    plain = "".join(sample for sample in SAMPLES if "think" not in sample)
+    completion = inner.encode(plain * 2, add_special_tokens=False)[:300]
+    n = len(completion)
+    try:
+        result = _run_scripted(server, inner, completion, ["never-occurs-ZQX"])
+    finally:
+        server.close()
+    assert result["choices"][0]["token_ids"] == completion
+    assert result["choices"][0]["message"]["content"] == inner.decode(completion)
+    # The tokenizer decodes only the logprob pieces and the final text, as without stop strings.
+    assert tokenizer.calls == n + 1 and tokenizer.decoded == 2 * n
+    # The window: one decode per step but the last (it ends at max_tokens), each over the tokens
+    # since the last complete character.
+    assert backend.calls == n - 1 and backend.decoded <= 2 * n
+    (tail,) = tails
+    # After the first eligible step only the last `keep` characters are kept, not the whole text.
+    assert tail.parts is None and len(tail.tail) <= tail.keep
+
+
+def test_the_window_is_dropped_once_it_falls_back(tokenizers_, monkeypatch):
+    """Past WINDOW_LIMIT incomplete bytes the request switches to full decodes for good."""
+    from surogate._fork.grpo_detok import WINDOW_LIMIT
+
+    server, inner, tokenizer, backend, tails = _counting_window_server(tokenizers_, monkeypatch)
+    head = byte_ids(inner, b"ok " + b"\xe4" * 40)
+    completion = head + inner.encode("then plain text " * 8, add_special_tokens=False)
+    try:
+        result = _run_scripted(server, inner, completion, ["never-occurs-ZQX"])
+    finally:
+        server.close()
+    assert result["choices"][0]["token_ids"] == completion
+    # "ok " commits; the window then grows until it is longer than WINDOW_LIMIT and is never used again.
+    assert backend.calls == 3 + WINDOW_LIMIT + 1
+    assert len(tails) == 1
+
+
 @pytest.mark.parametrize("seed", range(4))
 def test_the_byte_level_window_answers_as_a_full_decode(tokenizers_, seed):
     """Contract of _ByteLevelTail: same answer as `stop in decode(ids)` on every step up to the first hit."""
