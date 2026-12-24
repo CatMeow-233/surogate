@@ -151,6 +151,33 @@ void plan_rows(std::span<const std::uint32_t> finished, RowOf&& row_of, void* hi
     }
 }
 
+/// The step's own row buffer (one cudaMalloc block, outside the ordinary round's workspace): the
+/// gathered sampling configs (`config_bytes` each), then the sampler positions and the sampled
+/// tokens (one int32 each), then the log-probabilities (one float each), `capacity` rows of each.
+/// Byte offsets from the block's start and the block's size.
+struct RowLayout {
+    std::size_t configs   = 0;
+    std::size_t positions = 0;
+    std::size_t tokens    = 0;
+    std::size_t logprobs  = 0;
+    std::size_t bytes     = 0;
+};
+
+inline constexpr RowLayout row_layout(std::size_t capacity, std::size_t config_bytes) noexcept {
+    RowLayout l;
+    l.configs   = 0;
+    l.positions = config_bytes * capacity;
+    l.tokens    = l.positions + sizeof(std::int32_t) * capacity;
+    l.logprobs  = l.tokens + sizeof(std::int32_t) * capacity;
+    l.bytes     = l.logprobs + sizeof(float) * capacity;
+    return l;
+}
+
+/// Whether the row buffer must be (re)allocated for `capacity` rows: none yet, or one for fewer.
+inline constexpr bool rows_need_allocation(bool have_rows, std::size_t have_capacity, std::size_t capacity) noexcept {
+    return !have_rows || have_capacity < capacity;
+}
+
 /// Row r's results for lane finished[r]: one token and one log-probability, viewed in place.
 template <class Token, class Emit>
 void for_each_result(std::span<const std::uint32_t> finished, std::span<const Token> tokens,

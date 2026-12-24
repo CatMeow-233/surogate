@@ -5,7 +5,9 @@ backward reads depends on it. The mask is surogate_fork::replay_live_mask (fork/
 replay_live_mask.h); the probe compiles it as host C++ against a model of a dense Qwen3 SwiGLU block (forward graph,
 backward reads, save list), checks which ops replay runs, counts the base GEMMs per replayed layer (4 -> 3), and sums
 the multiply-accumulates of the matmuls the mask skips for Qwen3-0.6B and Qwen3-8B (a recalculation of the roadmap
-estimate, not a measurement). The pins check the replay loop. Step time and bit-identical gradients are GPU-unverified; fork/docs/performance.md gives the
+estimate, not a measurement). Edge cases: tensor id 0 is traced like any other, a layer without a range (unset start
+or end, an index at or past the range count) runs every op, and the cache follows a change of the layer ranges, the
+backward graph, the save list or the forward op count at the same addresses. The pins check the replay loop. Step time and bit-identical gradients are GPU-unverified; fork/docs/performance.md gives the
 5090 check.
 """
 
@@ -94,6 +96,8 @@ static void block(Graph& g, int L, const std::string& x_in, const std::string& v
 
 int main(int argc, char** argv) {
     const std::string variant = argc > 1 ? argv[1] : "base";
+    // tensor id 0 is layer 0's qkv projection: a prunable matmul whose output only the kept rope op reads
+    if (variant == "tid_zero") tid("blocks[0].qkv");
     Graph fwd;
     block(fwd, 0, "x0", variant);
     block(fwd, 1, "blocks[0].mlp_down", variant);
@@ -168,6 +172,59 @@ int main(int argc, char** argv) {
     const auto& m_other = cache.mask(fwd, &bwd, &other, 0, for_each_tid, is_block_slot, prunable);
     std::printf("other_save_list_skipped %zu\n", surogate_fork::replay_live_mask::count_skipped(m_other));
     std::printf("enabled %d\n", surogate_fork::replay_live_mask::enabled() ? 1 : 0);
+    if (variant == "edges") {
+        using surogate_fork::replay_live_mask::count_skipped;
+        // Layers without a range: an unset start or end (-1), and layer indices at or past the range count, also
+        // when the end list is longer than the start list. Each runs every op (empty mask).
+        Graph g = fwd;
+        g.layer_start_indices.push_back(static_cast<std::size_t>(-1));
+        g.layer_end_indices.push_back(g.ops.size());
+        g.layer_start_indices.push_back(g.layer_start_indices[1]);
+        g.layer_end_indices.push_back(static_cast<std::size_t>(-1));
+        g.layer_end_indices.push_back(g.ops.size());  // a fifth end without a start
+        surogate_fork::replay_live_mask::Cache c;
+        std::printf("unset_start %zu\n", c.mask(g, &bwd, &save_list, 2, for_each_tid, is_block_slot, prunable).size());
+        std::printf("unset_end %zu\n", c.mask(g, &bwd, &save_list, 3, for_each_tid, is_block_slot, prunable).size());
+        std::printf("past_starts %zu\n", c.mask(g, &bwd, &save_list, 4, for_each_tid, is_block_slot, prunable).size());
+        std::printf("past_both %zu\n", c.mask(g, &bwd, &save_list, 5, for_each_tid, is_block_slot, prunable).size());
+        // The cache after a change at the same addresses: each change below alters the answer, so a stale cache
+        // shows. Layer 0's range shrinks to its first eight ops (no down GEMM, no view).
+        Graph h = fwd;
+        std::vector<std::string> saves = save_list;
+        Graph back = bwd;
+        surogate_fork::replay_live_mask::Cache k;
+        std::printf("k_first_size %zu\n", k.mask(h, &back, &saves, 0, for_each_tid, is_block_slot, prunable).size());
+        std::printf("k_first_skipped %zu\n", count_skipped(k.mask(h, &back, &saves, 0, for_each_tid, is_block_slot, prunable)));
+        h.layer_end_indices[0] = h.layer_start_indices[0] + 8;
+        std::printf("k_range_size %zu\n", k.mask(h, &back, &saves, 0, for_each_tid, is_block_slot, prunable).size());
+        std::printf("k_range_skipped %zu\n", count_skipped(k.mask(h, &back, &saves, 0, for_each_tid, is_block_slot, prunable)));
+        h.layer_end_indices[0] = fwd.layer_end_indices[0];
+        std::printf("k_back %zu\n", count_skipped(k.mask(h, &back, &saves, 0, for_each_tid, is_block_slot, prunable)));
+        // The backward graph gains a reader of layer 0's block output.
+        back.ops.push_back(op("Probe", {{"blocks[0].mlp_down", Slot::MLPDown, 0}}, {{"d_probe0", Slot::Mapped, 0, true}}));
+        std::printf("k_bwd %zu\n", count_skipped(k.mask(h, &back, &saves, 0, for_each_tid, is_block_slot, prunable)));
+        // The save list gains layer 1's block output.
+        saves.push_back("blocks[1].mlp_down");
+        std::printf("k_save %zu\n", count_skipped(k.mask(h, &back, &saves, 1, for_each_tid, is_block_slot, prunable)));
+        // The forward graph gains an op inside layer 1 that reads the down GEMM's output; layer 1's range grows.
+        Graph f2 = fwd;
+        std::vector<std::string> saves2 = save_list;
+        auto prunable2 = [&f2](std::size_t i) { return f2.ops[i].type == "Matmul" || f2.ops[i].type == "View"; };
+        surogate_fork::replay_live_mask::Cache k2;
+        std::printf("k2_first %zu\n", count_skipped(k2.mask(f2, &bwd, &saves2, 1, for_each_tid, is_block_slot, prunable2)));
+        f2.ops.push_back(op("RMSNorm", {{"blocks[1].mlp_down_flat", Slot::MLPDown, 1}}, {{"blocks[1].post", Slot::Mapped, 1}}));
+        f2.layer_end_indices[1] = f2.ops.size();
+        saves2.back() = "blocks[1].post";  // same count, same address: only the forward graph and its range changed
+        std::printf("k2_fwd %zu\n", count_skipped(k2.mask(f2, &bwd, &saves2, 1, for_each_tid, is_block_slot, prunable2)));
+        // Only the op count changes: an op inserted before layer 0 with the ranges' numbers kept. Layer 1's range
+        // then starts at layer 0's view (read by layer 1's norm) and ends before layer 1's view.
+        Graph f3 = fwd;
+        auto prunable3 = [&f3](std::size_t i) { return f3.ops[i].type == "Matmul" || f3.ops[i].type == "View"; };
+        surogate_fork::replay_live_mask::Cache k3;
+        std::printf("k3_first %zu\n", count_skipped(k3.mask(f3, &bwd, &save_list, 1, for_each_tid, is_block_slot, prunable3)));
+        f3.ops.insert(f3.ops.begin(), op("Matmul", {{"x0"}}, {{"pre"}}));
+        std::printf("k3_ops %zu\n", count_skipped(k3.mask(f3, &bwd, &save_list, 1, for_each_tid, is_block_slot, prunable3)));
+    }
     return 0;
 }
 """
@@ -183,7 +240,8 @@ def probe(tmp_path_factory):
         pytest.skip("no C++ compiler to build the T31 probe")
     work = tmp_path_factory.mktemp("replay_live_mask")
     (work / "probe.cpp").write_text(PROBE, encoding="utf-8")
-    build = subprocess.run([cxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", f"-I{FORK_INCLUDE}", str(work / "probe.cpp"),
+    # _GLIBCXX_ASSERTIONS: an out-of-range read of a layer range aborts the probe instead of reading past the vector.
+    build = subprocess.run([cxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-D_GLIBCXX_ASSERTIONS", f"-I{FORK_INCLUDE}", str(work / "probe.cpp"),
                             "-o", str(work / "probe")], capture_output=True, text=True, timeout=120)
     assert build.returncode == 0, build.stderr[-3000:]
     return work / "probe"
@@ -217,6 +275,28 @@ def test_dense_block_skips_the_down_gemm_and_its_view(probe):
     assert extra["enabled"] == 0  # default off
     assert run(probe, env={"SUROGATE_FORK_REPLAY_DCE": "1"})[2]["enabled"] == 1
     assert run(probe, env={"SUROGATE_FORK_REPLAY_DCE": "true"})[2]["enabled"] == 0
+
+
+def test_tensor_id_zero_is_traced_like_any_other(probe):
+    # Layer 0's qkv projection writes tensor 0, which only the kept rope op reads: the projection runs.
+    ops, gemms, _ = run(probe, "tid_zero")
+    for L in (0, 1):
+        assert [live for _, live in ops[L]] == [True] * 8 + [False, False], (L, ops[L])
+        assert gemms[L] == (3, 2)
+
+
+def test_layers_without_a_range_and_the_cache_key(probe):
+    _, _, extra = run(probe, "edges")
+    # unset start or end, a layer at the start count with an end listed, and one past both: every op runs
+    assert extra["unset_start"] == 0 and extra["unset_end"] == 0
+    assert extra["past_starts"] == 0 and extra["past_both"] == 0
+    # The cache follows changes at the same addresses: the layer range, the backward graph, the save list and the
+    # forward graph (op count and range).
+    assert extra["k_first_size"] == 10 and extra["k_first_skipped"] == 2
+    assert extra["k_range_size"] == 8 and extra["k_range_skipped"] == 0
+    assert extra["k_back"] == 2 and extra["k_bwd"] == 0 and extra["k_save"] == 0
+    assert extra["k3_first"] == 2 and extra["k3_ops"] == 1
+    assert extra["k2_first"] == 2 and extra["k2_fwd"] == 1  # the down GEMM runs, its view is still dead
 
 
 @pytest.mark.parametrize("variant", ["post_norm", "slot_reader", "tiled"])

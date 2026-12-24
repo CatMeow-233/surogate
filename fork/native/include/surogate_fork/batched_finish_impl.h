@@ -57,11 +57,13 @@ std::size_t ProgramImplCore::finish_staged_prompts(std::span<const std::uint32_t
         return 0;
     }
     // Rows: gathered configs, positions, tokens and log-probabilities. Its own small buffer,
-    // outside the workspace the ordinary round's plan sized.
-    const std::size_t row_bytes = kConfig + 3 * sizeof(std::int32_t);
-    if (!batched_finish_rows || batched_finish_row_capacity < capacity) {
+    // outside the workspace the ordinary round's plan sized (row_layout, test_batched_finish.py).
+    static_assert(sizeof(TokenId) == sizeof(std::int32_t), "sampled tokens are I32 rows");
+    const surogate_fork::batched_finish::RowLayout layout = surogate_fork::batched_finish::row_layout(capacity, kConfig);
+    if (surogate_fork::batched_finish::rows_need_allocation(static_cast<bool>(batched_finish_rows),
+                                                           batched_finish_row_capacity, capacity)) {
         void* memory = nullptr;
-        if (cudaMalloc(&memory, row_bytes * capacity) != cudaSuccess) {
+        if (cudaMalloc(&memory, layout.bytes) != cudaSuccess) {
             (void)cudaGetLastError();
             finished.clear();
             return 0;
@@ -70,10 +72,10 @@ std::size_t ProgramImplCore::finish_staged_prompts(std::span<const std::uint32_t
         batched_finish_row_capacity = capacity;
     }
     auto* base = static_cast<std::byte*>(batched_finish_rows.get());
-    auto* configs = reinterpret_cast<ops::SamplingConfig*>(base);
-    auto* positions_ptr = reinterpret_cast<std::int32_t*>(base + kConfig * capacity);
-    auto* tokens_ptr = positions_ptr + capacity;
-    auto* logprob_ptr = reinterpret_cast<float*>(tokens_ptr + capacity);
+    auto* configs = reinterpret_cast<ops::SamplingConfig*>(base + layout.configs);
+    auto* positions_ptr = reinterpret_cast<std::int32_t*>(base + layout.positions);
+    auto* tokens_ptr = reinterpret_cast<std::int32_t*>(base + layout.tokens);
+    auto* logprob_ptr = reinterpret_cast<float*>(base + layout.logprobs);
     Tensor positions(positions_ptr, DType::I32, {n});
     Tensor tokens(tokens_ptr, DType::I32, {n});
     Tensor logprobs(logprob_ptr, DType::FP32, {n});

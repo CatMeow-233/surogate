@@ -6,7 +6,8 @@ and that no op outside its own layer reads (directly or through a view). The pre
 surogate_fork::moe_replay_saves (fork/native/include/surogate_fork/moe_replay_saves.h); the probe compiles it as host
 C++ against a model of a Qwen3-MoE block pair, checks which tensors keep their copy, and counts the bytes the skip
 removes for the roadmap's M10 shape from the probe's answer (a recalculation of the roadmap estimate over the
-modelled tensor set, not a measurement). The pins check the three call sites in compiled_ops_save.cpp. Peak memory, step time and bit-identical gradients are GPU-unverified; fork/docs/performance.md
+modelled tensor set, not a measurement), and that Cache::get recomputes after the graph changes in place (op count,
+tensor count, layer ranges). The pins check the three call sites in compiled_ops_save.cpp. Peak memory, step time and bit-identical gradients are GPU-unverified; fork/docs/performance.md
 gives the 5090 check.
 """
 
@@ -97,6 +98,45 @@ int main(int argc, char** argv) {
             ++g.layer_end_indices[L];
         }
         g.ops[g.layer_start_indices[1] + 1].inputs.push_back({tid("blocks[0].expert_down_flat")});
+    }
+    if (mode == "cache") {
+        // Cache::get on one graph object changed in place: each step must give layer_local_owners' answer for
+        // the graph as it is now, and each changes that answer, so a stale cache shows.
+        g.ops.push_back(op("final_norm", false, {"blocks[1].mlp_down", "residual"}, {"xF"}));
+        g.num_tensors = static_cast<int>(names.size());
+        auto alias = [](const Op& o) { return o.alias; };
+        surogate_fork::moe_replay_saves::Cache cache;
+        auto step = [&](const char* name) {
+            const std::vector<int> fresh = surogate_fork::moe_replay_saves::layer_local_owners(g, alias);
+            const std::vector<int>& got = cache.get(g, alias);
+            std::printf("%s_same %d\n", name, got == fresh ? 1 : 0);
+            return fresh;
+        };
+        const auto first = step("first");
+        const auto again = step("again");
+        std::printf("again_equal %d\n", again == first ? 1 : 0);
+        // more ops, same tensors and ranges: a reader of layer 1's expert_act after the blocks (writes x0 again)
+        g.ops.push_back(op("probe", false, {"blocks[1].expert_act"}, {"x0"}));
+        const auto more_ops = step("ops");
+        std::printf("ops_changed %d\n", more_ops != again ? 1 : 0);
+        // more tensors, same ops and ranges
+        tid("unused");
+        g.num_tensors = static_cast<int>(names.size());
+        const auto more_tensors = step("tensors");
+        std::printf("tensors_changed %d\n", more_tensors.size() != more_ops.size() ? 1 : 0);
+        // other ranges, same counts: layer 1 absent (start unset), then layer 0 absent (end unset)
+        const std::size_t start1 = g.layer_start_indices[1];
+        g.layer_start_indices[1] = static_cast<std::size_t>(-1);
+        const auto no_start = step("start");
+        std::printf("start_changed %d\n", no_start != more_tensors ? 1 : 0);
+        g.layer_start_indices[1] = start1;
+        const auto restored = step("restored");
+        std::printf("restored_equal %d\n", restored == more_tensors ? 1 : 0);
+        g.layer_end_indices[0] = static_cast<std::size_t>(-1);
+        const auto no_end = step("end");
+        std::printf("end_changed %d\n", no_end != more_tensors ? 1 : 0);
+        std::printf("end_layer0_moe %d\n", no_end[static_cast<std::size_t>(tid("blocks[0].expert_act"))]);
+        return 0;
     }
     if (mode == "overlap") {
         g.layer_start_indices[1] = g.layer_end_indices[0] - 2;  // ranges overlap on two ops
@@ -196,6 +236,18 @@ def test_overlapping_or_absent_ranges_keep_the_copies(probe):
     got = owners(probe, "absent")
     for name in MOE_NAMES:
         assert got["blocks[1]." + name] == -1, name
+
+
+def test_the_cache_follows_a_graph_changed_in_place(probe):
+    # Same object, other op count, tensor count or layer ranges (start or end unset): the cached owners are
+    # recomputed, and each change alters the answer.
+    got = owners(probe, "cache")
+    for step in ("first", "again", "ops", "tensors", "start", "restored", "end"):
+        assert got[f"{step}_same"] == 1, step
+    assert got["again_equal"] == 1 and got["restored_equal"] == 1
+    for step in ("ops", "tensors", "start", "end"):
+        assert got[f"{step}_changed"] == 1, step
+    assert got["end_layer0_moe"] == -1  # a layer whose end is unset owns nothing
 
 
 def test_switch_and_run_conditions(probe):

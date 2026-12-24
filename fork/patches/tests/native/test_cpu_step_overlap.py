@@ -15,9 +15,11 @@ Two kinds of tests:
   production sources (upstream's cpu_adamw.cpp with its own flags; the fork's loops with theirs) against the CUDA
   headers and libcudart (T21's writer is linked because the 8-bit step lives beside it). No GPU is used: T121's
   addition against upstream's and T14's over all 2^32 BF16 operand pairs; T123's sum against cpu_gradient_norm_squared bit for bit; T122's pipelined step
-  against a copy of upstream's loop (pinned below) for both codecs, BF16 and FP32 masters, tied and untied heads, 1-4
-  threads, with a reader that checks every master right after its wait, a checkpoint read of the moments, errors while
-  preparing a slot, inside a job and on the reading thread, and the destructor of a busy pipeline. They need what
+  against a copy of upstream's loop (pinned below) for both codecs, BF16 and FP32 masters, tied and untied heads, 1, 3
+  and 4 threads on the reference's thread and on the worker (hidden 192: the qkv and down slots get a team), with a
+  reader that checks every master right after its wait, a checkpoint read of the moments, errors while preparing a
+  slot, inside a job (also with a reader waiting on the failing job) and on the reading thread, and the destructor of a
+  busy pipeline. They need what
   T21's host checks need; without it they are skipped with the reason.
 - The protocol check: fork/native/tests/host/cpu_grad_resident_protocol_check.cpp runs the grad store's T121 protocol
   (the functions of cpu_grad_resident.h that DslGradStore's members call; those members only look tensors up and
@@ -63,6 +65,7 @@ HOST_CHECK_NAMES = [
     "resident_accumulation_over_micro_steps_equals_the_host_path",
     "resident_bytes_per_step_fall_as_counted",
     "norm_switch_parses_and_refuses_junk",
+    "norm_partials_register_each_host_buffer_once",
     "norm_partials_combine_equals_upstream_bit_for_bit",
     "pipeline_switch_parses_and_refuses_junk",
     "consumption_rank_orders_embedding_blocks_then_the_rest",
@@ -77,6 +80,7 @@ HOST_CHECK_NAMES = [
     "an_unsupported_dtype_updates_the_same_prefix_and_throws_upstreams_error",
     "demand_runs_a_waited_for_job_next_and_counts_it",
     "a_job_error_is_rethrown_once_and_drops_the_rest",
+    "a_failing_first_job_releases_a_reader_of_its_master",
     "destroying_a_busy_pipeline_finishes_its_jobs",
     "an_error_on_the_reading_thread_leaves_the_update_complete",
     "wait_master_is_a_no_op_without_pending_jobs",
@@ -286,6 +290,8 @@ PROTOCOL_CHECK_NAMES = [
     "protocol_budget_bound_gives_upstreams_host_gradients",
     "protocol_nothing_fits_streams_as_upstream",
     "protocol_skips_a_name_without_host_gradient",
+    "protocol_plan_inputs_count_every_layer_and_refuse_other_dtypes",
+    "protocol_flush_reaches_every_resident_layer",
 ]
 
 #: One-token changes of cpu_grad_resident.h that the protocol check must reject (old text, new text).
@@ -300,6 +306,13 @@ PROTOCOL_MUTANTS = {
     "no_flush": ("        to_host(e.host, e.acc, e.bytes);\n", "        (void)to_host;\n"),
     # FP32 gradients take the BF16 addition
     "every_tensor_bf16": ("static_cast<bool>(is_bf16(g->second))", "true"),
+    # the plan counts layer 0 only (the size_t index wraps): every layer looks free, plan_layers takes them all
+    "plan_counts_layer_0_only": ("    for (std::size_t l = 0; l < layers; ++l) {", "    for (std::size_t l = 0; l < layers; --l) {"),
+    # a gradient of another dtype does not make its layer ineligible
+    "plan_ignores_the_dtype": ("if (!supported(it->second)) eligible[l] = false;", "(void)supported;"),
+    # the flush of a step without its last micro-step reaches layer 0 only
+    "flush_reaches_layer_0_only": ("layer < resident.size() && layer < layer_names.size(); ++layer)",
+                                   "layer < resident.size() && layer < layer_names.size(); --layer)"),
 }
 
 
@@ -560,7 +573,10 @@ def test_resident_members_only_forward_the_shared_protocol():
         "mode.enabled, mConfig.num_shards, total_steps)) return; mForkResidentState.planned = true;"
     )
     assert "cudaMemGetInfo(&free_bytes, &total_bytes)" in plan
+    assert ("rg::layer_plan_inputs( mLayerGradNames, mGrads, [](const Tensor& g) { return g.DType == ETensorDType::BF16 "
+            "|| g.DType == ETensorDType::FP32; }, bytes, eligible);") in plan
     assert "surogate_fork::cpu_grad_resident::plan_layers(bytes, eligible, free_bytes, margin, mode.max_layers)" in plan
+    assert "aligned_bytes" not in plan  # the counting is layer_plan_inputs' (run by the protocol check)
     # T117's slots, allocated at micro-step 0 down to their own margin, are named when they took memory first
     assert "if (const std::size_t kept = surogate_fork::keep_attention::kept_bytes_total().load(); kept > 0) {" in plan
     entries = body(STORE_SRC, r"std::vector<rg::Entry> resident_entries\(")
@@ -599,7 +615,8 @@ def test_resident_members_only_forward_the_shared_protocol():
     )
     flush = body(STORE_SRC, r"void DslGradStore::fork_flush_resident\(")
     assert flush.startswith("if (!mForkResidentState.flush_pending) return;")
-    assert "resident_entries(mLayerGradNames[layer], mGrads, mForkResident[layer], mCpuGrads);" in flush
+    assert ("const std::vector<rg::Entry> all = rg::all_entries( mLayerGradNames, mGrads, mForkResident, mCpuGrads, "
+            "[](const Tensor& g) { return g.DType == ETensorDType::BF16; });") in flush
     assert (
         "rg::flush(mForkResidentState, all, [&](void* host, const void* acc, std::size_t bytes) { "
         "CUDA_CHECK(cudaMemcpyAsync(host, acc, bytes, cudaMemcpyDeviceToHost, stream)); });" in flush
@@ -628,6 +645,13 @@ def test_the_norm_partials_leave_the_rank_thread_a_cpu():
     team = flat(FORK_NATIVE / "include/surogate_fork/omp_team.h")
     assert ("explicit OmpTeam(std::size_t n) : OmpTeam(n, detail::omp_thread_serial_group(), "
             "detail::omp_thread_reserved()) {") in team
+
+
+def test_the_norm_partials_are_built_once_and_only_when_on():
+    init = body(STORE_SRC, r"void DslGradStore::fork_init_streaming\(")
+    assert ("if (surogate_fork::cpu_norm_partials::should_build(surogate_fork::cpu_norm_partials::enabled(), "
+            "mForkNormPartials != nullptr)) {") in init
+    assert "cpu_norm_partials::enabled() &&" not in init and "cpu_norm_partials::enabled() ||" not in init
 
 
 def test_the_norm_hook():

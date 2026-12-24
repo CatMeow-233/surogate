@@ -48,6 +48,11 @@ inline constexpr const char* kEnv = "SUROGATE_FORK_CPU_NORM_IN_BACKWARD";
 bool parse_enabled(const char* value);
 bool enabled();
 
+// DslGradStore::fork_init_streaming builds the partials once, and only with the switch on.
+inline bool should_build(bool switch_on, bool built) {
+    return switch_on && !built;
+}
+
 class NormPartials {
 public:
     // `serial_group`: the grad store's OmpTeam serial group (T14), joined while a host function runs.
@@ -70,6 +75,10 @@ public:
     }
     [[nodiscard]] std::size_t last_computed() const {
         return mLastComputed;
+    }
+    // Host buffers registered (one per distinct non-null buffer; tests).
+    [[nodiscard]] std::size_t registered() const {
+        return mEntries.size();
     }
 
 private:

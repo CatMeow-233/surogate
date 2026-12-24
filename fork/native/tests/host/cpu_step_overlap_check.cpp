@@ -13,6 +13,7 @@
 // The serial reference of T122 is upstream's per-slot loop of AdamW8BitOptimizer::step_cpu_streaming, copied below
 // (reference_step); the Python test pins it, statement by statement, against adamw_8bit_optimizer.cpp.
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -43,6 +44,7 @@
 #include "surogate_fork/cpu_step_kernels.h"
 #include "surogate_fork/cpu_step_pipeline.h"
 #include "surogate_fork/cpu_step_slot.h"
+#include "surogate_fork/omp_team.h"
 #include "utilities/tensor.h"
 #include "utilities/tensor_container.h"
 
@@ -67,6 +69,10 @@ void report(const char* name, bool ok, const std::string& why = {}) {
 }
 
 void check(const char* name, const std::function<std::string()>& body) {
+    // CPU_STEP_OVERLAP_ONLY=<part of a name>: run only the checks whose name contains it (for a quick rerun by hand;
+    // the Python test never sets it).
+    static const char* only = std::getenv("CPU_STEP_OVERLAP_ONLY");
+    if (only != nullptr && *only != '\0' && std::strstr(name, only) == nullptr) return;
     try {
         const std::string why = body();
         report(name, why.empty(), why);
@@ -313,20 +319,50 @@ pl::Hyper hyper_for(int step) {
     return {1e-3f * (1.0f + 0.1f * step), 0.9f, 0.999f, step, 1e-8f, 0.1f, 0.37f + 0.01f * step};
 }
 
+// Hidden size of compare_pipelined's model: its qkv (3 x 192 x 192) and down (192 x 384) slots are above
+// kOmpMinParallelElems, so their AdamW loops get a team; the embedding and lm_head (300 x 192) and the norms stay below.
+constexpr long kPipelinedHidden = 192;
+static_assert(3 * kPipelinedHidden * kPipelinedHidden > static_cast<long>(surogate_fork::kOmpMinParallelElems) &&
+                  300 * kPipelinedHidden < static_cast<long>(surogate_fork::kOmpMinParallelElems),
+              "compare_pipelined mixes slots with and without a team");
+
 // Steps `steps` times serially and pipelined; after every pipelined start a reader thread reads the masters in the
 // next forward's order through wait_master, and compares each with the serial bytes as soon as its wait returns.
+// `worker_threads` > 0 sets the worker thread's OpenMP thread count (omp_set_num_threads inside a job: the worker is a
+// std::thread and keeps OMP_NUM_THREADS otherwise) and requires a large slot to get a team of more than one thread
+// (at most that many) when more than one is asked and the machine has them.
 std::string compare_pipelined(ETensorDType master_dtype,
                               ETensorDType grad_dtype,
                               bool tied,
                               ck::Codec codec,
                               int steps,
-                              bool reader) {
-    Model base(4, 64, master_dtype, grad_dtype, tied, 1234);
+                              bool reader,
+                              int worker_threads = 0) {
+    Model base(4, kPipelinedHidden, master_dtype, grad_dtype, tied, 1234);
     Run serial{base.clone(), {}, {}};
     Run piped{base.clone(), {}, {}};
     serial.checkpoint.initialize(serial.state, serial.model->params(), codec);
     piped.checkpoint.initialize(piped.state, piped.model->params(), codec);
     pl::UpdatePipeline pipeline(&piped);
+    if (worker_threads > 0) {
+        static int setup_master = 0;
+        int team = 0;
+        std::vector<pl::Job> setup;
+        setup.push_back({&setup_master, 0, [&] {
+                             omp_set_num_threads(worker_threads);
+                             const surogate_fork::OmpTeam t(3 * kPipelinedHidden * kPipelinedHidden);
+                             team = t.threads;
+                         }});
+        pipeline.start(std::move(setup));
+        pipeline.drain();
+        // OmpTeam shares the CPUs with callers that ran regions shortly before (this thread's reference step), so the
+        // team may be smaller than asked; it must be a team whenever more than one thread was asked and exists.
+        const bool want_team = worker_threads > 1 && omp_get_num_procs() > 1;
+        if (team > worker_threads || (want_team ? team < 2 : team != 1)) {
+            return "the worker's team for a qkv slot has " + std::to_string(team) + " threads with " +
+                   std::to_string(worker_threads) + " asked";
+        }
+    }
     for (int s = 1; s <= steps; ++s) {
         const pl::Hyper h = hyper_for(s);
         reference_step(
@@ -676,6 +712,31 @@ int run_checks() {
         return std::string();
     });
 
+    check("norm_partials_register_each_host_buffer_once", [] {
+        // Built once and only with the switch on (fork_init_streaming).
+        if (np::should_build(false, false) || !np::should_build(true, false) || np::should_build(true, true) ||
+            np::should_build(false, true))
+            return std::string("should_build");
+        // Two names on one host buffer (a tied head) and a name without data: one entry, the shared buffer once.
+        Model m(1, 192, ETensorDType::BF16, ETensorDType::BF16, true, 7);
+        np::NormPartials partials(&m);
+        partials.add_layer(0, {{"embedding", m.grad_of("embedding")}, {"lm_head", m.grad_of("lm_head")},
+                               {"null_param", Tensor{}}});
+        if (partials.registered() != 1) return "registered " + std::to_string(partials.registered());
+        partials.add_layer(1, {{"embedding", m.grad_of("embedding")}, {"final_norm", m.grad_of("final_norm")}});
+        if (partials.registered() != 2) return "registered " + std::to_string(partials.registered()) + " after layer 1";
+        partials.begin_step();
+        np::NormPartials::run_layer(partials.layer_payload(0));
+        np::NormPartials::run_layer(partials.layer_payload(1));
+        const std::vector<std::string> names = {"embedding", "final_norm", "lm_head"};
+        const double up = optimizers::cpu_gradient_norm_squared(m.grads_map, names);
+        const double got = partials.combine(m.grads_map, names);
+        if (std::memcmp(&up, &got, sizeof(double)) != 0) return std::string("combine differs from upstream");
+        if (partials.last_reused() != 2 || partials.last_computed() != 0)
+            return "reused " + std::to_string(partials.last_reused());
+        return std::string();
+    });
+
     check("norm_partials_combine_equals_upstream_bit_for_bit", [] {
         for (bool tied : {false, true}) {
             for (ETensorDType gd : {ETensorDType::BF16, ETensorDType::FP32}) {
@@ -785,10 +846,11 @@ int run_checks() {
     }
 
     check("pipelined_equals_serial_with_1_to_4_threads", [] {
+        // the reference (this thread) and the worker both run their large slots with 1, 3 and 4 threads
         for (int threads : {1, 3, 4}) {
             omp_set_num_threads(threads);
             const std::string why =
-                compare_pipelined(ETensorDType::BF16, ETensorDType::BF16, false, ck::Codec::kFp32, 2, false);
+                compare_pipelined(ETensorDType::BF16, ETensorDType::BF16, false, ck::Codec::kFp32, 2, false, threads);
             if (!why.empty()) return "threads=" + std::to_string(threads) + ": " + why;
         }
         omp_set_num_threads(4);
@@ -927,6 +989,57 @@ int run_checks() {
         pipeline.start(std::move(again));
         pipeline.drain();
         if (runs.load() != 3) return std::string("not usable after an error");
+        return std::string();
+    });
+
+    check("a_failing_first_job_releases_a_reader_of_its_master", [] {
+        // Job 0 fails while a reader waits on its master: the reader gets the error instead of waiting for good.
+        std::vector<int> storage(3);
+        pl::UpdatePipeline pipeline(nullptr);
+        std::atomic<bool> inside{false}, gate{false}, returned{false};
+        std::vector<pl::Job> jobs;
+        for (int i = 0; i < 3; ++i) {
+            jobs.push_back({&storage[i], i, [&, i] {
+                                if (i != 0) return;
+                                inside.store(true);
+                                while (!gate.load())
+                                    std::this_thread::yield();
+                                throw std::runtime_error("job 0 failed");
+                            }});
+        }
+        pipeline.start(std::move(jobs));
+        while (!inside.load())
+            std::this_thread::yield();
+        std::string seen;
+        std::thread reader([&] {
+            try {
+                pl::wait_master(&storage[0]);
+                seen = "no error";
+            } catch (const std::exception& e) {
+                seen = e.what();
+            }
+            returned.store(true);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));  // the reader is waiting on job 0
+        gate.store(true);
+        const auto t0 = std::chrono::steady_clock::now();
+        while (!returned.load() && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(20))
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        if (!returned.load()) {
+            // the reader would block forever: report and leave, the pipeline cannot be destroyed
+            std::printf("FAIL a_failing_first_job_releases_a_reader_of_its_master: the reader still waits\n");
+            std::fflush(stdout);
+            std::_Exit(99);
+        }
+        reader.join();
+        if (seen != "job 0 failed") return "reader: '" + seen + "'";
+        try {
+            pipeline.drain();
+            pl::drain_all();
+        } catch (const std::exception& e) {
+            return std::string("rethrown twice: ") + e.what();
+        }
+        if (pl::pending_masters() != 0) return std::string("masters still pending");
         return std::string();
     });
 

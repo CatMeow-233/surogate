@@ -217,6 +217,44 @@ std::vector<Entry> layer_entries(const std::vector<std::string>& names,
     return out;
 }
 
+// fork_plan_resident's inputs to plan_layers: per layer (`layer_names[l]`), the bytes its accumulators take (one
+// aligned_bytes per gradient the store has; a name without a gradient is skipped) and whether every such gradient has
+// a dtype the addition supports (`supported(tensor)`: BF16 or FP32).
+template <class GradMap, class Supported>
+void layer_plan_inputs(const std::vector<std::vector<std::string>>& layer_names,
+                       const GradMap& grads,
+                       Supported&& supported,
+                       std::vector<std::size_t>& bytes,
+                       std::vector<bool>& eligible) {
+    const std::size_t layers = layer_names.size();
+    bytes.assign(layers, 0);
+    eligible.assign(layers, true);
+    for (std::size_t l = 0; l < layers; ++l) {
+        for (const auto& name : layer_names[l]) {
+            auto it = grads.find(name);
+            if (it == grads.end()) continue;
+            if (!supported(it->second)) eligible[l] = false;
+            bytes[l] += aligned_bytes(static_cast<std::size_t>(it->second.bytes()));
+        }
+    }
+}
+
+// fork_flush_resident's entries: layer_entries of every layer `resident` holds accumulators for (resident[l] empty:
+// streamed, no entries), in layer order.
+template <class GradMap, class AccMap, class HostMap, class IsBf16>
+std::vector<Entry> all_entries(const std::vector<std::vector<std::string>>& layer_names,
+                               const GradMap& grads,
+                               const std::vector<AccMap>& resident,
+                               const HostMap& host,
+                               IsBf16&& is_bf16) {
+    std::vector<Entry> all;
+    for (std::size_t layer = 0; layer < resident.size() && layer < layer_names.size(); ++layer) {
+        const auto e = layer_entries(layer_names[layer], grads, resident[layer], host, is_bf16);
+        all.insert(all.end(), e.begin(), e.end());
+    }
+    return all;
+}
+
 // offload_layer_grads of a resident layer, all on the copy stream, after upstream's compute/reduce waits. `ops`:
 //   device_copy(dst, src, bytes)       device to device
 //   cover_host(host, bytes)            T13's before_copy: a later copy of this step writes the whole host buffer

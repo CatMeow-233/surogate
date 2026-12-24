@@ -70,6 +70,7 @@ struct FakeTensor {
     void* Data = nullptr;
     std::size_t n = 0;
     bool is_bf16 = true;
+    bool supported = true;  // a dtype the resident addition takes (BF16 or FP32)
     [[nodiscard]] std::size_t bytes() const {
         return n * (is_bf16 ? 2 : 4);
     }
@@ -152,15 +153,13 @@ struct Store {
                                  [](const FakeTensor& t) { return t.is_bf16; });
     }
 
-    // fork_plan_resident: layer bytes as the grad store counts them, the choice of plan_layers, one accumulator per
-    // gradient with a slot (here also for the name without a host gradient).
+    // fork_plan_resident: layer bytes and dtypes as the grad store counts them (layer_plan_inputs), the choice of
+    // plan_layers, one accumulator per gradient with a slot (here also for the name without a host gradient).
     void plan(std::size_t free_bytes, std::size_t margin, int max_layers) {
         state.planned = true;
-        std::vector<std::size_t> bytes(kLayers, 0);
-        std::vector<bool> eligible(kLayers, true);
-        for (int l = 0; l < kLayers; ++l)
-            for (const auto& name : names[static_cast<std::size_t>(l)])
-                bytes[static_cast<std::size_t>(l)] += rg::aligned_bytes(slots.at(name).bytes());
+        std::vector<std::size_t> bytes;
+        std::vector<bool> eligible;
+        rg::layer_plan_inputs(names, slots, [](const FakeTensor& t) { return t.supported; }, bytes, eligible);
         accs.assign(kLayers, {});
         for (int l : rg::plan_layers(bytes, eligible, free_bytes, margin, max_layers)) {
             for (const auto& name : names[static_cast<std::size_t>(l)]) {
@@ -229,11 +228,8 @@ struct Store {
 
     // wait_all_offloads: T121's flush, then T13's zero_rest.
     void wait_all_offloads() {
-        std::vector<rg::Entry> all;
-        for (int l = 0; l < static_cast<int>(accs.size()); ++l) {
-            const auto e = entries(l);
-            all.insert(all.end(), e.begin(), e.end());
-        }
+        const std::vector<rg::Entry> all =
+            rg::all_entries(names, slots, accs, host, [](const FakeTensor& t) { return t.is_bf16; });
         rg::flush(state, all, [](void* h, const void* acc, std::size_t bytes) { std::memcpy(h, acc, bytes); });
         zeroed += ow->zero_rest();
     }
@@ -338,6 +334,49 @@ int main() {
         if (e[0].slot != s.slots.at("blocks[1].w_bf16").Data || e[0].acc != s.accs[1].at("blocks[1].w_bf16").Data ||
             e[0].host != s.host.at("blocks[1].w_bf16").Data || e[0].bytes != s.slots.at("blocks[1].w_bf16").bytes())
             return std::string("an entry points at the wrong buffer");
+        return std::string();
+    });
+    check("protocol_plan_inputs_count_every_layer_and_refuse_other_dtypes", [] {
+        // The grad store's counting (layer_plan_inputs) against the sizes Store lays out, and a layer with a gradient
+        // of another dtype is not eligible; plan_layers then skips it and takes the next.
+        Store s(false);
+        s.slots.at("blocks[3].w_fp32").supported = false;
+        std::vector<std::size_t> bytes;
+        std::vector<bool> eligible;
+        rg::layer_plan_inputs(s.names, s.slots, [](const FakeTensor& t) { return t.supported; }, bytes, eligible);
+        if (bytes.size() != Store::kLayers || eligible.size() != Store::kLayers) return std::string("sizes");
+        for (int l = 0; l < Store::kLayers; ++l) {
+            std::size_t want = 0;
+            for (const auto& name : s.names[static_cast<std::size_t>(l)]) want += (s.slots.at(name).bytes() + 255) / 256 * 256;
+            if (bytes[static_cast<std::size_t>(l)] != want || want == 0)
+                return "layer " + std::to_string(l) + ": " + std::to_string(bytes[static_cast<std::size_t>(l)]) + " bytes";
+            if (eligible[static_cast<std::size_t>(l)] != (l != 3)) return "layer " + std::to_string(l) + " eligibility";
+        }
+        s.plan(64 * kMiB, 0, 1 << 30);
+        if (s.accs.size() != Store::kLayers || !s.accs[3].empty() || s.accs[4].empty())
+            return std::string("the layer of another dtype was planned, or the plan stopped at it");
+        return std::string();
+    });
+    check("protocol_flush_reaches_every_resident_layer", [] {
+        // A step that ends before its last micro-step: every resident layer's accumulators reach the host.
+        Store s(false);
+        s.plan(64 * kMiB, 0, 1 << 30);
+        const std::vector<rg::Entry> all =
+            rg::all_entries(s.names, s.slots, s.accs, s.host, [](const FakeTensor& t) { return t.is_bf16; });
+        std::size_t want = 0;
+        for (int l = 0; l < Store::kLayers; ++l) want += s.entries(l).size();
+        if (all.size() != want || want != 2 * Store::kLayers) return "entries " + std::to_string(all.size());
+        for (int l = 0; l < Store::kLayers; ++l) {
+            const auto e = s.entries(l);
+            for (std::size_t i = 0; i < e.size(); ++i)
+                if (all[2 * static_cast<std::size_t>(l) + i].acc != e[i].acc) return "layer " + std::to_string(l) + " order";
+        }
+        s.state.flush_pending = true;
+        std::size_t copied = 0;
+        rg::flush(s.state, all, [&](void*, const void*, std::size_t bytes) { copied += bytes; });
+        std::size_t bytes = 0;
+        for (const auto& e : all) bytes += e.bytes;
+        if (copied != bytes || s.state.flush_pending) return std::string("flush copied ") + std::to_string(copied);
         return std::string();
     });
     return g_failures;

@@ -3118,8 +3118,8 @@ worker 线程由 rank 线程创建（继承它的 CPU 掩码），OpenMP 并行�
 
 ### 数值
 
-- T121：BF16 梯度逐位相同。上游第 k 个 micro-step 之后的主机梯度是 h_k = bf16(float(h_{k−1}) + float(s_k))，h_0 = s_0；卡上是 acc_k = bf16_add(acc_{k−1}, s_k)，acc_0 = s_0；`bf16_add` 是主机函数的表达式（单精度加法就近舍入，设备上用编译器不收缩的 `__fadd_rn`；`surogate-common` 的 CUDA 选项没有 `--use_fast_math`，次正规数保留，主机上没有 FTZ/DAZ 时也一样；就近舍入到偶数，NaN 一律 0x7fff），主机检查在全部 2^32 个操作数对上与上游的转换和 T14 的循环逐位比较，并比较主机梯度：`cpu_grad_resident_protocol_check.cpp` 运行 grad store 实际调用的协议函数（`cpu_grad_resident.h` 中的 `begin_step`、`should_plan`、`layer_entries`、`offload_layer`、`flush`；grad store 的成员只查张量并把请求转给 CUDA，源码 pin 检查），对照上游主机路径的模型（真实的 T13 记录器，BF16 与 FP32 张量，memset 模式开与关，提前结束与 GA=1 的步），并对头文件的五个植入变异各编译运行一次，每个都必须失败。FP32 梯度除 NaN 的 payload 外相同（设备返回规范 NaN，x86 传播操作数的 payload），与 T14 对 FP32 的说明相同。
-- T122：masters、两种编码的矩、范数与 checkpoint 文件都与串行逐位相同：每个任务是一次上游 AdamW 调用，写自己的 master 与矩（T21 布局中互不重叠），读到 `drain_all` 之前没人写的梯度；循环中每个元素由一个线程按自己的输入计算，任务顺序与 team 大小都不改变任何一位（T5、T15、T38）。worker 的写入在 `wait_master` 返回之前完成（互斥锁的 release/acquire），读者的转换在返回之后才排队，它的 H2D 读到的是更新后的字节。主机检查对照上游循环的副本（Python 测试逐句 pin），覆盖两种编码、BF16 与 FP32 master、tied 与不 tied、1–4 个线程，一个读者在每次等待返回时立即比较字节，以及 checkpoint 读矩、三种异常与忙时析构。
+- T121：BF16 梯度逐位相同。上游第 k 个 micro-step 之后的主机梯度是 h_k = bf16(float(h_{k−1}) + float(s_k))，h_0 = s_0；卡上是 acc_k = bf16_add(acc_{k−1}, s_k)，acc_0 = s_0；`bf16_add` 是主机函数的表达式（单精度加法就近舍入，设备上用编译器不收缩的 `__fadd_rn`；`surogate-common` 的 CUDA 选项没有 `--use_fast_math`，次正规数保留，主机上没有 FTZ/DAZ 时也一样；就近舍入到偶数，NaN 一律 0x7fff），主机检查在全部 2^32 个操作数对上与上游的转换和 T14 的循环逐位比较，并比较主机梯度：`cpu_grad_resident_protocol_check.cpp` 运行 grad store 实际调用的协议函数（`cpu_grad_resident.h` 中的 `begin_step`、`should_plan`、`layer_plan_inputs`、`layer_entries`、`all_entries`、`offload_layer`、`flush`；grad store 的成员只查张量并把请求转给 CUDA，源码 pin 检查），对照上游主机路径的模型（真实的 T13 记录器，BF16 与 FP32 张量，memset 模式开与关，提前结束与 GA=1 的步），另查每层的字节数与 dtype 资格、提前结束的步把每个常驻层都拷回主机，并对头文件的八个植入变异各编译运行一次，每个都必须失败。FP32 梯度除 NaN 的 payload 外相同（设备返回规范 NaN，x86 传播操作数的 payload），与 T14 对 FP32 的说明相同。
+- T122：masters、两种编码的矩、范数与 checkpoint 文件都与串行逐位相同：每个任务是一次上游 AdamW 调用，写自己的 master 与矩（T21 布局中互不重叠），读到 `drain_all` 之前没人写的梯度；循环中每个元素由一个线程按自己的输入计算，任务顺序与 team 大小都不改变任何一位（T5、T15、T38）。worker 的写入在 `wait_master` 返回之前完成（互斥锁的 release/acquire），读者的转换在返回之后才排队，它的 H2D 读到的是更新后的字节。主机检查对照上游循环的副本（Python 测试逐句 pin），覆盖两种编码、BF16 与 FP32 master、tied 与不 tied、1、3、4 个线程（模型的隐藏维是 192，qkv 与 down 的槽超过 65536 个元素的并行阈值，有 team；embedding、lm_head 与 norm 低于阈值；线程数同时设在参照所在的线程和 worker 线程上；检查确认要了多于一个线程时 worker 的大槽确实有多于一个线程的 team，`OmpTeam` 与刚运行过并行区的线程分 CPU，team 可能比要的小），一个读者在每次等待返回时立即比较字节，以及 checkpoint 读矩、三种异常（含第一个任务失败时正在等它的读者收到异常）与忙时析构。
 - T123：范数逐位相同（同样的 double 按同样的顺序相加）；对照上游函数检查 tied 与不 tied、BF16 与 FP32、缺失与空的名字、特殊值、1–4 个线程，以及上一步的旧和不被读到。
 
 ### 与已有开关的组合
@@ -3295,7 +3295,7 @@ T38 的 8-bit 状态（10.25 B/参数）时：8B GA=4 基线 8.61 s，T121+T122+
 
 ### 本机检查
 
-- `fork/dev test patches`：`test_prefix_hold.py`（29 项，含上面的模拟与执行器、程序调用这些头文件函数的 pin）、`test_serve_group_prefill.py`（客户端对假服务器，含 `--stagger-ms`）、`test_batched_finish.py`（资格规则对 1024 种输入；`batched_finish_probe.cpp` 在主机缓冲上跑程序调用的选 lane、Candidate、收集与结果映射，lane 乱序、帧带步长，对照 oracle；开关、上游 body 的摘要与前提）、`test_round_budget.py`（窗口规则对 Python oracle、环境变量、积压求和、单 prompt 混合图的块上限、hook）。
+- `fork/dev test patches`：`test_prefix_hold.py`（29 项，含上面的模拟与执行器、程序调用这些头文件函数的 pin）、`test_serve_group_prefill.py`（客户端对假服务器，含 `--stagger-ms`）、`test_batched_finish.py`（资格规则对 1024 种输入；`batched_finish_probe.cpp` 在主机缓冲上跑程序调用的选 lane、Candidate、收集与结果映射，lane 乱序、帧带步长，对照 oracle，并检查行缓冲的布局（configs、positions、tokens、logprobs 四段的偏移与总字节数，1–40 行，逐字节写入不重叠、无空隙）与重新分配的条件；开关、上游 body 的摘要与前提）、`test_round_budget.py`（窗口规则对 Python oracle、环境变量、积压求和、单 prompt 混合图的块上限、hook）。
 - 变异检查：在一份拷贝里逐一植入 23 个单行错误（采样位置差一、所有行报第 0 行的 token、配置都取 lane 0、忽略语法掩码、积压按整个 prompt 算、图的块上限按配置的窗口算、逐出不看保留、保留永不过期、没有迟到的 leader、超预算的截取算在途等），每个都让对应的测试失败。
 - 编译（没有 GPU）：`engine.cpp` 用 g++ 13 与 clang 18 做语法检查（执行器的 14 个非流水线实例都打开了 T124/T125 的分支），每个目标的 `variant.cpp` 用 g++ 13 做语法检查，qwen3 的 `variant.cpp` 也用 clang 18，`test_executor_failure_lock.cpp` 语法检查。
 

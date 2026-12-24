@@ -1034,6 +1034,23 @@ static void dispatch_checks() {
         const lh::BackwardPlan p = lh::backward_plan_for(shape, false, false, true, &dx, nullptr, &held);
         CHECK(p.copy_gradient && held.gradient == buf && probe_last_copy().bytes == 0);
     }
+    {   // the forward's gradient is BF16: a d_xF of another dtype is not copied into (the dtype guard), and a backward
+        // that writes no d_xF takes the gradient as it is (nothing to guard)
+        set_capture(3);
+        lh::hold(fwd(&key, false, rows));
+        std::vector<float> dx32v((size_t)rows * C, 0.0f);
+        Tensor dx32 = Tensor::empty(ETensorDType::FP32, {rows, (long)C});
+        dx32.Data = (std::byte*)dx32v.data();
+        probe_last_copy() = {};
+        lh::BackwardPlan p = lh::backward_plan_for(shape, false, false, true, &dx32, nullptr);
+        CHECK(!p.copy_gradient && !p.reuse_last && p.reason && std::string(p.reason).find("dtype") != std::string::npos);
+        CHECK(probe_last_copy().bytes == 0);
+        lh::learn_dx_dtype(&key, bf);                                // the FP32 backward taught its dtype: undo
+        lh::hold(fwd(&key, false, rows));
+        probe_last_copy() = {};
+        p = lh::backward_plan_for(shape, false, false, true, nullptr, nullptr);
+        CHECK(p.copy_gradient && probe_last_copy().bytes == 0);
+    }
     set_capture(0);
 }
 
@@ -1152,6 +1169,13 @@ static void plan_checks() {  // run with SUROGATE_FORK_LMHEAD_COMPACT=graph_safe
     CHECK(lh::stack_margin_bytes(s2, 2, 24, 16, true) == 7u * 112u);      // largest valid count 17 of 24
     CHECK(lh::stack_margin_bytes(s2, 2, 24, 16, false) == 0);             // compaction off
     CHECK(lh::stack_margin_bytes_tensors(ts, 2, 24, 16, true) == 14u * 112u);
+    // every micro-step's tensor is read, the first one too: 17 valid rows in micro-step 0, 10 in micro-step 1
+    std::vector<Tensorish> mf(2);
+    mf[0].Data = more.data(); mf[1].Data = few.data();
+    CHECK(lh::stack_margin_bytes_tensors(mf, 2, 24, 16, true) == 7u * 112u);
+    int fourth = 0;
+    CHECK(!lh::plan_graph_step_tensors(&fourth, mf, 2, 24, false, true));
+    CHECK(lh::capture_rows(&fourth, true, true, 24).rows == 24);    // 17 rounded up to the granule of 8
 }
 
 static void plan_off_checks() {  // run without SUROGATE_FORK_LMHEAD_COMPACT: nothing plans, nothing pads

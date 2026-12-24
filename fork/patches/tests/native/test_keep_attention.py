@@ -9,7 +9,8 @@ The probe compiles the header and checks:
 - the switch, the margin rule and the route table (recompute off, chunked, sinks, parity, Eval and short rows
   stay upstream);
 - the slot book over a training sequence: forward records, replay restores the same sizes, an Eval forward
-  invalidates, a capture without a slot records nothing (the replay then recomputes), the margin refusal is
+  invalidates (layer 0 too), a new slot's block is the output bytes plus the LSE bytes with the LSE right
+  behind the output, a capture without a slot records nothing (the replay then recomputes), the margin refusal is
   sticky, a larger geometry gets a new block and keeps the old one (a captured graph may read it);
 - graphs: a capture that reaches a layer's record point without recording (no slot yet, or a forward no
   backward follows) poisons the layer, so the sequence "forward graph captured before the slot exists, eager
@@ -92,17 +93,24 @@ int main() {
     // A training sequence with a fake allocator.
     std::vector<std::vector<char>> heap;
     int allocs = 0, budget = 3;
+    std::size_t last_alloc = 0;   // the bytes the book asked for: att_cap + lse_cap of the new slot
     auto alloc = [&](std::size_t n) -> void* {
         if (budget-- <= 0) return nullptr;
         ++allocs;
+        last_alloc = n;
         heap.emplace_back(n);
         return heap.back().data();
+    };
+    // A block holds the attention output and the LSE behind it: the LSE pointer lies inside the block.
+    auto block_fits = [&](const ka::Slot& s) {
+        return last_alloc == s.att_cap + s.lse_cap &&
+               static_cast<const char*>(s.lse) == static_cast<const char*>(s.att) + s.att_cap;
     };
     ka::Book book;
     const std::size_t att = 1000, lse = 64;
     for (int L = 0; L < 4; ++L) {
         ka::Slot* s = book.slot_for_record(L, att, lse, /*capturing=*/false, alloc);
-        if (L < 3) { EXPECT(s != nullptr); book.mark_recorded(*s, att, lse); }
+        if (L < 3) { EXPECT(s != nullptr); if (s) { EXPECT(block_fits(*s) && s->att_cap == att && s->lse_cap == lse); book.mark_recorded(*s, att, lse); } }
         else EXPECT(s == nullptr);                                // the margin refused layer 3
     }
     EXPECT(allocs == 3);
@@ -113,10 +121,14 @@ int main() {
     EXPECT(book.slot_for_record(3, att, lse, false, alloc) == nullptr);  // a refusal is not retried
     book.forward_without_record(1, false);                        // an Eval forward (eager)
     EXPECT(book.slot_for_restore(1, att, lse, false) == nullptr);
+    book.forward_without_record(0, false);                        // layer 0 too: its record is stale
+    EXPECT(book.slot_for_restore(0, att, lse, false) == nullptr);
+    book.invalidate(2);                                           // the same, through the alias
+    EXPECT(book.slot_for_restore(2, att, lse, false) == nullptr);
     EXPECT(book.poisoned_layers() == 0);
     // A larger geometry outside a capture: a new block, the old one retired, not freed.
     const int before = allocs;
-    { ka::Slot* s = book.slot_for_record(0, 2 * att, lse, false, alloc); EXPECT(s != nullptr); book.mark_recorded(*s, 2 * att, lse); }
+    { ka::Slot* s = book.slot_for_record(0, 2 * att, lse, false, alloc); EXPECT(s != nullptr); EXPECT(s && block_fits(*s) && s->att_cap == 2 * att); book.mark_recorded(*s, 2 * att, lse); }
     EXPECT(allocs == before + 1 && book.retired().size() == 1);
     EXPECT(book.slot_for_restore(0, 2 * att, lse, false) != nullptr);
     // A smaller one reuses the block.

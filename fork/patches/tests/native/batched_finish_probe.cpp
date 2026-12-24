@@ -5,6 +5,7 @@
 // run by test_batched_finish.py; no CUDA.
 #include "surogate_fork/batched_finish.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -236,6 +237,49 @@ static void gather_tests() {
     CHECK(threw);
 }
 
+// The row buffer finish_staged_prompts allocates and slices (row_layout, rows_need_allocation): four
+// regions in the order configs, positions, tokens, log-probabilities, each `capacity` rows long, each
+// starting where the previous one ends, word-aligned, and the block exactly their sum. Every row of
+// every region is written with a tag into a block of layout.bytes and read back, so an overlap, a gap
+// or a region past the block's end is seen.
+static void layout_tests() {
+    for (const std::size_t config_bytes : {std::size_t(4), std::size_t(24), std::size_t(48)}) {
+        for (std::size_t capacity = 1; capacity <= 40; ++capacity) {
+            const bf::RowLayout l = bf::row_layout(capacity, config_bytes);
+            CHECK(l.configs == 0);
+            CHECK(l.positions == config_bytes * capacity);
+            CHECK(l.tokens == l.positions + 4 * capacity);
+            CHECK(l.logprobs == l.tokens + 4 * capacity);
+            CHECK(l.bytes == (config_bytes + 3 * 4) * capacity);
+            CHECK(l.positions % 4 == 0 && l.tokens % 4 == 0 && l.logprobs % 4 == 0);
+            std::vector<unsigned char> block(l.bytes, 0xEE);
+            std::vector<int> owner(l.bytes, -1);
+            bool inside = true;
+            auto mark = [&](std::size_t offset, std::size_t bytes, int tag) {
+                if (offset > l.bytes || bytes > l.bytes - offset) { inside = false; return; }
+                for (std::size_t i = 0; i < bytes; ++i) {
+                    CHECK(owner[offset + i] == -1);
+                    owner[offset + i] = tag;
+                    block[offset + i] = static_cast<unsigned char>(tag);
+                }
+            };
+            for (std::size_t r = 0; r < capacity; ++r) {
+                mark(l.configs + r * config_bytes, config_bytes, int(4 * r + 0) & 0x7F);
+                mark(l.positions + r * 4, 4, int(4 * r + 1) & 0x7F);
+                mark(l.tokens + r * 4, 4, int(4 * r + 2) & 0x7F);
+                mark(l.logprobs + r * 4, 4, int(4 * r + 3) & 0x7F);
+            }
+            CHECK(inside);
+            CHECK(std::find(owner.begin(), owner.end(), -1) == owner.end());  // no gap, nothing unused
+        }
+    }
+    CHECK(bf::rows_need_allocation(false, 0, 4));
+    CHECK(bf::rows_need_allocation(false, 8, 4));   // no block yet, whatever the recorded capacity
+    CHECK(bf::rows_need_allocation(true, 3, 4));    // a block for fewer rows
+    CHECK(!bf::rows_need_allocation(true, 4, 4));   // one for exactly this many: reused
+    CHECK(!bf::rows_need_allocation(true, 8, 4));
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::strcmp(argv[1], "switch") == 0) {
         std::printf("%d\n", int(bf::enabled()));
@@ -256,6 +300,7 @@ int main(int argc, char** argv) {
     candidate_tests();
     select_tests();
     gather_tests();
+    layout_tests();
     std::printf("failures %d\n", failures);
     return failures == 0 ? 0 : 1;
 }
