@@ -18,7 +18,12 @@ The probe compiles the header (with T117's Book, which keeps the slots) and chec
   get one slot each, and the replay binds every op to the block its own forward wrote (tagged host blocks);
 - the packed-row order with CUDA graphs on: the prepare step allocates outside any capture, the first record runs
   inside a captured split-attention segment and the replay restores inside a capture, for two steps; without the
-  prepare step the same order poisons every output.
+  prepare step the same order poisons every output;
+- evaluation and scoring forwards between replayed training forwards (real order of a packed split-attention run):
+  with the prepare step's rearm every later restore hits and reads that step's block, without it none does (the
+  eval's or the scoring pass's invalidation stuck); a training replay of segments an evaluation captured restores
+  nothing (without the rearm: the previous step's block);
+- a scoring pass of the base model in a LoRA run (LoRA state detached) leaves prepare before its "no LoRA" line.
 Pins: the prepare call in GraphExecutor::execute_forward (outside capture, after the eager priming, before the ops
 run), record/restore keyed by the op's own slot, T121's free-memory note naming T130's slots.
 The pins check the hunks in matmul.cpp, matmul_swiglu.cpp, compiled_ops_execute.cpp, compiled_ops.h, the CMake
@@ -347,6 +352,156 @@ int main() {
             EXPECT(late.slot_for_restore(slots[i], ops[i].bytes, 0, true) == nullptr);
         }
         EXPECT(late.poisoned_layers() == 9);
+
+        // Evaluation and scoring forwards between replayed training forwards, in the real order of a packed
+        // split-attention run: the dispatch's capture notes (record) and prepare's rearm (keep_gemm_dispatch.cpp)
+        // modelled step by step. `rearmed` = with the rearm, `plain` = the same order without it (what the code did
+        // before: an eval's eval_forward or a scoring pass's forward_without_record cleared `valid`, and no host code
+        // set it again while the segments replayed).
+        {
+            for (int with_rearm = 0; with_rearm < 2; ++with_rearm) {
+                ka::Book bk;
+                kg::Captures caps;
+                auto prepare = [&](int cache) {
+                    for (std::size_t i = 0; i < ops.size(); ++i) {
+                        if (!p35.keeps_slot(slots[i])) continue;
+                        const auto& bs = bk.slots();
+                        auto slot_of = [&]() -> const ka::Slot* {
+                            return static_cast<std::size_t>(slots[i]) < bs.size() ? &bk.slots()[static_cast<std::size_t>(slots[i])] : nullptr;
+                        };
+                        if (kg::prepare_needs_block(slot_of(), ops[i].bytes)) {
+                            bk.slot_for_record(slots[i], ops[i].bytes, 0, false, alloc_tag);
+                            continue;
+                        }
+                        if (!with_rearm) continue;
+                        switch (kg::rearm(slot_of(), caps.of(slots[i], cache), ops[i].bytes)) {
+                            case kg::Rearm::Valid:
+                                if (ka::Slot* w = bk.slot_for_record(slots[i], ops[i].bytes, 0, false, [](std::size_t) -> void* { return nullptr; }))
+                                    bk.mark_recorded(*w, ops[i].bytes, 0);
+                                break;
+                            case kg::Rearm::Invalid: bk.invalidate(slots[i]); break;
+                            case kg::Rearm::Keep: break;
+                        }
+                    }
+                };
+                // A training forward whose segments are captured now (host record inside the capture).
+                auto train_capture = [&](char step) {
+                    for (std::size_t i = 0; i < ops.size(); ++i) {
+                        if (slots[i] < 0) continue;
+                        caps.note(slots[i], kg::kSegments, false);
+                        if (!p35.keeps_slot(slots[i])) continue;
+                        ka::Slot* s = bk.slot_for_record(slots[i], ops[i].bytes, 0, true, alloc_tag);
+                        if (!s) continue;
+                        *static_cast<char*>(s->att) = static_cast<char>(ops[i].tag + step);
+                        bk.mark_recorded(*s, ops[i].bytes, 0);
+                        if (!s->poisoned) caps.note(slots[i], kg::kSegments, true);
+                    }
+                };
+                // A replay of segments captured by a training forward: the device copy only, no host code.
+                auto train_replay = [&](char step) {
+                    for (std::size_t i = 0; i < ops.size(); ++i) {
+                        if (!p35.keeps_slot(slots[i])) continue;
+                        *static_cast<char*>(bk.slots()[static_cast<std::size_t>(slots[i])].att) = static_cast<char>(ops[i].tag + step);
+                    }
+                };
+                // The backward's replay (eager in split mode): how many restores hit, and every hit must read this
+                // step's forward.
+                auto restores = [&](char step) {
+                    int hit = 0;
+                    for (std::size_t i = ops.size(); i-- > 0;) {
+                        if (slots[i] < 0) continue;
+                        const ka::Slot* s = bk.slot_for_restore(slots[i], ops[i].bytes, 0, false);
+                        if (!s) continue;
+                        ++hit;
+                        EXPECT(*static_cast<const char*>(s->att) == static_cast<char>(ops[i].tag + step));
+                    }
+                    return hit;
+                };
+                // An evaluation of a row without document boundaries: no split, its host record runs (eager here)
+                // and only invalidates; it does not capture the segments.
+                auto eval_eager = [&]() {
+                    for (std::size_t i = 0; i < ops.size(); ++i) if (slots[i] >= 0) bk.eval_forward(slots[i]);
+                };
+                // A scoring pass (disable_forward_saves): eager, forward_without_record outside a capture.
+                auto score_eager = [&]() {
+                    for (std::size_t i = 0; i < ops.size(); ++i) if (slots[i] >= 0) bk.forward_without_record(slots[i], false);
+                };
+                int step = 0;
+                prepare(kg::kSegments); train_capture(static_cast<char>(step));
+                EXPECT(restores(static_cast<char>(step)) == 9);
+                ++step; prepare(kg::kSegments); train_replay(static_cast<char>(step));
+                EXPECT(restores(static_cast<char>(step)) == 9);
+                eval_eager();
+                int after_eval = 0;
+                for (int k = 0; k < 3; ++k) {
+                    ++step; prepare(kg::kSegments); train_replay(static_cast<char>(step));
+                    after_eval += restores(static_cast<char>(step));
+                }
+                score_eager();
+                int after_score = 0;
+                for (int k = 0; k < 3; ++k) {
+                    ++step; prepare(kg::kSegments); train_replay(static_cast<char>(step));
+                    after_score += restores(static_cast<char>(step));
+                }
+                EXPECT(after_eval == (with_rearm ? 27 : 0));
+                EXPECT(after_score == (with_rearm ? 27 : 0));
+                // Segment graphs reset (B or T changed) and an evaluation with document boundaries captures them
+                // first (Skips); a full-forward training capture then records (valid). A training forward that
+                // replays the evaluation's segments must not restore: the blocks hold the full-forward step.
+                ++step;
+                for (std::size_t i = 0; i < ops.size(); ++i) {  // evaluation captures the segments
+                    if (slots[i] < 0) continue;
+                    caps.note(slots[i], kg::kSegments, false);
+                    bk.eval_forward(slots[i]);
+                }
+                const char full_step = static_cast<char>(step);
+                prepare(kg::kFullForward);
+                for (std::size_t i = 0; i < ops.size(); ++i) {  // training, full-forward capture: host record
+                    if (slots[i] < 0) continue;
+                    caps.note(slots[i], kg::kFullForward, false);
+                    if (!p35.keeps_slot(slots[i])) continue;
+                    ka::Slot* s = bk.slot_for_record(slots[i], ops[i].bytes, 0, true, alloc_tag);
+                    if (!s) continue;
+                    *static_cast<char*>(s->att) = static_cast<char>(ops[i].tag + full_step);
+                    bk.mark_recorded(*s, ops[i].bytes, 0);
+                    if (!s->poisoned) caps.note(slots[i], kg::kFullForward, true);
+                }
+                EXPECT(restores(full_step) == 9);
+                ++step; prepare(kg::kSegments);  // training replays the evaluation's segments: no copy
+                int stale = 0;
+                for (std::size_t i = ops.size(); i-- > 0;) {
+                    if (slots[i] < 0) continue;
+                    if (bk.slot_for_restore(slots[i], ops[i].bytes, 0, false)) ++stale;
+                }
+                EXPECT(stale == (with_rearm ? 0 : 9));  // without the rearm: 9 restores of the previous step's block
+                // The full-forward graph a training capture wrote is rearmed again.
+                ++step; prepare(kg::kFullForward);
+                for (std::size_t i = 0; i < ops.size(); ++i)
+                    if (p35.keeps_slot(slots[i])) *static_cast<char*>(bk.slots()[static_cast<std::size_t>(slots[i])].att) = static_cast<char>(ops[i].tag + step);
+                EXPECT(restores(static_cast<char>(step)) == 9);
+                EXPECT(bk.poisoned_layers() == 0);
+                std::printf("evalorder rearm=%d after_eval=%d after_score=%d stale=%d\n", with_rearm, after_eval,
+                            after_score, stale);
+            }
+            // rearm's own cases: Keep without a capture seen, for a block that does not fit or was never captured,
+            // or a poisoned one; Invalid for a graph that skips the copy whatever the slot holds.
+            ka::Slot fit; fit.att = blocks[0].data(); fit.att_cap = 8; fit.att_bytes = 8; fit.captured = true;
+            EXPECT(kg::rearm(&fit, kg::Replay::Writes, 8) == kg::Rearm::Valid);
+            EXPECT(kg::rearm(&fit, kg::Replay::Unknown, 8) == kg::Rearm::Keep);
+            EXPECT(kg::rearm(&fit, kg::Replay::Skips, 8) == kg::Rearm::Invalid);
+            EXPECT(kg::rearm<ka::Slot>(nullptr, kg::Replay::Skips, 8) == kg::Rearm::Invalid);
+            EXPECT(kg::rearm<ka::Slot>(nullptr, kg::Replay::Writes, 8) == kg::Rearm::Keep);
+            EXPECT(kg::rearm(&fit, kg::Replay::Writes, 16) == kg::Rearm::Keep);
+            EXPECT(kg::rearm(&fit, kg::Replay::Writes, 4) == kg::Rearm::Keep);  // the record had other bytes
+            fit.captured = false; EXPECT(kg::rearm(&fit, kg::Replay::Writes, 8) == kg::Rearm::Keep);
+            fit.captured = true; fit.poisoned = true; EXPECT(kg::rearm(&fit, kg::Replay::Writes, 8) == kg::Rearm::Keep);
+            kg::Captures c;
+            EXPECT(c.of(3, kg::kSegments) == kg::Replay::Unknown && c.of(-1, 0) == kg::Replay::Unknown);
+            c.note(3, kg::kSegments, true); c.note(3, -1, false); c.note(3, kg::kCaches, false);
+            EXPECT(c.of(3, kg::kSegments) == kg::Replay::Writes && c.of(3, kg::kFullForward) == kg::Replay::Unknown);
+            c.note(3, kg::kSegments, false);
+            EXPECT(c.of(3, kg::kSegments) == kg::Replay::Skips);
+        }
         std::printf("qwen35 slots=%d kept=%d\n", distinct, p35.count());
     }
 
@@ -457,6 +612,12 @@ def test_upstream_hunks():
     assert "src/keep_gemm_dispatch.cpp" in CMAKE.read_text(encoding="utf-8")
 
 
+def test_eval_and_scoring_between_replayed_training_forwards(probe):
+    out = run(probe).stdout
+    assert "evalorder rearm=0 after_eval=0 after_score=0 stale=9" in out, out  # the order without the rearm
+    assert "evalorder rearm=1 after_eval=27 after_score=27 stale=0" in out, out
+
+
 def test_qwen35_projections_keep_their_own_slots(probe):
     # Qwen3.5/3.6: q, k, v (and lin_in_proj_qkv, lin_in_proj_z) are all MatmulOp::QKV in one layer
     out = run(probe).stdout
@@ -486,9 +647,20 @@ def test_prepare_runs_before_the_forward_outside_capture():
     assert "!= ka::Route::Record" in prep and "fork_keep_gemm_make_plan(store, graph, T, mRecomputeEnabled)" in prep
     assert "store.book.slot_for_record(idx, want, 0, false," in prep
     # a fitting block is skipped (the probe's later steps check why), and a full fine-tune is off with one log line
-    assert "if (!kg::prepare_needs_block(s, want)) continue;" in prep
+    assert "if (kg::prepare_needs_block(slot_of(), want)) {" in prep
     assert prep.index("prepare_needs_block") < prep.index("store.book.slot_for_record(")
     assert prep.index("if (mLoRAConfig == nullptr) {") < prep.index("fork_keep_gemm_make_plan(")
+    # a request that is not a training forward leaves before the LoRA check (a base-model scoring pass detaches
+    # the LoRA state for that one forward and must not print the "no LoRA" line)
+    assert prep.index("!ka::is_training_forward(mExecutionRequest->mode == ExecutionMode::Forward,") < prep.index(
+        "if (mLoRAConfig == nullptr) {")
+    # a replayed graph's capture notes stand in for the host record (the probe's evalorder case checks why)
+    assert "switch (kg::rearm(slot_of(), store.captures.of(idx, cache), want)) {" in prep
+    assert "store.book.mark_recorded(*s, want, 0);" in prep and "store.book.invalidate(idx);" in prep
+    assert "mForceLinear ? -1 : (mSplitAttentionGraphs ? kg::kSegments : kg::kFullForward)" in prep
+    assert "mSplitAttentionGraphs ? kg::kSegments : mCapturing ? kg::kFullForward : -1" in d
+    assert "mForkKeepGemm->captures.note(idx, cap_cache, false);" in d
+    assert "if (!s->poisoned) store.captures.note(idx, cap_cache, true);" in d
     assert '"[fork T130] keep GEMM: off in this run: no LoRA' in prep
     assert "r.full_finetune = !lora_configured;" in d
     assert "if (!kg::enabled() || mInReplay || mLoRAConfig == nullptr) return;" in d

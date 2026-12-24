@@ -3734,7 +3734,7 @@ conflict_history = []
 id = "T130"
 title = "recompute replay: the qkv, attention-output and gate/up projection outputs kept from the forward"
 commits = ["18415319", "51339830", "1fbd527b"]
-switch = "SUROGATE_FORK_KEEP_GEMM=1|on (default unset, 0 or off: upstream; read once per process, any other value throws std::invalid_argument naming the variable at the first matmul); SUROGATE_FORK_KEEP_GEMM_MARGIN_MIB (default max(2 GiB, 6% of the card); not a number of MiB: throws). Bit-identical where the replay reproduces the forward's GEMM outputs (the recompute contract T117 also relies on): the kept bytes are what the replay's GEMMs and LoRA slices would compute. Costs the kept outputs (Qwen3-0.6B at one 32k row: 64 MiB att_out, 256 MiB qkv, 384 MiB gate/up per layer) and one device copy each per micro-step, so it stays off by default until measured. BF16 forward only"
+switch = "SUROGATE_FORK_KEEP_GEMM=1|on (default unset, 0 or off: upstream; read once per process, any other value throws std::invalid_argument naming the variable at the first forward, in fork_keep_gemm_prepare); SUROGATE_FORK_KEEP_GEMM_MARGIN_MIB (default max(2 GiB, 6% of the card); not a number of MiB: throws when the plan is made). Bit-identical where the replay reproduces the forward's GEMM outputs (the recompute contract T117 also relies on): the kept bytes are what the replay's GEMMs and LoRA slices would compute. Costs the kept outputs (Qwen3-0.6B at one 32k row: 64 MiB att_out, 256 MiB qkv, 384 MiB gate/up per layer) and one device copy each per micro-step, so it stays off by default until measured. BF16 forward only"
 # Package P04 (ideas N3i-1, N2i-1). Under recompute qkv, att_out and the fused gate/up output `up` are share_policy
 # when_recomputed (attention.py, mlp.py, pinned), so replay_layer_forward reruns three of a dense layer's four frozen
 # GEMMs (T31 drops the dead down GEMM): 2.31e13 FLOP per 32k row for Qwen3-0.6B (estimate). With the switch,
@@ -3761,6 +3761,13 @@ switch = "SUROGATE_FORK_KEEP_GEMM=1|on (default unset, 0 or off: upstream; read 
 # pass leaves a fitting block alone (prepare_needs_block): handing it to the Book clears `valid`, and the captured
 # split-attention segments replay their copies without the host record, so every later restore would miss. T100's
 # micro-batch planner keeps the configured split while the switch applies (its probes would measure the margin).
+# A training forward whose matmuls replay a captured graph (split-attention segments, the full-forward graph) runs
+# no host record, while an eval forward of a row without document boundaries or a scoring pass clears `valid`: the
+# Store notes per graph cache what each slot's op did at its latest capture (Captures: Writes = a training record
+# copied, Skips = no copy), and prepare rearms a fitting captured block for a Writes replay and invalidates it for a
+# Skips one (a training replay of segments an eval captured would otherwise restore the previous step's block);
+# one log line for Skips. Prepare returns for a request that is not a training forward before its LoRA check, so a
+# base-model scoring pass in a LoRA run (LoRA state detached) does not print the "no LoRA" line.
 # Not done from the package: N2's per-layer lean save set for fp8-hybrid (needs the norm and SwiGLU rebuild in the
 # backward, a layer-dependent share policy in the buffer plan before capture, and FP8 recipes; see performance.md).
 # The forward-side copy stays (writing the GEMM straight into the slot needs that share policy). GPU-unverified.

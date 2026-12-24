@@ -8,7 +8,8 @@
 // For Qwen3-0.6B at one 32k row that is 2 x 12.58M x 28 x 32768 = 2.31e13 FLOP per row (estimate).
 //
 // SUROGATE_FORK_KEEP_GEMM=1|on (read once per process; unset, "0" or "off" = off; any other value throws
-// std::invalid_argument naming the variable at the first matmul): before the first training forward, outside any
+// std::invalid_argument naming the variable at the first forward, in fork_keep_gemm_prepare; a malformed margin is
+// refused when the plan is made): before the first training forward, outside any
 // capture (GraphExecutor::execute_forward calls fork_keep_gemm_prepare after its weight-cache priming), a plan picks
 // which projection outputs to keep from the free memory minus the margin
 // (SUROGATE_FORK_KEEP_GEMM_MARGIN_MIB, default max(2 GiB, 6% of the card), T93's and T117's rule) minus what T117
@@ -33,6 +34,9 @@
 // sharding: the GEMM's weight may move), tiled MLP, matmuls with a bias, separate gate
 // projections, grouped (MoE) LoRA slices, forwards no backward follows (Eval invalidates the slot, any other
 // non-recording forward poisons it inside a capture) -- the slot bookkeeping and its graph rules are T117's Book.
+// A training forward whose matmuls replay a captured graph runs no host record, so the prepare step sets `valid`
+// for it from what that graph's capture did (Captures, rearm): an evaluation between two replayed training forwards
+// does not leave the slots invalid, and a replay of a graph an evaluation captured does not restore a stale block.
 #pragma once
 
 #include <algorithm>
@@ -253,6 +257,55 @@ template <class SlotT>
 inline bool prepare_needs_block(const SlotT* s, std::size_t want) {
     if (s == nullptr) return true;
     return !((s->att && s->att_cap >= want) || s->refused || s->poisoned || s->captured);
+}
+
+/// The forward graphs whose replays run a matmul without its host code: the split-attention segment graphs
+/// (CompiledExecutor::mFwdSegGraphs; a document-masked packed row with CUDA graphs on) and GraphExecutor's
+/// full-forward graph. Each is shared by every forward that takes its path (training, and evaluation: execute_eval
+/// keeps its saves on, so it takes the same path); a capture after a reset replaces the earlier graph.
+enum Cache : int { kSegments = 0, kFullForward = 1, kCaches = 2 };
+
+/// What the latest capture of a slot's op into a cache did: Writes = it copied the output into the slot's block (a
+/// training record), so every replay of that graph rewrites the block; Skips = it ran the matmul without the copy
+/// (an evaluation or another forward that does not record), so a replay leaves the block as it was.
+enum class Replay : signed char { Unknown = 0, Writes = 1, Skips = 2 };
+
+/// Per slot and cache, the Replay of the latest capture (Unknown until one is seen). The dispatch notes every
+/// capture of a keyed op: a capture always runs the host code, and a graph is only replayed after its capture.
+class Captures {
+public:
+    void note(int idx, int cache, bool recorded) {
+        if (idx < 0 || cache < 0 || cache >= kCaches) return;
+        std::vector<signed char>& v = by_cache_[cache];
+        if (static_cast<std::size_t>(idx) >= v.size()) v.resize(static_cast<std::size_t>(idx) + 1, 0);
+        v[static_cast<std::size_t>(idx)] = static_cast<signed char>(recorded ? Replay::Writes : Replay::Skips);
+    }
+    Replay of(int idx, int cache) const {
+        if (idx < 0 || cache < 0 || cache >= kCaches) return Replay::Unknown;
+        const std::vector<signed char>& v = by_cache_[cache];
+        return static_cast<std::size_t>(idx) < v.size() ? static_cast<Replay>(v[static_cast<std::size_t>(idx)])
+                                                        : Replay::Unknown;
+    }
+
+private:
+    std::vector<signed char> by_cache_[kCaches];
+};
+
+/// What the prepare step before a training forward does to slot `s` (nullptr = none) when that forward's matmuls
+/// take `cache`'s path and the latest capture there did `r`. A forward that runs the host record (eager, or a new
+/// capture) sets `valid` itself after prepare; one that replays the graph does not, so prepare stands in for it:
+/// Valid when the replay rewrites the block with this forward's output (a fitting, captured, unpoisoned block whose
+/// last record had these bytes), Invalid when the replay skips the copy (the block keeps an older forward), else
+/// Keep. Without it an evaluation or a scoring pass between two replayed training forwards clears `valid` for the
+/// rest of the run, and a training replay of a graph an evaluation captured would restore a stale block.
+enum class Rearm { Keep, Valid, Invalid };
+
+template <class SlotT>
+inline Rearm rearm(const SlotT* s, Replay r, std::size_t want) {
+    if (r == Replay::Skips) return Rearm::Invalid;
+    if (r != Replay::Writes || s == nullptr || want == 0) return Rearm::Keep;
+    if (!s->att || s->att_cap < want || s->att_bytes != want || !s->captured || s->poisoned) return Rearm::Keep;
+    return Rearm::Valid;
 }
 
 /// Slot bytes every live executor of the process keeps (a Store's destructor takes its bytes off). T121 reads it

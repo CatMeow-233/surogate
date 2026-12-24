@@ -36,6 +36,7 @@ class Store {
 public:
     keep_attention::Book book;  ///< indexed by slot_index(layer, kind, ordinal); the lse half is unused (0 bytes)
     Plan plan;
+    Captures captures;  ///< what the latest capture of each slot's op did, per forward graph cache
     std::size_t bytes = 0;
     // assign_slots of the graph last looked up (rebuilt when the executor runs another graph object)
     const void* keyed_graph = nullptr;
@@ -239,6 +240,14 @@ static void* fork_keep_gemm_alloc(kg::Store& store, int layer, int kind, std::si
 // still record: the Book only refuses to allocate inside a capture, a fitting block is written there and pinned.
 void CompiledExecutor::fork_keep_gemm_prepare(const CompiledGraph& graph, long T) {
     if (!kg::enabled() || mInReplay || capturing(mRunState.MainStream)) return;
+    // Only a training forward plans or keeps. Decided from the request before the LoRA check: a scoring pass of the
+    // base model in a LoRA run (compute_logprobs with use_lora=false) detaches the LoRA state for that one forward.
+    if (mExecutionRequest == nullptr ||
+        !ka::is_training_forward(mExecutionRequest->mode == ExecutionMode::Forward,
+                                 mExecutionRequest->disable_forward_saves,
+                                 mExecutionRequest->reduce_loss_on_completion, false, false)) {
+        return;
+    }
     if (mLoRAConfig == nullptr) {
         static bool said = false;
         if (!said) {
@@ -257,20 +266,49 @@ void CompiledExecutor::fork_keep_gemm_prepare(const CompiledGraph& graph, long T
     if (!mForkKeepGemm) mForkKeepGemm = std::make_shared<kg::Store>();
     kg::Store& store = *mForkKeepGemm;
     if (!store.plan.planned()) fork_keep_gemm_make_plan(store, graph, T, mRecomputeEnabled);
+    // The graph cache this forward's matmuls replay from, if they replay (set_split_attention_graphs ran for it).
+    // A dispatch-PP sub-range runs part of the graph only: nothing is rearmed there.
+    const int cache = mForceLinear ? -1 : (mSplitAttentionGraphs ? kg::kSegments : kg::kFullForward);
     for (const CompiledOp& op : graph.ops) {
         const int idx = op_slot(store, &graph, op);
         if (!store.plan.keeps_slot(idx)) continue;
         const kg::OpFacts f = op_facts(op);
         const std::size_t want = ref_bytes(op.outputs[static_cast<std::size_t>(kg::kept_output(f))]);
         if (want == 0) continue;
-        const auto& slots = store.book.slots();
-        const ka::Slot* s =
-            static_cast<std::size_t>(idx) < slots.size() ? &slots[static_cast<std::size_t>(idx)] : nullptr;
-        if (!kg::prepare_needs_block(s, want)) continue;
         const int kind = kg::keepable_kind(f);
         const int layer = op.attrs.layer_idx;
-        store.book.slot_for_record(idx, want, 0, false,
-                                   [&](std::size_t n) { return fork_keep_gemm_alloc(store, layer, kind, n); });
+        auto slot_of = [&]() -> const ka::Slot* {
+            const auto& slots = store.book.slots();
+            return static_cast<std::size_t>(idx) < slots.size() ? &slots[static_cast<std::size_t>(idx)] : nullptr;
+        };
+        if (kg::prepare_needs_block(slot_of(), want)) {
+            store.book.slot_for_record(idx, want, 0, false,
+                                       [&](std::size_t n) { return fork_keep_gemm_alloc(store, layer, kind, n); });
+            continue;
+        }
+        // A replay of the captured graph runs no host record: stand in for it (keep_gemm.h, rearm). A forward that
+        // runs eagerly or captures anew records on the host afterwards and sets `valid` itself.
+        switch (kg::rearm(slot_of(), store.captures.of(idx, cache), want)) {
+            case kg::Rearm::Valid:
+                if (ka::Slot* s = store.book.slot_for_record(idx, want, 0, false, [](std::size_t) -> void* { return nullptr; })) {
+                    store.book.mark_recorded(*s, want, 0);
+                }
+                break;
+            case kg::Rearm::Invalid: {
+                store.book.invalidate(idx);
+                static bool said = false;
+                if (!said) {
+                    said = true;
+                    std::fprintf(stderr,
+                                 "[fork T130] keep GEMM: layer %d %s: the forward graph this training forward replays "
+                                 "was captured by a forward that does not record (an evaluation); such outputs are "
+                                 "recomputed until that graph is captured again (logged once)\n",
+                                 layer, kg::kind_name(kind));
+                }
+                break;
+            }
+            case kg::Rearm::Keep: break;
+        }
     }
 }
 
@@ -287,6 +325,11 @@ void CompiledExecutor::fork_keep_gemm_record(const CompiledOp& op, const Tensor&
     const bool cap = capturing(mRunState.MainStream);
     if (!mForkKeepGemm && (cap || r == ka::Route::Record)) mForkKeepGemm = std::make_shared<kg::Store>();
     const int idx = mForkKeepGemm ? op_slot(*mForkKeepGemm, mCurrentGraph, op) : -1;
+    // The graph cache this capture fills (none for an outer capture: GraphExecutor then neither splits nor captures
+    // itself, and prepare never sees that graph's replays). Every capture of a keyed op is noted; a record that
+    // copies below notes Writes afterwards.
+    const int cap_cache = !cap ? -1 : mSplitAttentionGraphs ? kg::kSegments : mCapturing ? kg::kFullForward : -1;
+    if (mForkKeepGemm && idx >= 0) mForkKeepGemm->captures.note(idx, cap_cache, false);
     // An op this executor cannot key (not an op of the graph it runs): no slot of its (layer, kind) holds this
     // forward any more, and inside a capture none ever will.
     auto forget_layer_kind = [&]() {
@@ -343,6 +386,7 @@ void CompiledExecutor::fork_keep_gemm_record(const CompiledOp& op, const Tensor&
     if (s == nullptr) return;
     CUDA_CHECK(cudaMemcpyAsync(s->att, out.Data, bytes, cudaMemcpyDeviceToDevice, mRunState.MainStream));
     store.book.mark_recorded(*s, bytes, 0);
+    if (!s->poisoned) store.captures.note(idx, cap_cache, true);
 }
 
 bool CompiledExecutor::fork_keep_gemm_restore(const CompiledOp& op) {

@@ -3273,7 +3273,7 @@ done; done
 
 ## 回放直接用前向保留的 qkv、注意力输出投影与 gate/up（ledger T130）
 
-ledger T130，开关 `SUROGATE_FORK_KEEP_GEMM=1`（也认 `on`），默认不设（`0`、`off` 同样是关，上游的路径；每个进程读一次；别的取值在第一个 matmul 处抛出 `std::invalid_argument`，消息里写出变量名）。余量 `SUROGATE_FORK_KEEP_GEMM_MARGIN_MIB`，默认 max(2 GiB, 卡的 6%)（T93、T117 的规则），不是 MiB 整数时同样抛出。来源：性能分析的工作包 P04（想法 N3i-1，以及 N2i-1 的一部分，见下面“没有做的部分”）。
+ledger T130，开关 `SUROGATE_FORK_KEEP_GEMM=1`（也认 `on`），默认不设（`0`、`off` 同样是关，上游的路径；每个进程读一次；别的取值在第一次前向开始时（`fork_keep_gemm_prepare` 里）抛出 `std::invalid_argument`，消息里写出变量名）。余量 `SUROGATE_FORK_KEEP_GEMM_MARGIN_MIB`，默认 max(2 GiB, 卡的 6%)（T93、T117 的规则），不是 MiB 整数时在定计划时抛出；不定计划的运行（没有 LoRA、FP8 配方等不起作用的情况）不会读它，写错也不报。来源：性能分析的工作包 P04（想法 N3i-1，以及 N2i-1 的一部分，见下面“没有做的部分”）。
 
 ### 做什么，为什么
 
@@ -3283,7 +3283,11 @@ ledger T130，开关 `SUROGATE_FORK_KEEP_GEMM=1`（也认 `on`），默认不设
 
 计划中的每个槽也在这一步 `cudaMalloc`，前提是分配之后空闲显存仍不少于余量（不够时打印 `not kept`，照旧重算，之后不再尝试）；之后每次即时的训练前向之前，这一步只给变大了的形状换块（被捕获用过的块不换），已经放得下的块不碰（`prepare_needs_block`）：交给 `Book::slot_for_record` 会把记录标成无效，而之后被捕获的 split-attention 分段重放时只在显卡上复制、不经过主机的记录，没有人再把它标回有效，从第二步起每个恢复都会落空（结果仍然相同，收益却没了，日志也不说）。之后 `dispatch_matmul` 与 `dispatch_matmul_swiglu` 在 GEMM 与 LoRA slice 之后把计划中的输出复制进它自己的槽。槽按（层，投影，序号）区分：序号是这个 op 在同一层、同一投影类型的可保留 matmul 中按图顺序的位置。Qwen3.5/3.6 的全注意力层有分开的 q、k、v 三个投影，线性注意力层有 `lin_in_proj_qkv` 与 `lin_in_proj_z`，它们都标成 `MatmulOp::QKV`；每个都有自己的槽，回放时每个 op 拿到的是它自己前向写的块（以前按（层，投影）只有一个槽时，k 与 v 大小相同，回放会把 V 当成 K，梯度错而不报错）。回放时 `replay_layer_forward` 在每个 op 之前调用 `fork_keep_gemm_restore`：槽里是这一层这次前向的记录时，把指向槽的张量存为这个 op 的输出（零复制：回放后面的 op 与反向都直接读槽），并像 `dispatch_matmul` 那样把这一层的 block 激活槽指过去，然后跳过这个 op（不跑 GEMM，也不跑 LoRA 前向）。融合的 `matmul_swiglu` 只保留 `up`，激活用 `dispatch_matmul_swiglu` 里同一个 `swiglu_forward` 调用、同样的形状从槽重建。回放的 persist 一步不再复制指向槽的已保存张量（`fork_keep_gemm_owns`）：槽只会被下一次训练前向改写，那时这一层的反向早已结束。
 
-槽的记账与 graph 规则就是 T117 的 `Book`（`keep_attention.h`），索引是（层 × 3 + 投影）× 8 + 序号：评估前向只让记录失效；捕获走到记录点却没有记录（包括计划还不存在时的捕获）的输出在这次运行里不再保留（日志打印一次）；捕获里写进已有的块是允许的，捕获用过的块不搬家。因为槽在前向开始之前就已分配，matmul 在捕获中运行也能记录：打包长文档（行内有文档边界）且开着 CUDA graph 时，`train_step_graphed` 的预热前向走 split-attention 模式，matmul 所在的分段在第一次执行时就被捕获（只有 FlashAttention 与捕获不安全的 op 即时运行），之后的整步捕获也在捕获中运行这些 matmul；两者都写进准备好的槽。以前计划与分配放在第一次记录时，这种配置下第一次记录就在捕获中，所有输出都被标成不再保留，开关不起作用。仍然一个也不保留的情况：第一次训练前向本身就在整步捕获里（之前没有即时的前向）；行长在捕获过的块之上变大时，那些输出在这次运行里不再保留。
+槽的记账与 graph 规则就是 T117 的 `Book`（`keep_attention.h`），索引是（层 × 3 + 投影）× 8 + 序号：评估前向只让记录失效（下一次训练前向怎样让它重新有效见下一段）；捕获走到记录点却没有记录（包括计划还不存在时的捕获）的输出在这次运行里不再保留（日志打印一次）；捕获里写进已有的块是允许的，捕获用过的块不搬家。因为槽在前向开始之前就已分配，matmul 在捕获中运行也能记录：打包长文档（行内有文档边界）且开着 CUDA graph 时，`train_step_graphed` 的预热前向走 split-attention 模式，matmul 所在的分段在第一次执行时就被捕获（只有 FlashAttention 与捕获不安全的 op 即时运行），之后的整步捕获也在捕获中运行这些 matmul；两者都写进准备好的槽。以前计划与分配放在第一次记录时，这种配置下第一次记录就在捕获中，所有输出都被标成不再保留，开关不起作用。仍然一个也不保留的情况：第一次训练前向本身就在整步捕获里（之前没有即时的前向）；行长在捕获过的块之上变大时，那些输出在这次运行里不再保留。
+
+评估与打分前向夹在训练前向之间：split-attention 模式下训练前向的 matmul 在被捕获的分段里重放，不经过主机的记录，反向却是即时的，每个恢复都在主机上查 `valid`。一次没有文档边界的评估（不分段，主机的记录照常运行，`eval_forward`）或一次关掉保存的打分前向（`compute_logprobs`，即时，`forward_without_record`）会把 `valid` 清掉；以前之后没有任何主机代码再把它设回去，这次运行剩下的每个恢复都落空（结果相同，收益没了，日志也不说）。现在 `Store` 按 graph 缓存（split-attention 分段、整段前向 graph）记下每个槽的 op 最近一次被捕获时做了什么（`Captures`）：训练前向的记录复制进了槽（Writes），或者没有复制（Skips，例如评估捕获了这些分段）。捕获总会运行主机代码，graph 只在捕获之后重放，所以这份记录总是最新的。准备步骤在每次训练前向之前按这次前向要走的缓存（`mSplitAttentionGraphs`）处理放得下的块（`keep_gemm.h` 的 `rearm`）：Writes 且块被捕获用过、没有被标成不再保留、上次记录的字节数相同时，把记录标成有效（这次前向的重放会在反向之前改写它）；Skips 时标成无效（重放不复制，块里是更早的前向；以前这种情况下恢复会读到上一步的块）；否则不动。这次前向若即时运行或重新捕获，主机的记录随后照常设 `valid`。遇到 Skips 时日志打印一次 `[fork T130] keep GEMM: layer N …: the forward graph this training forward replays was captured by a forward that does not record …`，这些输出照旧重算，直到那个 graph 被重新捕获。dispatch-PP 的分段执行（`force_linear`）不做这一步。
+
+在 LoRA 运行里用基座模型打分（`compute_logprobs` 且 `use_lora=false`）时，这一次前向会把 LoRA 状态摘掉；准备步骤先按请求判断是不是训练前向，不是就直接返回，所以不会打印 `off in this run: no LoRA` 一行。
 
 ### 结果是否相同
 
@@ -3293,7 +3297,7 @@ ledger T130，开关 `SUROGATE_FORK_KEEP_GEMM=1`（也认 `on`），默认不设
 
 ### 显存与收益（估计，未在 RTX 5090 上测量）
 
-显存：多出保留的输出（上面的 16.75 GiB 是 0.6B 一行 32k 时的上限；实际按空闲显存与余量定）。这些槽在第一次前向之前分配，比 T121 按空闲显存决定常驻梯度层数要早；T121 的日志会写出 T130 的槽占了多少 MiB，要给常驻梯度留地方时调大 `SUROGATE_FORK_KEEP_GEMM_MARGIN_MIB`。第一次前向之后才分配的东西（LoRA 的优化器状态、反向的跨层缓冲）要放进余量里；全量微调的优化器状态放不下，所以没有 LoRA 时开关不起作用（见上）。T100 的 micro-batch 规划在开关打开、有 LoRA、重计算开着时保持配置的拆分而不探测：探测的预热前向也会先把槽分配到余量，每个候选量到的空闲显存只是这个余量。分析给的配置 B（T117 + T115 + T31 + T107）峰值约 10.5–11 GiB，加上之后约 27–27.5 GiB；kept 的层不再需要回放 qkv、gate/up、SwiGLU 的临时缓冲（约 0.8 GiB）。
+显存：多出保留的输出（上面的 16.75 GiB 是 0.6B 一行 32k 时的上限；实际按空闲显存与余量定）。这些槽在第一次前向之前分配，比 T121 按空闲显存决定常驻梯度层数要早；T121 的日志会写出 T130 的槽占了多少 MiB，要给常驻梯度留地方时调大 `SUROGATE_FORK_KEEP_GEMM_MARGIN_MIB`。第一次前向之后才分配的东西（LoRA 的优化器状态、反向的跨层缓冲）要放进余量里；全量微调的优化器状态放不下，所以没有 LoRA 时开关不起作用（见上）。T100 的 micro-batch 规划在开关打开、有 LoRA、重计算开着时保持配置的拆分而不探测：探测的预热前向也会先把槽分配到余量，每个候选量到的空闲显存只是这个余量。分析给的配置 B（T117 + T115 + T31 + T107）峰值约 10.5–11 GiB，加上之后约 27–27.5 GiB。回放的临时显存不变：恢复时仍按原样为保留的输出取一次输出张量（随后指向槽），融合 op 的 SwiGLU 激活也照样分配并从槽重建，所以这里不省回放的临时缓冲。
 
 时间：去掉的 2.03e13 FLOP 在 190–215 TF/s 下约 0.095–0.107 s/行，加上 rank-16 LoRA 前向的 slice 约 0.01–0.02 s；前向一侧的复制（16.75 GiB 读一次写一次，约 36 GB）在 1.5–1.6 TB/s 下约 0.022–0.024 s 要扣掉（让 GEMM 直接写进槽需要缓冲计划里按层的共享策略，没有做）。净收益约 0.07–0.10 s/行，是配置 B（2.31–3.35 s/行）的 2–4%。这是按 FLOP 与带宽的估计，待 RTX 5090 实测。
 
@@ -3303,7 +3307,7 @@ ledger T130，开关 `SUROGATE_FORK_KEEP_GEMM=1`（也认 `on`），默认不设
 
 ### 本机检查
 
-- `fork/patches/tests/native/test_keep_gemm.py`（`fork/dev test patches`，不需要 GPU）：用主机编译器编译 `keep_gemm.h` 与 T117 的 `keep_attention.h`，检查开关与余量拒绝错误取值；哪些 op 可以保留；贪心计划在一组预算上从不超出预算、预算变大不会保留得更少、att_out 先于 qkv/up；0.6B 一行 32k、16.75 GiB 时恰好是 28 层 att_out 加 24 层 qkv + gate/up、去掉 88% 的 2.31e13 FLOP；按真实顺序的一次运行（前向按图的顺序记录、回放按反向顺序恰好恢复计划中的输出、评估使记录失效、下一次前向重新记录、计划之前的捕获使之不再保留、被拒绝的分配不再尝试）；一层里同一投影类型的几个 matmul（Qwen3.5 的 q、k、v 与 `lin_in_proj_qkv`/`lin_in_proj_z`）各有一个槽，回放时每个 op 读到的是它自己前向写的块（用带标记的主机块检查）；打包长文档开着 CUDA graph 时的真实顺序（前向之前的准备步骤在捕获之外分配，第一次记录在被捕获的分段里，回放也在捕获里，两步），以及没有准备步骤时同样的顺序使所有输出不再保留；之后两步在每次前向之前跑准备步骤、分段只在显卡上重放（不调用主机的记录），恢复仍然成功（准备步骤若把放得下的块交给 Book，这里失败）；全量微调时 `run_allows` 为假。`test_micro_batch_auto.py::test_kept_projections_keep_the_split` 检查 T100 在开关打开时保持拆分，关、重计算关、全量微调时不受影响。另外 pin 住 `matmul.cpp`、`matmul_swiglu.cpp`、`compiled_ops_execute.cpp`、`compiled_ops.h`、`graph_executor.cpp`（准备调用在即时分支的预热之后、op 运行或被捕获之前）与 CMake 中的改动位置，三个输出的共享策略，Qwen3.5 投影都映射到 `MatmulOp::QKV` 这一前提，以及 T121 的空闲显存提示里写出 T130 的槽。
+- `fork/patches/tests/native/test_keep_gemm.py`（`fork/dev test patches`，不需要 GPU）：用主机编译器编译 `keep_gemm.h` 与 T117 的 `keep_attention.h`，检查开关与余量拒绝错误取值；哪些 op 可以保留；贪心计划在一组预算上从不超出预算、预算变大不会保留得更少、att_out 先于 qkv/up；0.6B 一行 32k、16.75 GiB 时恰好是 28 层 att_out 加 24 层 qkv + gate/up、去掉 88% 的 2.31e13 FLOP；按真实顺序的一次运行（前向按图的顺序记录、回放按反向顺序恰好恢复计划中的输出、评估使记录失效、下一次前向重新记录、计划之前的捕获使之不再保留、被拒绝的分配不再尝试）；一层里同一投影类型的几个 matmul（Qwen3.5 的 q、k、v 与 `lin_in_proj_qkv`/`lin_in_proj_z`）各有一个槽，回放时每个 op 读到的是它自己前向写的块（用带标记的主机块检查）；打包长文档开着 CUDA graph 时的真实顺序（前向之前的准备步骤在捕获之外分配，第一次记录在被捕获的分段里，回放也在捕获里，两步），以及没有准备步骤时同样的顺序使所有输出不再保留；之后两步在每次前向之前跑准备步骤、分段只在显卡上重放（不调用主机的记录），恢复仍然成功（准备步骤若把放得下的块交给 Book，这里失败）；评估与打分前向夹在分段重放的训练前向之间的真实顺序（有 `rearm` 时之后每个恢复都命中并读到这一步的块，没有时一个也不命中；训练前向重放评估捕获的分段时不恢复，没有 `rearm` 时恢复的是上一步的块）；全量微调时 `run_allows` 为假；准备步骤先按请求返回，再查 LoRA。`test_micro_batch_auto.py::test_kept_projections_keep_the_split` 检查 T100 在开关打开时保持拆分，关、重计算关、全量微调时不受影响。另外 pin 住 `matmul.cpp`、`matmul_swiglu.cpp`、`compiled_ops_execute.cpp`、`compiled_ops.h`、`graph_executor.cpp`（准备调用在即时分支的预热之后、op 运行或被捕获之前）与 CMake 中的改动位置，三个输出的共享策略，Qwen3.5 投影都映射到 `MatmulOp::QKV` 这一前提，以及 T121 的空闲显存提示里写出 T130 的槽。
 - 用 `compile_commands.json` 的真实命令编译了 `keep_gemm_dispatch.cpp`、`matmul.cpp`、`matmul_swiglu.cpp`、`compiled_ops_execute.cpp`，修正之后又编译了 `keep_gemm_dispatch.cpp`、`graph_executor.cpp` 与 `cpu_grad_store_fork.cpp`（都通过）。没有链接整个库，也没有在 GPU 上运行。
 
 ### RTX 5090 上的测量
@@ -3316,4 +3320,4 @@ SUROGATE_FORK_KEEP_ATTENTION=auto surogate sft config.yaml
 SUROGATE_FORK_KEEP_ATTENTION=auto SUROGATE_FORK_KEEP_GEMM=1 surogate sft config.yaml
 ```
 
-确认：30 步的 loss 与梯度范数逐位相同；日志有 `[fork T130] keep GEMM: plan keeps` 一行（在第一个 split-attention 分段被捕获之前打印），没有 `ran inside a CUDA graph capture` 一行与 `off in this run` 一行（卡上实验用 `b_reject` 自动检查）；步时间在噪声之外短于只开 T117（估计 2–4%）；显存峰值多出计划的 MiB 而不 OOM。否定：loss 不逐位相同（回放没有重现前向的 GEMM，或这一配方不该开）；或步时间不变短、变长（复制的代价超过省下的 GEMM）。日志有捕获那一行时开关在这次运行里没有起作用，结论无效而不是否定。
+确认：30 步的 loss 与梯度范数逐位相同；日志有 `[fork T130] keep GEMM: plan keeps` 一行（在第一个 split-attention 分段被捕获之前打印），没有 `ran inside a CUDA graph capture` 一行、`off in this run` 一行与 `captured by a forward that does not record` 一行（卡上实验用 `b_reject` 自动检查）；步时间在噪声之外短于只开 T117（估计 2–4%）；显存峰值多出计划的 MiB 而不 OOM。否定：loss 不逐位相同（回放没有重现前向的 GEMM，或这一配方不该开）；或步时间不变短、变长（复制的代价超过省下的 GEMM）。日志有捕获那一行时开关在这次运行里没有起作用，结论无效而不是否定。
