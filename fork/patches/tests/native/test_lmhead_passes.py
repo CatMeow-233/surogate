@@ -1099,40 +1099,52 @@ static void plan_checks() {  // run with SUROGATE_FORK_LMHEAD_COMPACT=graph_safe
     const int* s1[2] = {few.data(), few.data()};
     const int* s2[2] = {few.data(), more.data()};
     int rs = 0;
-    CHECK(!lh::plan_graph_step(&rs, s1, 2, 24, false));             // first capture: 16 rows
+    CHECK(!lh::plan_graph_step(&rs, s1, 2, 24, false, true));             // first capture: 16 rows
     auto g = lh::capture_rows(&rs, true, true, 24);
     CHECK(g.rows == 16 && g.overflow_device && g.overflow_host);
     CHECK(lh::capture_rows(&rs, true, false, 24).rows == 24);       // an evaluation capture runs every row
     CHECK(lh::capture_rows(&rs, false, true, 24).rows == 0);        // nothing captures: upstream's read-back
-    CHECK(!lh::plan_graph_step(&rs, s1, 2, 24, true));              // fits: replay
-    CHECK(lh::plan_graph_step(&rs, s2, 2, 24, true));               // needs 24 rows: recapture
+    CHECK(!lh::plan_graph_step(&rs, s1, 2, 24, true, true));              // fits: replay
+    CHECK(lh::plan_graph_step(&rs, s2, 2, 24, true, true));               // needs 24 rows: recapture
     CHECK(lh::capture_rows(&rs, true, true, 24).rows == 24);
-    CHECK(!lh::plan_graph_step(&rs, s1, 2, 24, true));              // monotonic: no recapture back down
+    CHECK(!lh::plan_graph_step(&rs, s1, 2, 24, true, true));              // monotonic: no recapture back down
     *g.overflow_host = 1;
     bool threw = false;
-    try { (void)lh::plan_graph_step(&rs, s1, 2, 24, true); } catch (const std::runtime_error&) { threw = true; }
+    try { (void)lh::plan_graph_step(&rs, s1, 2, 24, true, true); } catch (const std::runtime_error&) { threw = true; }
     CHECK(threw);
     int other = 0;
     CHECK(lh::capture_rows(&other, true, true, 24).rows == 24);     // a context without a plan: every row
     const int* s3[1] = {all.data()};
-    CHECK(!lh::plan_graph_step(&other, s3, 1, 24, false));
+    CHECK(!lh::plan_graph_step(&other, s3, 1, 24, false, true));
     CHECK(lh::capture_rows(&other, true, true, 24).rows == 24);
     std::vector<Tensorish> ts(2);                                    // the form py_train.cpp calls
     ts[0].Data = few.data(); ts[1].Data = few.data();
     int third = 0;
-    CHECK(!lh::plan_graph_step_tensors(&third, ts, 2, 24, false));
+    CHECK(!lh::plan_graph_step_tensors(&third, ts, 2, 24, false, true));
     CHECK(lh::capture_rows(&third, true, true, 24).rows == 16);
     // a new trainer at an old run-state address (the recompute: auto probe planned every row there) starts afresh
     int reused_address = 0;
-    CHECK(!lh::plan_graph_step(&reused_address, s3, 1, 24, false));
+    CHECK(!lh::plan_graph_step(&reused_address, s3, 1, 24, false, true));
     CHECK(lh::capture_rows(&reused_address, true, true, 24).rows == 24);
     auto flag = lh::capture_rows(&reused_address, true, true, 24);
     *flag.overflow_host = 1;
     lh::reset_plan(&reused_address);
     CHECK(lh::capture_rows(&reused_address, true, true, 24).rows == 24);  // no plan: every row
-    CHECK(!lh::plan_graph_step(&reused_address, s1, 2, 24, false));        // the flag was cleared: no throw
+    CHECK(!lh::plan_graph_step(&reused_address, s1, 2, 24, false, true));        // the flag was cleared: no throw
     CHECK(lh::capture_rows(&reused_address, true, true, 24).rows == 16);
     lh::reset_plan(&rs + 1000);                                            // unknown address: nothing to do
+    // a capture that never ran the compacted head (its rows were not BF16) runs every row: no step recaptures it
+    int full_head = 0;
+    CHECK(!lh::plan_graph_step(&full_head, s1, 2, 24, false, true));
+    for (int step = 0; step < 3; ++step) CHECK(!lh::plan_graph_step(&full_head, step ? s2 : s1, 2, 24, true, true));
+    // the switch without lmhead_drop_ignored_rows plans nothing: every capture runs every row, none is redone
+    int no_compaction = 0;
+    CHECK(!lh::plan_graph_step(&no_compaction, s1, 2, 24, false, false));
+    CHECK(lh::capture_rows(&no_compaction, true, true, 24).rows == 24);
+    for (int step = 0; step < 3; ++step) {
+        CHECK(!lh::plan_graph_step(&no_compaction, s2, 2, 24, true, false));
+        CHECK(!lh::plan_graph_step_tensors(&no_compaction, ts, 2, 24, true, false));
+    }
     // the stack the warmup keeps: (rows - the warmup's largest valid count) x (6 C + 16) bytes
     CHECK(lh::stack_margin_for(10, 24, 16) == 14u * (6u * 16u + 16u));
     CHECK(lh::stack_margin_for(24, 24, 16) == 0 && lh::stack_margin_for(3, 24, 0) == 0);
@@ -1146,11 +1158,11 @@ static void plan_off_checks() {  // run without SUROGATE_FORK_LMHEAD_COMPACT: no
     std::vector<int> more(24, 1);
     const int* s2[1] = {more.data()};
     int rs = 0;
-    CHECK(!lh::plan_graph_step(&rs, s2, 1, 24, false));
-    CHECK(!lh::plan_graph_step(&rs, s2, 1, 24, true));
+    CHECK(!lh::plan_graph_step(&rs, s2, 1, 24, false, true));
+    CHECK(!lh::plan_graph_step(&rs, s2, 1, 24, true, true));
     std::vector<Tensorish> ts(1);
     ts[0].Data = more.data();
-    CHECK(!lh::plan_graph_step_tensors(&rs, ts, 1, 24, true));
+    CHECK(!lh::plan_graph_step_tensors(&rs, ts, 1, 24, true, true));
     for (bool cap : {false, true})
         for (bool train : {false, true}) CHECK(lh::capture_rows(&rs, cap, train, 24).rows == 0);
     CHECK(lh::stack_margin_bytes(s2, 1, 24, 16, true) == 0 && lh::stack_margin_bytes_tensors(ts, 1, 24, 16, true) == 0);
@@ -1602,7 +1614,7 @@ def test_hooks_in_the_upstream_files():
     assert ex.count("inv_temperature.Data,") == 2  # the two uploads, each followed by its record
     pt = flat(PY_TRAIN.read_text(encoding="utf-8"))
     assert pt.count(flat("surogate_fork::lmhead::plan_graph_step_tensors(&rs, gs.targets, micro_steps, B * T_step, "
-                         "gs.captured)")) == 1
+                         "gs.captured, mOptions.SkipIgnoredLMHeadRows)")) == 1
     assert pt.count(flat("ctx.FullStepGraph = std::make_unique<sFullStepGraphState>(); "
                          "surogate_fork::lmhead::reset_plan(&rs);")) == 1
     assert pt.count(flat("surogate_fork::lmhead::stack_margin_bytes_tensors(gs.targets, micro_steps, B * T_step, "

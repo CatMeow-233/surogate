@@ -1613,7 +1613,8 @@ std::pair<float, float> MultiGPUPyTrainer::train_step_graphed(const std::int32_t
         }
         // fork T109: under SUROGATE_FORK_LMHEAD_COMPACT=graph_safe the LM-head rows of the capture come from the
         // host targets; a step that needs more rows than the graph was captured with recaptures.
-        if (surogate_fork::lmhead::plan_graph_step_tensors(&rs, gs.targets, micro_steps, B * T_step, gs.captured)) {
+        if (surogate_fork::lmhead::plan_graph_step_tensors(
+                &rs, gs.targets, micro_steps, B * T_step, gs.captured, mOptions.SkipIgnoredLMHeadRows)) {
             gs.reset_capture();
         }
 

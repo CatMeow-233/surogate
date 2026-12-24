@@ -341,22 +341,26 @@ struct GraphRows {
 };
 
 /// train_step_graphed, before its capture decision. Returns true when the captured graph must be recaptured because
-/// this step needs more rows than it was captured with. Throws std::runtime_error when the previous launch flagged
+/// this step needs more rows than it was captured with. Plans nothing and returns false without `compaction`
+/// (lmhead_drop_ignored_rows), and a graph captured without the compacted head (0 captured rows: the head took the
+/// full path, e.g. with an FP32 hidden state) runs every row and never recaptures. Throws std::runtime_error when the previous launch flagged
 /// an overflow (a step had more valid rows than its graph; cannot happen while the host counts are right).
 bool plan_graph_step(const void* run_state,
                      const std::int32_t* const* targets,
                      int micro_steps,
                      long rows,
-                     bool captured);
+                     bool captured,
+                     bool compaction);
 
 /// The same for train_step_graphed's per-micro-step pinned target tensors (anything with a Data member).
 template <class TensorVector>
-bool plan_graph_step_tensors(const void* run_state, const TensorVector& targets, int micro_steps, long rows, bool captured) {
-    if (!graph_safe_compaction()) return false;
+bool plan_graph_step_tensors(const void* run_state, const TensorVector& targets, int micro_steps, long rows, bool captured,
+                             bool compaction) {
+    if (!graph_safe_compaction() || !compaction) return false;
     std::vector<const std::int32_t*> host(static_cast<std::size_t>(micro_steps > 0 ? micro_steps : 0));
     for (int j = 0; j < micro_steps; ++j)
         host[static_cast<std::size_t>(j)] = reinterpret_cast<const std::int32_t*>(targets[static_cast<std::size_t>(j)].Data);
-    return plan_graph_step(run_state, host.data(), micro_steps, rows, captured);
+    return plan_graph_step(run_state, host.data(), micro_steps, rows, captured, compaction);
 }
 
 /// train_step_graphed, when it creates a context's full-step graph state: forgets the row plan of `run_state`, so a

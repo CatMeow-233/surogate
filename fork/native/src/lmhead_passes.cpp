@@ -258,8 +258,9 @@ bool plan_graph_step(const void* run_state,
                      const std::int32_t* const* targets,
                      int micro_steps,
                      long rows,
-                     bool captured) {
-    if (!graph_safe_compaction()) return false;
+                     bool captured,
+                     bool compaction) {
+    if (!graph_safe_compaction() || !compaction) return false;
     auto& r = registry();
     std::lock_guard<std::mutex> lock(r.mu);
     Registry::Plan& p = r.plans[run_state];
@@ -282,7 +283,7 @@ bool plan_graph_step(const void* run_state,
     for (int j = 0; j < micro_steps; ++j)
         if (targets[j]) needed = std::max(needed, count_valid(targets[j], rows));
     const long want = compact_rows_for(needed, rows, compact_granule(), compact_fixed_rows());
-    const bool recapture = captured && want > p.captured_rows;
+    const bool recapture = captured && p.captured_rows > 0 && want > p.captured_rows;
     if (captured && !recapture) return false;
     p.rows.rows = std::max(p.rows.rows, want);
     if (recapture) p.captured_rows = 0;
