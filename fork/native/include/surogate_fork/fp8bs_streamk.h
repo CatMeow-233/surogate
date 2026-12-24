@@ -204,9 +204,11 @@ inline constexpr const char* kLogFormat =
 
 /// Why a call the switch sends to the twin keeps upstream's kernel. The on line above says only that the switch was
 /// read; these say that the twin did not run for some calls it would have split (Allocation: no later call of that
-/// stream runs it), so a run whose twin never ran shows it in its log (the card's T141 rows reject the line). A
-/// shape CUTLASS would not split is never reported: it keeps upstream's kernel with or without a workspace. Each
-/// reason is printed once per process, with the shape of the first call that met it.
+/// stream runs it), so a run whose twin never ran shows it in its log (the card's T141 rows reject the line).
+/// Capture and Streams are reported only for a shape CUTLASS would split (one it keeps data-parallel runs upstream's
+/// kernel with or without a workspace); Allocation is reported with the shape of the call that tried to allocate,
+/// split or not, since no later call of that stream runs the twin. Each reason is printed once per process, with the
+/// shape of the first call that met it.
 enum class Decline : int {
     Capture = 0,     // a captured split call on a stream that holds no workspace (no allocation under a capture)
     Streams = 1,     // a split call on a stream without one, kMaxStreams streams of the device already hold one
