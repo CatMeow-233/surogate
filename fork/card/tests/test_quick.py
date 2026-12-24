@@ -420,7 +420,7 @@ def test_list_quick_names_the_rows(tmp_path, capsys):
         "ALL-cpu-8b",
         "ALL-lora-fp8-8b",
     ]
-    assert "不含二分" in text
+    assert "不含加测与二分" in text
 
 
 def test_the_quick_page_states_the_quick_rules(quick_run):

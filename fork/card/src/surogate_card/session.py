@@ -37,6 +37,11 @@ from . import machine as M
 from . import stats as S
 
 
+class CardLost(Exception):
+    """The card stopped answering (nvidia-smi fails or reports another card, or the default fails where it ran
+    before): the session stops (exit code 3) and the failures since the card last worked are not recorded."""
+
+
 class Interrupted(Exception):
     pass
 
@@ -90,6 +95,22 @@ def group_key(cat: C.Catalog, e: C.Experiment) -> str:
 
 
 RUN_PURPOSES = ("capture", "noise", "warmup", "speed")
+
+# A run's timeout once the experiment has runs of the same kind that finished: TIMEOUT_FACTOR times their median wall
+# time, at least TIMEOUT_MIN_S, at most the catalog's run_timeout_s, and never more than TIMEOUT_GRACE_S past the time
+# budget (Session.run_timeout). A hang then costs about three normal runs instead of two hours.
+TIMEOUT_FACTOR = 3.0
+TIMEOUT_MIN_S = 900.0
+TIMEOUT_GRACE_S = 900.0
+
+# Lines of a failed run that point at the card or its driver rather than at a switch (Session.health): such a failure,
+# or a timeout, is followed by one run of the default to see whether the card still works.
+GPU_ERROR = re.compile(
+    r"CUDA error|cudaError|CUDA_ERROR|CUBLAS_STATUS|NCCL error|device-side assert|illegal memory access"
+    r"|unspecified launch failure|GPU is lost|fallen off the bus|Xid|device handle|no CUDA-capable device"
+    r"|CUDA driver|driver/library version mismatch",
+    re.IGNORECASE,
+)
 # Metric kinds whose "worse" verdict anywhere keeps a switch out of best.env (the goal is speed and memory).
 EVIDENCE_KINDS = ("speed", "memory", "capacity")
 
@@ -174,6 +195,9 @@ class Session:
         self.rebuilt: set[str] = set()  # experiments measured again on this build (RowRebuilt)
         # bisection node id -> the id of its all-on row: a node is part of its row (one build, RowRebuilt)
         self.parent: dict[str, str] = {}
+        self.runner.timeout_for = self.run_timeout
+        self.unhealthy: list[str] = []  # failed steps recorded since the last run that worked (Session.health)
+        self.canary: tuple[C.Experiment, str] | None = None  # the latest default that worked (last_default)
 
     def family_ids(self) -> set[str]:
         ids = {e.id for e in self.selected}
@@ -370,6 +394,7 @@ class Session:
         rec = fn()
         if not rec.get("ok", True):
             self.space_failure(key, rec)
+            rec = self.health(key, rec, fn, e, spec)
         if e is not None:
             rec["experiment"] = e.id
         if spec is not None:
@@ -379,12 +404,131 @@ class Session:
         if self.build_id:
             rec["build"] = self.build_id
         self.new_steps += 1
+        if rec.get("ok", True) and rec.get("purpose") in RUN_PURPOSES:
+            self.unhealthy = []
+            if rec.get("side") == "A" and e is not None:
+                self.canary = (e, rec["purpose"])
+        elif not rec.get("ok", True):
+            self.unhealthy.append(key)
         try:
             self.j.record(key, rec)
         except OSError as err:
             self.j.steps.pop(key, None)
             raise DiskFull(f"写 state.json 失败（{err}）") from None
         return self.j.done(key)
+
+    def run_timeout(self, e: C.Experiment, purpose: str) -> float | None:
+        """The timeout of one run of e (Runner.run), None for the catalog's (run_timeout_s or the workload's timeout_s).
+
+        Once e, or the row of a bisection node, has runs of the same kind (captures, or the other runs) that
+        finished, TIMEOUT_FACTOR times their median wall time, at least TIMEOUT_MIN_S; never more than TIMEOUT_GRACE_S
+        past the time budget. A run that hangs then costs about three normal runs, also at every level of a
+        bisection, and a session never runs far past --budget."""
+        w = self.cat.workloads.get(e.workload or "", {})
+        full = float(w.get("timeout_s", self.cat.defaults.get("run_timeout_s", 3600)))
+        group = ("capture",) if purpose == "capture" else ("noise", "warmup", "speed", "health")
+        ids = {e.id, self.parent.get(e.id, e.id)}
+        walls = sorted(
+            float(r["wall_s"])
+            for r in self.j.steps.values()
+            if r.get("experiment") in ids and r.get("ok") and r.get("purpose") in group and r.get("wall_s")
+        )
+        t = full
+        if walls:
+            t = min(full, max(TIMEOUT_FACTOR * walls[len(walls) // 2], TIMEOUT_MIN_S))
+        left = self.time_left()
+        if left != float("inf"):
+            t = min(t, max(left, 0.0) + TIMEOUT_GRACE_S)
+        return t
+
+    def card_answers(self) -> str | None:
+        """None when nvidia-smi answers with this session's card (or there is no nvidia-smi to ask); else why not."""
+        ask = getattr(self.runner, "card_uuid", None)
+        got = ask(self.ctx.base_env()) if ask is not None else None
+        if got is None:
+            return None
+        code, text = got
+        if code != 0:
+            return f"nvidia-smi 不响应（退出码 {code}）：{text.strip()[-200:]}"
+        lines = [x.strip() for x in text.splitlines() if x.strip()]
+        uuid = lines[0] if lines else ""
+        if self.card and uuid != self.card:
+            return f"nvidia-smi 报告的卡变了（{self.card} → {uuid or '没有 UUID'}）"
+        return None
+
+    def last_default(self) -> tuple[C.Experiment, str] | None:
+        """The experiment and purpose of the latest run of a default (A side) that worked on this card: the run
+        Session.health repeats to see whether the card still works."""
+        if self.canary is not None:
+            return self.canary
+        by_id = {x.id: x for x in self.cat.experiments}
+        for r in reversed(list(self.j.steps.values())):
+            x = by_id.get(r.get("experiment"))
+            if x is not None and r.get("ok") and r.get("side") == "A" and r.get("purpose") in RUN_PURPOSES:
+                if r.get("card") in (None, self.card) and r.get("spec") == self.spec(x, x.a):
+                    return x, r["purpose"]
+        return None
+
+    def health(self, key: str, rec: dict, fn, e: C.Experiment | None, spec: str | None) -> dict:
+        """After a failed step: is the card still there? A failure of a lost card (driver error, GPU off the bus)
+        must not be recorded as a failure of the default or of the switches, or every later bisection names them.
+
+          - nvidia-smi is asked for the card's UUID: no answer, or another card, stops the session (CardLost);
+          - a failed run of the default (A side) runs once more: a passing repeat replaces it (a transient failure
+            of the default says nothing about the switches, and whether it is repeated does not depend on any
+            measured value);
+          - a default that failed twice, or a B run that timed out or whose log points at the card or the driver
+            (GPU_ERROR), is followed by one run of the latest default that worked on this card (last_default; not a
+            step): when that fails too, the session stops.
+        A failure without such signs is the switch's, recorded as it is."""
+        why = self.card_answers()
+        if why:
+            self.lose_card(key, why)
+        if e is None or rec.get("purpose") not in RUN_PURPOSES:
+            return rec
+        if rec.get("side") == "A":
+            again = fn()
+            again["retried"] = str(rec.get("error", ""))[:300]
+            if again.get("ok"):
+                print(f"fork/dev card: {key} 默认设置失败了一次（{rec.get('error', '')}），重跑通过。", file=sys.stderr)
+                return again
+            rec = again
+        else:
+            text = str(rec.get("error", ""))
+            if rec.get("dir"):
+                text += "\n" + X.logs_text(self.ctx.out, rec)[-20000:]
+            if not (rec.get("timed_out") or "超时" in str(rec.get("error", "")) or GPU_ERROR.search(text)):
+                return rec
+        known = self.last_default()
+        if known is None:
+            return rec
+        ce, purpose = known
+        hk = f"health:{ce.id}:{len(self.j.data.get('health', []))}"
+        h = self.runner.run(hk, ce, ce.a, "A", purpose)
+        self.j.data.setdefault("health", []).append(
+            {"key": hk, "after": key, "ok": bool(h.get("ok")), "error": h.get("error"), "at": J.now()}
+        )
+        if h.get("ok"):
+            self.unhealthy = []  # the card works: the failures so far are real
+            return rec
+        self.lose_card(
+            key, self.card_answers() or f"{key} 失败之后，之前跑通的默认设置（{ce.id}）也失败了（{h.get('error', '')}）"
+        )
+        return rec
+
+    def lose_card(self, key: str, why: str) -> None:
+        """Stop the session: the failed steps since the last run that worked (and this one) are not recorded, so
+        that a plain resume after a reboot runs them again; results.json lists them under "void"."""
+        void = self.j.data.setdefault("void", [])
+        for k in self.unhealthy + [key]:
+            r = self.j.steps.pop(k, None)
+            void.append({"key": k, "error": (r or {}).get("error"), "why": why, "at": J.now()})
+        self.unhealthy = []
+        try:
+            self.j.save()
+        except OSError as err:
+            raise DiskFull(f"写 state.json 失败（{err}）") from None
+        raise CardLost(why)
 
     def other_build(self, e: C.Experiment) -> str | None:
         """The build id of a recorded step of e that ran on another build than this session's, or None."""
@@ -622,6 +766,14 @@ class Session:
                     self.guard(self.combined, None)
         except Interrupted:
             state = "interrupted"
+        except CardLost as err:
+            print(
+                f"fork/dev card: 卡没有响应，会话停止：{err}。重启机器后用同样的命令续跑；"
+                "这之后失败的步骤没有记录，续跑时重测。",
+                file=sys.stderr,
+            )
+            self.skipped["card"] = f"卡没有响应：{err}"
+            state = "card_lost"
         except DiskFull as err:
             print(f"fork/dev card: 磁盘空间不够，会话停止：{err}", file=sys.stderr)
             self.skipped["disk"] = f"磁盘空间不够：{err}"
@@ -653,7 +805,7 @@ class Session:
             return
         try:
             self.on_progress(self)
-        except (Interrupted, DiskFull, KeyboardInterrupt, BudgetExceeded):
+        except (Interrupted, DiskFull, CardLost, KeyboardInterrupt, BudgetExceeded):
             raise
         except OSError as err:
             if err.errno in (errno.ENOSPC, errno.EDQUOT):
@@ -686,7 +838,7 @@ class Session:
                 self.guard(fn, e)
         except BudgetExceeded:
             pass
-        except (Interrupted, DiskFull, KeyboardInterrupt):
+        except (Interrupted, DiskFull, CardLost, KeyboardInterrupt):
             raise
         except Exception as err:  # noqa: BLE001 - one bad run or reading must not stop the session
             where = e.id if e is not None else "combined"
@@ -1175,6 +1327,9 @@ class Session:
             "metrics": metrics,
             "runs": len(runs),
             "failed_runs": len(failed),
+            # failed runs of the A side (the default; a bisection node's A is its row's) and of the B side
+            "failed_a": sum(1 for r in failed if r.get("side") == "A"),
+            "failed_b": sum(1 for r in failed if r.get("side") != "A"),
             "partial_runs": partial,
             "contended_runs": contended,
             "rules": rules,
@@ -1183,6 +1338,28 @@ class Session:
             "group": g,
             "errors": [r.get("error") for r in failed][:3],
         }
+
+    def series_done(self, e: C.Experiment, an: dict | None = None) -> bool:
+        """Whether e's speed series is finished as speed() plans it: a run failed (the series stops there), or no
+        runs of an unfinished round are left out and the last look of the plan is reached, the primary metric is
+        decided, or wants_more() says more runs cannot decide it. A series stopped between looks, or inside a
+        round, by the budget or an interrupt is not finished: a resume continues it, and until then nothing may be
+        concluded from its first look (a look of two runs a side only screens, stats.DECIDE_N)."""
+        an = an if an is not None else self.analyse(e)
+        if an["failed_runs"]:
+            return True
+        if an.get("partial_runs"):
+            return False
+        plan = self.plan()
+        n = an["runs"] // 2
+        if n < plan[0]:
+            return False
+        if n >= plan[-1]:
+            return True
+        pm = an["metrics"].get(e.primary)
+        if not pm or pm.get("verdict") in ("better", "worse"):
+            return True
+        return not S.wants_more(pm, n, plan[-1])
 
     def evidence(self, env: dict) -> tuple[list[dict], list[dict]]:
         """Selected A/B experiments that turn on nothing outside env, sorted into (against, unmeasured).

@@ -397,6 +397,7 @@ est_s = 420
 [workload.serve-board.metrics]
 decode_tok_s = { reader = "json", source = "client", key = "decode_tok_s", better = "higher", kind = "speed", unit = "tok/s", label = "生成 tok/s（窗口内）" }
 serve_tok_s = { reader = "jsonl", file = "{work}/requests.jsonl", where = { event = "request_done" }, num = "result.completion_tokens", den = "timings_seconds.total", agg = "ratio_of_sums", skip = 2, better = "higher", kind = "speed", unit = "tok/s", label = "生成 tok/s（服务端：各请求 completion token 之和 ÷ 请求总时间之和）" }
+decode_only_tok_s = { reader = "jsonl", file = "{work}/requests.jsonl", where = { event = "request_done" }, num = "result.completion_tokens", den = "timings_seconds.decode", agg = "ratio_of_sums", skip = 2, better = "higher", kind = "speed", unit = "tok/s", label = "解码 tok/s（服务端：各请求 completion token 之和 ÷ 解码时间之和，不含 prefill；第一个 token 来自 prefill，两侧同一个常数因子）" }
 ttft_p50_ms = { reader = "json", source = "client", key = "ttft_p50_ms", better = "lower", kind = "speed", unit = "ms", label = "TTFT p50" }
 ttft_p99_ms = { reader = "json", source = "client", key = "ttft_p99_ms", better = "lower", kind = "speed", unit = "ms", label = "TTFT p99" }
 latency_p50_ms = { reader = "json", source = "client", key = "latency_p50_ms", better = "lower", kind = "speed", unit = "ms", label = "请求延迟 p50" }
@@ -611,6 +612,7 @@ warmup_runs = 0
 est_s = 300
 [workload.serve-sampling.metrics]
 output_tok_s = { reader = "json", source = "client", key = "output_tok_s", better = "higher", kind = "speed", unit = "tok/s", label = "输出 tok/s（窗口内）" }
+serve_tok_s = { reader = "jsonl", file = "{work}/requests.jsonl", where = { event = "request_done" }, num = "result.completion_tokens", den = "timings_seconds.total", agg = "ratio_of_sums", skip = 2, better = "higher", kind = "speed", unit = "tok/s", label = "生成 tok/s（服务端：各请求 completion token 之和 ÷ 请求总时间之和）" }
 tpot_p50_ms = { reader = "json", source = "client", key = "tpot_p50_ms", better = "lower", kind = "speed", unit = "ms", label = "TPOT p50" }
 tpot_p99_ms = { reader = "json", source = "client", key = "tpot_p99_ms", better = "lower", kind = "speed", unit = "ms", label = "TPOT p99" }
 ttft_p50_ms = { reader = "json", source = "client", key = "ttft_p50_ms", better = "lower", kind = "speed", unit = "ms", label = "TTFT p50" }
@@ -2640,7 +2642,7 @@ source = "fork/docs/performance.md#服务端-nucleus-与宽采样的-fp32-归一
 workload = "serve-sampling"
 model = "{m}"
 class = "tolerance"
-matrix = { m = ["llama3-8b-fp8", "llama32-1b"], u = [1, 8, 32] }
+matrix = { m = ["llama3-8b-fp8", "llama32-1b"], u = [8, 32] }
 id_format = "T42-{m}-u{u}"
 vars = { users = "{u}" }
 checks = [{ name = "ctest-t42", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_(speculative_round(_sampler_fp32)?|sampler_fp32_wide(_on)?)_test$", "--output-on-failure"], reject = 'No tests were found|\*\*\*Skipped|The following tests did not run' }]
@@ -2649,6 +2651,32 @@ primary = "output_tok_s"
 reads = ["output_tok_s", "tpot_p50_ms", "tpot_p99_ms", "ttft_p50_ms", "requests_failed", "peak_mib"]
 expect = [{ metric = "output_tok_s", verdict = "better" }]
 refute = [{ metric = "output_tok_s", max_ratio = 1.05 }, { metric = "requests_failed", verdict = "worse" }]
+pass = "四个 ctest 条目通过（上游的投机轮测试与 fork 的 151,936 / 128,256 词表用例，开关 0 与 1）；容差是检查中的判决带（候选概率 1.1e-6）。路线图的成功标准：Llama-3-8B 至少 1.12 倍 tok/s、Llama-3.2-1B 至少 1.3 倍（估计）。"
+refute_text = "低于 1.05 倍：这条路线不是这些负载的瓶颈，开关保持关闭。"
+reads_text = "ncu 的 sm__inst_executed_pipe_fp64.sum 与 sampling_wide_fp32_kernel 的时间：见 T42-ncu（人工）。"
+priority = 3
+est_s = 300
+
+# 一个用户：客户端的 output_tok_s 是窗口内结束的请求的 token 数 ÷ 窗口，每个请求都是 max_tokens 个 token，读数按
+# 256 / 60 s 一级跳（Llama-3-8B FP8 至少约 2%），两侧多半重复同一个值，检验做不了；所以按服务端每个请求的速率
+# （serve_tok_s，requests.jsonl）判，output_tok_s 只读。
+[[experiment]]
+id = "T42-{m}-u1"
+topic = "T42"
+title = "FP32 归一化：Llama 的默认采样（top_p 0.9、top_k 不设），解码吞吐"
+source = "fork/docs/performance.md#服务端-nucleus-与宽采样的-fp32-归一化ledger-t42"
+workload = "serve-sampling"
+model = "{m}"
+class = "tolerance"
+matrix = { m = ["llama3-8b-fp8", "llama32-1b"] }
+id_format = "T42-{m}-u1"
+vars = { users = "1", u = "1" }
+checks = [{ name = "ctest-t42", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_(speculative_round(_sampler_fp32)?|sampler_fp32_wide(_on)?)_test$", "--output-on-failure"], reject = 'No tests were found|\*\*\*Skipped|The following tests did not run' }]
+b = { env = { SUROGATE_SERVE_SAMPLER_FP32 = "1" } }
+primary = "serve_tok_s"
+reads = ["serve_tok_s", "output_tok_s", "tpot_p50_ms", "tpot_p99_ms", "ttft_p50_ms", "requests_failed", "peak_mib"]
+expect = [{ metric = "serve_tok_s", verdict = "better" }]
+refute = [{ metric = "serve_tok_s", max_ratio = 1.05 }, { metric = "requests_failed", verdict = "worse" }]
 pass = "四个 ctest 条目通过（上游的投机轮测试与 fork 的 151,936 / 128,256 词表用例，开关 0 与 1）；容差是检查中的判决带（候选概率 1.1e-6）。路线图的成功标准：Llama-3-8B 至少 1.12 倍 tok/s、Llama-3.2-1B 至少 1.3 倍（估计）。"
 refute_text = "低于 1.05 倍：这条路线不是这些负载的瓶颈，开关保持关闭。"
 reads_text = "ncu 的 sm__inst_executed_pipe_fp64.sum 与 sampling_wide_fp32_kernel 的时间：见 T42-ncu（人工）。"
@@ -3491,11 +3519,11 @@ vars = { lanes = "1", users = "1", greedy_conc = "1", prompt = "32768", output =
 b = { env = { SUROGATE_SERVE_GQA_FINE_PARTITIONS = "1" } }
 b_expect = ['gqa decode partitions \(ledger T95\): device \d+ cc 12\.\d uses the fine table']
 compare = false
-primary = "serve_tok_s"
-reads = ["serve_tok_s", "decode_tok_s", "latency_p50_ms", "ttft_p50_ms", "peak_mib"]
-expect = [{ metric = "serve_tok_s", min_ratio = 1.2 }]
-refute = [{ metric = "serve_tok_s", verdict = "worse" }]
-pass = "生成 tok/s 至少 1.2 倍（roadmap R9 的成功标准；performance.md 的模型估计：全局层每层约 187 → 41 µs，窗口层每层约 123 → 18 µs，都是估计）。输出的低位会变（另一种合并顺序），所以不比较文本。"
+primary = "decode_only_tok_s"
+reads = ["decode_only_tok_s", "serve_tok_s", "decode_tok_s", "latency_p50_ms", "ttft_p50_ms", "peak_mib"]
+expect = [{ metric = "decode_only_tok_s", min_ratio = 1.2 }]
+refute = [{ metric = "decode_only_tok_s", verdict = "worse" }]
+pass = "解码 tok/s 至少 1.2 倍（只算各请求的解码时间；估计（不是测量）：32K 的 prefill 每个请求约 3 s，算进总时间时 1.38 倍的解码只剩约 1.21 倍；serve_tok_s 是含 prefill 的读数。roadmap R9 的成功标准；performance.md 的模型估计：全局层每层约 187 → 41 µs，窗口层每层约 123 → 18 µs，都是估计）。输出的低位会变（另一种合并顺序），所以不比较文本。"
 refute_text = "不快：先看 b_expect 那一行是否出现，再用 nsys 看注意力 kernel 的时间；窗口层的估计依赖 1024 键的窗口，模型实际的窗口写在 performance.md。"
 reads_text = "显存峰值的增加（分区缓冲，performance.md 的表）与 nsys 中 gqa_attention_small_t_tc_partial_bf16_kernel 的时间：人工。"
 priority = 3
@@ -3514,10 +3542,10 @@ a = { env = { SUROGATE_SERVE_GQA_FINE_PARTITIONS = "1" } }
 b = { env = { SUROGATE_SERVE_GQA_FINE_PARTITIONS = "long" } }
 b_expect = ['gqa decode partitions \(ledger T95\): device \d+ cc 12\.\d uses the long table']
 compare = false
-primary = "serve_tok_s"
-reads = ["serve_tok_s", "decode_tok_s", "latency_p50_ms", "peak_mib"]
-expect = [{ metric = "serve_tok_s", verdict = "better" }]
-refute = [{ metric = "serve_tok_s", verdict = "worse" }]
+primary = "decode_only_tok_s"
+reads = ["decode_only_tok_s", "serve_tok_s", "decode_tok_s", "latency_p50_ms", "peak_mib"]
+expect = [{ metric = "decode_only_tok_s", verdict = "better" }]
+refute = [{ metric = "decode_only_tok_s", verdict = "worse" }]
 pass = "64K 以上 fine 表又是 2048 键的分区：估计全局层每层约 188 → 158 µs（下限 150），窗口层约 124 → 35 µs，所以 long 应更快；显存峰值多出约 3 MiB/lane 的分区缓冲（128K 时 352 → 448 个分区）。"
 refute_text = "不快于 fine：64K 以上的长 CTA 不是瓶颈，long 表没有理由保留。"
 priority = 4
@@ -4196,7 +4224,7 @@ topic = "card"
 title = "卡用得多满：扩展的 nvidia-smi 采样会不会拖慢主机受限的行"
 source = "fork/docs/card.md#卡用得多满"
 mode = "manual"
-manual_reason = "这是命令本身的一个选项，不是负载的开关，A/B 两侧在同一个会话里总是同一种采样，所以只能手动比两个会话：在卡上依次运行 fork/dev card run --quick --inputs card-inputs.toml --ids ALL-gguf-27b-mtp1,ALL-lora-fp8-8b --counters base --out build/card/quick-counters-base 与同样的命令加 --counters full --out build/card/quick-counters-full（各自重复次数用默认值），比较两边 A 侧的 decode_tok_s（ALL-gguf-27b-mtp1）与 step_ms（ALL-lora-fp8-8b）的中位数。证实（扩展采样没有可见的代价，默认 full 成立）：两个指标的差都在 A 侧自己的重复噪声之内（页面上的噪声带）。否定：full 一侧超出噪声地更慢；那时把 fork/card/src/surogate_card/execute.py 的 Context.counters 默认改成 base，CARD-util 与需要计数器的会话再显式加 --counters full。估计（不是测量）：原来已经每 0.5 s 一次查询，多出的是每次查询多 12 个字段与每秒一次的 dmon，都在主机的一个 CPU 核上，不在卡上。"
+manual_reason = "这是命令本身的一个选项，不是负载的开关，A/B 两侧在同一个会话里总是同一种采样，所以只能手动比两个会话：在卡上依次运行 fork/dev card run --quick --inputs card-inputs.toml --ids ALL-gguf-27b-mtp1,ALL-lora-fp8-8b --counters base --out build/card/quick-counters-base 与同样的命令加 --counters full --out build/card/quick-counters-full（各自重复次数用默认值），比较两边 A 侧的 serve_tok_s（ALL-gguf-27b-mtp1；一个用户时 decode_tok_s 按整个请求计数，一步约 3.4%，不能用来比）与 step_ms（ALL-lora-fp8-8b）的中位数。证实（扩展采样没有可见的代价，默认 full 成立）：两个指标的差都在 A 侧自己的重复噪声之内（页面上的噪声带）。否定：full 一侧超出噪声地更慢；那时把 fork/card/src/surogate_card/execute.py 的 Context.counters 默认改成 base，CARD-util 与需要计数器的会话再显式加 --counters full。估计（不是测量）：原来已经每 0.5 s 一次查询，多出的是每次查询多 12 个字段与每秒一次的 dmon，都在主机的一个 CPU 核上，不在卡上。"
 priority = 9
 
 # 原生 co-located GRPO 的路由回放、FP8 KV 与失配度量（T118、T119、T120） ------------------------------------
@@ -5369,7 +5397,7 @@ local = true
 kind = "serve"
 domain = "serve"
 desc = "surogate serve + serve_sampling_http.py（温度、top_p、top_k 由 vars 给出）+ serve_sampled_diff.py"
-server = ["{tool.surogate}", "serve", "{model}", "--host", "127.0.0.1", "--port", "{port}", "--served-model-name", "bench", "--no-prefix-reuse", "--max-num-seqs", "{lanes}", "--max-model-len", "{max_len}", "{args}"]
+server = ["{tool.surogate}", "serve", "{model}", "--host", "127.0.0.1", "--port", "{port}", "--served-model-name", "bench", "--no-prefix-reuse", "--max-num-seqs", "{lanes}", "--max-model-len", "{max_len}", "--request-log-jsonl", "{work}/requests.jsonl", "{args}"]
 ready = "http://127.0.0.1:{port}/health"
 client = [["{tool.sampling_client}", "--url", "http://127.0.0.1:{port}", "--model", "bench", "--label", "{label}", "--concurrency", "{users}", "--temperature", "{temperature}", "--top-p", "{top_p}", "--top-k", "{top_k}", "--max-tokens", "{max_tokens}", "--warmup", "{warmup_s}", "--seconds", "{window_s}"]]
 capture = [["{tool.sampled_diff}", "run", "--url", "http://127.0.0.1:{port}", "--model", "bench", "--out", "{work}/sampled.jsonl", "--concurrency", "{diff_conc}"]]
@@ -5380,6 +5408,7 @@ warmup_runs = 0
 est_s = 600
 [workload.serve-sampled.metrics]
 output_tok_s = { reader = "json", source = "client", key = "output_tok_s", better = "higher", kind = "speed", unit = "tok/s", label = "输出 tok/s（窗口内）" }
+serve_tok_s = { reader = "jsonl", file = "{work}/requests.jsonl", where = { event = "request_done" }, num = "result.completion_tokens", den = "timings_seconds.total", agg = "ratio_of_sums", skip = 2, better = "higher", kind = "speed", unit = "tok/s", label = "生成 tok/s（服务端：各请求 completion token 之和 ÷ 请求总时间之和）" }
 tpot_p50_ms = { reader = "json", source = "client", key = "tpot_p50_ms", better = "lower", kind = "speed", unit = "ms", label = "TPOT p50" }
 tpot_p99_ms = { reader = "json", source = "client", key = "tpot_p99_ms", better = "lower", kind = "speed", unit = "ms", label = "TPOT p99" }
 requests_failed = { reader = "json", source = "client", key = "requests_failed", better = "lower", kind = "quality", label = "失败的请求数", min_noise = 0.0 }
@@ -5407,7 +5436,7 @@ source = "fork/docs/performance.md#宽采样行的有界-top-128-与证书ledger
 workload = "serve-sampled"
 model = "{m}"
 class = "identical"
-matrix = { m = ["gemma3-12b", "llama3-8b-fp8"], u = [1, 8, 32] }
+matrix = { m = ["gemma3-12b", "llama3-8b-fp8"], u = [8, 32] }
 id_format = "T127-{m}-u{u}"
 vars = { users = "{u}" }
 checks = [{ name = "ctest-t127", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_sampler_bounded(_fp32|_on)?_test$", "--output-on-failure"], expect = '100% tests passed', reject = 'No tests were found|\*\*\*Skipped|The following tests did not run' }]
@@ -5416,6 +5445,32 @@ primary = "output_tok_s"
 reads = ["output_tok_s", "tpot_p50_ms", "tpot_p99_ms", "requests_failed", "peak_mib"]
 expect = [{ metric = "output_tok_s", verdict = "better" }]
 refute = [{ metric = "output_tok_s", verdict = "worse" }, { metric = "requests_failed", verdict = "worse" }]
+pass = "三个 ctest 条目通过，serve_sampled_diff 的文本与 logprob 逐请求相同；Gemma 12B 在 32 用户时 tok/s 至少 1.1 倍（路线图估计 +10–15%，Gemma 的 top_k 64 全部走前缀路线）。Llama 的模型是 top_p 0.9（vars 的 top_p 在这里取默认 0.95、top_k 64；Llama 的默认见 T127-llama-nucleus）。"
+refute_text = "tok/s 不高于开关 0：排序不是这个负载的瓶颈，开关保持关闭。"
+reads_text = "ctest 输出中“the bounded route served N of 256 wide draws”（被接受的比例）：人工。"
+priority = 3
+est_s = 600
+
+# 一个用户：客户端的 output_tok_s 是窗口内结束的请求的 token 数 ÷ 窗口，每个请求都是 max_tokens 个 token，读数按
+# 256 / 60 s 一级跳（Llama-3-8B FP8 至少约 2%），两侧多半重复同一个值，检验做不了；所以按服务端每个请求的速率
+# （serve_tok_s，requests.jsonl）判，output_tok_s 只读。
+[[experiment]]
+id = "T127-{m}-u1"
+topic = "T127"
+title = "有界 top-128 与证书：宽采样行（Gemma 与 Llama 的默认）的解码吞吐，输出逐位相同"
+source = "fork/docs/performance.md#宽采样行的有界-top-128-与证书ledger-t127"
+workload = "serve-sampled"
+model = "{m}"
+class = "identical"
+matrix = { m = ["gemma3-12b", "llama3-8b-fp8"] }
+id_format = "T127-{m}-u1"
+vars = { users = "1", u = "1" }
+checks = [{ name = "ctest-t127", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_sampler_bounded(_fp32|_on)?_test$", "--output-on-failure"], expect = '100% tests passed', reject = 'No tests were found|\*\*\*Skipped|The following tests did not run' }]
+b = { env = { SUROGATE_SERVE_SAMPLER_BOUNDED = "1" } }
+primary = "serve_tok_s"
+reads = ["serve_tok_s", "output_tok_s", "tpot_p50_ms", "tpot_p99_ms", "requests_failed", "peak_mib"]
+expect = [{ metric = "serve_tok_s", verdict = "better" }]
+refute = [{ metric = "serve_tok_s", verdict = "worse" }, { metric = "requests_failed", verdict = "worse" }]
 pass = "三个 ctest 条目通过，serve_sampled_diff 的文本与 logprob 逐请求相同；Gemma 12B 在 32 用户时 tok/s 至少 1.1 倍（路线图估计 +10–15%，Gemma 的 top_k 64 全部走前缀路线）。Llama 的模型是 top_p 0.9（vars 的 top_p 在这里取默认 0.95、top_k 64；Llama 的默认见 T127-llama-nucleus）。"
 refute_text = "tok/s 不高于开关 0：排序不是这个负载的瓶颈，开关保持关闭。"
 reads_text = "ctest 输出中“the bounded route served N of 256 wide draws”（被接受的比例）：人工。"

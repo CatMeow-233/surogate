@@ -458,6 +458,25 @@ class Runner:
         self.tools = {name: resolve_tool(ctx, cat, name) for name in {**BUILTIN_TOOLS, **cat.tools}}
         self.smi = self.tools.get("nvidia_smi")
         self._extras: list[str] | None = None
+        # (experiment, purpose) -> the timeout of a run in seconds, or None for the catalog's (Session.run_timeout)
+        self.timeout_for = None
+
+    def card_uuid(self, env: dict) -> tuple[int, str] | None:
+        """(exit code, output) of an nvidia-smi query of the card's UUID; None without nvidia-smi (Session.health)."""
+        if self.smi is None:
+            return None
+        sel = ["-i", self.ctx.gpu] if self.ctx.gpu != "" else []
+        try:
+            r = subprocess.run(
+                self.smi + sel + ["--query-gpu=uuid", "--format=csv,noheader"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            return r.returncode, r.stdout + r.stderr
+        except (OSError, subprocess.TimeoutExpired) as err:
+            return -1, str(err)
 
     def sampler_fields(self, env: dict) -> list[str] | None:
         """The extra nvidia-smi fields this machine answers (probed once per process); None without nvidia-smi and
@@ -536,7 +555,12 @@ class Runner:
         env_shown = {k: v for k, v in {**w.get("env", {}), **side.env, **(extra_env or {})}.items()}
         rec["env"] = env_shown
         rec["counters"] = self.ctx.counters
-        timeout = timeout or float(w.get("timeout_s", self.cat.defaults.get("run_timeout_s", 3600)))
+        timeout = (
+            timeout
+            or (self.timeout_for(e, purpose) if self.timeout_for else None)
+            or float(w.get("timeout_s", self.cat.defaults.get("run_timeout_s", 3600)))
+        )
+        rec["timeout_s"] = timeout
         used, procs = gpu_used_and_procs(self.ctx, self.smi, env)
         rec["gpu_used_before_mib"] = used
         rec["other_processes"] = procs
@@ -564,7 +588,7 @@ class Runner:
                     rec.update(exit_code=code, timed_out=to, ready=code == 0)
                     rec["ok"] = (code == 0 or w.get("allow_exit", False)) and not to
                     if not rec["ok"]:
-                        rec["error"] = f"退出码 {code}" + ("（超时）" if to else "") + "：" + last_line(work)
+                        rec["error"] = f"退出码 {code}" + (timeout_text(timeout) if to else "") + "：" + last_line(work)
                 else:
                     self._serve(rec, w, e, side, mp, env, work, purpose, timeout, nsys)
             finally:
@@ -620,7 +644,7 @@ class Runner:
                 shutil.copyfile(work / "client.out", work / f"client{i}.out")
                 if code != 0 or to:
                     ok = False
-                    rec["error"] = f"客户端 {i} 退出码 {code}" + ("（超时）" if to else "")
+                    rec["error"] = f"客户端 {i} 退出码 {code}" + (timeout_text(timeout) if to else "")
                     break
                 if proc.poll() is not None:
                     ok = False
@@ -753,6 +777,10 @@ class Runner:
             "output_tail": tail,
             "dir": str(work.relative_to(self.ctx.out)),
         }
+
+
+def timeout_text(timeout: float) -> str:
+    return f"（超时，{timeout / 60:.0f} 分钟）" if timeout >= 60 else f"（超时，{timeout:.0f} 秒）"
 
 
 def last_line(work: Path) -> str:

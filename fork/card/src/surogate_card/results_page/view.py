@@ -51,6 +51,7 @@ STATE_ZH = {
     "interrupted": "被中断（可续跑）",
     "budget": "时间预算用完（可续跑）",
     "disk_full": "磁盘空间不够（腾出空间后可续跑）",
+    "card_lost": "卡没有响应，会话停止（重启机器后用同样的命令续跑；之后失败的步骤没有记录，会重测）",
     "running": "进行中",
     "unfinished": "没有正常结束（进程被杀、崩溃或断电，可续跑）",
     "crashed": "出错停止（错误信息在终端或日志里，可续跑）",
@@ -1287,18 +1288,32 @@ def bisect_view(row: dict) -> dict | None:
     if crashed:
         n = b.get("failed_runs")
         lines.append(f"这一行 B 侧的速度运行失败了{f' {n} 次' if n else ''}（不是判为更差：失败的一串不判定速度）。")
+    if b.get("baseline_failed"):
+        lines.append(
+            f"二分的步骤里默认设置（A 侧）运行失败了 {b['baseline_failed']} 次：这说明不了开关，那些步骤没有判定，"
+            "也没有往下拆。下一步：用同样的命令加 --retry-failed 续跑，重测失败的步骤；runs/ 下有失败那次运行的日志。"
+        )
     if culprits:
-        if kind == "correctness":
-            lines.append(f"一起打开时不通过的是 {_switch_names(row, culprits)}。")
-        elif crashed:
-            lines.append(f"单独打开时也失败或测出变差的是 {_switch_names(row, culprits)}。")
-        elif row_bad:
-            lines.append(f"让这一行变差的是 {_switch_names(row, culprits)}。")
-        else:
+        reasons = b.get("culprit_reasons") or {}
+        failed = [c for c in culprits if reasons.get(c) == "crash"]
+        measured = [c for c in culprits if reasons.get(c) != "crash"]
+        if failed:
             lines.append(
-                f"可能让这一行变慢的是 {_switch_names(row, culprits)}：它所在的那一半单独测出变差，"
-                "这一行本身没有判为更差（其余开关的收益可能抵消了它）。"
+                f"单独打开时运行失败的是 {_switch_names(row, failed)}（运行失败，不是测出变差；"
+                "runs/ 下有失败那次运行的日志）。"
             )
+        if measured:
+            if kind == "correctness":
+                lines.append(f"一起打开时不通过的是 {_switch_names(row, measured)}。")
+            elif crashed:
+                lines.append(f"单独打开时测出变差的是 {_switch_names(row, measured)}。")
+            elif row_bad:
+                lines.append(f"让这一行变差的是 {_switch_names(row, measured)}。")
+            else:
+                lines.append(
+                    f"可能让这一行变慢的是 {_switch_names(row, measured)}：它所在的那一半单独测出变差，"
+                    "这一行本身没有判为更差（其余开关的收益可能抵消了它）。"
+                )
         lines.append("下一步：先不打开它，用单项的条目（fork/dev card run --ids <topic>）查原因。")
     for pr in pairs:
         lines.append(

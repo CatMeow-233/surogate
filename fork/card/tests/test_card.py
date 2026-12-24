@@ -290,18 +290,29 @@ def test_one_user_serve_rows_are_not_judged_on_a_throughput_counted_in_whole_req
     cat = C.load(CARD / "experiments.toml")
     ms = cat.workloads["serve-board"]["metrics"]
     assert ms["serve_tok_s"]["reader"] == "jsonl" and ms["serve_tok_s"]["better"] == "higher"
+    # every serve workload whose client counts whole requests in a window: serve_sampling_http.py's output_tok_s is
+    # built the same way (ignore_eos without a schema: every request has max_tokens tokens, 256 / 60 s = 4.3 tok/s a step)
+    window_metric = {"serve-board": "decode_tok_s", "serve-sampling": "output_tok_s", "serve-sampled": "output_tok_s"}
+    for w in window_metric:
+        sv = cat.workloads[w]["metrics"]["serve_tok_s"]
+        assert sv == ms["serve_tok_s"], w
+        assert "--request-log-jsonl" in cat.workloads[w]["server"], w
     one_user = []
     for e in cat.experiments:
-        if e.workload != "serve-board" or e.mode != "ab" or C.merged_vars(cat, e).get("users") != "1":
+        m = window_metric.get(e.workload or "")
+        if m is None or e.mode != "ab" or C.merged_vars(cat, e).get("users") != "1":
             continue
         one_user.append(e.id)
         if e.id.startswith(WINDOW_COUNT_ROWS):
             continue
-        assert e.primary != "decode_tok_s", e.id
-        assert all(r["metric"] != "decode_tok_s" for r in e.expect + e.refute), e.id
-        assert "decode_tok_s" in e.reads, e.id
+        assert e.primary != m, e.id
+        assert all(r["metric"] != m for r in e.expect + e.refute), e.id
+        assert m in e.reads, e.id
     for eid in ("ALL-gguf-27b-mtp1", "ALL-gguf-9b-mtp1", "ALL-nvfp4-27b-mtp1", "ALL-ring-06b", "T58-d1-m1"):
         assert eid in one_user and cat.experiment(eid).primary == "serve_tok_s", eid
+    for eid in ("T42-llama3-8b-fp8-u1", "T42-llama32-1b-u1", "T127-gemma3-12b-u1", "T127-llama3-8b-fp8-u1"):
+        assert eid in one_user and cat.experiment(eid).primary == "serve_tok_s", eid
+    assert cat.experiment("T42-llama3-8b-fp8-u8").primary == "output_tok_s"  # many users: a fine grid
     # the reader: completion tokens over the requests' total seconds, the first two (warm-up) requests left out
     rows = [{"event": "request_start"}] + [
         {"event": "request_done", "result": {"completion_tokens": 128}, "timings_seconds": {"total": t}}
@@ -832,3 +843,20 @@ def test_a_run_gives_its_port_back(monkeypatch, tmp_path):
     out = tmp_path / "o"
     assert cli.main(["run", "--dry-run", "--out", str(out), "--ids", "ALL-ring-06b"]) == 0
     assert picked and all(p.lock is None for p in picked)
+
+
+def test_t95_rows_are_judged_on_decode_time_alone():
+    """T95 changes decode attention only. serve_tok_s divides by each request's total time, which includes the 32K
+    (100K) prompt's prefill: an estimated 1.38x decode reads as about 1.21x there, on the 1.2 gate. The rows are judged
+    on completion tokens over timings_seconds.decode (request_log.cpp writes it for every request_done)."""
+    cat = C.load(CARD / "experiments.toml")
+    m = cat.workloads["serve-board"]["metrics"]["decode_only_tok_s"]
+    assert m["den"] == "timings_seconds.decode" and m["agg"] == "ratio_of_sums" and m["better"] == "higher"
+    for eid in ("T95-gemma12b-32k", "T95-gemma12b-100k-long"):
+        e = cat.experiment(eid)
+        assert e.primary == "decode_only_tok_s", eid
+        assert all(r["metric"] == "decode_only_tok_s" for r in e.expect), eid
+        assert "serve_tok_s" in e.reads, eid
+    assert '{"decode", outcome.metrics.decode_seconds}' in (ROOT / "csrc/src/serve/serve/request_log.cpp").read_text(
+        encoding="utf-8"
+    )

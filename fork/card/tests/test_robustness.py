@@ -1629,3 +1629,266 @@ def test_the_input_commands_can_be_followed_after_the_first_set_up():
     if "/models" in table:
         for t in (table, section):
             assert 'sudo mkdir -p /models && sudo chown "$USER" /models' in t
+
+
+# -- failures inside a bisection, a lost card, hanging runs ---------------------------------------------------
+def _two_switch_session(tmp_path, run, **kw):
+    """A quick session over a simulated two-switch all-on row ALL-r0 whose runs come from run(key, e, side_name, env)."""
+    defaults = {"quick_repeats": 2, "looks": 3, "family_alpha": 0.10, "min_noise": 0.01, "bisect_share": 0.2}
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    path = tmp_path / "sim.toml"
+    path.write_text(SIM.catalog_text(10, defaults), encoding="utf-8")
+    cat = SIM.all_on_catalog(C.load(path), 2)
+
+    class Rn(SIM._Runner):
+        def run(self, key, e, side, side_name, purpose, extra_env=None, timeout=None, profile=None):
+            self.calls += 1
+            r = run(key, e, side_name, dict(side.env) if side is not None else {})
+            return {"side": side_name, "purpose": purpose, "dir": "", **r}
+
+    ctx = X.Context(root=SIM.HERE, out=tmp_path, gpu="", dry_run=False, fake_profile=None, inputs={})
+    j = kw.pop("journal", None) or SIM._Journal(tmp_path / "j")
+    s = SS.Session(cat, ctx, j, quick=True, ids=["ALL-r0"], **kw)
+    s.runner = Rn(None)
+    return s
+
+
+def _bisect_text(s, b) -> str:
+    from surogate_card.results_page import view as V
+
+    e = s.selected[0]
+    row = {"id": e.id, "switches": [{"name": v.name, "topic": v.topic, "value": v.value} for v in e.profile_vars]}
+    return V.bisect_view({**row, "bisect": b, "state": ""})["next"]
+
+
+def test_a_failed_default_run_of_a_bisection_node_names_no_culprit(tmp_path):
+    """A 2-switch row without effect, 0.5 % noise; the default (A) side of the node {switch 0} fails at its first speed
+    run. Its A is the row's default: the failure says nothing about the switch. A transient failure is run once more
+    and the node is judged normally; a lasting one leaves the node open (no culprit) and the page names the default's
+    failure and --retry-failed. Before, the node was "bad" and switch 0 was named the cause."""
+    import random
+
+    for lasting in (False, True):
+        rnd = random.Random(1)
+        seen = []
+
+        def run(key, e, side, env, lasting=lasting, rnd=rnd, seen=seen):
+            if e.id.startswith("bisect-") and key.endswith(":0:A") and list(e.b.env) == ["SIM_r0_0"]:
+                seen.append(key)
+                if lasting or len(seen) == 1:
+                    return {"ok": False, "values": {}, "error": "transient: server did not start"}
+            return {"ok": True, "values": {"m": 1000 * (1 + 0.005 * rnd.gauss(0, 1))}}
+
+        s = _two_switch_session(tmp_path / str(lasting), run)
+        e = s.selected[0]
+        s.correctness(e)
+        s.speed(e)
+        assert s.analyse(e)["metrics"]["m"]["verdict"] == "undecided"
+        b = B.bisect(s, e, run=True)
+        assert b["culprits"] == [], b
+        assert len(seen) == 2  # the failed default ran once more
+        text = _bisect_text(s, b)
+        assert "让这一行变差" not in text and "单独测出变差" not in text, text
+        if lasting:
+            assert b["state"] == "running" and b["baseline_failed"] == 1, b
+            assert "默认设置（A 侧）运行失败" in text and "--retry-failed" in text, text
+        else:
+            assert b["state"] == "done" and not b["baseline_failed"], b
+            assert all(not st["bad"] for st in b["steps"]), b["steps"]
+
+
+def test_a_crash_of_a_node_is_named_a_crash_and_not_a_slowdown(tmp_path):
+    """The B side of the node {switch 0} fails (a plain error, the card fine): switch 0 is named, as a switch that
+    failed when on alone, never as measured slower."""
+    import random
+
+    rnd = random.Random(2)
+
+    def run(key, e, side, env):
+        if e.id.startswith("bisect-") and side == "B" and key.startswith("speed:") and list(env) == ["SIM_r0_0"]:
+            return {"ok": False, "values": {}, "error": "AssertionError: bad plan"}
+        slow = 1.03 if side == "B" and "SIM_r0_0" in env else 1.0
+        return {"ok": True, "values": {"m": 1000 / slow * (1 + 0.005 * rnd.gauss(0, 1))}}
+
+    s = _two_switch_session(tmp_path, run)
+    e = s.selected[0]
+    s.correctness(e)
+    s.speed(e)
+    b = B.bisect(s, e, run=True)
+    assert b["culprits"] == ["SIM_r0_0"] and b["culprit_reasons"] == {"SIM_r0_0": "crash"}, b
+    text = _bisect_text(s, b)
+    assert "单独打开时运行失败的是" in text and "SIM_r0_0" in text, text
+    assert "单独测出变差" not in text and "让这一行变差" not in text, text
+
+
+def test_a_lost_card_stops_the_session_and_a_plain_resume_measures_again(tmp_path):
+    """The card is lost halfway through the night (driver error on every run). Either nvidia-smi stops answering, or
+    it still answers and only the runs fail: the session stops as card_lost (exit code 3), records none of the failed
+    steps, and a plain resume after the "reboot" gives the result of a session that never lost the card. Before, every
+    switch of the bisections was named the cause and the session ended done."""
+    import random
+
+    def draw_for(seed):
+        rnd = random.Random(seed)
+        values = {}
+
+        def draw(key, e, side, env):
+            if key not in values:  # one value per step, whichever session asks first
+                slow = 1.06 if side == "B" and "SIM_r0_1" in env else 1.0
+                values[key] = 1000 / slow * (1 + 0.005 * rnd.gauss(0, 1))
+            return values[key]
+
+        return draw
+
+    def session(tmp, draw, lost, smi_answers, journal=None):
+        def run(key, e, side, env):
+            if lost["now"]:
+                return {
+                    "ok": False,
+                    "values": {},
+                    "error": "RuntimeError: CUDA error: unknown error (cudaErrorUnknown)",
+                }
+            lost["runs"] += 1
+            if lost["runs"] == lost["at"]:
+                lost["now"] = True
+            return {"ok": True, "values": {"m": draw(key, e, side, env)}}
+
+        s = _two_switch_session(tmp, run, journal=journal)
+        s.machine = lambda: None
+        s.card = "GPU-1"
+        if smi_answers:
+            s.runner.card_uuid = lambda env: (0, "GPU-1\n")
+        else:
+            s.runner.card_uuid = lambda env: (
+                (15, "Unable to determine the device handle for GPU0000:01:00.0: Unknown Error")
+                if lost["now"]
+                else (0, "GPU-1\n")
+            )
+        return s
+
+    clean_state = {"now": False, "runs": 0, "at": -1}
+    clean = session(tmp_path / "clean", draw_for(5), clean_state, True)
+    assert clean.run() == "done"
+    want = B.bisect(clean, clean.selected[0], run=False)
+    assert want["culprits"] == ["SIM_r0_1"], want
+    for smi_answers in (False, True):
+        tmp = tmp_path / str(smi_answers)
+        lost = {"now": False, "runs": 0, "at": clean_state["runs"] - 6}  # inside the bisection
+        draw = draw_for(5)
+        s = session(tmp, draw, lost, smi_answers)
+        assert s.run() == "card_lost"
+        assert not any(not r.get("ok", True) for r in s.j.steps.values()), "a failure of the lost card was recorded"
+        assert s.j.data["void"] and "card" in s.skipped
+        lost["now"] = False  # rebooted
+        r = session(tmp, draw, lost, smi_answers, journal=s.j)
+        assert r.run() == "done"
+        got = B.bisect(r, r.selected[0], run=False)
+        assert got["culprits"] == want["culprits"] and got["state"] == "done", got
+
+
+def test_a_hanging_run_times_out_after_a_few_normal_runs(tmp_path, monkeypatch):
+    """A run that hangs is stopped after TIMEOUT_FACTOR times the median wall time of the experiment's finished runs
+    of the same kind (at least TIMEOUT_MIN_S, here lowered to 1 s), not after the catalog's run_timeout_s (120 s here,
+    7200 s in experiments.toml), and never far past the time budget."""
+    monkeypatch.setattr(SS, "TIMEOUT_MIN_S", 1.0)
+    cat = catalog(tmp_path, {"T_SLEEP": "60", "T_PIDDIR": str(tmp_path)})
+    out = tmp_path / "o"
+    t0 = time.monotonic()
+    real(cat, out, "--inputs", str(inputs(tmp_path)), "--ids", "fast")
+    assert time.monotonic() - t0 < 40
+    f = exp(results(out), "fast")["correctness"]
+    assert f["status"] == "fail" and "超时" in f["why"], f
+    # the rule itself
+    s = SS.Session(
+        C.load(cat),
+        X.Context(root=ROOT, out=tmp_path, gpu="", dry_run=False, fake_profile=None, inputs={}),
+        SIM._Journal(tmp_path / "j"),
+        budget_s=None,
+    )
+    e = s.cat.experiment("fast")
+    monkeypatch.setattr(SS, "TIMEOUT_MIN_S", 900.0)
+    assert s.run_timeout(e, "speed") == 120.0  # nothing finished yet: the catalog's
+    for i, w in enumerate((10.0, 20.0, 30.0)):
+        s.j.steps[f"speed:fast:{i}:A"] = {"ok": True, "experiment": "fast", "purpose": "speed", "wall_s": w}
+    s.cat.defaults["run_timeout_s"] = 7200
+    assert s.run_timeout(e, "speed") == 900.0  # 3 x 20 s, at least 15 minutes
+    for i in range(3, 9):
+        s.j.steps[f"speed:fast:{i}:A"] = {"ok": True, "experiment": "fast", "purpose": "speed", "wall_s": 600.0}
+    assert s.run_timeout(e, "speed") == 1800.0
+    assert s.run_timeout(e, "capture") == 7200.0  # captures have their own
+    s.budget_s = 100.0
+    assert s.run_timeout(e, "speed") <= 100.0 + SS.TIMEOUT_GRACE_S
+
+
+def test_a_series_stopped_before_its_planned_look_is_not_concluded(tmp_path):
+    """A row or a bisection node stopped between looks, or inside a round, by the budget or an interrupt, while more
+    runs could still decide it (wants_more), is not finished: the row's bisection waits and the node stays open, so the
+    page lists the bisection as unfinished instead of concluding from a look of two runs a side (which only screens).
+    Before, any series with 2 x repeats runs counted as complete."""
+    import random
+
+    for stop in (4, 5):  # speed steps done: between the first and second look, inside the second round
+        for seed in range(60):
+            rnd = random.Random(seed)
+
+            def run(key, e, side, env, rnd=rnd):
+                slow = 1.04 if side == "B" and "SIM_r0_0" in env else 1.0
+                return {"ok": True, "values": {"m": 1000 / slow * (1 + 0.01 * rnd.gauss(0, 1))}}
+
+            s = _two_switch_session(tmp_path / f"{stop}-{seed}", run, max_new_steps=2 + stop)
+            e = s.selected[0]
+            s.correctness(e)
+            try:
+                s.speed(e)
+            except SS.Interrupted:
+                pass
+            an = s.analyse(e)
+            pm = an["metrics"]["m"]
+            if an["runs"] == 4 and S.wants_more(pm, 2, s.plan()[-1]):
+                break
+        else:
+            raise AssertionError("no seed wants a second look")
+        assert an["partial_runs"] == stop - 4
+        assert not s.series_done(e, an)
+        assert B.trigger(s, e)[0] == "waiting"
+    # a node: the row measured to its end, the node {switch 0} stopped after its first look
+    for seed in range(200):
+        rnd = random.Random(seed)
+
+        def run(key, e, side, env, rnd=rnd):
+            slow = 1.04 if side == "B" and "SIM_r0_0" in env else 1.0
+            return {"ok": True, "values": {"m": 1000 / slow * (1 + 0.01 * rnd.gauss(0, 1))}}
+
+        s = _two_switch_session(tmp_path / f"node-{seed}", run)
+        e = s.selected[0]
+        s.correctness(e)
+        s.speed(e)
+        if B.trigger(s, e)[0] != "speed":
+            continue
+        s.max_new_steps = s.new_steps + 1 + 4  # the node's capture and its first look
+        try:
+            B.bisect(s, e, run=True)
+        except SS.Interrupted:
+            pass
+        n = B.node(e, e.profile_vars[:1])
+        an = s.analyse(n)
+        if an["runs"] == 4 and S.wants_more(an["metrics"]["m"], 2, s.plan()[-1]):
+            break
+    else:
+        raise AssertionError("no seed stops a node that wants a second look")
+    b = B.bisect(s, e, run=False)
+    assert b["state"] == "running" and b["steps"][0]["state"] == "pending", b
+    assert not b["culprits"] and not b["unexplained"], b
+    assert "还没有做完" in _bisect_text(s, b)
+
+
+def test_the_page_bounds_a_false_culprit_only_for_nodes_tested_at_the_share():
+    """Nodes of a row judged worse use at least the row's own level (Session.bisect_alpha): they share that row's
+    budget for a false "worse". So the 1 % bound of a false culprit holds only for the nodes tested at the share, and
+    only the combined 5 % holds for any session; the page must say so, as card.md does."""
+    from surogate_card.results_page import sections as SE
+
+    text = SE._rate_text({"family_alpha": 0.10, "bisect_share": 0.2})
+    assert "点错原因（误判一半更差）的概率不超过 1%" not in text, text
+    assert "只用这份 α 检验的那一半误判为更差（点错原因）的概率不超过 1%" in text, text
+    assert "共用这一行的那一份" in text and "不超过 5%" in text, text

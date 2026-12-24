@@ -368,7 +368,7 @@ def serve(args: list[str]) -> int:
                         {
                             "event": "request_done",
                             "result": {"completion_tokens": 128},
-                            "timings_seconds": {"total": total},
+                            "timings_seconds": {"total": total, "decode": 0.9 * total},
                             "speculative": {"drafted_tokens": 1000, "accepted_tokens": round(1000 * acc)},
                         }
                     )

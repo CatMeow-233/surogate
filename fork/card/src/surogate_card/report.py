@@ -90,6 +90,7 @@ def build(session, state: str) -> dict:
                     else {
                         "running": "会话还在进行",
                         "disk_full": "磁盘空间不够，会话停止",
+                        "card_lost": "卡没有响应，会话停止",
                         "budget": "时间预算用完",
                         "interrupted": "被中断",
                         "unfinished": "会话没有正常结束（进程被杀或崩溃）",
