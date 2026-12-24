@@ -1,18 +1,22 @@
 """Ledger topics T113, T114: resident quantized frozen base (roadmap train-native item 16); no GPU needed.
 
-SUROGATE_FORK_FROZEN_BASE_STORAGE=quantized_resident (T113) builds, at the first compile of a LoRA run on fp8-hybrid
-or the CUTLASS nvfp4 recipe (before the phase arenas are allocated; at the first forward when the weights are loaded
-later), the FP8 or NVFP4 images of every eligible frozen block weight with the
-executor's own cache code and frees the weight's BF16 storage; quantized_resident_lean (T114, fp8-hybrid only) keeps
-W^T images for square weights only and lets the dgrad of the others read the forward image, which the recipe
-transposes per call. Default bf16 is upstream (fork/docs/performance.md, "常驻的量化冻结 base").
+SUROGATE_FORK_FROZEN_BASE_STORAGE=quantized_resident (T113) keeps only the FP8 or NVFP4 images of every eligible
+frozen block weight of a LoRA run on fp8-hybrid or the CUTLASS nvfp4 recipe; quantized_resident_lean (T114,
+fp8-hybrid only) keeps W^T images for square weights only and lets the dgrad of the others read the forward image,
+which the recipe transposes per call. In the trainer's order of calls (the constructor compiles both graphs and
+allocates the phase arenas, Python imports afterwards) the parameter store creates the candidates without storage,
+the first compile gives the ineligible ones their storage before the arenas, and import_weights / init_weights write
+each released weight into one transient buffer from which the executor builds its images. Default bf16 is upstream
+(fork/docs/performance.md, "常驻的量化冻结 base").
 
 The host program fork/native/tests/host/frozen_base_check.cpp checks the decisions of
-surogate_fork/frozen_base_policy.h exhaustively and prints the byte arithmetic of the Qwen3 shapes. The pins below
-check that the upstream code the policy restates or relies on is still what it was: the recipes' entry conditions
-and image use, the call sites in matmul.cpp, graph_executor.cpp, graph_executor_weight_cache.cpp and
-dsl_model_weights.cpp, the parameter store's and the allocator's behaviour that makes a freed weight read as
-released, and the NVFP4 scale size formula. GPU behaviour (memory, speed, the card run) is unverified here.
+surogate_fork/frozen_base_policy.h exhaustively, drives a device ledger through the trainer's order of calls with
+those decisions (trainer_order) and prints the byte arithmetic of the Qwen3 shapes. The pins below check that the
+upstream code the policy restates or relies on is still what it was: the order of calls in py_train.cpp,
+dsl_model_execution.cpp and the Python trainers, the recipes' entry conditions and image use, the call sites in
+dsl_param_store.cpp, matmul.cpp, graph_executor.cpp, graph_executor_weight_cache.cpp and dsl_model_weights.cpp, the
+parameter store's and the allocator's behaviour that makes a freed weight read as released, and the NVFP4 scale
+size formula. GPU behaviour (memory, speed, the card run) is unverified here.
 """
 
 import os
@@ -46,6 +50,11 @@ EXEC_FWD = REPO / "csrc/src/runtime/executor/compiled_ops_execute_forward.cpp"
 EXEC_BWD = REPO / "csrc/src/runtime/executor/compiled_ops_execute_backward.cpp"
 FP4_QUANT = REPO / "csrc/src/recipes/nvfp4/kernels/quant_nvfp4_cutlass.cu"
 LEDGER = REPO / "fork/patches/ledger.toml"
+PY_TRAIN = REPO / "csrc/src/binding/py_train.cpp"
+MODEL_EXEC = REPO / "csrc/src/runtime/dsl/dsl_model_execution.cpp"
+TRAINERS = [REPO / p for p in ("surogate/train/trainer.py", "surogate/grpo/trainer.py", "surogate/dpo/trainer.py",
+                               "surogate/train/distributed.py")]
+PROBES = [REPO / "surogate/_fork/recompute_auto.py", REPO / "surogate/_fork/micro_batch_auto.py"]
 
 HOST_CHECK_NAMES = [
     "mode_parse",
@@ -61,6 +70,8 @@ HOST_CHECK_NAMES = [
     "first_step_peak",
     "bytes",
     "conversion_peak",
+    "compile_and_fill",
+    "trainer_order",
 ]
 
 
@@ -145,9 +156,61 @@ def test_the_8b_arithmetic_the_documentation_quotes(host_checks):
     assert "conversion peak +0.201 GB" in text
     # the first-step peak with the conversion before the arenas (the converted state) and after them (BF16 + arenas)
     assert "conversion before the arenas +5.80 GB, after them +11.28 GB" in text
+    # the trainer's order (construction defers, the compile releases, the import fills through one buffer)
+    assert (
+        "Qwen3-8B nvfp4 skip_last=4, arenas 11.20 GB (2048 tokens, recompute off), step extra 2.00 GB: upstream peak "
+        "36.53 GB; switch: construction 2.49 GB, after the compile 15.23 GB, import +7.09 GB (largest buffer 0.201 GB), "
+        "peak 24.18 GB, saving 12.35 GB"
+    ) in text
+    assert "Qwen3-8B fp8 lean, arenas 1.84 GB (B=2 x 2048, recompute on), step extra 2.00 GB: upstream peak 20.22 GB" in text
+    assert "peak 13.88 GB, saving 6.34 GB" in text
+    assert "import +13.99 GB (largest buffer 0.201 GB), peak 20.22 GB, saving -0.00 GB" in text
 
 
 # ===================================================================================== source pins
+def test_the_trainer_compiles_and_allocates_the_arenas_before_python_imports():
+    """The order trainer_order drives: the rank thread builds the model (its DslParamStore), then allocate_run_state,
+    which compiles both graphs (ensure_graphs_compiled -> compile_graphs, where the hook and the arena allocation
+    sit), and only then reports ready; Python calls import_weights / init_weights on the constructed trainer. So the
+    first compile never sees written weights (convert_point ReleaseBeforeFill)."""
+    loop = squash(definition(PY_TRAIN, r"void MultiGPUPyTrainer::main_loop\("))
+    create = "ctx.Model = modules::ModelFactory::create_lora_from_pretrained_config("
+    alloc = "ctx.Model->allocate_run_state(mOptions, comm, B, T, true);"
+    assert loop.index(create) < loop.index(alloc) < loop.index("mIsReady.fetch_add(1)")
+    assert "import_weights" not in loop[: loop.index("while (mIsRunning.load()) { if (auto work = fetch_work(ctx)")]
+    run_state = squash(definition(MODEL_EXEC, r"void DslModel::allocate_run_state\("))
+    assert run_state.index("mExecutor = std::make_unique<GraphExecutor>(") < run_state.index("exec->ensure_graphs_compiled(B, T);")
+    ensure = squash(definition(EXECUTOR_H, r"void ensure_graphs_compiled\(long B, long T\)"))
+    assert "compile_graphs(B, T);" in ensure
+    for path in TRAINERS:
+        text = path.read_text(encoding="utf-8")
+        assert "import_weights(" in text, path
+        # every trainer is built before its weights are imported
+        first_build = min(i for i in (text.find("SurogateTrainer("), text.find("_surogate.SurogateTrainer(")) if i >= 0)
+        assert first_build < text.index(".import_weights("), path
+    for path in PROBES:  # T93 and T100: constructed probes, weights from init_weights
+        text = path.read_text(encoding="utf-8")
+        assert ".init_weights()" in text and "import_weights(" not in text.replace("``import``", ""), path
+
+
+def test_the_store_defers_the_candidates_at_construction():
+    ctor = squash(definition(PARAM_STORE, r"DslParamStore::DslParamStore\("))
+    assert (
+        "if (entry.external || entry.managed_by_weight_manager || entry.storage_alias) { entry.tensor = "
+        "Tensor::empty(dtype, shape); } else if (!surogate_fork::frozen_base::defer_storage(name, dtype, shape, "
+        "freeze_base, entry.tensor)) { entry.tensor = mAllocator->allocate(dtype, name.c_str(), "
+        "EAllocationType::ON_DEVICE, shape); }"
+    ) in ctor
+    assert ctor.index("const bool freeze_base = lora_config && lora_config->enabled();") < ctor.index("defer_storage(")
+    runtime = squash(definition(RUNTIME, r"bool defer_storage\("))
+    assert "if (mode() == Mode::Bf16 || !frozen_base) return false;" in runtime
+    assert "deferred_at_construction(mode(), frozen_base, true, dtype == ETensorDType::BF16," in runtime
+    assert "out = Tensor::empty(dtype, shape);" in runtime
+    # nothing between construction and the first compile reads a parameter's bytes: the compile reads shapes only
+    exe = EXECUTOR.read_text(encoding="utf-8")
+    assert "mWeights.get(" not in exe and "mWeights.template_tensor(ref.name)" in exe
+
+
 def test_fp8_recipe_entry_and_image_use():
     fwd = squash(definition(FP8_RECIPE, r"void FP8HybridRecipe::forward_matmul\("))
     assert (
@@ -267,6 +330,11 @@ def test_graph_executor_hooks():
         "void fork_frozen_base_convert_at_compile(); void fork_frozen_base_convert(bool in_capture); "
         "bool mForkFrozenBaseDone = false;"
     ) in header
+    public = header[header.index("class GraphExecutor final") : header.index("private: void init(const GraphExecutorOptions& options);")]
+    assert (
+        "bool fork_frozen_base_converted() const; "
+        "bool fork_frozen_base_fill(const std::string& name, Tensor& bf16, std::size_t* new_image_bytes);"
+    ) in public
 
 
 def test_the_conversion_runs_before_the_phase_arenas_are_allocated():
@@ -287,7 +355,7 @@ def test_the_conversion_runs_before_the_phase_arenas_are_allocated():
         "fb::convert_point( true, mCompiledForward && mCompiledBackward, mPhaseArenas.allocated, "
         "mWeights.contents_valid());"
     ) in at
-    assert "if (at != fb::ConvertPoint::AtCompile) {" in at
+    assert "if (at != fb::ConvertPoint::AtCompile && at != fb::ConvertPoint::ReleaseBeforeFill) return;" in at
     assert at.index("cudaStreamIsCapturing(mRunState.MainStream, &status)") < at.index("fork_frozen_base_convert(capturing);")
     # the store's flag is the one import_weights / init_weights set (mark_contents_valid), read as is
     store_h = squash(PARAM_STORE_H.read_text(encoding="utf-8"))
@@ -326,12 +394,33 @@ def test_the_runtime_glue_uses_the_policy_functions():
     assert "fb::tally(consumers[n], fb::consumer_of_input(f, k));" in conv
     assert "fb::tally(consumers[ref.name], fb::consumer_of_output(f));" in conv
     assert "w.consumers = it->second.count; w.consumers_ok = it->second.ok;" in conv
-    # the images are on `stream`: the free waits for them
-    assert (
-        "CUDA_CHECK(cudaStreamSynchronize(stream)); released_bytes += t.bytes(); image_bytes += new_bytes; "
-        "mRunState.Allocator->free(t);"
-    ) in conv
-    assert conv.index("get_fp4_cached_weight_transposed(name, t, stream)") < conv.index("CUDA_CHECK(cudaStreamSynchronize(stream));")
+    assert "switch (fb::compile_action(why == nullptr, has_storage, written)) {" in conv
+    assert "w.own_allocation = !has_storage || !(arena_lo && p >= arena_lo && p < arena_hi);" in conv
+    # written weights: the images first (fork_frozen_base_fill synchronizes), then the free
+    build = conv[conv.index("case fb::CompileAction::BuildAndFree:") : conv.index("case fb::CompileAction::Free:")]
+    assert build.index("if (!fork_frozen_base_fill(name, t, &image_bytes)) {") < build.index("mRunState.Allocator->free(t);")
+    alloc = conv[conv.index("case fb::CompileAction::Keep:") : conv.index("case fb::CompileAction::BuildAndFree:")]
+    assert "t = mRunState.Allocator->allocate(t.DType, name.c_str(), EAllocationType::ON_DEVICE, shape);" in alloc
+    fill = squash(definition(RUNTIME, r"bool GraphExecutor::fork_frozen_base_fill\("))
+    assert fill.index("reset();") < fill.index("get_fp8_cached_weight(name, bf16, stream)")
+    assert fill.index("get_fp4_cached_weight_transposed(name, bf16, stream)") < fill.index("CUDA_CHECK(cudaStreamSynchronize(stream));")
+    assert "} catch (...) { reset(); throw; }" in fill
+    # the Filler: one buffer at a time, written on its stream, freed only after the images exist
+    complete = squash(definition(RUNTIME, r"void Filler::complete\("))
+    assert complete.index("CUDA_CHECK(cudaStreamSynchronize(mStream));") < complete.index(
+        "mExecutor->fork_frozen_base_fill(name, mBuffer, &mImageBytes);"
+    ) < complete.index("mAllocator.free(mBuffer);")
+    target = squash(definition(RUNTIME, r"Tensor& Filler::target\("))
+    assert target.startswith("Tensor& Filler::target(const std::string& name, Tensor& param) { complete();")
+    assert "switch (fill_target( true, converted)) {" in target
+    # a forward before a complete fill throws instead of letting a priming loop read a weight without storage
+    assert "if (fb::mode() != fb::Mode::Bf16 && fb::fill_pending(mWeights)) {" in conv
+    assert "fb::set_unfilled(mWeights, n_unwritten > 0);" in conv
+    assert "set_unfilled(mStore, false);" in squash(definition(RUNTIME, r"void Filler::finish\("))
+    assert "set_unfilled(mStore, true);" in target
+    assert "if (mBuffer.Data) { try { mAllocator.free(mBuffer); } catch (...) { } }" in squash(
+        definition(RUNTIME, r"Filler::~Filler\(")
+    )
 
 
 def test_weight_cache_hooks_and_the_priming_the_conversion_relies_on():
@@ -352,6 +441,13 @@ def test_weight_cache_hooks_and_the_priming_the_conversion_relies_on():
 
 def test_model_weight_hooks():
     init = squash(definition(MODEL_WEIGHTS, r"void DslModel::init_weights\("))
+    assert (
+        "Tensor& param = fork_fill.target(name, use_weight_manager ? mWeightManager->get_master(name) : "
+        "mParams->get(name));"
+    ) in init
+    assert init.index("fork_fill.target(name,") < init.index("fill(param, [&](Tensor& t) { fill_normal(")
+    assert init.index("++subseq; }") < init.index('fork_fill.finish("init_weights");') < init.index("if (lora_enabled())")
+    assert "*mParams, dynamic_cast<GraphExecutor*>(mExecutor.get()), *mAllocator, nullptr);" in init
     assert init.index("surogate_fork::frozen_base::before_fill(*mParams, nullptr, false, mAdapterPath);") < init.index(
         "mParams->mark_contents_valid();"
     )
@@ -359,6 +455,15 @@ def test_model_weight_hooks():
     assert imp.index("surogate_fork::frozen_base::before_fill(*mParams, &file_name, allow_cast, mAdapterPath);") < imp.index(
         "mParams->mark_contents_valid();"
     )
+    assert (
+        "Tensor& param = fork_fill.target(name, mWeightManager ? mWeightManager->get_master(name) : mParams->get(name));"
+    ) in imp
+    assert "*mParams, dynamic_cast<GraphExecutor*>(mExecutor.get()), *mAllocator, adapter_stream);" in imp
+    assert imp.index("cudaStream_t adapter_stream =") < imp.index("surogate_fork::frozen_base::Filler fork_fill(")
+    # the loader, the adapter merge and the gate-first swap write the target, then the next target() builds images
+    assert imp.index("fork_fill.target(name,") < imp.index("loader.load_param(name, param, allow_cast,")
+    assert imp.index("adapter_merger->apply(name, param, adapter_stream);") < imp.index('fork_fill.finish("import_weights");')
+    assert imp.index('fork_fill.finish("import_weights");') < imp.index("loader.resolve_tied_params(")
     # the reload repeats import's per-parameter steps: the loader with the import mapping, then the adapter merge
     assert "DslWeightLoader loader(reader, mHfMapping, *mConfig, *mAllocator, shard_config, moe_config);" in imp
     assert "adapter_merger->apply(name, param, adapter_stream);" in imp

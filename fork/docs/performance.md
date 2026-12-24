@@ -2558,18 +2558,24 @@ R26 的设想：rollout 期间训练器不需要它的激活、重计算、工�
 
 | 值 | topic | 做法 | 结果 |
 |---|---|---|---|
-| `quantized_resident` | T113 | 第一次编译时（前向与反向图编译之后、激活 arena 分配之前；见下面的“转换的时机”）给每个合格的冻结块权重建好它的图像（FP8：前向 (N,K) 与 W^T (K,N)；NVFP4：前向与 W^T），用执行器自己的 `get_fp8_cached_weight(_transposed)` / `get_fp4_cached_weight(_transposed)`，同步 stream 后释放它的 BF16 存储 | 与上游两份缓存都建好时逐位相同（GEMM 读同一份图像）；上游 Auto 一份不建的地方，按 T34/T35 的等价关系与现场量化逐位相同 |
+| `quantized_resident` | T113 | 每个合格的冻结块权重只留它的图像（FP8：前向 (N,K) 与 W^T (K,N)；NVFP4：前向与 W^T），由执行器自己的 `get_fp8_cached_weight(_transposed)` / `get_fp4_cached_weight(_transposed)` 建；它的 BF16 存储不与激活 arena 同时在卡上（见下面的“存储在哪一步、在哪里”） | 与上游两份缓存都建好时逐位相同（GEMM 读同一份图像）；上游 Auto 一份不建的地方，按 T34/T35 的等价关系与现场量化逐位相同 |
 | `quantized_resident_lean` | T114 | 同上，但只给方阵权重建 W^T；其他权重的 dgrad 读前向图像，由 `FP8HybridRecipe::backward_matmul` 每次转置（T35 用的那条查找，这些权重不设 `SUROGATE_FORK_FP8_CACHE_TIERS` 也走）。只用于 fp8-hybrid | 逐位相同（T35 的等价关系；方阵权重保留 W^T，因为 recipe 会把它的前向图像当作 W^T 而不转置） |
 
-代码：`fork/native/include/surogate_fork/frozen_base_policy.h`（全部决定，纯 C++）、`fork/native/include/surogate_fork/frozen_base_storage.h` 与 `fork/native/src/frozen_base_storage.cpp`（`GraphExecutor::fork_frozen_base_convert`、守卫与导出时的重读）。上游文件只有调用点：`graph_executor.cpp`（参数不进持久 arena、第一次编译时在分配 arena 之前转换，权重那时还没导入的话在第一次前向时转换）、`graph_executor.h`（成员声明）、`dsl_param_store.h`（读出 store 已有的“内容已写入”标志）、`graph_executor_weight_cache.cpp`（FP8 priming 循环跳过已释放的权重）、`matmul.cpp`（守卫与 T114 的条件）、`dsl_model_weights.cpp`（导入、初始化、导出、GRPO 共享 base）、`fp8_hybrid_recipe.cpp`（T36 守卫的报错文字加上这个开关）。
+代码：`fork/native/include/surogate_fork/frozen_base_policy.h`（全部决定，纯 C++）、`fork/native/include/surogate_fork/frozen_base_storage.h` 与 `fork/native/src/frozen_base_storage.cpp`（`defer_storage`、`GraphExecutor::fork_frozen_base_convert`、`fork_frozen_base_fill`、`Filler`、守卫与导出时的重读）。上游文件只有调用点：`dsl_param_store.cpp`（构造时不给候选权重存储）、`graph_executor.cpp`（参数不进持久 arena、第一次编译时在分配 arena 之前转换、第一次前向时的后备）、`graph_executor.h`（成员声明）、`dsl_param_store.h`（读出 store 已有的“内容已写入”标志）、`graph_executor_weight_cache.cpp`（FP8 priming 循环跳过已释放的权重）、`matmul.cpp`（守卫与 T114 的条件）、`dsl_model_weights.cpp`（导入与初始化经过 `Filler`、导出、GRPO 共享 base）、`fp8_hybrid_recipe.cpp`（T36 守卫的报错文字加上这个开关）。
 
-路线图写的“直接在原地读 stream_fp8/stream_fp4 的 blob”没有做：`cudaMalloc` 的分配不能缩小，持久 arena 里的一个参数也不能单独释放，所以把 blob 写进 BF16 存储省不下显存；图像就是执行器原有的缓存条目。为了能逐个释放，开关打开时参数保留 `DslParamStore` 构造时各自的分配，不再搬进持久 arena 的 base 区（`base_persistent_bytes` 为 0，跳过参数的 rebind；weight manager、LoRA 与 extras 的区不变）。顺带：参数的 rebind 在 base 区为 0 时仍会把偏移落在 arena 之内的参数拷进 LoRA 区所在的位置（QLoRA 的配置就是这样），开关打开时这一步不执行。
+路线图写的“直接在原地读 stream_fp8/stream_fp4 的 blob”没有做：`cudaMalloc` 的分配不能缩小，持久 arena 里的一个参数也不能单独释放，所以把 blob 写进 BF16 存储省不下显存；图像就是执行器原有的缓存条目。为了能逐个释放，开关打开时参数各自分配（候选权重在构造时没有分配，见下一节），不再搬进持久 arena 的 base 区（`base_persistent_bytes` 为 0，跳过参数的 rebind；weight manager、LoRA 与 extras 的区不变）。顺带：参数的 rebind 在 base 区为 0 时仍会把偏移落在 arena 之内的参数拷进 LoRA 区所在的位置（QLoRA 的配置就是这样），开关打开时这一步不执行。
 
-### 转换的时机
+### 存储在哪一步、在哪里
 
-第一次编译（`compile_graphs`，训练器第一次前向或反向时惰性进行）先编译前向与反向图，再按图分配激活 arena（`persistent_activation`、`fwd_stack`、`bwd_stack`、`save_for_bwd`、`unified_stack`，`recompute: false` 时含全部保存的激活）。转换放在这两步之间（`GraphExecutor::fork_frozen_base_convert_at_compile`）：图已编译，消费者扫描可以做；没有捕获；arena 随后分配进 BF16 让出的显存。所以第一步的峰值就是转换后的状态，不会同时持有 BF16 base 与 arena。条件是参数那时已有内容（`import_weights` 或 `init_weights` 已执行，store 的 `mark_contents_valid` 标志）；`frozen_base_policy.h` 的 `convert_point` 决定，主机检查 `convert_point` 穷举。
+训练器的调用顺序（`py_train.cpp` 的 `main_loop`）：先建模型与它的 `DslParamStore`，再 `allocate_run_state`，其中 `ensure_graphs_compiled` 编译前向与反向图并分配激活 arena（`persistent_activation`、`fwd_stack`、`bwd_stack`、`save_for_bwd`、`unified_stack`，`recompute: false` 时含全部保存的激活）；构造函数返回之后 Python 才调用 `import_weights`（`surogate/train/trainer.py`、GRPO、DPO、多机路径）或 `init_weights`（T93、T100 的探测训练器）。所以第一次编译时权重总是还没写入。上游自己也按这个顺序：`release_storage_for_persistent_arena` 在编译时释放参数的存储，再分配包含它们的 arena。开关打开时：
 
-权重在第一次编译之后才写入时（例如先调用了强制编译的布局调试接口），转换退到第一次前向（stderr 先写一行说明），这时 arena 已经在 BF16 旁边：第一步的峰值是 BF16 base 加 arena 加转换的瞬时量，下面“显存”一节的峰值数字不成立。`[fork frozen base]` 一行写出是哪一种（`at the first compile, before the arenas` 或 `at the first forward, beside the arenas`）。主机检查 `first_step_peak` 用 8B nvfp4（skip 4）、2048 token 不重算的 11.2 GB arena 算两种顺序：相对于转换前的状态，先转换的峰值是 +5.80 GB（转换后少 5.40 GB 再加 arena），先 arena 是 +11.28 GB。
+1. 构造：store 不给候选权重存储（`defer_storage`；`frozen_base_policy.h` 的 `deferred_at_construction`：LoRA 冻结、本地、rank 2 的 BF16 块内矩阵权重，不是 router gate、不是 shared expert）。候选是合格权重的超集（是否合格要看编译后的图），主机检查穷举验证每个合格权重都是候选。
+2. 第一次编译，两张图编译之后、arena 分配之前（`fork_frozen_base_convert_at_compile`，`convert_point` 为 `ReleaseBeforeFill`）：按图判定每个权重（`compile_action`）；不合格的候选（skip_quant 的层、有专家的模型的 QKV、没有被量化 GEMM 读到的）这时拿到存储，合格的保持没有存储。随后分配 arena。卡上从构造起就没有合格权重的 BF16。
+3. 导入或初始化（`Filler`）：每个已释放的权重先写进一个临时 BF16 缓冲（导入用原来的 loader 与叠加 adapter 的合并，初始化用原来的填充 kernel），同步写入的 stream，再由 `GraphExecutor::fork_frozen_base_fill` 从缓冲建图像、同步，然后释放缓冲。同一时间只有一个缓冲。缓存代码拒绝某个图像时（它自己的形状规则），缓冲直接成为这个权重的 BF16 存储，不再释放。结束时打印一行 `[fork frozen base] import_weights: images of N released weights built from one transient BF16 buffer at a time (largest X MiB, …)`。
+
+其他顺序：权重在第一次编译之前就写入时（训练器之外的用法），`Filler` 让候选拿回存储写入，第一次编译时从 BF16 建图像再释放（`AtCompile`），仍在 arena 之前。只有编译时的 hook 没有转换时才退到第一次前向（`AtFirstForward`，arena 已在 BF16 旁边），训练器的顺序里不会发生。`[fork frozen base]` 一行写出是哪一种（`at the first compile, before the arenas` 或 `at the first forward, beside the arenas`），编译时那一行还写出其中有多少个“not yet written”。
+
+导入本身的峰值（按代码算，`frozen_base_check` 的 `trainer_order` 用调用顺序驱动的显存账目，未测量）：设备上最多是转换后的状态加一个权重的缓冲与它的图像，8B 最大的缓冲是 gate+up 的 0.20 GB（192 MiB）；loader 自己的临时张量（转置、类型转换）与上游相同。主机内存与上游相同：同样的 loader 调用、同样一次一个张量，缓冲在设备上。导入中途失败时：缓冲由 `Filler` 的析构释放，已建的图像留着，后面的权重仍没有存储也没有图像；store 记着这次写入没有完成，之后的前向在 `execute_forward` 的 hook 处抛出（第一次编译之后、写入之前的前向也一样），不会让 priming 去量化没有存储的权重；再导入一次会把全部图像重建一遍（`fork_frozen_base_fill` 先把条目标为未初始化，写进原来的缓冲，捕获的图里的指针不变），不会重复分配。
 
 ### 合格的权重
 
@@ -2589,13 +2595,14 @@ R26 的设想：rollout 期间训练器不需要它的激活、重计算、工�
 | `prime_fp4_weight_cache`、`prefetch_layer_weights`、执行器反向入口的 W^T priming | 图像已初始化，直接返回，不读权重 |
 | T34 的 amax 存储（第一次 eager 访问时从 BF16 算 amax） | 缓存命中时不准备（`decide_forward` / `decide_dgrad`）；T114 的 dgrad 在 T34 之前拿到前向图像 |
 | T36、T37（QLoRA） | QLoRA 被拒绝，组合不存在 |
-| `import_weights`、`init_weights` 再次写入 | `before_fill`：释放之后抛出；同时记下 base 来自哪个文件 |
+| `import_weights`、`init_weights` | 经过 `Filler`：已释放的权重写进临时缓冲，从它建图像（再次写入时重建）；`before_fill` 记下 base 来自哪个文件 |
 | `export_weights` | 逐个参数从导入时的文件重读（导入的 loader 与叠加 adapter 的合并），写完即释放；权重来自 `init_weights` 时抛出 |
-| GRPO 的进程内共享 base（`shared_base_weights`，服务读训练器的 BF16） | 开关不是 bf16 时一律抛出（转换之前也是：服务会留着之后被释放的指针） |
-| LoRA checkpoint、LoRA 合并、优化器 | 不读：checkpoint 只有 adapter，`surogate/utils/adapter_merge.py` 从磁盘读 base，优化器只碰可训练参数 |
+| GRPO 的进程内共享 base（`shared_base_weights`，服务读训练器的 BF16） | 开关不是 bf16 时一律抛出（合格权重从 store 构造起就没有 BF16） |
+| LoRA checkpoint 的保存与加载、续训、`import_adapter`/`export_adapter`、LoRA 合并、优化器 | 不读：checkpoint 只有 adapter（续训先 `import_weights` 再加载 adapter 与优化器状态），`surogate/utils/adapter_merge.py` 从磁盘读 base，优化器只碰可训练参数；全量模型的 checkpoint（`write_safetensors(model.weights())`）只在非 LoRA 时写，开关拒绝非 LoRA |
+| Python 读权重的接口 | 读 base 的只有 `get_shared_base_weights`（拒绝）；`get_lora_weights` 读 adapter；调试用的权重读出跳过空指针 |
 | 调试用的 watch tensor、dispatch-PP 的权重读出 | 跳过空指针（调试）；dispatch-PP 有 weight manager，被拒绝 |
 
-拒绝（转换时，即第一次编译或第一次前向，抛出 `std::invalid_argument`，提示不设或设 bf16）：没有 LoRA、QLoRA、有 weight manager（`offload_master`、`cpu_training`、分片权重、master 与模型 dtype 不同）、配方不是 fp8-hybrid 或 CUTLASS 的 nvfp4、`fp8_weight_cache: off`、`SUROGATE_DISABLE_FP4_WEIGHT_CACHE_T`、tiled MLP、转换会落在捕获之中（权重在第一次编译之后才导入、第一次前向又被捕获，`SUROGATE_DSL_GRAPH_SKIP_WARMUP`）、T114 用于 nvfp4。权重在第一次编译之前导入时（训练器的正常顺序），第一次前向被捕获也没关系：图像已在，priming 不再分配。
+拒绝（转换时，训练器的顺序里就是第一次编译，即训练器构造时，抛出 `std::invalid_argument`，提示不设或设 bf16）：没有 LoRA、QLoRA、有 weight manager（`offload_master`、`cpu_training`、分片权重、master 与模型 dtype 不同）、配方不是 fp8-hybrid 或 CUTLASS 的 nvfp4、`fp8_weight_cache: off`、`SUROGATE_DISABLE_FP4_WEIGHT_CACHE_T`、tiled MLP、转换会落在捕获之中（只在编译时的 hook 没有转换、第一次前向又被捕获时）、T114 用于 nvfp4。训练器的顺序里转换在编译时、图像在导入时建好，第一次前向被捕获也没关系（`SUROGATE_DSL_GRAPH_SKIP_WARMUP` 不再被拒绝）：priming 跳过已释放的权重，不再分配。
 
 ### 显存（按代码计算，未测量）
 
@@ -2608,21 +2615,23 @@ R26 的设想：rollout 期间训练器不需要它的激活、重计算、工�
 | nvfp4（`qwen3-lora-fp4.yaml`，skip 最后 4 层） | BF16 13.89 + 图像 6.95 GB | 图像 6.95 + 保留的 BF16 1.54 GB，少 12.35 GB | 拒绝 |
 | nvfp4，不 skip | 13.89 + 7.81 GB | 7.81 GB，少 13.89 GB | 拒绝 |
 
-转换逐个权重进行：先建这个权重的图像，再释放它的 BF16，所以卡上最多比开始时多一个权重的图像（8B fp8：gate+up 的两份 FP8 图像 0.20 GB）。转换在激活 arena 分配之前（见“转换的时机”），表中“少”的部分因此也是第一步显存峰值的减少；上游在第一次前向之后才建的 NVFP4 图像与 T113 的图像一样大，所以 nvfp4 的峰值少的就是表中的数。参数各自分配（不进 arena）多出的分配粒度没有算进去，卡上看 `[fork frozen base]` 一行的 device free 前后之差。
+合格权重的 BF16 从 store 构造起就不在卡上，导入时一次只有一个临时缓冲（见“存储在哪一步、在哪里”），所以表中“少”的部分也是第一步显存峰值的减少；第一步自己的分配（优化器状态、工作区）小于最大的缓冲（8B 0.20 GB）时，少的量再减去两者之差。上游在第一次前向才建的 NVFP4 图像与 T113 的图像一样大，所以 nvfp4 的峰值少的就是表中的数。`trainer_order` 的算术（Qwen3-8B，arena 与第一步的分配是假设值）：nvfp4 skip 4、arena 11.2 GB、第一步另 2 GB：上游 16.38 + 11.2 + 6.95 + 2 = 36.53 GB，开关 2.49（构造）→ 15.23（编译后：embedding/head 2.49、保留的 BF16 1.54、arena 11.2）→ 22.18（导入后）→ 24.18 GB，少 12.35 GB；导入时最多比编译后多 7.09 GB（6.95 的图像加一个缓冲的瞬时量）。fp8 lean、arena 1.84 GB（B=2 × 2048，重计算）、第一步另 2 GB：上游 20.22 GB，T114 13.88 GB，少 6.34 GB；T113 fp8 两边都是 20.22 GB。参数各自分配（不进 arena）多出的分配粒度没有算进去，卡上看两行 `[fork frozen base]` 的 device free 前后之差。
 
 32 GiB（34.36 GB）的卡上 8B 因此能做什么（估计，算术如下，未在卡上运行）：路线图 #6 给出 8B 关掉重计算时保存的激活约 22.4 GB / 4096 token，即约 5.47 MB/token；T93 的余量是 2 GiB（2.15 GB）。记其他占用（LoRA 权重、梯度与优化器状态、cuBLAS 工作区、LM head 分块、stack）为 O（未知，估计 1–3 GB）。
 
-- nvfp4，micro-batch 2048 token、`recompute: false`：上游 23.33 + 11.2 = 34.5 GB，加 O 和余量放不下（上游先分配 arena，第一次前向 priming NVFP4 图像时超出）；T113 10.98 + 11.2 = 22.2 GB，加 O 与余量约 25–27 GB，放得下。这里用的是转换后的状态，成立的前提是转换在 arena 分配之前（第一次编译时，权重已导入）；退到第一次前向时第一步要放下 BF16 的 16.38 GB（块权重 13.89 加 embedding/head 2.49）加 arena，能不重算的 token 数只有约 (34.36 − 2.15 − 16.38 − O) / 5.47 MB ≈ 2350–2710。关掉重计算每 token 少约 31% 的 MAC（7.0G / 22.3G，路线图 #6），GEMM 受限时的上界约 1.45 倍，实际收益待测（`T113-fp4-8b-recompute`）。在 4096 token 上 T113 是 10.98 + 22.4 = 33.4 GB，仍放不下。T113 下不重算能放的 token 数约 (34.36 − 2.15 − 10.98 − O) / 5.47 MB ≈ 3300–3700。
-- fp8-hybrid：T113 不改常驻显存，换来两份 FP8 缓存（每 micro-step 少约 118 GB 的现场量化流量，按 1.79 TB/s 约 66 ms；路线图估计 −79 ms）。T114 再让出 6.34 GB，代价是非方阵权重每次 dgrad 一次转置：读 1 B、写 1 B，约 12.7 GB、约 7 ms 每 micro-step。
+- nvfp4，micro-batch 2048 token、`recompute: false`：上游 23.33 + 11.2 = 34.5 GB，加 O 和余量放不下（上游先分配 arena，第一次前向 priming NVFP4 图像时超出）；T113 10.98 + 11.2 = 22.2 GB，加 O 与余量约 25–27 GB，放得下。这里用的是转换后的状态：合格权重的 BF16 从构造起就不在卡上，arena 分配时只有 embedding/head 与保留的 BF16（见上面的 `trainer_order`）；导入时多出的只是一个 0.20 GB 的缓冲。关掉重计算每 token 少约 31% 的 MAC（7.0G / 22.3G，路线图 #6），GEMM 受限时的上界约 1.45 倍，实际收益待测（`T113-fp4-8b-recompute`）。在 4096 token 上 T113 是 10.98 + 22.4 = 33.4 GB，仍放不下。T113 下不重算能放的 token 数约 (34.36 − 2.15 − 10.98 − O) / 5.47 MB ≈ 3300–3700。
+- fp8-hybrid：T113 不改常驻显存，换来两份 FP8 缓存（每 micro-step 少约 118 GB 的现场量化流量，按 1.79 TB/s 约 66 ms；路线图估计 −79 ms）。T114 再让出 6.34 GB（arena 分配时就不在卡上，可以用来放激活），代价是非方阵权重每次 dgrad 一次转置：读 1 B、写 1 B，约 12.7 GB、约 7 ms 每 micro-step。
 - `recompute: true` 时腾出的显存可以放更大的 micro-batch（每 token 约 0.45 MB：36 层的残差 295 KB 加一层的重放工作集，估计），但 4096 行时 GEMM 已经是很多个 wave（gate+up 在 128×128 的 tile 下 6144 个 tile / 170 个 SM ≈ 36 个 wave），更大的 micro-batch 只能摊薄每个 micro-step 的固定开销；显存更该用在关掉重计算或 FP8 缓存上。
 
 ### 与已有开关的组合
 
 - T34、T35：被释放的权重的图像已在，两者在这些权重上不做事；T35 的计划只给保留 BF16 的权重排图像。结果仍逐位相同。T114 用 T35 的前向图像查找，不需要设 T35。
 - T36、T37：只作用于 QLoRA，T113 拒绝 QLoRA，组合不存在。
-- T93（`recompute: auto`）：探测训练器也会转换（它的权重来自 `init_weights`，不导出）。fp8-hybrid 的 LoRA 在 `fp8_weight_cache: auto` 时 T93 不探测；T113 下图像不再取决于空闲显存，设 `fp8_weight_cache: on` 就能探测。
-- T100（自动最大 micro-batch）：释放发生在第一次编译、arena 分配之前；在那之前（训练器构造后、第一次编译前）读到的空闲显存还没有算上释放的部分，估计时要加上 `frozen_base_policy.h` 按形状算出的释放量（`image_bytes` 与 `bf16_bytes`），或按第一步之后的空闲显存决定。
-- T94 与 GRPO 的共享 base：T113 拒绝。T20 与 `SUROGATE_DSL_GRAPH_SKIP_WARMUP`：转换在第一次编译时，不在捕获里；只有权重在编译之后才导入、转换退到被捕获的第一次前向时才拒绝。
+- T93（`recompute: auto`）：探测训练器也按同样的顺序（构造时不给存储，编译时释放，`init_weights` 经缓冲建图像；它的权重不导出），所以它步后读到的空闲显存就是开关下的状态，真正的训练器导入时只比它多一个 0.20 GB 的缓冲、且在第一步的分配之前。fp8-hybrid 的 LoRA 在 `fp8_weight_cache: auto` 时 T93 不探测；T113 下图像不再取决于空闲显存，设 `fp8_weight_cache: on` 就能探测。T93/T100 设的 `SUROGATE_FORK_FP8_CACHE_STRICT`（T35，评估的捕获只按决定 priming）对已释放的权重不起作用：它们的图像总是在，priming 循环跳过它们。
+- T100（自动最大 micro-batch）：每个候选都是一个新构造的探测训练器，`init_weights` 之后跑几步再读空闲显存；构造时就不给合格权重存储、编译在构造之内，所以读数已经是开关下的状态，不需要另外加上释放量。
+- T94 与 GRPO 的共享 base：T113 拒绝。T20 与 `SUROGATE_DSL_GRAPH_SKIP_WARMUP`：释放在第一次编译时、图像在导入时，都不在捕获里；第一次前向的 hook 已经无事可做，被捕获也不拒绝。
+- 同一进程里的第二个训练器（T93/T100 的探测之后的真正训练器、DPO 的两个模型）：每个 store 与执行器各自走一遍；导出用的来源按 store 的地址记录，每次写入覆盖。
+- tied head、MoE：tied 的 lm_head 是 embedding 的存储，不是候选；routed experts 是 rank 3，不是候选；有专家的模型的 QKV 是候选但不合格，编译时拿到存储。
 - 多卡 DDP：每张卡各自转换。`cpu_training` 与 offload：有 weight manager，拒绝（那里已有 `stream_fp8`/`stream_fp4` 与 `SUROGATE_RESIDENT_LAYERS`）。
 
 ### 为什么默认关闭
@@ -2647,13 +2656,13 @@ grep -h "fork frozen base\|fp8 weight cache\|FP4 cache\] Primed\|released the BF
 读什么、什么结果算确认：
 
 - 结果：每组前 100 步（含评估）的 loss 与梯度范数与基线逐位相同。没有 `released the BF16 copy of` 的报错（有则说明表中漏了一个读取者：记下报错里的读取者与权重，回退 bf16）。
-- `[fork frozen base] <模式> at the first compile, before the arenas: released N BF16 weights (X MiB), new images Y MiB; kept BF16: …; device free A -> B MiB`（写 `at the first forward, beside the arenas` 时转换晚于 arena，峰值的判据不适用）：8B fp8 的 N 是 144、X 约 13246 MiB；nvfp4（skip 4）的 N 是 128、X 约 11778 MiB；B − A 应约为 X − Y。
+- `[fork frozen base] <模式> at the first compile, before the arenas: released N BF16 weights (X MiB), N of them not yet written (…), new images 0 MiB; kept BF16: … (K given their storage now, Z MiB), …`（写 `at the first forward, beside the arenas` 时转换晚于 arena，峰值的判据不适用）：8B fp8 的 N 是 144、X 约 13246 MiB、K 是 0；nvfp4（skip 4）的 N 是 128、X 约 11778 MiB、K 是 16、Z 约 1472 MiB。随后一行 `[fork frozen base] import_weights: images of N released weights built from one transient BF16 buffer at a time (largest 192 MiB, …), new images Y MiB; …; device free A -> B MiB`：A − B 应约为 Y（8B fp8 约 13246 MiB，lean 约 7200 MiB，nvfp4 skip 4 约 6630 MiB）。
 - 显存峰值（`debug_memory_breakdown: true` 或 nvidia-smi）：nvfp4 至少少 11000 MiB；T114 至少少 5500 MiB；T113 fp8 在 ±1 GiB 内。
 - 速度：T113 fp8 每 micro-step 至少 −50 ms（估计 −66 到 −79 ms），nsys 中 `reduce_abs_max_kernel<bf16>`、权重的 `quantize_with_abs_max_kernel` 与权重大小的 `transpose_kernel` 降到约 0；T114 比 T113 慢约 7 ms/micro-step（多出的 `transpose_kernel`）；nvfp4 的 tok/s 在 ±1% 内。
 - 导出：一个短的 fp8 运行（`max_steps: 2`）后调用 `trainer.export_model(<dir>)`，与 bf16 设置下导出的 `model.safetensors` 逐字节比较：应相同（重读的是同一个文件、同样合并了叠加的 adapter）。
 - 新近可行：`T113-fp4-8b-norecompute` 中上游一侧按算术应显存不足，T113 一侧跑完。
 
-本机（无 GPU）做过的：受影响的翻译单元（`matmul.cpp`、`graph_executor.cpp`、`graph_executor_weight_cache.cpp`、`dsl_model_weights.cpp`、`fp8_hybrid_recipe.cpp` 与 `frozen_base_storage.cpp`）按 `surogate-common` 的编译参数（g++ 13，`-std=gnu++20 -fopenmp`）编译通过、没有新的警告（`-Wall -Wextra`），新增的调用都能在 `frozen_base_storage.o` 中找到定义；`fork/patches/tests/native/test_frozen_base_storage.py` 通过（主机检查 13 项，决定表有限处穷举，包括调用点读出的事实（`serve_facts`）与消费者分类（`consumer_scan`）；pin 住策略复述或依赖的每一处上游代码、转换在 arena 分配之前、释放之前同步 stream）。
+本机（无 GPU）做过的：受影响的翻译单元（`dsl_param_store.cpp`、`dsl_model_weights.cpp`、`dsl_model_execution.cpp`、`graph_executor.cpp`、`graph_executor_weight_cache.cpp`、`matmul.cpp` 与 `frozen_base_storage.cpp`）按构建目录 `compile_commands.json` 里的原命令编译通过、没有错误与警告，新增的调用都能在 `frozen_base_storage.o` 中找到定义；`fork/patches/tests/native/test_frozen_base_storage.py` 通过（主机检查 15 项，g++ 与 clang++：决定表有限处穷举，`trainer_order` 用训练器的调用顺序驱动显存账目（构造、编译与 arena、导入、第一次前向；另测先导入的顺序、导入中途失败后再导入、bf16 与上游逐字节相同）；pin 住这个调用顺序（`main_loop`、`allocate_run_state`、各个 Python 训练器与探测器）、策略复述或依赖的每一处上游代码、释放与建图像之前同步 stream）。
 
 ## LM 头的 logits 复用与 forward_grad（T107）
 

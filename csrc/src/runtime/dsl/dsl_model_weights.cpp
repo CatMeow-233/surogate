@@ -78,11 +78,14 @@ void DslModel::init_weights(NCCLCommunicator& comm) {
         mAllocator->free(device);
     };
 
+    surogate_fork::frozen_base::Filler fork_fill(  // fork T113: released weights go through a transient buffer
+        *mParams, dynamic_cast<GraphExecutor*>(mExecutor.get()), *mAllocator, nullptr);
     for (const auto& name : mParams->param_names()) {
         if (mParams->is_external(name) || mParams->is_storage_alias(name)) {
             continue;
         }
-        Tensor& param = use_weight_manager ? mWeightManager->get_master(name) : mParams->get(name);
+        Tensor& param =
+            fork_fill.target(name, use_weight_manager ? mWeightManager->get_master(name) : mParams->get(name));
         if (name.ends_with("layer_scalar") || name.ends_with("per_expert_scale")) {
             fill(param, [](Tensor& t) { fill_constant(t, 1.f, t.nelem(), nullptr); });
             continue;
@@ -115,6 +118,7 @@ void DslModel::init_weights(NCCLCommunicator& comm) {
         fill(param, [&](Tensor& t) { fill_normal(t, t.nelem(), 0.f, stddev, seed, param_subseq, nullptr); });
         ++subseq;
     }
+    fork_fill.finish("init_weights");  // fork T113
 
     if (lora_enabled()) {
         mLoRAWeights->random_init(42, comm);
@@ -236,6 +240,8 @@ void DslModel::import_weights(const std::string& file_name, bool allow_cast, NCC
     const auto progress_start = std::chrono::steady_clock::now();
     auto progress_last = progress_start;
 
+    surogate_fork::frozen_base::Filler fork_fill(  // fork T113: released weights go through a transient buffer
+        *mParams, dynamic_cast<GraphExecutor*>(mExecutor.get()), *mAllocator, adapter_stream);
     for (const auto& name : mParams->param_names()) {
         if (report_progress) {
             ++progress_done;
@@ -258,7 +264,7 @@ void DslModel::import_weights(const std::string& file_name, bool allow_cast, NCC
         if (mParams->is_external(name) || mParams->is_storage_alias(name)) {
             continue;
         }
-        Tensor& param = mWeightManager ? mWeightManager->get_master(name) : mParams->get(name);
+        Tensor& param = fork_fill.target(name, mWeightManager ? mWeightManager->get_master(name) : mParams->get(name));
         if (report_progress) {
             progress_bytes += param.bytes();
         }
@@ -321,6 +327,7 @@ void DslModel::import_weights(const std::string& file_name, bool allow_cast, NCC
             fail_guard.active = false;
         }
     }
+    fork_fill.finish("import_weights");  // fork T113
 
     // Completion pass: shared masters claimed by other ranks may still be mid-read
     // (the main loop skips instead of waiting so ranks read in parallel). Every

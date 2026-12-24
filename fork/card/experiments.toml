@@ -4170,13 +4170,13 @@ model = "qwen3-8b"
 class = "identical"
 vars = { base_yaml = "examples/sft/qwen3/qwen3-lora-fp8.yaml", steps = "100" }
 b = { env = { SUROGATE_FORK_FROZEN_BASE_STORAGE = "quantized_resident" } }
-b_expect = ['\[fork frozen base\] quantized_resident at the first compile, before the arenas: released \d+ BF16 weights']
+b_expect = ['\[fork frozen base\] quantized_resident at the first compile, before the arenas: released \d+ BF16 weights', '\[fork frozen base\] import_weights: images of \d+ released weights built from one transient BF16 buffer']
 b_reject = ["released the BF16 copy of"]
 primary = "step_ms"
 reads = ["step_ms", "tok_s", "peak_mib", "eval_ms"]
 expect = [{ metric = "step_ms", max_delta = -200.0 }]
 refute = [{ metric = "step_ms", verdict = "worse" }]
-pass = "100 步（含 eval_steps 的评估）loss 与梯度范数逐位相同；stderr 的 [fork frozen base] 一行写出释放了 144 个 BF16 权重（13.89 GB 约 13246 MiB）、新图像约同样多、device free 前后之差约为 0；步时间每 micro-step 至少 −50 ms（估计 −66 到 −79 ms：上游 auto 在 8B 上一份 FP8 图像也不缓存，每 micro-step 现场量化约 118 GB）；显存峰值在 ±1 GiB 内（图像与 BF16 一样大）。转换在第一次编译、分配激活 arena 之前进行（b_expect 的那一行写出 at the first compile），所以峰值就是转换后的状态。"
+pass = "100 步（含 eval_steps 的评估）loss 与梯度范数逐位相同；stderr 的两行 [fork frozen base]：第一次编译时释放 144 个 BF16 权重（13.89 GB 约 13246 MiB，144 个都还没写入：store 构造时就没有给它们存储），import_weights 时 144 个权重经过一个临时 BF16 缓冲建好图像（最大 192 MiB，新图像约 13246 MiB）；步时间每 micro-step 至少 −50 ms（估计 −66 到 −79 ms：上游 auto 在 8B 上一份 FP8 图像也不缓存，每 micro-step 现场量化约 118 GB）；显存峰值在 ±1 GiB 内（图像与 BF16 一样大；导入时最多多一个 0.20 GB 的缓冲，按 fork/native/tests/host/frozen_base_check.cpp 的 trainer_order 计算）。"
 refute_text = "任何一步不同，或出现 released the BF16 copy of（有读取者没被图像覆盖）：否定 T113，回退 bf16。"
 reads_text = "nsys 中 reduce_abs_max_kernel<bf16> 与 quantize_with_abs_max_kernel 每 micro-step 降到约 0、权重大小的 transpose_kernel 消失：人工。"
 priority = 2
@@ -4192,13 +4192,13 @@ model = "qwen3-8b"
 class = "identical"
 vars = { base_yaml = "examples/sft/qwen3/qwen3-lora-fp4.yaml", steps = "100" }
 b = { env = { SUROGATE_FORK_FROZEN_BASE_STORAGE = "quantized_resident" } }
-b_expect = ['\[fork frozen base\] quantized_resident at the first compile, before the arenas: released \d+ BF16 weights']
+b_expect = ['\[fork frozen base\] quantized_resident at the first compile, before the arenas: released \d+ BF16 weights', '\[fork frozen base\] import_weights: images of \d+ released weights built from one transient BF16 buffer']
 b_reject = ["released the BF16 copy of"]
 primary = "peak_mib"
 reads = ["peak_mib", "tok_s", "step_ms", "eval_ms"]
 expect = [{ metric = "peak_mib", max_delta = -11000.0 }, { metric = "tok_s", min_ratio = 0.99 }]
 refute = [{ metric = "tok_s", verdict = "worse" }]
-pass = "loss 与梯度范数逐位相同；显存峰值至少少 11000 MiB（按代码算 12.35 GB = 11778 MiB：32 层的 BF16 块权重，最后 4 层按 skip_quant 保留 BF16）；tok/s 在 ±1% 内（GEMM 读的仍是上游已经缓存的同一份 NVFP4 图像）。峰值能少这么多，是因为转换在第一次编译、激活 arena 分配之前进行（b_expect 要求那一行写 at the first compile）：arena 落在 BF16 让出的显存里；转换若在 arena 之后（那一行写 first forward, beside the arenas），第一步会同时持有 BF16 与 arena，峰值最多少约 6.95 GB 加上游在第一次前向之后的分配。"
+pass = "loss 与梯度范数逐位相同；显存峰值至少少 11000 MiB（按代码算 12.35 GB = 11778 MiB：32 层的 BF16 块权重，最后 4 层按 skip_quant 保留 BF16；第一步自己的分配小于导入时那个 0.20 GB 的缓冲时少 12.15 GB = 11587 MiB）；tok/s 在 ±1% 内（GEMM 读的仍是上游会建的同一份 NVFP4 图像）。峰值能少这么多，是因为 BF16 存储从来不和 arena 同时在卡上：store 构造时不给合格的块权重存储，第一次编译（arena 分配之前）只给不合格的 16 个权重（1472 MiB）存储，导入时每个权重写进一个临时缓冲、建好图像后释放（两行 b_expect）。trainer_order 的算术（arena 11.2 GB、第一步另 2 GB 的假设）：上游 36.53 GB，开关 24.18 GB。"
 refute_text = "峰值少得远不到 11000 MiB 而那一行写的是 at the first compile：参数各自的分配（不进 arena）占得比估计多，看 [fork frozen base] 一行的 device free 前后之差；结果不同则否定 T113。"
 priority = 2
 est_s = 1200
@@ -4213,13 +4213,13 @@ model = "qwen3-8b"
 class = "identical"
 vars = { base_yaml = "examples/sft/qwen3/qwen3-lora-fp8.yaml", steps = "100" }
 b = { env = { SUROGATE_FORK_FROZEN_BASE_STORAGE = "quantized_resident_lean" } }
-b_expect = ['\[fork frozen base\] quantized_resident_lean at the first compile, before the arenas: released \d+ BF16 weights']
+b_expect = ['\[fork frozen base\] quantized_resident_lean at the first compile, before the arenas: released \d+ BF16 weights', '\[fork frozen base\] import_weights: images of \d+ released weights built from one transient BF16 buffer']
 b_reject = ["released the BF16 copy of"]
 primary = "peak_mib"
 reads = ["peak_mib", "step_ms", "tok_s", "eval_ms"]
 expect = [{ metric = "peak_mib", max_delta = -5500.0 }, { metric = "step_ms", max_delta = -150.0 }]
 refute = [{ metric = "step_ms", verdict = "worse" }]
-pass = "loss 与梯度范数逐位相同（也检查方阵 o_proj 的 dgrad 没有用错图像）；峰值至少少 5500 MiB（按代码算 6.34 GB = 6046 MiB；上游在 8B 上不建图像，峰值是 BF16 加 arena，T114 的转换在 arena 分配之前，arena 落在让出的 6.34 GB 里）；步时间每 micro-step 至少 −37 ms（估计：T113 的 −66 到 −79 ms 减去非方阵权重每次 dgrad 的转置约 7 ms）。与 T113-fp8-8b 的 B 侧比较步时间，差的就是这次转置。"
+pass = "loss 与梯度范数逐位相同（也检查方阵 o_proj 的 dgrad 没有用错图像）；峰值至少少 5500 MiB（按代码算 6.34 GB = 6046 MiB：上游在 8B 上不建图像，峰值是 BF16 13.89 GB 加 arena 加第一步的分配；T114 的卡上从构造起就没有这些 BF16，只有 7.55 GB 的图像，导入时最多多一个 0.20 GB 的缓冲。trainer_order 按 arena 1.84 GB、第一步另 2 GB 的假设算：上游 20.22 GB，T114 13.88 GB；第一步自己的分配不到 0.20 GB 时少的是 6.14 GB = 5856 MiB）；步时间每 micro-step 至少 −37 ms（估计：T113 的 −66 到 −79 ms 减去非方阵权重每次 dgrad 的转置约 7 ms）。与 T113-fp8-8b 的 B 侧比较步时间，差的就是这次转置。"
 priority = 2
 est_s = 1200
 
@@ -4234,10 +4234,10 @@ class = "identical"
 vars = { base_yaml = "examples/sft/qwen3/qwen3-lora-fp4.yaml", steps = "50" }
 set = { per_device_train_batch_size = "1", gradient_accumulation_steps = "8", recompute = "false" }
 b = { env = { SUROGATE_FORK_FROZEN_BASE_STORAGE = "quantized_resident" } }
-b_expect = ['\[fork frozen base\] quantized_resident at the first compile, before the arenas: released \d+ BF16 weights']
+b_expect = ['\[fork frozen base\] quantized_resident at the first compile, before the arenas: released \d+ BF16 weights', '\[fork frozen base\] import_weights: images of \d+ released weights built from one transient BF16 buffer']
 primary = "peak_mib"
 reads = ["peak_mib", "tok_s", "step_ms"]
-pass = "按算术 A（上游）显存不足（权重 23.3 GB 加 2048 token 的保存激活约 11.2 GB，超过 34.4 GB 减余量），页面应标为“默认设置失败”；B 跑完 50 步、不 OOM，峰值约 22–26 GB（图像 6.95 + 保留的 BF16 1.54 + embedding/head 2.49 + 激活 11.2 GB + 其他 1–3 GB；转换在第一次编译、arena 分配之前，BF16 与 arena 不同时在卡上）。A 也跑完时这个“新近可行”的说法被否定（开关本身不受影响），两侧应逐位相同。"
+pass = "按算术 A（上游）显存不足（权重 23.3 GB 加 2048 token 的保存激活约 11.2 GB，超过 34.4 GB 减余量），页面应标为“默认设置失败”；B 跑完 50 步、不 OOM，峰值约 23–25 GB（图像 6.95 + 保留的 BF16 1.54 + embedding/head 2.49 + 激活 11.2 GB + 其他 1–3 GB；合格权重的 BF16 从 store 构造起就不在卡上，导入时最多多一个 0.20 GB 的缓冲；trainer_order 按其他 2 GB 算是 24.18 GB）。A 也跑完时这个“新近可行”的说法被否定（开关本身不受影响），两侧应逐位相同。"
 reads_text = "B 的 tok/s 与 T113-fp4-8b-recompute 的 A 侧（同样 B=1、GA=8、recompute: true）比较，见下一条。"
 priority = 3
 est_s = 900
