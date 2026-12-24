@@ -298,6 +298,9 @@ def test_build_wiring():
     assert "test-fork-trtllm-moe-chain.cpp" in cmake
     assert "trtllm_moe_chain_sass_check.py" in cmake
     assert '--expect "folded=${_t146_folded}" --expect "gemm=${_t146_gemm}"' in cmake
+    # the object filters are lists: without COMMAND_EXPAND_LISTS the check gets them as one file name with semicolons
+    sass = cmake[cmake.index("add_test(NAME sinfer_fork_trtllm_moe_chain_sass_test"):]
+    assert "COMMAND_EXPAND_LISTS)" in sass[:sass.index("endif()")]
 
 
 def test_gpu_test_covers_every_setting():

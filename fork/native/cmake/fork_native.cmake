@@ -550,7 +550,8 @@ function(_surogate_fork_attach_serve)
                 --expect "folded=${_t146_folded}" --expect "gemm=${_t146_gemm}"
                 --cuobjdump "${SUROGATE_FORK_CUOBJDUMP}"
                 "$<FILTER:$<TARGET_OBJECTS:sinfer_trtllm_moe>,INCLUDE,/cutlass_fused_moe_instantiation\\.cu\\.o$>"
-                "$<FILTER:$<TARGET_OBJECTS:sinfer_trtllm_moe>,INCLUDE,/cutlass_kernel_file_gemm_grouped_sm120_.*\\.o$>")
+                "$<FILTER:$<TARGET_OBJECTS:sinfer_trtllm_moe>,INCLUDE,/cutlass_kernel_file_gemm_grouped_sm120_.*\\.o$>"
+                COMMAND_EXPAND_LISTS)
         endif()
     endif()
     # T98's GPU check (serve tests only): tests/test-fork-nvfp4-sm120-widths.cpp runs every CUTLASS tile against
