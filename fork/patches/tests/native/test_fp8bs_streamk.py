@@ -280,9 +280,11 @@ def test_twin_definition_and_run_sequence():
     assert twin.count("cudaStreamIsCapturing") == 1
     assert "const bool capture = !held && capturing(stream);" in twin
     assert "switch (workspace_step(held, capture, static_cast<int>(state.by_stream.size()))) {" in twin
-    takes = block(twin, "bool takes(int tokens, int n, int k, int sm_count, cudaStream_t stream) {", "sm_count); }")
+    takes = block(twin, "bool takes(int tokens, int n, int k, int sm_count, cudaStream_t stream) {", "&& split; }")
     assert "if (!asks_workspace(m, tokens)) { return false; }" in takes
-    assert "return stream_workspace(stream, tokens, n, k) != nullptr && takes_shape(m, tokens, n, k, sm_count);" in takes
+    # The shape is decided first; every call of at least kMinTokens still asks the workspace, split or not.
+    assert "const bool split = takes_shape(m, tokens, n, k, sm_count);" in takes
+    assert "return stream_workspace(stream, split, tokens, n, k) != nullptr && split;" in takes
     assert "throw std::invalid_argument(std::string(kSwitch)" in twin
     assert "std::fprintf(stderr, kLogFormat, name(m), kWorkspaceBytes >> 20);" in twin
 
@@ -297,7 +299,12 @@ def test_every_decline_is_reported_and_the_card_rejects_it():
     assert "printed.fetch_or(1u << static_cast<int>(why), std::memory_order_relaxed), why)" in report
     assert "std::fprintf(stderr, kDeclineFormat, reason(why), tokens, n, k);" in report
     workspace = block(twin, "sinfer::DeviceArena* stream_workspace(", "return buffer.get(); }")
-    assert "report(capture ? Decline::Capture : Decline::Streams, tokens, n, k); return nullptr;" in workspace
+    # A capture or the stream cap is a decline only for a call the twin would have split: a shape CUTLASS keeps
+    # data-parallel runs upstream's kernel with or without a workspace, and the line must not name it.
+    assert "sinfer::DeviceArena* stream_workspace(cudaStream_t stream, bool split, int tokens, int n, int k) {" in twin
+    assert "if (split) { report(capture ? Decline::Capture : Decline::Streams, tokens, n, k); } return nullptr;" in workspace
+    assert twin.count("report(capture ? Decline::Capture : Decline::Streams") == 1
+    assert "stream_workspace(stream, false, 0, 0, 0);" in twin
     assert "if (buffer == nullptr) { report(Decline::Allocation, tokens, n, k); }" in workspace
     launch = block(twin, "bool launch_wide_streamk(", "return ran; }")
     assert "} else { surogate_fork::fp8bs_streamk::report(surogate_fork::fp8bs_streamk::Decline::Twin, o.tokens, o.n, o.k); }" in launch

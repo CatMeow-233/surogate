@@ -181,20 +181,22 @@ void estimate() {
 struct StreamModel {
     int streams_held = 0;
     bool held[16] = {};
+    int declines = 0;  // Capture and Streams reports (a refusal of a call the twin would have split)
     // takes() of fp8bs_streamk_wide.cu for stream `s`.
     bool takes(sk::Mode m, int s, bool capturing, int tokens, int n, int k) {
         if (!sk::asks_workspace(m, tokens)) {
             return false;
         }
+        const bool split = sk::takes_shape(m, tokens, n, k, kSms);
         switch (sk::workspace_step(held[s], capturing, streams_held)) {
             case sk::WorkspaceStep::Use: break;
-            case sk::WorkspaceStep::Decline: return false;
+            case sk::WorkspaceStep::Decline: declines += split ? 1 : 0; return false;
             case sk::WorkspaceStep::Allocate:
                 held[s] = true;
                 ++streams_held;
                 break;
         }
-        return sk::takes_shape(m, tokens, n, k, kSms);
+        return split;
     }
 };
 
@@ -234,10 +236,14 @@ void capture_after_warmup() {
                 }
             }
             expect(split_captures > 0, "some captured prompt GEMM of the chunk runs the twin");
+            expect(model.declines == 0, "a stream that holds its workspace declines nothing");
+            int would_split = 0;
             for (const Proj& p : projs) {  // a capture on a stream that never ran an eager call
                 expect(!model.takes(m, kOther, true, chunk, p.n, p.k), "a stream without a workspace keeps upstream's");
+                would_split += sk::takes_shape(m, chunk, p.n, p.k, kSms) ? 1 : 0;
             }
             expect(model.streams_held == 1 && !model.held[kOther], "no allocation under a capture");
+            expect(model.declines == would_split, "only the captures the twin would have split are declines");
         }
     }
     // At most kMaxStreams streams get one.
@@ -246,6 +252,14 @@ void capture_after_warmup() {
         model.takes(sk::Mode::Force, s, false, 2048, 4096, 4096);
     }
     expect(model.streams_held == sk::kMaxStreams && !model.held[sk::kMaxStreams], "kMaxStreams workspaces at most");
+    expect(model.declines == 2, "the streams over the cap decline a split call");
+    // A shape the heuristic keeps data-parallel (qkv at 2048 tokens) is no decline on a stream without a workspace:
+    // it runs upstream's kernel with or without one, so the decline line never names it.
+    StreamModel cold;
+    expect(!cold.takes(sk::Mode::Heuristic, 0, true, 2048, 6144, 4096) && cold.declines == 0,
+           "a capture of a shape the twin would not split is no decline");
+    expect(!cold.takes(sk::Mode::Force, 0, true, 2048, 6144, 4096) && cold.declines == 1,
+           "the same capture forced to split is one");
     expect(sk::workspace_step(true, true, sk::kMaxStreams) == sk::WorkspaceStep::Use, "a held workspace is used");
     expect(!sk::asks_workspace(sk::Mode::Off, 4096) && !sk::asks_workspace(sk::Mode::Force, 511), "off and short rounds");
 }

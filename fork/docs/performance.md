@@ -3856,7 +3856,7 @@ ledger T141，开关 `SUROGATE_FORK_SERVE_FP8BS_STREAMK`：不设、空或 `0` �
 
 （百分比是 tile 数 ÷（波数 × 170），即 SM 时间里有活的比例。）
 
-开关打开时，上游 `choose_tile` 选了 Wide、权重是块缩放（不是每行一个 scale）、本轮至少 512 个 token、k 与 n 是 128 的倍数、所在 stream 已有工作区（见下面的 graph capture）、而且 CUTLASS 的 stream-K 分解确实会切开 k 的调用，改用同一个 kernel 配 `StreamKScheduler`（确定性归约）：最后一到两波的 tile 把 k-block 分给全部 SM，一个单元把前面单元的 FP32 部分和加起来再做 epilogue。其他调用、以及孪生 kernel 拒绝时（工作区不够、`can_implement` 不通过）都走上游的 kernel。开关打开、调用也该走孪生却没有走时，stderr 每个原因打印一次 `fp8 block stream-K (ledger T141): declined, <原因>, first at <tokens> x <n> x <k> (tokens x n x k); ...`，原因是 capture 时 stream 没有工作区、stream 数到了上限、工作区分配失败，或 CUTLASS 拒绝了被切的形状（`can_implement`、超过 32 MiB 的工作区、`initialize`、`run`）；card 的 `T141-ttft-p*` 看到这一行就不算数。`1` 与 `force` 的差别只在最后一波超过半满的形状：`1` 照 CUTLASS 的启发式不切（例如 chunk 2048 的 qkv、1K prompt 的 o 与 down），`force` 也切。
+开关打开时，上游 `choose_tile` 选了 Wide、权重是块缩放（不是每行一个 scale）、本轮至少 512 个 token、k 与 n 是 128 的倍数、所在 stream 已有工作区（见下面的 graph capture）、而且 CUTLASS 的 stream-K 分解确实会切开 k 的调用，改用同一个 kernel 配 `StreamKScheduler`（确定性归约）：最后一到两波的 tile 把 k-block 分给全部 SM，一个单元把前面单元的 FP32 部分和加起来再做 epilogue。其他调用、以及孪生 kernel 拒绝时（工作区不够、`can_implement` 不通过）都走上游的 kernel。开关打开、调用也该走孪生（CUTLASS 会切开它的形状）却没有走时，stderr 每个原因打印一次 `fp8 block stream-K (ledger T141): declined, <原因>, first at <tokens> x <n> x <k> (tokens x n x k); ...`，原因是 capture 时 stream 没有工作区、stream 数到了上限、工作区分配失败，或 CUTLASS 拒绝了被切的形状（`can_implement`、超过 32 MiB 的工作区、`initialize`、`run`）；CUTLASS 不切的形状不管有没有工作区都走上游的 kernel，所以前两个原因只算会被切的调用，行里的形状也是这样一次调用（工作区分配失败时那个 stream 之后都走上游，不论形状）；card 的 `T141-ttft-p*` 看到这一行就不算数。`1` 与 `force` 的差别只在最后一波超过半满的形状：`1` 照 CUTLASS 的启发式不切（例如 chunk 2048 的 qkv、1K prompt 的 o 与 down），`force` 也切。
 
 ### 结果是否相同
 

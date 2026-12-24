@@ -67,8 +67,10 @@ bool capturing(cudaStream_t stream) {
 }
 
 // `stream`'s workspace, allocated here at the first call outside a capture; under a capture only an existing one.
-// A refusal is reported (once a reason) with the shape of the call that met it.
-sinfer::DeviceArena* stream_workspace(cudaStream_t stream, int tokens, int n, int k) {
+// A refusal is reported (once a reason) with the shape of the call that met it: a failed allocation whatever the
+// shape (the stream keeps upstream's kernel for good), a capture or the stream cap only when `split` holds, as a
+// call the twin would not split keeps upstream's kernel with or without a workspace.
+sinfer::DeviceArena* stream_workspace(cudaStream_t stream, bool split, int tokens, int n, int k) {
     auto& state = sinfer::ops::engine_slot<sinfer::ops::detail::DevicePlaneStates<DeviceWorkspaces>>().current();
     const std::lock_guard<std::mutex> lock(state.mutex);
     const auto found = state.by_stream.find(stream);
@@ -77,7 +79,9 @@ sinfer::DeviceArena* stream_workspace(cudaStream_t stream, int tokens, int n, in
     switch (workspace_step(held, capture, static_cast<int>(state.by_stream.size()))) {
         case WorkspaceStep::Use: return found->second.get();  // null after a failed allocation, reported then
         case WorkspaceStep::Decline:
-            report(capture ? Decline::Capture : Decline::Streams, tokens, n, k);
+            if (split) {
+                report(capture ? Decline::Capture : Decline::Streams, tokens, n, k);
+            }
             return nullptr;
         case WorkspaceStep::Allocate: break;
     }
@@ -100,8 +104,10 @@ bool takes(int tokens, int n, int k, int sm_count, cudaStream_t stream) {
     // whether or not this shape splits; a captured call runs the twin when its stream holds one. The serve engine
     // runs an eager prompt chunk (warm_prefill) on the stream before it captures the prefill buckets, so the captured
     // prompt GEMMs, the lazily captured mixed rounds and their eager fallbacks all run the same kernel for a shape.
-    // A capture on a stream that never ran such a call eagerly keeps upstream's kernel.
-    return stream_workspace(stream, tokens, n, k) != nullptr && takes_shape(m, tokens, n, k, sm_count);
+    // A capture on a stream that never ran such a call eagerly keeps upstream's kernel; it prints a decline line only
+    // when the shape splits, so the line names a call that should have run the twin.
+    const bool split = takes_shape(m, tokens, n, k, sm_count);
+    return stream_workspace(stream, split, tokens, n, k) != nullptr && split;
 }
 
 void* workspace(std::size_t bytes, cudaStream_t stream) {
@@ -110,7 +116,7 @@ void* workspace(std::size_t bytes, cudaStream_t stream) {
     }
     // takes() made sure of the stream's workspace for this call and reported a refusal; a bytes refusal above is
     // reported as Decline::Twin by launch_wide_streamk.
-    sinfer::DeviceArena* buffer = stream_workspace(stream, 0, 0, 0);
+    sinfer::DeviceArena* buffer = stream_workspace(stream, false, 0, 0, 0);
     return buffer != nullptr ? buffer->base() : nullptr;
 }
 
