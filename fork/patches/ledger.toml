@@ -2163,7 +2163,9 @@ switch = "SUROGATE_GRPO_SAMPLE_EXCLUDE=0 (default: both hooks are identities, bi
 # batches (24 groups x 16, varied code failures, lengths and \boxed tails) the kept set equals THOR's
 # filter block from vLLMRollout.generate_sequences plus its flat-group rule, and the advantages from
 # std_normalized_advantage at eps 1e-6 equal THOR's compute_grpo_outcome_advantage bit for bit; both
-# oracles run from the owner's checkout (THOR_ROOT), the cases skip without it. The environment that
+# oracles run from the owner's checkout (THOR_ROOT), the cases skip without it. source.py reads the
+# sandbox limits as literals or as the default of self.config.get(key, literal), the form THOR has
+# since 37ef826; test_thor_source_forms.py covers both without a checkout. The environment that
 # sets the metric is surogate/_fork/grpo_thor_env.py (fork/docs/thor-grpo.md).
 files = ["surogate/grpo/orchestrator/buffer.py", "surogate/grpo/orchestrator/grpo_orch.py"]
 fork_files = [
@@ -2176,12 +2178,14 @@ fork_files = [
     "fork/patches/tests/grpo/test_sample_exclude.py",
     "fork/patches/tests/grpo/test_thor_env.py",
     "fork/patches/tests/grpo/test_thor_env_pool.py",
+    "fork/patches/tests/grpo/test_thor_source_forms.py",
     "fork/docs/thor-grpo.md",
 ]
 tests = [
     "fork/patches/tests/grpo/test_sample_exclude.py",
     "fork/patches/tests/grpo/test_thor_env.py",
     "fork/patches/tests/grpo/test_thor_env_pool.py",
+    "fork/patches/tests/grpo/test_thor_source_forms.py",
 ]
 conflict_history = []
 

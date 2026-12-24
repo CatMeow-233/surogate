@@ -18,10 +18,11 @@ Taken verbatim (source executed as is):
 - the prompt template (`tir_base_0309` and its siblings) from
   `verl/utils/dataset/rl_dataset.py`.
 
-Read as literals from the same source, so the defaults follow the checkout: the stop
-list of `_tir_generate`, the HTTP timeout of `send_request`, the default
-`run_timeout`/`compile_timeout` and the thread count of `code_interpreter_batch_call`,
-and `min_response_length` / `filter_ratio` of `generate_sequences` (training branch).
+Read as values from the same source (a literal, or the default in `self.config.get(key,
+literal)`), so the defaults follow the checkout: the stop list of `_tir_generate`, the
+HTTP timeout of `send_request`, the default `run_timeout`/`compile_timeout` and the
+thread count of `code_interpreter_batch_call`, and `min_response_length` / `filter_ratio`
+of `generate_sequences` (training branch).
 
 The HTTP request itself is not taken: `send_request` reads `self.config`, and the
 batch call wraps it in a thread pool for the whole batch. `surogate._fork.thor.rollout`
@@ -86,12 +87,28 @@ def _nested(method: ast.FunctionDef, name: str) -> ast.FunctionDef:
     raise LookupError(f"THOR source has no function {name} inside {method.name}")
 
 
+def _value(node: ast.AST) -> Any:
+    """A literal, or the literal default of `self.config.get("<key>", <literal>)`.
+
+    THOR reads the sandbox limits either way, depending on the revision. The value of a
+    THOR launch configuration is not seen here; the environment's own arguments override it.
+    """
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get"
+            and ast.unparse(node.func.value) == "self.config" and len(node.args) == 2 and not node.keywords):
+        node = node.args[1]
+    try:
+        return ast.literal_eval(node)
+    except ValueError:
+        raise LookupError(f"THOR source line {getattr(node, 'lineno', '?')}: expected a literal or "
+                          f"self.config.get(key, literal), found {ast.unparse(node)!r}; re-check the port") from None
+
+
 def _literals(node: ast.AST, name: str) -> list[Any]:
-    """Literal values assigned to `name` anywhere under `node`, in source order."""
+    """Values (see `_value`) assigned to `name` anywhere under `node`, in source order."""
     values = []
     for sub in ast.walk(node):
         if isinstance(sub, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in sub.targets):
-            values.append(ast.literal_eval(sub.value))
+            values.append(_value(sub.value))
     return values
 
 
@@ -100,7 +117,7 @@ def _keyword(node: ast.AST, func_attr: str, keyword: str) -> Any:
         if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute) and sub.func.attr == func_attr:
             for kw in sub.keywords:
                 if kw.arg == keyword:
-                    return ast.literal_eval(kw.value)
+                    return _value(kw.value)
     raise LookupError(f"THOR source has no call .{func_attr}(..., {keyword}=...)")
 
 
@@ -111,6 +128,17 @@ def _default(method: ast.FunctionDef, arg: str) -> Any:
         if a.arg == arg:
             return ast.literal_eval(d)
     raise LookupError(f"THOR source: {method.name} has no default for {arg}")
+
+
+def _run_timeout(batch_call: ast.FunctionDef) -> int:
+    """The program's time limit: the default of `timeout`, or what the body assigns when that is None."""
+    value = _default(batch_call, "timeout")
+    if value is None:
+        assigned = _literals(batch_call, "timeout")
+        if len(assigned) != 1:
+            raise LookupError(f"THOR source: {batch_call.name} assigns timeout {len(assigned)} times; re-check the port")
+        value = assigned[0]
+    return int(value)
 
 
 def _exec(code: str, namespace: dict[str, Any], filename: str) -> dict[str, Any]:
@@ -209,7 +237,7 @@ def load(root: str | Path) -> ThorSource:
         templates={name: tns[name] for name in TEMPLATE_NAMES},
         stop=tuple(stops[0]),
         client_timeout=float(_keyword(send, "post", "timeout")),
-        run_timeout=int(_default(batch_call, "timeout")),
+        run_timeout=_run_timeout(batch_call),
         sandbox_threads=int(workers[0]),
         min_response_length=int(min_len[-1]),
         # generate_sequences sets filter_ratio 0.0 under `if validate:` and 0.5 in the training branch.
