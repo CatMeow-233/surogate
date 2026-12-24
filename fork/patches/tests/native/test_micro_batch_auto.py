@@ -893,6 +893,16 @@ def test_the_warning_never_stops_training():
     assert mba.warn_cpu_training_accumulation(wrap, Log(), env={}) is False
 
 
+@pytest.mark.parametrize("margin", ["abc", "4GiB", "2048.5", "-1", "-5"])
+def test_a_bad_margin_never_stops_training(margin):
+    # Only the auto planner reads the margin at start-up; with it off, the first read is this hint after step 0.
+    trainer = SimpleNamespace(get_gpu_info=lambda: [SimpleNamespace(mem_free=20 * GIB, mem_total=CARD)])
+    wrap = SimpleNamespace(config=config(cpu_training=True, gradient_accumulation_steps=4), trainer=trainer)
+    log = Log()
+    assert mba.warn_cpu_training_accumulation(wrap, log, env={mba.ENV_MARGIN: margin}) is False
+    assert len(log.lines) == 1 and mba.ENV_MARGIN in log.lines[0] and "no cpu_training accumulation hint" in log.lines[0]
+
+
 # -- hooks ----------------------------------------------------------------------------------------------------------
 
 
@@ -916,13 +926,15 @@ def test_hooks_in_upstream_files():
             "        from surogate._fork.micro_batch_auto import load_rows\n\n"
             "        load_rows(self, inputs, targets, positions, *sidecars)\n")
     assert read in text and "self.train_loader.load_batch(" not in text
-    warn = ("            if (not use_full_step_graphs) or (use_full_step_graphs and not self.config.use_cuda_graphs):\n"
-            "                self._maybe_shrink_stack_after_warmup()\n"
+    warn = ("                self._maybe_shrink_stack_after_warmup()\n\n"
+            "            # Build structured metrics for this step\n"
+            "            step_time = time.time() - step_start\n"
             "            if step == self.start_step:\n"
-            "                # Fork ledger T101: cpu_training accumulating while the card keeps memory free.\n"
+            "                # Fork ledger T101: cpu_training accumulating while the card keeps memory free (after "
+            "step_time).\n"
             "                from surogate._fork.micro_batch_auto import warn_cpu_training_accumulation\n\n"
             "                warn_cpu_training_accumulation(self, logger)\n")
-    assert warn in text
+    assert warn in text and text.count("warn_cpu_training_accumulation(self, logger)") == 1
     attempt_hook = ("    def __init__(self, config: SFTConfig, train_files: list[str], eval_files: list[str] | None = None):\n"
                     "        # Fork ledger T100: another attempt with the same config (sft.py's OOM recovery) undoes an "
                     "earlier plan.\n"

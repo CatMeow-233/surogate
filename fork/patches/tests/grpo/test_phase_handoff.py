@@ -388,16 +388,47 @@ def test_receiver_holds_back_while_the_previous_step_trains_and_ignores_other_st
     assert sorted(p.parent.name for p in (tmp_path / "rollouts").glob("step_*/rollouts.bin")) == ["step_4", "step_5"]
 
 
-@pytest.mark.parametrize("env, bad", [(H.ENV, "Memory"), ("SUROGATE_FORK_GRPO_STOP_SURPLUS", "yes")])
-def test_a_mistyped_switch_fails_before_the_trainer_is_built(monkeypatch, env, bad):
+CHECKED = [
+    (H.ENV, "Memory", {}),
+    ("SUROGATE_FORK_GRPO_STOP_SURPLUS", "yes", {}),
+    ("SUROGATE_GRPO_SAMPLE_EXCLUDE", "true", {}),
+    ("SUROGATE_GRPO_SAMPLE_EXCLUDE_MIN_KEPT", "half", {"SUROGATE_GRPO_SAMPLE_EXCLUDE": "1"}),
+    ("SUROGATE_GRPO_DETOK", "incremantal", {}),
+    ("SUROGATE_GRPO_LIVE_DISPATCH", "yes", {}),
+    ("SUROGATE_SHARED_SERVER_QUEUE", "lifo", {}),
+    ("SUROGATE_SHARED_SERVER_ABORT", "2", {}),
+    ("SUROGATE_FORK_COLOCATE_INFLIGHT", "on", {}),
+    ("SUROGATE_FORK_MOE_ROLLOUT_POLICY", "bogus", {}),
+    ("SUROGATE_FORK_COLOCATE_RESERVE_MIB", "-1", {"SUROGATE_FORK_COLOCATE_CONCURRENCY": "auto"}),
+    ("SUROGATE_FORK_COLOCATE_MAX_SEQS", "0", {"SUROGATE_FORK_COLOCATE_CONCURRENCY": "auto"}),
+]
+
+
+@pytest.mark.parametrize("env, bad, also", CHECKED, ids=[c[0] for c in CHECKED])
+def test_a_mistyped_switch_fails_before_the_trainer_is_built(monkeypatch, env, bad, also):
     from surogate.grpo import native_checkpoint
 
     built = []
     monkeypatch.setattr(NC, "validate_configs", lambda *_: None)
     monkeypatch.setattr(native_checkpoint, "NativeCheckpointCoordinator", lambda *a, **k: built.append(a))
-    monkeypatch.delenv(H.ENV, raising=False)
-    monkeypatch.delenv("SUROGATE_FORK_GRPO_STOP_SURPLUS", raising=False)
+    for name, *_ in CHECKED:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("SUROGATE_FORK_COLOCATE_CONCURRENCY", raising=False)
+    for name, value in also.items():
+        monkeypatch.setenv(name, value)
     monkeypatch.setenv(env, bad)
     with pytest.raises(ValueError, match=env):
         NC.grpo_native_colocate(SimpleNamespace(), SimpleNamespace(), SimpleNamespace())
     assert built == []  # nothing after the switch check ran: no checkpoint coordinator, no trainer, no server
+
+
+@pytest.mark.parametrize("env, bad", [("SUROGATE_GRPO_SAMPLE_EXCLUDE_MIN_KEPT", "half"),
+                                      ("SUROGATE_FORK_COLOCATE_RESERVE_MIB", "-1"),
+                                      ("SUROGATE_FORK_COLOCATE_MAX_SEQS", "0")])
+def test_a_value_its_switch_does_not_read_is_left_alone(monkeypatch, env, bad):
+    # MIN_KEPT is read only under SAMPLE_EXCLUDE=1, RESERVE_MIB and MAX_SEQS only under CONCURRENCY=auto.
+    for name, *_ in CHECKED:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("SUROGATE_FORK_COLOCATE_CONCURRENCY", raising=False)
+    monkeypatch.setenv(env, bad)
+    H.check_switches()

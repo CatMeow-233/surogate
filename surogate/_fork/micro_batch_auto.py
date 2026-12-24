@@ -570,7 +570,13 @@ def warn_cpu_training_accumulation(wrapper, logger, env: dict | None = None) -> 
         return False
     free = min(int(i.mem_free) for i in infos)
     total = max(int(i.mem_total) for i in infos)
-    margin = margin_bytes(total, env.get(ENV_MARGIN))
+    try:
+        margin = margin_bytes(total, env.get(ENV_MARGIN))
+    except ValueError as error:
+        # Only the planner (auto) refuses a bad margin; here it is a hint, so it says why it is silent and goes on.
+        logger.warning(f"{PREFIX} no cpu_training accumulation hint: {ENV_MARGIN}={env.get(ENV_MARGIN)!r} is not a "
+                       f"usable margin ({error})")
+        return False
     if free < margin:
         return False
     batch = int(config.per_device_train_batch_size)

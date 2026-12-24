@@ -643,6 +643,16 @@ CPU 测量（`fork/patches/bench/grpo_shared_admission.py`，复现参数见 err
 
 5090 检查（未验证）：W-MoE-GRPO（约 10B 的 qwen3_moe LoRA，16 题 × 8，`max_tokens` 1536，`batch_size` 128，`max_num_seqs` 16）各跑 20 步 `fifo` 与 `SUROGATE_SHARED_SERVER_QUEUE=reject`（再加一组 `fifo` + `SUROGATE_SHARED_SERVER_ABORT=0`）。每步记录：`shared_weights.jsonl` 中 `admission_*` 计数的增量；orchestrator 日志中 “Rollout error … RateLimitError” 与 “Dropping group” 的条数；`scheduler/cancelled_rollouts`；`last_batch_generation_time`；`begin_training()` 的耗时，即 `train/cycle_duration_ms` 减去 `train/publish_duration_ms`、`train/pack_duration_ms`、`train/batch_wait_duration_ms`、`train/batch_receive_duration_ms` 与 `train/duration_ms`（余下的就是 `begin_training()` 和几行簿记）。期望 `fifo` 下没有满载 429、没有 RateLimitError 与丢组，`begin_training()` 在一轮解码之内返回。
 
+在途数超过接纳界（`SUROGATE_FORK_COLOCATE_INFLIGHT`，默认 `warn`）：两种服务的接纳界都是 `max_num_seqs + max_pending_requests`（训练路径的队列另有每 lane 一个的余量），而 `capacity.py` 推出的 `max_pending_requests` 最多 512；`max_inflight_rollouts` 不写时等于 `batch_size`，`batch_size` 为 2048、8 个 lane 时有约 1500 个请求在每步开头就超出界，SDK 重试约 48 s 后放弃，rollout 丢失、组被丢弃，连续丢 8 组时运行结束。上游只在推出的值被 512 截断时打印一行警告，显式写了较小的 `max_pending_requests` 时什么也不说。`surogate/_fork/colocate_inflight.py` 在 `grpo_native_colocate` 里紧接 `size_pending_capacity` 之后、建训练器和服务之前比较需求（在途 rollout 加上与它重叠的在线评估和共用这个服务的 judge）与这个界：
+
+| 取值 | 需求超过界时 | 与上游相比 |
+| --- | --- | --- |
+| `warn`（默认）或不设 | 打印一行 `[colocate inflight]`，给出放得下的 `max_inflight_rollouts` | 逐位相同，只多一行日志 |
+| `refuse` | 加载模型之前抛 ValueError | 这种配置不再运行 |
+| `bound` | 把 `orch.max_inflight_rollouts` 降到界减去评估和 judge 的需求；不足 `rollouts_per_example` 时拒绝 | 同时在途的 rollout 变少，批的组成可以不同；lane 数不变，解码速度由 lane 决定（capacity.py 中上游的论证，未测量） |
+
+需求在界内时三种取值都什么也不做。检查用的是 `size_pending_capacity` 之后的 lane 数；T94 的 auto 之后只会增加 lane，所以服务实际的界不小于检查的界。测试：`fork/patches/tests/grpo/test_colocate_inflight.py`（CPU，用真实的配置类和上游的 `size_pending_capacity`；`batch_size` 2048、8 lane 时界为 520，THOR 文档的 `max_inflight_rollouts: 512` 在 8 或 16 lane 时都在界内）。丢失多少 rollout 取决于真实的解码速度，没有在 GPU 上测量；[thor-grpo.md](thor-grpo.md) 第 4 节的配置因此写了 `max_inflight_rollouts: 512`。
+
 ## 原生 GRPO SharedServer 睡眠前释放保留的 KV（ledger T29）
 
 dense Qwen3/Qwen3.5 的 `grpo-colocate` 用原生 SharedServer。每步进入训练时，`GenerationService::begin_shared_training` 等 rollout 排空后让引擎睡眠；上游睡眠时已完成 lane 的前缀 KV 仍被保留，`ElasticKvRegion::sleep` 为每个还有页的 granule、每个 plane 分配一块新的锁页内存（`cudaMallocHost`，Qwen3 一块 2 MiB）并同步拷到主机；发布新 adapter 时 `publish_shared_adapter` 唤醒引擎，逐块映射、拷回、`cudaFreeHost`，然后立即 `shrink_kv()` 把它们全部驱逐。两者之间不接纳任何请求（`acquire_request_lifetime` 与 `wake_up` 在训练阶段拒绝），所以备份和恢复的字节没有人读。T29 在 `sleep()` 之前调用 `shrink_kv()`，驱逐的正是发布时会驱逐的那些前缀，结果不变，默认打开；`SUROGATE_SHARED_SLEEP_KEEP_KV=1`（每个进程读一次）恢复上游顺序，用于 A/B。
@@ -655,7 +665,7 @@ dense Qwen3/Qwen3.5 的 `grpo-colocate` 用原生 SharedServer。每步进入训
 
 ## 原生 SFT 的打包评估（ledger T50）
 
-评估集总是按每行一个样本、补齐到 `sequence_len` 写出（`surogate/train/tokenize.py` 写 validation 时 packing 为 False），短样本时每个窗口的大部分位置是 padding，前向照样计算它们。`SurogateTrainerWrapper.run_evaluation` 最多评估 `max_steps`（周期评估为 100）个 loader batch，报告各 batch token 平均 loss 的平均。T50 在它开头调用 `surogate/_fork/packed_eval.py`，由 `SUROGATE_FORK_EVAL_PACKING` 选择（每次评估时读取）：
+评估集总是按每行一个样本、补齐到 `sequence_len` 写出（`surogate/train/tokenize.py` 写 validation 时 packing 为 False），短样本时每个窗口的大部分位置是 padding，前向照样计算它们。`SurogateTrainerWrapper.run_evaluation` 最多评估 `max_steps`（周期评估为 100）个 loader batch，报告各 batch token 平均 loss 的平均。T50 在它开头调用 `surogate/_fork/packed_eval.py`，由 `SUROGATE_FORK_EVAL_PACKING` 选择（每次评估时读取；`SurogateTrainerWrapper` 构造时先检查一次，`Packed`、`on` 这类不合法的值在训练开始之前报错，而不是到第一次周期评估、当步的 checkpoint 之前才结束运行）：
 
 | 取值 | 评估的行 | 报告的 loss | 与默认相比 |
 | --- | --- | --- | --- |
@@ -2458,7 +2468,7 @@ RTX 5090 上的检查（卡上目录）：
 
 数据：训练 `DataLoader` 在规划之前按配置的单位（gpus × B 行一块）建好，规划不重建它。`_load_training_microbatch` 改为调用 `load_rows`：规划了更大的 micro-batch 时，k 个块一次读一块，每块之前做配置的循环在每个 micro-step 之前做的 `has_next()`/`advance_epoch()`；步开始的检查改数加载器的块（`total_batch_size // chunk_size`，没有规划时就是 GA）。所以每个优化器步读到的行和顺序、epoch 在哪里结束（步开始时丢掉的尾巴、步中间的 epoch 结束）、checkpoint 里加载器的位置都与配置的切分相同，从 checkpoint 恢复时可以换另一种切分。主机检查 `fork/native/tests/host/micro_batch_loader_check.cpp` 用生产的 `dataloader.cpp` 按两种调用顺序读三个文件、十二个 epoch（文件比一步短、epoch 在步中间结束、尾巴被丢掉都出现），每一行与每步之后的加载器状态都相同；三个反例说明每一处都需要：整个 micro-batch 一次读会在 epoch 末尾读过最后一个文件，步检查数 micro-step 会读进本该丢掉的尾巴，按新单位建的加载器换了行的顺序。评估加载器按规划的单位重建（评估缓冲是规划的形状），所以周期评估（最多 100 批）读到最多 k 倍的行。写主机检查时发现上游的 `DataLoader` 在用完一个文件后只前进一次，不跳过下一个一个块都没有的文件（`load_seq` 这时按空的块列表取下标）；规划因此不让任何一个原本有块的评估文件在新单位下变成没有块。行打包换成规划的 slot 数的打包器。
 
-T101：`cpu_training`、GA > 1、规划没开时，第一个执行的训练步之后，最小 `mem_free` 不低于余量就打印一行警告（空闲显存、B × GA 与这个开关）。警告按模式写重复的是什么：全参时是权重与梯度的传输和主机上的梯度加法；LoRA 的 `cpu_training` 只设 `offload_master`（`sft_config.py`：LoRA 的梯度与优化器留在显卡上），重复的只有基础权重的流式传输。只多一行日志和一次 `get_gpu_info`，结果逐位相同；读不到显存信息时什么也不做。`SUROGATE_FORK_CPU_GRAD_RESIDENT`（T121，非 0）开着时不打印：T121 留下的空闲本来就在它的余量附近，常驻层不再每个 micro-step 把梯度送去主机，而它建议的规划器在 T121 下不探测。放在第一步之后而不是 `sft_config.py`，因为那时的空闲显存才说明更大的 micro-batch 有没有可能放得下。
+T101：`cpu_training`、GA > 1、规划没开时，第一个执行的训练步之后，最小 `mem_free` 不低于余量就打印一行警告（空闲显存、B × GA 与这个开关）。警告按模式写重复的是什么：全参时是权重与梯度的传输和主机上的梯度加法；LoRA 的 `cpu_training` 只设 `offload_master`（`sft_config.py`：LoRA 的梯度与优化器留在显卡上），重复的只有基础权重的流式传输。只多一行日志和一次 `get_gpu_info`，结果逐位相同；读不到显存信息时什么也不做；`SUROGATE_FORK_MICRO_BATCH_MARGIN_MIB` 不是非负整数（如 `abc`、`4GiB`、`-1`）时只打印一行说明这个值不能用，不再提示（以前在第一步之后抛 ValueError、结束运行；规划器 `auto` 照旧拒绝这样的值）。调用在第一步的 `step_time` 算出之后，第一步报告的时间不含这次 `get_gpu_info`。`SUROGATE_FORK_CPU_GRAD_RESIDENT`（T121，非 0）开着时不打印：T121 留下的空闲本来就在它的余量附近，常驻层不再每个 micro-step 把梯度送去主机，而它建议的规划器在 T121 下不探测。放在第一步之后而不是 `sft_config.py`，因为那时的空闲显存才说明更大的 micro-batch 有没有可能放得下。
 
 ### 数值
 
@@ -2551,7 +2561,7 @@ T101：`cpu_training`、GA > 1、规划没开时，第一个执行的训练步�
 
 路线图 train-native #3 与 python-rl R13。上游的 `grpo_native_colocate` 对每个 MoE 模型都设 `moe_rollout_parity`：常驻训练器的每一次非 decode 前向（打分、训练前向和它的重计算回放）走 CUDA core 的 `page_attention` + `merge_pages` 而不是 FlashAttention（`flash_attention.cpp` 的 `consistent_forward`），每个稠密与分组 GEMM 走固定归约的 Triton kernel（`ScopedGlmMatmul`），分组的 MoE LoRA 关闭（`moe_grouped_gemm_gate_up.cpp`、`_down.cpp` 中的 `mOptions.rollout_parity()`）；训练路径上 rollout 的解码也走这些 kernel。路线图估计 r3_corrected 的学习步至少快 1.5 倍（注意力约占 parity 步的 25–50%，GEMM 的代价未测量）；这是估计，不是测量。
 
-`SUROGATE_FORK_MOE_ROLLOUT_POLICY`（运行开始时读取）：
+`SUROGATE_FORK_MOE_ROLLOUT_POLICY`（运行开始时读取，不合法的值在加载模型之前报错；只对有专家的模型起作用，dense 模型上设 `r3_corrected` 只打印一行警告，运行就是 `exact`）：
 
 - `exact`（默认，不设也是）：上游，照旧设 `moe_rollout_parity`。
 - `r3_corrected`：整个运行不设 parity。训练器在每一次训练前向里回放 rollout 时每个 token 选的专家（Rollout Routing Replay，要求 orch 配置 `routing_replay: true`，否则启动时报错），反向因此经过采样时用的那些专家；采样器与训练器之间剩下的算术差异由 GRPO 已有的重要性比修正（对 `inference_logprobs`，`loss.ratio_clip` 默认 e^2 截断，加 IPO 概率掩码）。GLM（`glm5_next`）被拒绝：它自己的 `glm_rollout_parity` 让固定归约的 GEMM 继续打开，关掉 MoE parity 只会丢掉逐位一致，却省不下多少。top-k 带修正偏置或按下标排序的模型（`UNREPLAYED_TYPES`：Laguna、LFM2-MoE、Nemotron-H、DeepSeek-V4、GPT-OSS，以及 HF 配置里 `topk_method: noaux_tc` 或 `use_expert_bias` 的模型）也被拒绝：`moe_topk.cpp` 只在没有修正偏置、取整与下标排序时回放，否则不计数地跳过，这些模型会在没有 parity 的情况下用训练器自己的路由训练，闸门也看不出来。
@@ -2593,7 +2603,7 @@ T101：`cpu_training`、GA > 1、规划没开时，第一个执行的训练步�
 T118 与 T119 都用“采样器与训练器之间差多少”来判断。上游的步日志以四位小数打印 `kl=`，稠密模型约 6.4e-4 的水平显示为 0.0006，翻一倍也几乎看不出来；原生指标里也没有路线图要的“重要性比 > 2 的 token 比例”。
 
 - 原生 dloss kernel（`fused_classifier.cu` 的 `grpo_custom_dloss_kernel`）在第 12 个指标槽 `GRPO_METRIC_RATIO_GT2` 中数出 r > 2 的 loss token，按样本求平均，与 `is_masked` 一样再在样本间平均；`get_grpo_native_metrics()` 返回 `ratio_gt2`。梯度种子与其他每个指标都不变。槽数写在五个原生文件里（kernel 的枚举、执行器的枚举、三个暂存分配、绑定的字典、CUDA 测试的镜像），任何一处没跟上都会越界写，`test_grpo_mismatch.py` 把它们都读一遍；`test-grpo-dloss.cu` 的 fp64 参考也数这个量（需要 GPU）。资源（nvcc 13.5，sm_120a）：这个 kernel 从 1298 条 SASS 指令变为 1378，寄存器 40 不变，没有 local memory，共享内存 12288 → 13312 B；同一文件的其他 40 个 kernel 指令完全相同。`grpo_sample_metrics` 每个样本槽多 4 字节（2048 token 时 8 KiB）。
-- `native_colocate` 在每次 co-located 运行（两个开关都关时也一样，A/B 的两侧都打印）给训练器装上 `[grpo mismatch] step=<n> mismatch_kl=<4 位有效数字> ratio_gt2=<比例> masked=<比例> r3_unrouted=<无路由>/<可回放> policy=<策略> kv=<rollout 的 KV 存储>` 一行，在记录步打印，`train/ratio_gt2` 进入 metrics 行。`kv=` 是传给 SharedServer 的精度，没有传时为 `engine-auto`（引擎的 Auto）或 `trainer-pages`（训练路径）。诊断路径（`turn_diagnostics`）在 Python 中算指标，没有这个计数，打印 `n/a`。
+- `native_colocate` 在每次 co-located 运行（两个开关都关时也一样，A/B 的两侧都打印）给训练器装上 `[grpo mismatch] step=<n> mismatch_kl=<4 位有效数字> ratio_gt2=<比例> masked=<比例> r3_unrouted=<无路由>/<可回放> policy=<策略> kv=<rollout 的 KV 存储>` 一行，在记录步打印，`train/ratio_gt2` 进入 metrics 行。`policy=` 是运行实际用的策略：没有专家的 dense 模型上总是 `exact`，即使设了 `SUROGATE_FORK_MOE_ROLLOUT_POLICY=r3_corrected`（这时启动日志另有一行警告说开关被忽略；以前这一行照抄环境变量，dense 模型的 A/B 两侧会显示不同的策略而运行其实相同）。`kv=` 是传给 SharedServer 的精度，没有传时为 `engine-auto`（引擎的 Auto）或 `trainer-pages`（训练路径）。诊断路径（`turn_diagnostics`）在 Python 中算指标，没有这个计数，打印 `n/a`。
 
 数值：结果逐位相同（只多一个计数），总是打开；多一行日志。检查：目录表 `T120-dloss`（integration-tests `[grpo][dloss]`）。
 

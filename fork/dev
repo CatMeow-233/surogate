@@ -211,7 +211,16 @@ test_suite() {
             native_tests
             run make test-py
             run make serve-check
-            run make grpo-test
+            # tests/grpo/test_grpo_run_smoke.py serves on one card and trains on another (Makefile default
+            # SUROGATE_TEST_GRPO_GPUS=0,1). On a one-card host, unless the caller chose the pair, pass a single
+            # card so that test skips (its own len != 2 rule) and the contract test still runs; say so.
+            if [ -z "${SUROGATE_TEST_GRPO_GPUS:-}" ] && [ "$(nvidia-smi -L 2>/dev/null | grep -c '^GPU ')" -lt 2 ]; then
+                echo "fork/dev: fewer than two GPUs: tests/grpo/test_grpo_run_smoke.py is skipped (it needs two);" \
+                    "only tests/serve/test_grpo_rollout_contract.py of make grpo-test runs" >&2
+                run make grpo-test SUROGATE_TEST_GRPO_GPUS="${SUROGATE_TEST_DEVICE:-0}"
+            else
+                run make grpo-test
+            fi
             ;;
         *) die "usage: fork/dev test cpu|experimental|patches|tlc|bilingual|corpora|tokstudy|tools|card|openmp|release|native|gpu [pytest args]" ;;
     esac

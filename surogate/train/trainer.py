@@ -291,6 +291,9 @@ class SurogateTrainerWrapper:
 
         prepare_attempt(config, logger)
         self.config = config
+        from surogate._fork.packed_eval import eval_packing_mode  # fork ledger T50: a bad value fails before training
+
+        eval_packing_mode()
         self._block_types = None
         self._train_vision = bool(config.train_vision and config.is_multimodal)
         self._regression_artifact_path = os.environ.get("SUROGATE_REGRESSION_ARTIFACT")
@@ -1624,14 +1627,14 @@ class SurogateTrainerWrapper:
             # can use the Python post-step shrink path.
             if (not use_full_step_graphs) or (use_full_step_graphs and not self.config.use_cuda_graphs):
                 self._maybe_shrink_stack_after_warmup()
-            if step == self.start_step:
-                # Fork ledger T101: cpu_training accumulating while the card keeps memory free.
-                from surogate._fork.micro_batch_auto import warn_cpu_training_accumulation
-
-                warn_cpu_training_accumulation(self, logger)
 
             # Build structured metrics for this step
             step_time = time.time() - step_start
+            if step == self.start_step:
+                # Fork ledger T101: cpu_training accumulating while the card keeps memory free (after step_time).
+                from surogate._fork.micro_batch_auto import warn_cpu_training_accumulation
+
+                warn_cpu_training_accumulation(self, logger)
             if self._dispatch_pp:
                 # M = gpus * _dpp_chunks (= GA for LoRA) microbatches per optimizer step.
                 tokens_processed = (
