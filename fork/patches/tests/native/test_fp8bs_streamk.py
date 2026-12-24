@@ -17,10 +17,13 @@ runs here:
    Wide and block-scaled only, mode() first so a wrong value is refused at the first call), the twin's run sequence
    (upstream's: can_implement, workspace, initialize, run), the build wiring, the GPU test's ctest entries, the
    ledger, the docs and the card entries.
-4. A float64 oracle of the numerics the docs claim: a model of the blockwise accumulation (accum += tmp * scale per
+4. A model of the serve engine's real call order (host check capture_after_warmup) and a pin on that order in
+   upstream (eager warm-up chunk, then the prefill graph captures on the same stream).
+5. A float64 oracle of the numerics the docs claim: a model of the blockwise accumulation (accum += tmp * scale per
    k-block, FP32) run once over the whole k range (upstream) and once in the pieces CUTLASS's units take for the
-   8B's split tiles, added in a fixed order: the BF16 outputs are equal or one unit in the last place apart, the
-   error against float64 is the same, and the same pieces give the same bits every time.
+   8B's split tiles, added in a fixed order, over about a million outputs a case: every difference lies within the
+   FP32 reassociation bound (two BF16 ulps plus 2 * k-blocks * 2^-24 * the sum of |scaled partials|; outputs that
+   cancel differ by many BF16 ulps, so no bound in output ulps holds), and the same pieces give the same bits.
 
 The GPU bits and the speed are unverified here: sinfer_fp8bs_streamk_{0,1,force}_test (fork/native/tests/
 test-fork-fp8bs-streamk.cpp) and fork/card/experiments.toml (T141-*) are the RTX 5090 checks.
@@ -65,6 +68,7 @@ HOST_CASES = [
     "force_covers_heuristic",
     "qwen3_8b_known",
     "estimate",
+    "capture_after_warmup",
 ]
 
 
@@ -268,13 +272,33 @@ def test_twin_definition_and_run_sequence():
     for assertion in ("CollectiveMainloop", "CollectiveEpilogue", "GemmKernel"):
         assert f"typename WideStreamK<" in kernel and assertion in kernel
     twin = code(_read(TWIN_CU))
-    assert "cudaStreamIsCapturing(stream, &capturing)" in twin  # both in takes() and before an allocation
-    assert twin.count("cudaStreamIsCapturing") == 2
     assert "std::map<cudaStream_t, std::unique_ptr<sinfer::DeviceArena>> by_stream;" in twin
     assert "if (bytes > kWorkspaceBytes) { return nullptr; }" in twin
-    assert "if (static_cast<int>(state.by_stream.size()) >= kMaxStreams) { return nullptr; }" in twin
+    # The header's rule decides (host check capture_after_warmup): a held workspace is used under a capture too,
+    # a new one only outside a capture; takes() asks it before the shape, so the first eager call allocates.
+    assert twin.count("cudaStreamIsCapturing") == 1
+    assert (
+        "switch (workspace_step(held, !held && capturing(stream), static_cast<int>(state.by_stream.size()))) {" in twin
+    )
+    takes = block(twin, "bool takes(int tokens, int n, int k, int sm_count, cudaStream_t stream) {", "sm_count); }")
+    assert "if (!asks_workspace(m, tokens)) { return false; }" in takes
+    assert "return stream_workspace(stream) != nullptr && takes_shape(m, tokens, n, k, sm_count);" in takes
     assert "throw std::invalid_argument(std::string(kSwitch)" in twin
     assert "std::fprintf(stderr, kLogFormat, name(m), kWorkspaceBytes >> 20);" in twin
+
+
+def test_serve_warms_up_eagerly_before_capturing_prefill_graphs():
+    # What makes captured prompt chunks run the twin: upstream's prefill graphs (on by default) run one eager chunk
+    # on device.stream before they capture every bucket on device_.stream, and replay on the same stream.
+    program = _read(REPO / "csrc/src/serve/family/impl/runtime/program_impl.h")
+    startup = program[program.index("prefill_graphs.emplace(device,") :]
+    warm = startup.index("warm_prefill();")
+    assert warm < startup.index("capture_card.precapture_prefill_graphs(effective_chunk);")
+    assert "capture_card.prefill_chunk(" in startup[:warm]
+    family = _read(REPO / "csrc/src/serve/family/impl/runtime/prefill_graph.h")
+    assert "definition.capture(device_.stream, body);" in family
+    context = _read(REPO / "csrc/src/serve/family/impl/runtime/text_context_impl.h")
+    assert "executable->launch(ctx_.stream);" in context
 
 
 def test_log_line_and_switch_text():
@@ -404,45 +428,73 @@ def _pieces(sk_tiles, sk_units, kblocks):
     return tiles
 
 
-@pytest.mark.parametrize(
-    "name,sk_tiles,sk_units,kblocks",
-    [
-        ("8b-o-4096", 174, 170, 32),  # the probe's decomposition (host check kKnown)
-        ("8b-down-2048", 172, 170, 96),
-        ("8b-qkv-1024", 214, 170, 32),
-    ],
-)
-def test_split_sums_differ_by_at_most_one_bf16_ulp(name, sk_tiles, sk_units, kblocks):
-    rng = np.random.default_rng(141 + sk_tiles + kblocks)
-    tiles = _pieces(sk_tiles, sk_units, kblocks)
-    split_tiles = [p for p in tiles if len(p) > 1]
-    assert split_tiles, "the decomposition splits some tile"
-    assert all(sum(b - a for a, b in p) == kblocks for p in tiles)
-    tmp, scale, exact = _blocks(rng, 32, 32, kblocks)
+SPLIT_CASES = [
+    ("8b-o-4096", 174, 170, 32),  # the probe's decomposition (host check kKnown)
+    ("8b-down-2048", 172, 170, 96),
+    ("8b-qkv-1024", 214, 170, 32),
+]
+
+
+def _bf16_ulp(x):
+    a = np.maximum(np.abs(x.astype(np.float64)), 1e-30)
+    return np.ldexp(1.0, np.floor(np.log2(a)).astype(int) - 7)
+
+
+def _split_outcome(sk_tiles, sk_units, kblocks, seed, tokens=256, rows=256, tiles=16):
+    """Upstream's sequential sum against the pieces of up to `tiles` split tiles, each applied to one block of
+    tokens x rows outputs (about a million outputs a case); returns the BF16 outputs and S, the float64 sum over
+    k-blocks of |scaled partial|."""
+    rng = np.random.default_rng(seed)
+    pieces_by_tile = [p for p in _pieces(sk_tiles, sk_units, kblocks) if len(p) > 1][:tiles]
+    assert pieces_by_tile, "the decomposition splits some tile"
+    x = rng.uniform(-3, 3, size=(tokens, kblocks, 128))
+    sx = np.abs(x).max(axis=2, keepdims=True) / 448.0
+    xq = _to_e4m3(x / sx)
+    wq = _to_e4m3(rng.uniform(-1, 1, size=(rows, kblocks, 128)))
+    sw = rng.uniform(0.5, 2.0, size=(kblocks,)) * 0.01
+    tmp = np.stack([xq[:, b, :] @ wq[:, b, :].T for b in range(kblocks)], axis=2).astype(np.float32)
+    scale = (sx[:, :, 0][:, None, :] * sw[None, None, :]).astype(np.float32)
+    abs_sum = np.abs(tmp.astype(np.float64) * scale.astype(np.float64)).sum(axis=2)
     upstream = _bf16(_accumulate(tmp, scale, 0, kblocks))
-    mismatches = 0
-    worst = 0.0
-    for pieces in split_tiles[:8]:
+    results = []
+    for pieces in pieces_by_tile:
         partials = [_accumulate(tmp, scale, a, b) for a, b in pieces]
         total = partials[0]
         for p in partials[1:]:  # the deterministic reduction: a fixed order
             total = (total.astype(np.float64) + p.astype(np.float64)).astype(np.float32)
-        streamk = _bf16(total)
-        again = partials[0]
-        for p in partials[1:]:
-            again = (again.astype(np.float64) + p.astype(np.float64)).astype(np.float32)
-        assert np.array_equal(streamk, _bf16(again)), "the same pieces in the same order give the same bits"
+        results.append(_bf16(total))
+    return upstream, results, abs_sum
+
+
+@pytest.mark.parametrize("name,sk_tiles,sk_units,kblocks", SPLIT_CASES)
+def test_split_sums_stay_within_the_reassociation_bound(name, sk_tiles, sk_units, kblocks):
+    upstream, results, abs_sum = _split_outcome(sk_tiles, sk_units, kblocks, 141 + sk_tiles + kblocks)
+    again = _split_outcome(sk_tiles, sk_units, kblocks, 141 + sk_tiles + kblocks)[1]
+    assert all(np.array_equal(a, b) for a, b in zip(results, again)), "the same pieces give the same bits"
+    mismatches = 0
+    for streamk in results:
         diff = np.abs(streamk.astype(np.float64) - upstream.astype(np.float64))
-        ulp = np.ldexp(1.0, np.floor(np.log2(np.maximum(np.abs(upstream.astype(np.float64)), 1e-30))).astype(int) - 7)
-        worst = max(worst, float((diff / ulp).max()))
+        ulp = _bf16_ulp(np.maximum(np.abs(streamk), np.abs(upstream)))
+        # Two orders of one FP32 sum of k-blocks terms differ by at most 2 * kblocks * 2^-24 * sum |term|, and each
+        # BF16 rounding adds at most half an ulp: the GPU test's bound (test-fork-fp8bs-streamk.cpp compare()).
+        bound = 2.0 * ulp + 2.0 * kblocks * 2.0**-24 * 1.01 * abs_sum
+        assert (diff <= bound).all(), (name, float((diff - bound).max()))
         mismatches += int((streamk != upstream).sum())
-        err_sk = np.sqrt(((streamk - exact) ** 2).sum() / (exact**2).sum())
-        err_up = np.sqrt(((upstream - exact) ** 2).sum() / (exact**2).sum())
-        assert abs(err_sk - err_up) <= 0.02 * err_up + 1e-12, (err_sk, err_up)
-    assert worst <= 1.0, worst
-    # Not bit-identical in general: the docs say so; most outputs keep their bits.
-    share = mismatches / (min(8, len(split_tiles)) * 32 * 32)
-    assert share < 0.1, share
+    share = mismatches / (len(results) * upstream.size)
+    assert 0 < share < 0.01, share  # not bit-identical, but most outputs keep their bits
+
+
+def test_split_sums_can_differ_by_many_bf16_ulps_near_cancellation():
+    # A bound in BF16 ulps of the output alone is wrong: an output that cancels to far below its partials carries
+    # the partials' FP32 rounding, many of its own ulps. Over the three cases' millions of outputs some do.
+    worst = 0.0
+    for _, sk_tiles, sk_units, kblocks in SPLIT_CASES:
+        upstream, results, abs_sum = _split_outcome(sk_tiles, sk_units, kblocks, 141 + sk_tiles + kblocks)
+        for streamk in results:
+            diff = np.abs(streamk.astype(np.float64) - upstream.astype(np.float64))
+            ulp = _bf16_ulp(np.maximum(np.abs(streamk), np.abs(upstream)))
+            worst = max(worst, float((diff / ulp).max()))
+    assert worst > 2.0, worst
 
 
 def test_whole_tiles_keep_upstreams_bits():

@@ -331,11 +331,12 @@ function(_surogate_fork_attach_serve)
             ENVIRONMENT "SUROGATE_SERVE_GDN_PREFILL=fused;SUROGATE_FORK_SERVE_GDN_FUSED_STRIPS=2")
     endif()
     # T141's GPU cases (serve tests only): tests/test-fork-fp8bs-streamk.cpp runs block-scaled FP8 linears of Qwen3-8B
-    # prompt shapes eagerly (the stream-K twin where the switch takes the shape) and as a replayed graph (upstream's
-    # kernel: the hook declines under capture) and compares them; it copies sinfer_linear_fp8_block_test's include
+    # prompt shapes eagerly (the stream-K twin where the switch takes the shape), as a graph captured on the same
+    # stream (the twin too: the stream holds its workspace) and as a graph captured on a stream that never ran an
+    # eager call (upstream's kernel) and compares them; it copies sinfer_linear_fp8_block_test's include
     # directories, options and libraries and lands beside it. ctest runs it with the switch at 0, 1 and force.
-    # Upstream's sinfer_linear_fp8_block_test is not run with the switch: it requires eager and captured runs of the
-    # same call to give the same bits, which split tiles do not (fork/docs/performance.md, T141).
+    # Upstream's sinfer_linear_fp8_block_test is not run with the switch: its bits are upstream's kernel's, which
+    # split tiles do not keep (fork/docs/performance.md, T141).
     if(TARGET sinfer_linear_fp8_block_test)
         add_executable(sinfer_fp8bs_streamk_test EXCLUDE_FROM_ALL
             "${SUROGATE_FORK_NATIVE_DIR}/tests/test-fork-fp8bs-streamk.cpp")

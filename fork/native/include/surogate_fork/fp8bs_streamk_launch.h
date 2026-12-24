@@ -23,12 +23,14 @@ namespace surogate_fork::fp8bs_streamk {
 /// prints kLogFormat to stderr once when it is on.
 Mode mode();
 
-/// Whether a Wide call on block-scaled weights runs the twin: mode() is on, takes_shape() holds on `sm_count` SMs
-/// and `stream` is not capturing a graph.
+/// Whether a Wide call on block-scaled weights runs the twin: mode() is on, at least kMinTokens tokens, `stream`
+/// holds its workspace (allocated here at such a call outside a capture, whatever the shape; a capturing stream
+/// that holds none keeps upstream's kernel) and takes_shape() holds on `sm_count` SMs.
 bool takes(int tokens, int n, int k, int sm_count, cudaStream_t stream);
 
-/// `stream`'s workspace (kWorkspaceBytes on the current device, allocated at its first use, never under a capture),
-/// or nullptr: `bytes` exceeds it, the allocation failed, or kMaxStreams streams of the device already hold one.
+/// `stream`'s workspace (kWorkspaceBytes on the current device, allocated at its first use outside a capture), or
+/// nullptr: `bytes` exceeds it, the allocation failed, `stream` is capturing and holds none, or kMaxStreams streams
+/// of the device already hold one.
 void* workspace(std::size_t bytes, cudaStream_t stream);
 
 }  // namespace surogate_fork::fp8bs_streamk

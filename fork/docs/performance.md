@@ -3622,21 +3622,21 @@ ledger T141，开关 `SUROGATE_FORK_SERVE_FP8BS_STREAMK`：不设、空或 `0` �
 
 （百分比是 tile 数 ÷（波数 × 170），即 SM 时间里有活的比例。）
 
-开关打开时，上游 `choose_tile` 选了 Wide、权重是块缩放（不是每行一个 scale）、本轮至少 512 个 token、k 与 n 是 128 的倍数、不在 graph capture 里、而且 CUTLASS 的 stream-K 分解确实会切开 k 的调用，改用同一个 kernel 配 `StreamKScheduler`（确定性归约）：最后一到两波的 tile 把 k-block 分给全部 SM，一个单元把前面单元的 FP32 部分和加起来再做 epilogue。其他调用、以及孪生 kernel 拒绝时（工作区不够、`can_implement` 不通过）都走上游的 kernel。`1` 与 `force` 的差别只在最后一波超过半满的形状：`1` 照 CUTLASS 的启发式不切（例如 chunk 2048 的 qkv、1K prompt 的 o 与 down），`force` 也切。
+开关打开时，上游 `choose_tile` 选了 Wide、权重是块缩放（不是每行一个 scale）、本轮至少 512 个 token、k 与 n 是 128 的倍数、所在 stream 已有工作区（见下面的 graph capture）、而且 CUTLASS 的 stream-K 分解确实会切开 k 的调用，改用同一个 kernel 配 `StreamKScheduler`（确定性归约）：最后一到两波的 tile 把 k-block 分给全部 SM，一个单元把前面单元的 FP32 部分和加起来再做 epilogue。其他调用、以及孪生 kernel 拒绝时（工作区不够、`can_implement` 不通过）都走上游的 kernel。`1` 与 `force` 的差别只在最后一波超过半满的形状：`1` 照 CUTLASS 的启发式不切（例如 chunk 2048 的 qkv、1K prompt 的 o 与 down），`force` 也切。
 
 ### 结果是否相同
 
-不逐位相同。被切开的 tile，k 方向的 FP32 和分几段算、再按固定顺序相加，与上游从头到尾顺序累加的舍入不同，BF16 输出可能差最后一位；同一次启动里不切的 tile 算的正是上游的和。确定性：同一个形状每次运行位都相同。主机上的模型（每个 k-block 一次 FP32 FMA `accum += tmp × scale`，按 CUTLASS 单元的切分点分段，`test_fp8bs_streamk.py`）：8B 被切的 tile 里，BF16 输出约有 5×10⁻⁵ 到 1.3×10⁻⁴ 差一位，从不超过一位，对 float64 的误差与上游相同。这是模型，不是卡上的测量。
+不逐位相同。被切开的 tile，k 方向的 FP32 和分几段算、再按固定顺序相加，与上游从头到尾顺序累加的舍入不同；同一次启动里不切的 tile 算的正是上游的和。确定性：同一个形状每次运行位都相同。差别是 FP32 的重新结合，上界是 2 ×（k-block 数）× 2⁻²⁴ × S（S 是各 k-block 带缩放的部分和的绝对值之和），再加 BF16 舍入的两个 ulp。多数差别是一个 BF16 ulp，但输出因抵消而远小于部分和时，可以差很多个 ulp：按输出自己的 ulp 给不出上界。主机上的模型（每个 k-block 一次 FP32 FMA `accum += tmp × scale`，按 CUTLASS 单元的切分点分段，`test_fp8bs_streamk.py`，每个形状约 10⁶ 个输出）：o（4096 tile，k-block 32）与 qkv（1024）各有 79 与 52 个输出差一个 ulp，没有超过一个 ulp 的；down（2048，k-block 96）有 196 个不同，其中 22 个超过两个 ulp，最多 24 个 ulp，全部在上面的上界之内。对 float64 的误差与上游相同。这是模型，不是卡上的测量。
 
-注意：在 graph capture 里不用 stream-K（工作区只在 capture 之外分配；一次调用用哪个 kernel 不能取决于之前有没有 eager 调用分配过）。所以开关打开时，同一个形状 eager 调用和被捕获的调用可能差这些位。服务端只有 decode 图会捕获（`core/decode_graph.cpp`），prompt 轮是 eager 的；512 个 token 的下限把 decode 与混合轮排除在外。上游的 `sinfer_linear_fp8_block_test` 要求 eager 与 graph 的结果逐位相同，所以不带开关跑它。
+graph capture：每个 stream 在它第一次在 capture 之外、以至少 512 个 token 走 Wide 的调用时分配工作区（不管这个形状切不切）。之后这个 stream 上被捕获的调用也走孪生：工作区的地址进了图，工作区与引擎同寿命、不移动，CUTLASS 清 flag 的 memset 在图里是一个节点。从没有过这种 eager 调用的 stream 上捕获时，没有工作区，用上游的 kernel（capture 里不分配）。服务端的 prompt chunk 默认是回放 prefill 图的（上游 PATCHES #27，`csrc/src/serve/family/impl/runtime/prefill_graph.h`，`SUROGATE_SERVE_PREFILL_GRAPH=0` 才关）：启动时先在 `device.stream` 上 eager 跑一个整 chunk（`warm_prefill`），再在同一个 stream 上捕获 128、256、…直到 chunk 的每个桶（`precapture_prefill_graphs`）。warm-up 那一轮就分配了工作区，所以捕获的 prompt GEMM、之后按需捕获的混合轮和它们的 eager 回退，同一个形状走同一个 kernel，位相同。512 个 token 的下限把 decode 轮排除在外。（这一版之前，capture 里一律不用孪生：服务端回放的 prompt 图里全是上游的 kernel，开关在服务端几乎不起作用。）主机检查 `capture_after_warmup` 按这个真实顺序验证规则。
 
 ### 内存
 
-每个（设备，stream）一块 32 MiB 的工作区（partial 与 flag），第一次用到时在 capture 之外分配，最多 8 个 stream；需要更多的调用走上游的 kernel。CUTLASS 对 170 个 SM 上 Qwen3 8B 与 4B 的 prompt 形状要 5–21 MB（probe 打印的数）。每次被切的调用多一次 flag 的 memset。
+每个（设备，stream）一块 32 MiB 的工作区（partial 与 flag），在这个 stream 第一次在 capture 之外以至少 512 个 token 走 Wide 时分配（服务端是启动时的 warm-up chunk），最多 8 个 stream；需要更多的调用走上游的 kernel。CUTLASS 对 170 个 SM 上 Qwen3 8B 与 4B 的 prompt 形状要 5–21 MB（probe 打印的数）。每次被切的调用多一次 flag 的 memset。
 
 ### 时间（估计，未在 RTX 5090 上测量）
 
-按 k-block 计时的模型（每个 k-block 同样的时间，fixup 1–3 个 k-block；`surogate_fork/fp8bs_streamk.h` 的 `estimate`，probe 每行打印）：8B 四个 GEMM 合计，chunk 4096 少 7.0–7.4%，chunk 2048 少 11.3–12.9%，1K prompt 少 7.3%（`1`）或 15.9%（`force`）。审查者扣掉 fixup 与 memset 之后的净值：chunk 4096 约为 8B GEMM 时间的 4–5%，8K 冷 prompt 少 8–13 ms，32K 少 30–55 ms；默认的 chunk 2048 大约翻倍。都是估计，待 RTX 5090 实测。9B（NVFP4）不走这条路线（它的 CUTLASS 路线已有上游的 stream-K tile）。
+按 k-block 计时的模型（每个 k-block 同样的时间，fixup 1–3 个 k-block；`surogate_fork/fp8bs_streamk.h` 的 `estimate`，probe 每行打印）：8B 四个 GEMM 合计，chunk 4096 少 7.0–7.4%，chunk 2048 少 11.3–12.9%，1K prompt 少 7.3%（`1`）或 15.9%（`force`）。审查者扣掉 fixup 与 memset 之后的净值：chunk 4096 约为 8B GEMM 时间的 4–5%，8K 冷 prompt 少 8–13 ms，32K 少 30–55 ms；默认的 chunk 2048 大约翻倍。都是估计，待 RTX 5090 实测。这些估计要求 prompt 图里是孪生：服务端默认的 prefill 图现在满足（见上面的 graph capture）。9B（NVFP4）不走这条路线（它的 CUTLASS 路线已有上游的 stream-K tile）。
 
 ### 没有做的部分
 
@@ -3658,16 +3658,16 @@ ledger T141，开关 `SUROGATE_FORK_SERVE_FP8BS_STREAMK`：不设、空或 `0` �
 
 ```bash
 make serve-test-build
-# eager（开关打开时走孪生）对 graph（上游的 kernel）与 float64 参考；0 时必须逐位相同。
+# eager（开关打开时走孪生）对同一 stream 上的 graph（必须逐位相同）、对另一个没有工作区的 stream 上的 graph（上游的 kernel）与 float64 参考；0 时全部逐位相同。
 cd csrc/build-serve && ctest -R '^sinfer_fp8bs_streamk_(0|1|force)_test$' --output-on-failure && cd -
 # kernel 时间：同一个二进制，开关 0 对 1（再对 force），比较每个形状的 eager_us。
 for s in 0 1 force; do
   SUROGATE_FORK_SERVE_FP8BS_STREAMK=$s csrc/build-serve/serve_tests/sinfer_fp8bs_streamk_test --bench | grep '^BENCH' > fp8bs_$s.txt
 done
-# 端到端：Qwen3-8B-FP8 8K 与 32K 冷 prompt 的 TTFT（card T141-ttft-p*），贪心输出允许个别 token 不同。
+# 端到端：Qwen3-8B-FP8 8K 与 32K 冷 prompt 的 TTFT（card T141-ttft-p*，默认 prefill 图开着），贪心输出允许个别 token 不同。
 ```
 
-确认：三个 ctest 条目通过；`split=1` 的形状 eager_us 在 B 侧至少少 4%（o 与 down 在 chunk 2048 时估计少 20% 以上），`split=0` 的形状不变；8B 的 TTFT 下降。否定：`split=1` 的形状没有变快或变慢（fixup 与 memset 吃掉了收益），或 TTFT 不降，开关保持关闭；ctest 不通过（超过两位的差、不确定、误差变大）则孪生有缺陷，不能用。卡上实验见 `fork/card/experiments.toml` 的 `T141-*`。
+确认：三个 ctest 条目通过；`split=1` 的形状 eager_us 在 B 侧至少少 4%（o 与 down 在 chunk 2048 时估计少 20% 以上），`split=0` 的形状不变；8B 的 TTFT 下降。否定：`split=1` 的形状没有变快或变慢（fixup 与 memset 吃掉了收益），或 TTFT 不降，开关保持关闭；ctest 不通过（差别超出重新结合的上界、两次 eager 不同、同一 stream 的 graph 与 eager 不同、误差变大）则孪生有缺陷，不能用。ctest 输出里超过两个 ulp 的差别本身不是缺陷，只要在上界之内。卡上实验见 `fork/card/experiments.toml` 的 `T141-*`。
 
 ## decode 图的 executable 只留 K 个批大小（ledger T136）
 

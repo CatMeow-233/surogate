@@ -5680,8 +5680,8 @@ compare = false
 primary = "wall_s"
 reads = ["wall_s"]
 refute = [{ metric = "wall_s", verdict = "worse" }]
-pass = "三个 ctest 条目通过（eager 与 graph 在不切的形状逐位相同，被切的形状差不超过两位，确定，对 float64 的误差不变）；B 侧 split=1 的形状 eager_us 至少少 4%，o 与 down 在 2048 token 估计少 20% 以上（k-block 模型 1.28–1.32 倍，不是测量）；split=0 的形状不变。"
-refute_text = "split=1 的形状 eager_us 没有变少或变多（fixup 与 memset 吃掉了收益），开关保持关闭；ctest 不通过：孪生有缺陷，不能用。"
+pass = "三个 ctest 条目通过（两次 eager 与同一 stream 上的 graph 逐位相同；对上游的 kernel，不切的形状逐位相同，被切的形状差在 FP32 重新结合的上界之内（多数差一个 BF16 ulp，抵消的输出可差很多 ulp），对 float64 的误差不变）；B 侧 split=1 的形状 eager_us 至少少 4%，o 与 down 在 2048 token 估计少 20% 以上（k-block 模型 1.28–1.32 倍，不是测量）；split=0 的形状不变。"
+refute_text = "split=1 的形状 eager_us 没有变少或变多（fixup 与 memset 吃掉了收益），开关保持关闭；ctest 不通过（超出重新结合的上界、不确定、graph 与 eager 不同）：孪生有缺陷，不能用。超过两个 ulp 但在上界之内的差别不算否定。"
 reads_text = "stdout 的 BENCH 行（每个形状一行 eager_us）：人工比较两侧；wall_s 只是整个测试的墙钟。"
 priority = 3
 est_s = 300
@@ -5704,8 +5704,8 @@ primary = "ttft_p50_ms"
 reads = ["ttft_p50_ms", "ttft_p99_ms", "decode_tok_s", "peak_mib"]
 expect = [{ metric = "ttft_p50_ms", verdict = "better" }]
 refute = [{ metric = "ttft_p50_ms", verdict = "worse" }, { metric = "decode_tok_s", verdict = "worse" }]
-pass = "TTFT p50 低于 A；解码 tok/s 不变（decode 轮不到 512 token，不走孪生）；显存最多多 32 MiB。估计（不是测量）：chunk 2048 时 8B GEMM 时间少 8–12%，8K 冷 prompt 约少 16–26 ms，32K 约少 60–110 ms。"
-refute_text = "TTFT 不变或变差：最后一波的空闲不是 prompt 轮的瓶颈，或 fixup 太贵，开关保持关闭。"
+pass = "TTFT p50 低于 A（prompt chunk 默认回放 prefill 图；启动时的 eager warm-up chunk 先分配工作区，之后捕获的桶里就是孪生）；解码 tok/s 不变（decode 轮不到 512 token，不走孪生）；显存最多多 32 MiB。估计（不是测量）：chunk 2048 时 8B GEMM 时间少 8–12%，8K 冷 prompt 约少 16–26 ms，32K 约少 60–110 ms。"
+refute_text = "TTFT 不变或变差：最后一波的空闲不是 prompt 轮的瓶颈，或 fixup 太贵，开关保持关闭。先确认 B 侧没有设 SUROGATE_SERVE_PREFILL_GRAPH，且日志里 warm-up 之后才有 prefill 图捕获（否则图里是上游的 kernel，这次比较不算数）。"
 priority = 4
 est_s = 600
 

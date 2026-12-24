@@ -173,6 +173,83 @@ void estimate() {
     expect(qf.sk < qf.dp, "qkv at 2048 forced: estimated faster");
 }
 
+// The serve engine's real order on one stream (csrc/src/serve/family/impl/runtime/program_impl.h, prefill graphs on
+// by default): eager decode warm-up rounds, one eager prompt chunk (warm_prefill), then every 128-token prefill
+// bucket up to the chunk captured on the same stream (precapture_prefill_graphs), later eager fallbacks and lazily
+// captured mixed rounds. A model of fp8bs_streamk_wide.cu's map with the header's rule: a captured call must run the
+// same kernel as an eager call of its shape, and a stream that never ran an eager call keeps upstream's kernel.
+struct StreamModel {
+    int streams_held = 0;
+    bool held[16] = {};
+    // takes() of fp8bs_streamk_wide.cu for stream `s`.
+    bool takes(sk::Mode m, int s, bool capturing, int tokens, int n, int k) {
+        if (!sk::asks_workspace(m, tokens)) {
+            return false;
+        }
+        switch (sk::workspace_step(held[s], capturing, streams_held)) {
+            case sk::WorkspaceStep::Use: break;
+            case sk::WorkspaceStep::Decline: return false;
+            case sk::WorkspaceStep::Allocate:
+                held[s] = true;
+                ++streams_held;
+                break;
+        }
+        return sk::takes_shape(m, tokens, n, k, kSms);
+    }
+};
+
+void capture_after_warmup() {
+    struct Proj {
+        int n, k;
+    };
+    const Proj projs[] = {{6144, 4096}, {4096, 4096}, {24576, 4096}, {4096, 12288}};  // Qwen3-8B qkv, o, gate_up, down
+    for (sk::Mode m : {sk::Mode::Heuristic, sk::Mode::Force}) {
+        for (int chunk : {512, 1024, 2048, 4096}) {
+            StreamModel model;
+            constexpr int kWork = 0, kOther = 1;
+            for (int tokens : {1, 8, 32, 64}) {  // decode warm-up widths: below the threshold, nothing allocated
+                for (const Proj& p : projs) {
+                    expect(!model.takes(m, kWork, false, tokens, p.n, p.k), "decode rounds keep upstream's kernel");
+                }
+            }
+            expect(model.streams_held == 0, "decode rounds allocate nothing");
+            for (const Proj& p : projs) {  // warm_prefill: eager, the whole chunk
+                expect(model.takes(m, kWork, false, chunk, p.n, p.k) == sk::takes_shape(m, chunk, p.n, p.k, kSms),
+                       "the eager warm-up chunk takes the split shapes");
+            }
+            expect(model.streams_held == 1 && model.held[kWork], "the warm-up chunk allocates the stream's workspace");
+            int split_captures = 0;
+            for (int step = 128;; step += 128) {  // precapture_prefill_graphs
+                const int bucket = step < chunk ? step : chunk;
+                for (const Proj& p : projs) {
+                    const bool captured = model.takes(m, kWork, true, bucket, p.n, p.k);
+                    const bool eager = model.takes(m, kWork, false, bucket, p.n, p.k);  // its eager fallback
+                    expect(captured == eager, "a captured bucket runs the kernel an eager call of its shape runs");
+                    expect(captured == (bucket >= sk::kMinTokens && sk::takes_shape(m, bucket, p.n, p.k, kSms)),
+                           "a captured bucket runs the twin where the shape splits");
+                    split_captures += captured ? 1 : 0;
+                }
+                if (bucket == chunk) {
+                    break;
+                }
+            }
+            expect(split_captures > 0, "some captured prompt GEMM of the chunk runs the twin");
+            for (const Proj& p : projs) {  // a capture on a stream that never ran an eager call
+                expect(!model.takes(m, kOther, true, chunk, p.n, p.k), "a stream without a workspace keeps upstream's");
+            }
+            expect(model.streams_held == 1 && !model.held[kOther], "no allocation under a capture");
+        }
+    }
+    // At most kMaxStreams streams get one.
+    StreamModel model;
+    for (int s = 0; s < sk::kMaxStreams + 2; ++s) {
+        model.takes(sk::Mode::Force, s, false, 2048, 4096, 4096);
+    }
+    expect(model.streams_held == sk::kMaxStreams && !model.held[sk::kMaxStreams], "kMaxStreams workspaces at most");
+    expect(sk::workspace_step(true, true, sk::kMaxStreams) == sk::WorkspaceStep::Use, "a held workspace is used");
+    expect(!sk::asks_workspace(sk::Mode::Off, 4096) && !sk::asks_workspace(sk::Mode::Force, 511), "off and short rounds");
+}
+
 struct Case {
     const char* name;
     void (*run)();
@@ -187,6 +264,7 @@ constexpr Case kCases[] = {
     {"force_covers_heuristic", force_covers_heuristic},
     {"qwen3_8b_known", qwen3_8b_known},
     {"estimate", estimate},
+    {"capture_after_warmup", capture_after_warmup},
 };
 
 }  // namespace

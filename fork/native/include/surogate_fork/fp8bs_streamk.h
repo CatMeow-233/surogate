@@ -23,10 +23,15 @@
 //   anything else     refused (std::invalid_argument naming the variable, at the first sm_120 FP8 GEMM).
 //
 // Not bit-identical where it splits: a split tile's FP32 sum over k is formed in two or more pieces and added in a
-// fixed order, so the BF16 output can differ in the last bit from upstream's sequential sum (the data-parallel
-// tiles of the same launch compute exactly upstream's sums). Deterministic: the same shape gives the same bits on
-// every run. Never under a CUDA graph capture (the workspace is allocated outside captures; a captured call keeps
-// upstream's kernel), never below kMinTokens tokens, never for per-row weights, never for the narrow and mid tiles.
+// fixed order, so the BF16 output can differ from upstream's sequential sum (the data-parallel tiles of the same
+// launch compute exactly upstream's sums). The difference is FP32 reassociation: at most about 2 * k-blocks * 2^-24
+// times the sum of the k-blocks' |scaled partials|, plus BF16 rounding; usually one BF16 ulp, but many ulps where
+// the output cancels to far below its partials. Deterministic: the same shape gives the same bits on every run.
+// Graph captures: a stream gets its workspace at its first Wide call of at least kMinTokens tokens outside a capture;
+// a captured call runs the twin when its stream holds one (the memset of the flags becomes a graph node), else
+// upstream's kernel. The serve engine's eager warm-up chunk runs before it captures the prefill graphs, so eager and
+// captured calls of one shape run the same kernel there. Never below kMinTokens tokens, never for per-row weights,
+// never for the narrow and mid tiles.
 #pragma once
 
 #include <cstddef>
@@ -66,7 +71,7 @@ inline const char* name(Mode mode) noexcept {
 }
 
 /// Rounds of fewer tokens keep upstream's kernel: the switch is for prompt chunks (the engine's default chunk is
-/// 2048 tokens), not for the decode and mixed rounds that graph captures replay.
+/// 2048 tokens, run eagerly or as a replayed prefill graph), not for decode rounds.
 inline constexpr std::int64_t kMinTokens = 512;
 
 inline constexpr std::int64_t kTileTokens = 128;  // the Wide tile: 128 tokens (M) ...
@@ -143,6 +148,25 @@ constexpr bool takes_shape(Mode mode, std::int64_t tokens, std::int64_t n, std::
     return split(mode, wide_tiles(tokens, n), k / kTileK, sm_count).sk_units > 0;
 }
 
+/// The per-stream workspace rule: a stream that holds a workspace uses it, captured or not (the address is baked
+/// into the graph; the workspace lives as long as the engine and CUTLASS's memset of the flags is a graph node); a
+/// stream without one gets one only outside a capture (no allocation under a capture) and below kMaxStreams.
+enum class WorkspaceStep : int { Use, Allocate, Decline };
+
+constexpr WorkspaceStep workspace_step(bool held, bool capturing, int streams_held) {
+    if (held) {
+        return WorkspaceStep::Use;
+    }
+    return capturing || streams_held >= kMaxStreams ? WorkspaceStep::Decline : WorkspaceStep::Allocate;
+}
+
+/// Whether a Wide call on block-scaled weights asks its stream's workspace: the switch on and at least kMinTokens
+/// tokens, whatever the shape, so a stream's first such eager call allocates it. The call then runs the twin when
+/// the stream holds a workspace and takes_shape() holds.
+constexpr bool asks_workspace(Mode mode, std::int64_t tokens) {
+    return (mode == Mode::Heuristic || mode == Mode::Force) && tokens >= kMinTokens;
+}
+
 /// ESTIMATE, not a measurement: a kernel's time in k-blocks of one CTA, data-parallel (waves x k-blocks) and stream-K
 /// (its data-parallel waves, then the largest unit, plus `fixup_kblocks` when a unit ends inside a tile: a 128x128
 /// FP32 partial is 64 KiB written by one unit and read by the next). The fork docs quote 1-3 k-blocks of fixup.
@@ -173,6 +197,6 @@ constexpr Estimate estimate(Mode mode, std::int64_t tokens, std::int64_t n, std:
 /// The one line printed once per process when the switch is on.
 inline constexpr const char* kLogFormat =
     "fp8 block stream-K (ledger T141): on (%s), the 128x128 sm_120 tile of block-scaled weights where CUTLASS splits "
-    "k, deterministic reduction, %zu MiB workspace a stream, never under graph capture\n";
+    "k, deterministic reduction, %zu MiB workspace a stream (graph captures too, once the stream holds it)\n";
 
 }  // namespace surogate_fork::fp8bs_streamk

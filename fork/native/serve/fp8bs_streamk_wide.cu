@@ -40,49 +40,60 @@ Mode mode() {
     return parsed;
 }
 
-bool takes(int tokens, int n, int k, int sm_count, cudaStream_t stream) {
-    const Mode m = mode();
-    if (m == Mode::Off || !takes_shape(m, tokens, n, k, sm_count)) {
-        return false;
-    }
-    // A captured call keeps upstream's kernel: the workspace is allocated outside captures, and a call's kernel
-    // must not depend on whether an earlier eager call happened to allocate it.
-    cudaStreamCaptureStatus capturing = cudaStreamCaptureStatusNone;
-    return cudaStreamIsCapturing(stream, &capturing) == cudaSuccess && capturing == cudaStreamCaptureStatusNone;
-}
-
 namespace {
 
 // One workspace a stream: calls on one stream are ordered (CUTLASS zeroes the flags with a memset on that stream
-// before each launch), calls on two streams never share one. States live as long as the engine context
-// (DevicePlaneStates waits for the device before it frees them).
+// before each launch, recorded as a memset node when the call is captured), calls on two streams never share one.
+// States live as long as the engine context (DevicePlaneStates waits for the device before it frees them), so a
+// graph that captured a workspace's address never outlives it; the serve engine replays every graph on the stream
+// it captured it on.
 struct DeviceWorkspaces {
     std::mutex mutex;
     std::map<cudaStream_t, std::unique_ptr<sinfer::DeviceArena>> by_stream;
 };
 
+bool capturing(cudaStream_t stream) {
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    return cudaStreamIsCapturing(stream, &status) != cudaSuccess || status != cudaStreamCaptureStatusNone;
+}
+
+// `stream`'s workspace, allocated here at the first call outside a capture; under a capture only an existing one.
+sinfer::DeviceArena* stream_workspace(cudaStream_t stream) {
+    auto& state = sinfer::ops::engine_slot<sinfer::ops::detail::DevicePlaneStates<DeviceWorkspaces>>().current();
+    const std::lock_guard<std::mutex> lock(state.mutex);
+    const auto found = state.by_stream.find(stream);
+    const bool held = found != state.by_stream.end();
+    switch (workspace_step(held, !held && capturing(stream), static_cast<int>(state.by_stream.size()))) {
+        case WorkspaceStep::Use: return found->second.get();
+        case WorkspaceStep::Decline: return nullptr;
+        case WorkspaceStep::Allocate: break;
+    }
+    auto& buffer = state.by_stream[stream];
+    buffer = sinfer::ops::detail::try_plane_storage(kWorkspaceBytes);
+    return buffer.get();
+}
+
 }  // namespace
+
+bool takes(int tokens, int n, int k, int sm_count, cudaStream_t stream) {
+    const Mode m = mode();
+    if (!asks_workspace(m, tokens)) {
+        return false;
+    }
+    // Every Wide call of at least kMinTokens tokens outside a capture makes sure its stream holds the workspace,
+    // whether or not this shape splits; a captured call runs the twin when its stream holds one. The serve engine
+    // runs an eager prompt chunk (warm_prefill) on the stream before it captures the prefill buckets, so the captured
+    // prompt GEMMs, the lazily captured mixed rounds and their eager fallbacks all run the same kernel for a shape.
+    // A capture on a stream that never ran such a call eagerly keeps upstream's kernel.
+    return stream_workspace(stream) != nullptr && takes_shape(m, tokens, n, k, sm_count);
+}
 
 void* workspace(std::size_t bytes, cudaStream_t stream) {
     if (bytes > kWorkspaceBytes) {
         return nullptr;
     }
-    auto& state = sinfer::ops::engine_slot<sinfer::ops::detail::DevicePlaneStates<DeviceWorkspaces>>().current();
-    const std::lock_guard<std::mutex> lock(state.mutex);
-    const auto found = state.by_stream.find(stream);
-    if (found != state.by_stream.end()) {
-        return found->second ? found->second->base() : nullptr;
-    }
-    if (static_cast<int>(state.by_stream.size()) >= kMaxStreams) {
-        return nullptr;
-    }
-    cudaStreamCaptureStatus capturing = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(stream, &capturing) != cudaSuccess || capturing != cudaStreamCaptureStatusNone) {
-        return nullptr;
-    }
-    auto& buffer = state.by_stream[stream];
-    buffer = sinfer::ops::detail::try_plane_storage(kWorkspaceBytes);
-    return buffer ? buffer->base() : nullptr;
+    sinfer::DeviceArena* buffer = stream_workspace(stream);
+    return buffer != nullptr ? buffer->base() : nullptr;
 }
 
 }  // namespace surogate_fork::fp8bs_streamk

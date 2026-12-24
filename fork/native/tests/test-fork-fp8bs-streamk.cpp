@@ -1,17 +1,23 @@
 // GPU cases for the stream-K twin of the sm_12x block-scaled FP8 GEMM's 128-token tile (ledger T141).
 //
 // With SUROGATE_FORK_SERVE_FP8BS_STREAMK set (ctest runs this binary with 0, 1 and force), every case runs
-// ops::linear and ops::linear_add on a block-scaled FP8 weight of a Qwen3-8B prompt shape, twice eagerly and once as
-// a replayed CUDA graph. A captured call keeps upstream's persistent kernel (the hook declines under capture), so the
-// graph gives upstream's bits and the eager runs the twin's wherever surogate_fork/fp8bs_streamk.h takes the shape:
-//   - the two eager runs are equal bit for bit (deterministic reduction);
-//   - where the rule does not take the shape (switch 0, fewer than 512 tokens, whole waves, the heuristic's
-//     data-parallel shapes), eager and graph are equal bit for bit;
-//   - where it does, they may differ only by the FP32 reassociation of split tiles: every BF16 output within two
-//     units in the last place of the larger of the two, and the error against a float64 reference on 4096 sampled
-//     outputs (the activations quantised per token per 128 as the engine does) within upstream's test tolerance and
-//     at most 1% above the graph's.
-// Prints the mismatch count and share per case. Exit 77 without a CUDA device or the sm_12x kernel.
+// ops::linear and ops::linear_add on a block-scaled FP8 weight of a Qwen3-8B prompt shape, twice eagerly on the work
+// stream, once as a CUDA graph captured and replayed on the work stream, and once as a graph captured on a reference
+// stream that never runs an eager call. The work stream holds the twin's workspace after its first eager call, so
+// its graph runs the twin as the eager calls do (the serve engine's prefill graphs, captured after an eager warm-up
+// chunk); the reference stream holds none, so its graph keeps upstream's persistent kernel:
+//   - the two eager runs are equal bit for bit (deterministic reduction), and so are eager and the work stream's
+//     graph (captured calls run the same kernel);
+//   - where surogate_fork/fp8bs_streamk.h does not take the shape (switch 0, fewer than 512 tokens, whole waves, the
+//     heuristic's data-parallel shapes), eager and upstream are equal bit for bit;
+//   - where it does, they may differ only by the FP32 reassociation of split tiles: every output within two BF16
+//     ulps of the larger of the two plus 2 * k-blocks * 2^-24 * S, S the sum over k-blocks of |scaled partial| in a
+//     float64 reference (Higham's bound for two orders of one FP32 sum, so a correct twin never exceeds it; an
+//     output that cancels to far below its partials can differ by many BF16 ulps), and the error against a float64
+//     reference on 4096 sampled outputs (the activations quantised per token per 128 as the engine does) within
+//     upstream's test tolerance and at most 1% above upstream's.
+// Prints the mismatch count, the largest difference in BF16 ulps and the count beyond two ulps per case. Exit 77
+// without a CUDA device or the sm_12x kernel.
 //
 // With --bench it also times each case's eager ops::linear (20 launches between CUDA events, after 3 warm-up
 // launches) and prints `BENCH <case> T=<tokens> n=<rows> k=<k> mode=<switch> split=<0|1> eager_us=<mean>`: run it once
@@ -78,26 +84,37 @@ struct Case {
 
 struct Outcome {
     std::size_t mismatches = 0;
+    std::size_t beyond_two_ulps = 0;
+    double worst_ulps = 0.0;
     bool ok = true;
 };
 
-// Compares the eager result `got` with the graph's `want` under the rule.
-Outcome compare(const std::vector<std::uint16_t>& got, const std::vector<std::uint16_t>& want, bool split) {
+// Compares the eager result `got` with upstream's `want` under the rule. `partials(i)` is S for output i: the sum
+// over k-blocks of |scaled partial| in float64, asked only for differences beyond two BF16 ulps.
+template <class Partials>
+Outcome compare(const std::vector<std::uint16_t>& got, const std::vector<std::uint16_t>& want, bool split,
+                std::int32_t kblocks, const Partials& partials) {
     Outcome o;
     for (std::size_t i = 0; i < got.size(); ++i) {
         if (got[i] == want[i]) { continue; }
         ++o.mismatches;
         const double a = bf16_value(got[i]), b = bf16_value(want[i]);
-        if (!split || !std::isfinite(a) || !std::isfinite(b) ||
-            std::fabs(a - b) > 2.0 * bf16_ulp(std::max(std::fabs(a), std::fabs(b)))) {
+        if (!split || !std::isfinite(a) || !std::isfinite(b)) {
             o.ok = false;
+            continue;
         }
+        const double ulp = bf16_ulp(std::max(std::fabs(a), std::fabs(b)));
+        const double diff = std::fabs(a - b);
+        o.worst_ulps = std::max(o.worst_ulps, diff / ulp);
+        if (diff <= 2.0 * ulp) { continue; }
+        ++o.beyond_two_ulps;
+        if (diff > 2.0 * ulp + 2.0 * kblocks * std::ldexp(1.0, -24) * 1.01 * partials(i)) { o.ok = false; }
     }
     return o;
 }
 
 // One stream for every case: the twin keeps one workspace a stream (at most kMaxStreams of them).
-int run(const Case& c, sk::Mode mode, int sms, bool bench, cudaStream_t stream) {
+int run(const Case& c, sk::Mode mode, int sms, bool bench, cudaStream_t stream, cudaStream_t reference) {
     std::mt19937 rng(static_cast<unsigned>(4321 + c.rows + 7 * c.k + 13 * c.tokens));
     std::uniform_real_distribution<float> uw(-1.0f, 1.0f), us(0.5f, 2.0f), ux(-3.0f, 3.0f), ur(-0.1f, 0.1f);
     const std::int32_t kb = c.k / 128;
@@ -146,7 +163,8 @@ int run(const Case& c, sk::Mode mode, int sms, bool bench, cudaStream_t stream) 
     const auto linear = [&] { ops::linear(xt, w, out, ops::LinearPolicy::A16Only, workspace, stream); };
     const auto linear_add = [&] { ops::linear_add(xt, w, res, workspace, stream); };
 
-    // Eager twice, then the graph (upstream's kernel: the hook declines under capture).
+    // Eager twice, then the graphs: the work stream's (the twin, its workspace allocated by the eager calls) and the
+    // reference stream's (upstream's kernel: a capturing stream without a workspace keeps it).
     linear();
     const std::vector<std::uint16_t> eager1 = download(d_out);
     linear();
@@ -158,21 +176,30 @@ int run(const Case& c, sk::Mode mode, int sms, bool bench, cudaStream_t stream) 
     linear_add();
     const std::vector<std::uint16_t> add2 = download(d_res);
 
-    std::vector<std::uint16_t> graph_out, graph_add;
-    for (int which = 0; which < 2; ++which) {
+    // Captured on `on`, replayed on the work stream (the reference graph's launches need no workspace).
+    const auto graph_run = [&](cudaStream_t on, bool add) {
         cudaGraph_t graph;
         cudaGraphExec_t exec;
-        if (which == 1) { reset_residual(); CHECK_CUDA(cudaStreamSynchronize(stream)); }
-        CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-        which == 0 ? linear() : linear_add();
-        CHECK_CUDA(cudaStreamEndCapture(stream, &graph));
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+        CHECK_CUDA(cudaStreamBeginCapture(on, cudaStreamCaptureModeThreadLocal));
+        if (add) {
+            ops::linear_add(xt, w, res, workspace, on);
+        } else {
+            ops::linear(xt, w, out, ops::LinearPolicy::A16Only, workspace, on);
+        }
+        CHECK_CUDA(cudaStreamEndCapture(on, &graph));
         CHECK_CUDA(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
-        if (which == 1) { reset_residual(); }
+        if (add) { reset_residual(); }
         CHECK_CUDA(cudaGraphLaunch(exec, stream));
-        (which == 0 ? graph_out : graph_add) = download(which == 0 ? d_out : d_res);
+        std::vector<std::uint16_t> v = download(add ? d_res : d_out);
         CHECK_CUDA(cudaGraphExecDestroy(exec));
         CHECK_CUDA(cudaGraphDestroy(graph));
-    }
+        return v;
+    };
+    const std::vector<std::uint16_t> graph_out = graph_run(stream, false);
+    const std::vector<std::uint16_t> graph_add = graph_run(stream, true);
+    const std::vector<std::uint16_t> up_out = graph_run(reference, false);
+    const std::vector<std::uint16_t> up_add = graph_run(reference, true);
 
     const bool split = sk::takes_shape(mode, c.tokens, c.rows, c.k, sms);
     if (bench) {
@@ -192,17 +219,12 @@ int run(const Case& c, sk::Mode mode, int sms, bool bench, cudaStream_t stream) 
         CHECK_CUDA(cudaEventDestroy(start));
         CHECK_CUDA(cudaEventDestroy(stop));
     }
-    bool ok = eager1 == eager2 && add1 == add2;
-    const Outcome o_out = compare(eager1, graph_out, split);
-    const Outcome o_add = compare(add1, graph_add, split);
-    ok &= o_out.ok && o_add.ok;
-
-    // float64 reference on sampled outputs, the activations quantised per token per 128 as the engine does.
-    std::uniform_int_distribution<std::int32_t> pick_row(0, c.rows - 1), pick_token(0, c.tokens - 1);
-    double err_eager = 0.0, err_graph = 0.0, norm = 0.0;
+    // The activations of token t quantised per 128 as the engine does, and output i's per-k-block scaled partials.
     std::vector<double> xq(c.k);
-    for (int s = 0; s < 4096; ++s) {
-        const std::int32_t r = pick_row(rng), t = pick_token(rng);
+    std::int32_t xq_token = -1;
+    const auto quantise = [&](std::int32_t t) {
+        if (t == xq_token) { return; }
+        xq_token = t;
         for (std::int32_t b = 0; b < kb; ++b) {
             float amax = 0.0f;
             for (int i = 0; i < 128; ++i) {
@@ -214,6 +236,10 @@ int run(const Case& c, sk::Mode mode, int sms, bool bench, cudaStream_t stream) 
                 xq[b * 128 + i] = static_cast<double>(e4m3_to_float(float_to_e4m3(xv / scale))) * scale;
             }
         }
+    };
+    // Returns the float64 dot of row r and token t; adds the sum of |scaled partial| to *abs_sum when given.
+    const auto reference_dot = [&](std::int32_t r, std::int32_t t, double* abs_sum) {
+        quantise(t);
         double acc = 0.0;
         for (std::int32_t b = 0; b < kb; ++b) {
             double part = 0.0;
@@ -221,23 +247,46 @@ int run(const Case& c, sk::Mode mode, int sms, bool bench, cudaStream_t stream) 
                 part += static_cast<double>(e4m3_to_float(codes[static_cast<std::size_t>(r) * c.k + b * 128 + i])) *
                         xq[b * 128 + i];
             }
-            acc += part * scales[static_cast<std::size_t>(r / 128) * kb + b];
+            part *= scales[static_cast<std::size_t>(r / 128) * kb + b];
+            acc += part;
+            if (abs_sum != nullptr) { *abs_sum += std::fabs(part); }
         }
+        return acc;
+    };
+    const auto partials = [&](std::size_t i) {
+        double s = 0.0;
+        (void)reference_dot(static_cast<std::int32_t>(i % c.rows), static_cast<std::int32_t>(i / c.rows), &s);
+        return s;
+    };
+
+    bool ok = eager1 == eager2 && add1 == add2 && eager1 == graph_out && add1 == graph_add;
+    const Outcome o_out = compare(eager1, up_out, split, kb, partials);
+    const Outcome o_add = compare(add1, up_add, split, kb, partials);
+    ok &= o_out.ok && o_add.ok;
+
+    // float64 reference on sampled outputs.
+    std::uniform_int_distribution<std::int32_t> pick_row(0, c.rows - 1), pick_token(0, c.tokens - 1);
+    double err_eager = 0.0, err_graph = 0.0, norm = 0.0;
+    for (int s = 0; s < 4096; ++s) {
+        const std::int32_t r = pick_row(rng), t = pick_token(rng);
+        const double acc = reference_dot(r, t, nullptr);
         const std::size_t at = static_cast<std::size_t>(t) * c.rows + r;
         err_eager += (bf16_value(eager1[at]) - acc) * (bf16_value(eager1[at]) - acc);
-        err_graph += (bf16_value(graph_out[at]) - acc) * (bf16_value(graph_out[at]) - acc);
+        err_graph += (bf16_value(up_out[at]) - acc) * (bf16_value(up_out[at]) - acc);
         norm += acc * acc;
     }
     const double rel_eager = std::sqrt(err_eager / std::fmax(norm, 1e-30));
     const double rel_graph = std::sqrt(err_graph / std::fmax(norm, 1e-30));
     ok &= rel_eager <= 6e-3 && rel_eager <= 1.01 * rel_graph + 1e-9;
 
-    std::printf("  %-14s [%5d, %5d] T=%-5d %-5s tiles=%-6lld mismatches out %zu (%.4f%%) add %zu  rel_l2 eager %.3e "
-                "graph %.3e  %s\n",
+    std::printf("  %-14s [%5d, %5d] T=%-5d %-5s tiles=%-6lld vs upstream: out %zu (%.4f%%) add %zu differ, worst %.1f "
+                "ulp, %zu beyond 2 ulp (in the reassociation bound)  graph %s  rel_l2 eager %.3e upstream %.3e  %s\n",
                 c.name, c.rows, c.k, c.tokens, split ? "split" : "dp",
                 static_cast<long long>(sk::wide_tiles(c.tokens, c.rows)), o_out.mismatches,
                 100.0 * static_cast<double>(o_out.mismatches) / static_cast<double>(out_elems), o_add.mismatches,
-                rel_eager, rel_graph, ok ? "ok" : "FAIL");
+                std::max(o_out.worst_ulps, o_add.worst_ulps), o_out.beyond_two_ulps + o_add.beyond_two_ulps,
+                eager1 == graph_out && add1 == graph_add ? "=eager" : "!=eager", rel_eager, rel_graph,
+                ok ? "ok" : "FAIL");
     CHECK_CUDA(cudaFree(d_payload));
     CHECK_CUDA(cudaFree(d_x));
     CHECK_CUDA(cudaFree(d_out));
@@ -276,12 +325,15 @@ int main(int argc, char** argv) {
         {"8b-gate_up-4096", 24576, 4096, 4096}, {"8b-down-4096", 4096, 12288, 4096},
         {"whole-wave", 2176, 4096, 1280},     {"below-512", 4096, 4096, 256},
     };
-    cudaStream_t stream;
+    // The work stream runs every eager call (one workspace); the reference stream only captures (none).
+    cudaStream_t stream, reference;
     CHECK_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    CHECK_CUDA(cudaStreamCreateWithFlags(&reference, cudaStreamNonBlocking));
     int failures = 0;
     for (const Case& c : cases) {
-        failures += run(c, mode, sms, bench, stream);
+        failures += run(c, mode, sms, bench, stream, reference);
     }
+    CHECK_CUDA(cudaStreamDestroy(reference));
     CHECK_CUDA(cudaStreamDestroy(stream));
     std::printf("%s\n", failures == 0 ? "fp8bs streamk: all cases ok" : "fp8bs streamk: FAILURES");
     return failures == 0 ? 0 : 1;
