@@ -503,7 +503,8 @@ function(_surogate_fork_attach_serve)
                 --min-arch 90 --expect-per-arch 34 --require-trigger
                 --cuobjdump "${SUROGATE_FORK_CUOBJDUMP}"
                 "$<FILTER:$<TARGET_OBJECTS:sinfer_ops>,INCLUDE,/decode_pdl\\.cu\\.o$>"
-                "$<FILTER:$<TARGET_OBJECTS:sinfer_ops>,INCLUDE,/ggml_decode_fusion\\.cu\\.o$>")
+                "$<FILTER:$<TARGET_OBJECTS:sinfer_ops>,INCLUDE,/ggml_decode_fusion\\.cu\\.o$>"
+                COMMAND_EXPAND_LISTS)
             # T145: the same checker on the six upstream NVFP4 decode TUs that instantiate the GEMV twins
             # (surogate_fork/nvfp4_decode_pdl.cuh): 40 kernels, each in a Wait and a Prefetch form, R1+R2+R3,
             # exactly 80 per architecture. R1 lets the Prefetch forms' L2 prefetches (CCTL.*.PF*) pass.
@@ -517,7 +518,8 @@ function(_surogate_fork_attach_serve)
                 "$<FILTER:$<TARGET_OBJECTS:sinfer_ops>,INCLUDE,/nvfp4_gdn_input_decode\\.cu\\.o$>"
                 "$<FILTER:$<TARGET_OBJECTS:sinfer_ops>,INCLUDE,/nvfp4_gdn_snapshot_decode\\.cu\\.o$>"
                 "$<FILTER:$<TARGET_OBJECTS:sinfer_ops>,INCLUDE,/nvfp4_linear_add_decode\\.cu\\.o$>"
-                "$<FILTER:$<TARGET_OBJECTS:sinfer_ops>,INCLUDE,/nvfp4_linear_swiglu_decode\\.cu\\.o$>")
+                "$<FILTER:$<TARGET_OBJECTS:sinfer_ops>,INCLUDE,/nvfp4_linear_swiglu_decode\\.cu\\.o$>"
+                COMMAND_EXPAND_LISTS)
         endif()
     endif()
     # T146's GPU case: the vendored fused MoE through trtllm_moe::prepare/run (a 35B-A3B layer's routed half,
@@ -538,6 +540,8 @@ function(_surogate_fork_attach_serve)
     # runner's objects (the chain's kernels and the 11 grouped-GEMM TUs): R1/R2 with the two exceptions
     # surogate_fork/trtllm_moe_chain.h argues, the prefix rule for the GEMMs, the fold's 4 instantiations
     # and 88 GEMM kernels per FP4 architecture.
+    # COMMAND_EXPAND_LISTS: the grouped-GEMM filter matches 11 objects, which without it reach the checker as one
+    # semicolon-joined path.
     if(TARGET sinfer_trtllm_moe AND SINFER_TRTLLM_MOE_REAL)
         find_program(SUROGATE_FORK_PYTHON3 NAMES python3)
         find_program(SUROGATE_FORK_CUOBJDUMP NAMES cuobjdump HINTS "${CUDAToolkit_BIN_DIR}")
@@ -550,7 +554,8 @@ function(_surogate_fork_attach_serve)
                 --expect "folded=${_t146_folded}" --expect "gemm=${_t146_gemm}"
                 --cuobjdump "${SUROGATE_FORK_CUOBJDUMP}"
                 "$<FILTER:$<TARGET_OBJECTS:sinfer_trtllm_moe>,INCLUDE,/cutlass_fused_moe_instantiation\\.cu\\.o$>"
-                "$<FILTER:$<TARGET_OBJECTS:sinfer_trtllm_moe>,INCLUDE,/cutlass_kernel_file_gemm_grouped_sm120_.*\\.o$>")
+                "$<FILTER:$<TARGET_OBJECTS:sinfer_trtllm_moe>,INCLUDE,/cutlass_kernel_file_gemm_grouped_sm120_.*\\.o$>"
+                COMMAND_EXPAND_LISTS)
         endif()
     endif()
     # T98's GPU check (serve tests only): tests/test-fork-nvfp4-sm120-widths.cpp runs every CUTLASS tile against

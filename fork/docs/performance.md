@@ -2257,7 +2257,8 @@ nsys stats -r cuda_gpu_trace t145_$p.nsys-rep > trace_t145_$p.csv
 
 ```bash
 make serve-test-build
-# 0. 机器码（不需要 GPU）：应以 "folded 4, ... gemm 88 ...; 0 failures" 结束（每个 FP4 架构一份）。
+# 0. 机器码（不需要 GPU）：一个 FP4 架构时应以 "strict 224, strides 1, activation 190, gemm 88, folded 4; 0 failures"
+#    结束（sm_120a 一个架构，这个提交构建出的目标文件上的输出）；N 个 FP4 架构时每个数乘 N。
 cd csrc/build-serve && ctest -R '^sinfer_fork_trtllm_moe_chain_sass_test$' --output-on-failure && cd -
 # 1. 正确性：应打印 ok。子进程在开关 0、1、2、3 下各跑 35B-A3B 一层的路由部分（两层共用工作区，32、7、128、2
 #    token 的轮背靠背、不同步），先即时执行，再捕获 graph 重放 4 次、每次比较；父进程要求全部 routed_sum 与 0
@@ -3855,13 +3856,13 @@ ledger T141，开关 `SUROGATE_FORK_SERVE_FP8BS_STREAMK`：不设、空或 `0` �
 
 （百分比是 tile 数 ÷（波数 × 170），即 SM 时间里有活的比例。）
 
-开关打开时，上游 `choose_tile` 选了 Wide、权重是块缩放（不是每行一个 scale）、本轮至少 512 个 token、k 与 n 是 128 的倍数、所在 stream 已有工作区（见下面的 graph capture）、而且 CUTLASS 的 stream-K 分解确实会切开 k 的调用，改用同一个 kernel 配 `StreamKScheduler`（确定性归约）：最后一到两波的 tile 把 k-block 分给全部 SM，一个单元把前面单元的 FP32 部分和加起来再做 epilogue。其他调用、以及孪生 kernel 拒绝时（工作区不够、`can_implement` 不通过）都走上游的 kernel。`1` 与 `force` 的差别只在最后一波超过半满的形状：`1` 照 CUTLASS 的启发式不切（例如 chunk 2048 的 qkv、1K prompt 的 o 与 down），`force` 也切。
+开关打开时，上游 `choose_tile` 选了 Wide、权重是块缩放（不是每行一个 scale）、本轮至少 512 个 token、k 与 n 是 128 的倍数、所在 stream 已有工作区（见下面的 graph capture）、而且 CUTLASS 的 stream-K 分解确实会切开 k 的调用，改用同一个 kernel 配 `StreamKScheduler`（确定性归约）：最后一到两波的 tile 把 k-block 分给全部 SM，一个单元把前面单元的 FP32 部分和加起来再做 epilogue。其他调用、以及孪生 kernel 拒绝时（工作区不够、`can_implement` 不通过）都走上游的 kernel。开关打开、调用也该走孪生却没有走时，stderr 每个原因打印一次 `fp8 block stream-K (ledger T141): declined, <原因>, first at <tokens> x <n> x <k> (tokens x n x k); ...`，原因是 capture 时 stream 没有工作区、stream 数到了上限、工作区分配失败，或 CUTLASS 拒绝了被切的形状（`can_implement`、超过 32 MiB 的工作区、`initialize`、`run`）；card 的 `T141-ttft-p*` 看到这一行就不算数。`1` 与 `force` 的差别只在最后一波超过半满的形状：`1` 照 CUTLASS 的启发式不切（例如 chunk 2048 的 qkv、1K prompt 的 o 与 down），`force` 也切。
 
 ### 结果是否相同
 
 不逐位相同。被切开的 tile，k 方向的 FP32 和分几段算、再按固定顺序相加，与上游从头到尾顺序累加的舍入不同；同一次启动里不切的 tile 算的正是上游的和。确定性：同一个形状每次运行位都相同。差别是 FP32 的重新结合，上界是 2 ×（k-block 数）× 2⁻²⁴ × S（S 是各 k-block 带缩放的部分和的绝对值之和），再加 BF16 舍入的两个 ulp。多数差别是一个 BF16 ulp，但输出因抵消而远小于部分和时，可以差很多个 ulp：按输出自己的 ulp 给不出上界。主机上的模型（每个 k-block 一次 FP32 FMA `accum += tmp × scale`，按 CUTLASS 单元的切分点分段，`test_fp8bs_streamk.py`，每个形状约 10⁶ 个输出）：o（4096 tile，k-block 32）与 qkv（1024）各有 79 与 52 个输出差一个 ulp，没有超过一个 ulp 的；down（2048，k-block 96）有 196 个不同，其中 22 个超过两个 ulp，最多 24 个 ulp，全部在上面的上界之内。对 float64 的误差与上游相同。这是模型，不是卡上的测量。
 
-graph capture：每个 stream 在它第一次在 capture 之外、以至少 512 个 token 走 Wide 的调用时分配工作区（不管这个形状切不切）。之后这个 stream 上被捕获的调用也走孪生：工作区的地址进了图，工作区与引擎同寿命、不移动，CUTLASS 清 flag 的 memset 在图里是一个节点。从没有过这种 eager 调用的 stream 上捕获时，没有工作区，用上游的 kernel（capture 里不分配）。服务端的 prompt chunk 默认是回放 prefill 图的（上游 PATCHES #27，`csrc/src/serve/family/impl/runtime/prefill_graph.h`，`SUROGATE_SERVE_PREFILL_GRAPH=0` 才关）：启动时先在 `device.stream` 上 eager 跑一个整 chunk（`warm_prefill`），再在同一个 stream 上捕获 128、256、…直到 chunk 的每个桶（`precapture_prefill_graphs`）。warm-up 那一轮就分配了工作区，所以捕获的 prompt GEMM、之后按需捕获的混合轮和它们的 eager 回退，同一个形状走同一个 kernel，位相同。512 个 token 的下限把 decode 轮排除在外。（这一版之前，capture 里一律不用孪生：服务端回放的 prompt 图里全是上游的 kernel，开关在服务端几乎不起作用。）主机检查 `capture_after_warmup` 按这个真实顺序验证规则。
+graph capture：每个 stream 在它第一次在 capture 之外、以至少 512 个 token 走 Wide 的调用时分配工作区（不管这个形状切不切）。之后这个 stream 上被捕获的调用也走孪生：工作区的地址进了图，工作区与引擎同寿命、不移动，CUTLASS 清 flag 的 memset 在图里是一个节点。从没有过这种 eager 调用的 stream 上捕获时，没有工作区，用上游的 kernel（capture 里不分配）。服务端的 prompt chunk 默认是回放 prefill 图的（上游 PATCHES #27，`csrc/src/serve/family/impl/runtime/prefill_graph.h`，`SUROGATE_SERVE_PREFILL_GRAPH=0` 才关）：启动时先在 `device.stream` 上 eager 跑一个整 chunk（`warm_prefill`），再在同一个 stream 上捕获 128、256、…直到 chunk 的每个桶（`precapture_prefill_graphs`）。warm-up 那一轮就分配了工作区，所以捕获的 prompt GEMM、之后按需捕获的混合轮和它们的 eager 回退，同一个形状走同一个 kernel，位相同。512 个 token 的下限只看本轮 GEMM 的列数，不分 prompt 与 decode：至少 512 个 lane 的 decode 轮（`--max-num-seqs` 至少 512 时才会有）与至少 512 列的推测解码 verify 轮（lane 数 ×（k+1））也走孪生，结果同样不逐位相同；lane 数远小于 512 的常见设定里 decode 轮不走孪生。这些轮最宽的 warm-up 在 decode 图捕获之前 eager 跑（`csrc/src/serve/family/impl/runtime/program_impl.h` 的 `warm_ordinary`，MTP 是 `warm_wide`），工作区在捕获之前就有，eager 与 graph 照样一致。（这一版之前，capture 里一律不用孪生：服务端回放的 prompt 图里全是上游的 kernel，开关在服务端几乎不起作用。）主机检查 `capture_after_warmup` 按这个真实顺序验证规则。
 
 ### 内存
 

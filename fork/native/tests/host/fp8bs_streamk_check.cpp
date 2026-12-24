@@ -250,6 +250,33 @@ void capture_after_warmup() {
     expect(!sk::asks_workspace(sk::Mode::Off, 4096) && !sk::asks_workspace(sk::Mode::Force, 511), "off and short rounds");
 }
 
+// A call the twin declines says so once a reason: the device glue fetch_or's the reason's bit into one mask and
+// prints when first_decline holds for the mask it returned (fork/native/serve/fp8bs_streamk_wide.cu).
+void decline_once() {
+    unsigned printed = 0;
+    int lines[sk::kDeclineKinds] = {};
+    const sk::Decline order[] = {sk::Decline::Capture, sk::Decline::Twin, sk::Decline::Capture, sk::Decline::Allocation,
+                                 sk::Decline::Streams, sk::Decline::Twin, sk::Decline::Allocation};
+    for (const sk::Decline why : order) {
+        const unsigned before = printed;
+        printed |= 1u << static_cast<int>(why);
+        lines[static_cast<int>(why)] += sk::first_decline(before, why) ? 1 : 0;
+    }
+    for (int i = 0; i < sk::kDeclineKinds; ++i) {
+        expect(lines[i] == 1, "each reason is printed exactly once");
+        for (int j = 0; j < i; ++j) {
+            expect(std::strcmp(sk::reason(static_cast<sk::Decline>(i)), sk::reason(static_cast<sk::Decline>(j))) != 0,
+                   "the reasons tell the declines apart");
+        }
+    }
+    char line[512];
+    std::snprintf(line, sizeof line, sk::kDeclineFormat, sk::reason(sk::Decline::Allocation), 2048, 4096, 4096);
+    const char* want = "fp8 block stream-K (ledger T141): declined, the workspace allocation failed, first at "
+                       "2048 x 4096 x 4096 (tokens x n x k); ";
+    expect(std::strncmp(line, want, std::strlen(want)) == 0, "the decline line names the reason and the shape");
+    expect(std::strstr(line, "): on (") == nullptr, "the decline line is not the on line");
+}
+
 struct Case {
     const char* name;
     void (*run)();
@@ -265,6 +292,7 @@ constexpr Case kCases[] = {
     {"qwen3_8b_known", qwen3_8b_known},
     {"estimate", estimate},
     {"capture_after_warmup", capture_after_warmup},
+    {"decline_once", decline_once},
 };
 
 }  // namespace
