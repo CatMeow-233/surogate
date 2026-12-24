@@ -586,6 +586,8 @@ def _exp_body(x: dict, baseline_failed: bool = False) -> str:
     if c.get("detail"):
         same = {True: "输出相同", False: "输出不同"}.get(c.get("identical"), "")
         facts.append(("比较工具的输出", _join_text(same, str(c["detail"]).strip())))
+    if x.get("build_text"):
+        facts.append(("测量用的构建", x["build_text"]))
     if V.is_ab(x):
         facts.append(("规则结论", V.OUTCOME_ZH.get(sp.get("outcome"), sp.get("outcome") or "—")))
         facts.append(
@@ -923,8 +925,8 @@ def machine(res: dict) -> str:
         ("开始时卡上的其他进程", "；".join(map(str, m.get("other_processes") or [])) or "无"),
         ("nvcc", m.get("nvcc")),
         ("复制引擎数（deviceQuery）", m.get("device_query")),
-        ("提交", m.get("git_head")),
-        ("未提交的已跟踪文件", m.get("git_dirty_files")),
+        ("第一个会话的提交", m.get("git_head")),
+        ("第一个会话未提交的已跟踪文件", m.get("git_dirty_files")),
         (
             "主机",
             "，".join(
@@ -947,7 +949,9 @@ def machine(res: dict) -> str:
         (
             "会话",
             "；".join(
-                f"{s.get('started', '')}，{len(s.get('ids') or [])} 个实验" + ("，dry-run" if s.get("dry_run") else "")
+                f"{s.get('started', '')}，{len(s.get('ids') or [])} 个实验"
+                + ("，dry-run" if s.get("dry_run") else "")
+                + (f"，{V.build_text(s['build'])}" if s.get("build") else "")
                 for s in res.get("sessions") or []
             )
             or "—",

@@ -43,6 +43,11 @@ class BudgetExceeded(Exception):
     pass
 
 
+class RowRebuilt(Exception):
+    """An experiment needs a new step, but its recorded steps ran on another build (commit, tools or built files):
+    the whole row is measured again on this build, so that one comparison never mixes two builds."""
+
+
 class DiskFull(Exception):
     """The output file system has too little space left: the session stops (exit code 3), nothing is recorded."""
 
@@ -161,6 +166,9 @@ class Session:
         self.recorded_prereq: dict | None = None  # report: the prerequisites as the sessions found them
         self.errors: dict[str, str] = {}  # experiment id -> an error that stopped its analysis (not persisted)
         self.stale: set[str] = set()  # experiments whose recorded steps no longer match what they run
+        self.build: dict | None = None  # machine.build_identity() of this session (machine())
+        self.build_id: str | None = None
+        self.rebuilt: set[str] = set()  # experiments measured again on this build (RowRebuilt)
 
     def family_ids(self) -> set[str]:
         ids = {e.id for e in self.selected}
@@ -283,8 +291,23 @@ class Session:
                     file=sys.stderr,
                 )
             done = None
+        if (
+            done is not None
+            and e is not None
+            and e.id in self.rebuilt
+            and done.get("build") not in (None, self.build_id)
+        ):
+            done = None  # this row is measured again on this build
         if done is not None and not (self.retry_failed and not done.get("ok", True)):
             return done
+        if e is not None and self.build_id and e.id not in self.rebuilt and self.other_build(e):
+            self.rebuilt.add(e.id)
+            print(
+                f"fork/dev card: {e.id} 已有的步骤是另一个构建（{self.build_text(self.other_build(e))}）测的，"
+                f"这一行还没测完；整行用现在的构建（{self.build_text(self.build_id)}）重测，不把两个构建混在一次比较里。",
+                file=sys.stderr,
+            )
+            raise RowRebuilt(e.id)
         if self.max_new_steps is not None and self.new_steps >= self.max_new_steps:
             raise Interrupted(f"已执行 {self.new_steps} 个新步骤（--max-new-steps）")
         if est > self.time_left():
@@ -300,6 +323,8 @@ class Session:
             rec["spec"] = spec
         if self.card:
             rec["card"] = self.card
+        if self.build_id:
+            rec["build"] = self.build_id
         self.new_steps += 1
         try:
             self.j.record(key, rec)
@@ -307,6 +332,37 @@ class Session:
             self.j.steps.pop(key, None)
             raise DiskFull(f"写 state.json 失败（{err}）") from None
         return self.j.done(key)
+
+    def other_build(self, e: C.Experiment) -> str | None:
+        """The build id of a recorded step of e that ran on another build than this session's, or None."""
+        for r in self.j.steps.values():
+            if r.get("experiment") == e.id and r.get("build") not in (None, self.build_id):
+                return r["build"]
+        return None
+
+    def build_text(self, bid: str | None) -> str:
+        for sx in self.j.data.get("sessions", []):
+            b = sx.get("build") or {}
+            if b.get("id") == bid:
+                head = (b.get("git_head") or "?")[:12]
+                dirty = f"，{b['git_dirty_files']} 个未提交的文件" if b.get("git_dirty_files") else ""
+                return f"提交 {head}{dirty}，构建 {bid}"
+        if self.build and self.build.get("id") == bid:
+            return f"提交 {(self.build.get('git_head') or '?')[:12]}，构建 {bid}"
+        return f"构建 {bid}"
+
+    def row_build(self, e: C.Experiment) -> str | None:
+        """The build the row is measured on: that of its capture of side A (None for steps of an older card)."""
+        return (self.j.done(f"capture:{e.id}:A") or {}).get("build")
+
+    def noise_key(self, g: str, i: int) -> str:
+        """The A/A step of group g: a second set under noise:<g>@<build> when the first ran on another build, so
+        that finished rows of the old build keep their floor."""
+        base = f"noise:{g}:{i}"
+        r = self.j.done(base)
+        if r is None or r.get("build") in (None, self.build_id):
+            return base
+        return f"noise:{g}@{self.build_id}:{i}"
 
     def min_free(self) -> float:
         return float(self.cat.defaults.get("min_free_gib", MIN_FREE_GIB)) * 2**30
@@ -526,9 +582,21 @@ class Session:
 
     def guard(self, fn, e):
         """Run one phase of one experiment. A budget stop ends it; any other error is recorded for this
-        experiment (the page names it) and the session goes on with the next one."""
+        experiment (the page names it) and the session goes on with the next one. RowRebuilt (steps of another
+        build): the row's correctness and speed run again on this build, then the phase."""
         try:
             fn(e) if e is not None else fn()
+        except RowRebuilt:
+            if e is None:
+                self.guard(fn, None)
+                return
+            self.rebuilt.add(e.id)
+            self.guard(self.correctness, e)
+            if fn is self.correctness or e.id in self.errors or not self.correct(e)["gate"]:
+                return
+            self.guard(self.speed, e)
+            if fn is not self.speed:
+                self.guard(fn, e)
         except BudgetExceeded:
             pass
         except (Interrupted, DiskFull, KeyboardInterrupt):
@@ -538,14 +606,24 @@ class Session:
             self.errors[where] = f"{type(err).__name__}: {err}"
             print(f"fork/dev card: {where} 出错，跳过：{self.errors[where]}", file=sys.stderr)
 
+    def save(self) -> None:
+        """Journal writes outside step(): a full disk stops the session as DiskFull (exit code 3)."""
+        try:
+            self.j.save()
+        except OSError as err:
+            raise DiskFull(f"写 state.json 失败（{err}）") from None
+
     def machine(self) -> None:
         if self.j.data.get("machine") is None:
             env = self.ctx.base_env()
             self.j.data["machine"] = M.record(self.runner, env)
             self.j.data["machine"]["recorded"] = J.now()
-            self.j.save()
+            self.save()
         self.card = M.fingerprint(self.j.data.get("machine"))
+        self.build = M.build_identity(self.runner, self.ctx.base_env())
+        self.build_id = self.build["id"]
         session = {
+            "build": self.build,  # commit, tools and built files of this session (every step records its id)
             "started": J.now(),
             "dry_run": self.ctx.dry_run,
             "budget_s": self.budget_s,
@@ -566,7 +644,11 @@ class Session:
         }
         self.j.data["sessions"].append(session)
         self.j.data["dry_run"] = self.j.data.get("dry_run", False) or self.ctx.dry_run
-        self.j.save()
+        try:
+            self.save()
+        except DiskFull:
+            self.j.data["sessions"].pop()  # not recorded: results.json must not count a session that never ran
+            raise
 
     def correctness(self, e: C.Experiment) -> None:
         if not self.prerequisites(e)["ok"]:
@@ -788,7 +870,7 @@ class Session:
         n = self.repeats
         n_noise = 0 if self.quick else int(self.cat.defaults.get("noise_repeats", n))
         for i, side in enumerate(S.abba(n_noise)):
-            key = f"noise:{g}:{i}"
+            key = self.noise_key(g, i)
             r = self.step(
                 key,
                 lambda key=key, side=side: {
@@ -853,11 +935,14 @@ class Session:
             names.insert(0, e.primary)
         return {n: ms[n] for n in names}
 
-    def noise(self, g: str, specs: dict, spec_a: str | None = None) -> dict:
+    def noise(self, g: str, specs: dict, spec_a: str | None = None, build: str | None = None) -> dict:
         runs = [
             r
             for k, r in self.j.steps.items()
-            if k.startswith(f"noise:{g}:") and r.get("ok") and (spec_a is None or r.get("spec") == spec_a)
+            if (k.startswith(f"noise:{g}:") or k.startswith(f"noise:{g}@"))
+            and r.get("ok")
+            and (spec_a is None or r.get("spec") == spec_a)
+            and (build is None or r.get("build") in (None, build))
         ]
         out = {}
         for name, spec in specs.items():
@@ -869,17 +954,25 @@ class Session:
             out[name] = (
                 S.noise_floor(a1, a2, mn) if a1 and a2 else {"floor": None, "reason": "没有 A/A 数据", "min_noise": mn}
             )
+            out[name]["samples"] = a1 + a2
         return out
 
     def analyse(self, e: C.Experiment, runs_prefix: str | None = None, g: str | None = None) -> dict:
         prefix = runs_prefix or f"speed:{e.id}:"
         want = {"A": self.spec(e, e.a), "B": self.spec(e, e.b)}
-        runs = [r for k, r in self.j.steps.items() if k.startswith(prefix) and r.get("spec") == want.get(r.get("side"))]
+        rb = self.row_build(e)  # one comparison, one build: runs of another build are left out
+        runs = [
+            r
+            for k, r in self.j.steps.items()
+            if k.startswith(prefix)
+            and r.get("spec") == want.get(r.get("side"))
+            and (rb is None or r.get("build") in (None, rb))
+        ]
         ok_runs = [r for r in runs if r.get("ok")]
         failed = [r for r in runs if not r.get("ok")]
         specs = self.metric_specs(e)
         g = g or group_key(self.cat, e)
-        noise = self.noise(g, specs, want["A"])
+        noise = self.noise(g, specs, want["A"], rb)
         metrics = {}
         for name, spec in specs.items():
             a = S.clean(r["values"].get(name) for r in ok_runs if r.get("side") == "A")
@@ -898,6 +991,7 @@ class Session:
                 min_n=max(2, self.repeats),
                 alpha=self.alpha_of(e),
                 exact=S.deterministic(spec, mn),
+                pool_a=noise[name].get("samples"),
             )
             v.update(
                 kind=spec.get("kind", "info"),
@@ -919,10 +1013,21 @@ class Session:
                 rules.append({"kind": kind, **rule, "holds": res, "decided": decided})
         exp_ok = [r["holds"] for r in rules if r["kind"] == "expect"]
         ref = [r["holds"] for r in rules if r["kind"] == "refute"]
+        # Confirmed needs an expect rule that a test decided (or a bound on B alone, for rows whose A cannot run):
+        # median bounds such as "not slower than 0.99 times" also hold for a switch that changes nothing.
+        decisive = [
+            r
+            for r in rules
+            if r["kind"] == "expect"
+            and r["holds"] is True
+            and (S.tested_gain(r, (metrics.get(r["metric"]) or {}).get("better")) or S.b_only(r))
+        ]
         if any(x is True for x in ref):
             outcome = "refuted"
-        elif exp_ok and all(x is True for x in exp_ok):
+        elif exp_ok and all(x is True for x in exp_ok) and decisive:
             outcome = "confirmed"
+        elif exp_ok and all(x is True for x in exp_ok):
+            outcome = "within_bound"  # only median bounds held: not a tested result
         elif not exp_ok and e.primary and metrics.get(e.primary, {}).get("verdict") == "better":
             outcome = "confirmed"
         else:

@@ -594,8 +594,12 @@ def test_equal_samples_of_a_sampled_metric_are_not_an_exact_difference():
     v = S.verdict([30600.0, 30600.0], [30000.0, 30000.0], "lower", 0.003, min_n=2, alpha=0.003)
     assert v["verdict"] == "undecided" and "不能检验" in v["why"]
     assert S.wants_more(v, 2, 6)  # more runs can still decide it
+    # a deterministic count gets the exact permutation test: two runs a side (p = 1/3) do not decide, six do
     exact = S.verdict([30600.0, 30600.0], [30000.0, 30000.0], "lower", 0.0, min_n=2, alpha=0.003, exact=True)
-    assert exact["verdict"] == "better" and exact["p"] == 0.0  # a deterministic count differs exactly
+    assert exact["verdict"] == "undecided" and abs(exact["p"] - 1 / 3) < 1e-12
+    assert S.wants_more(exact, 2, 6)
+    exact = S.verdict([30600.0] * 6, [30000.0] * 6, "lower", 0.0, min_n=2, alpha=0.003, exact=True)
+    assert exact["verdict"] == "better" and abs(exact["p"] - 2 / 924) < 1e-12
     assert S.deterministic({"min_noise": 0.0}, 0.01) and not S.deterministic({"min_noise": 0.003}, 0.01)
     assert not S.deterministic({}, 0.01) and S.deterministic({"deterministic": True, "min_noise": 0.01}, 0.01)
 
@@ -786,3 +790,297 @@ def test_report_of_a_directory_without_a_session_writes_nothing(tmp_path, capsys
     err = capsys.readouterr().err
     assert "没有任何会话的结果" in err and str(quick) in err
     assert not (root / "build" / "card" / "run").exists()
+
+
+# -- review CARD-r2 ------------------------------------------------------------------------------------------------
+def test_a_count_that_sometimes_moves_by_a_page_is_rarely_called_better(tmp_path):
+    """A deterministic count (min_noise = 0) that follows free device memory: before, two runs a side on two levels
+    gave p = 0, and 4.3% of the rows of a quick session were called better at a 30% chance of the other level."""
+    cat = _sim_catalog(tmp_path, 0.0)
+    r = SIM.simulate(cat, 10, True, 0.001, 0.0, 100, "levels", seed=3, spike=0.3)
+    assert r["better"] <= 0.005 and r["worse"] <= 0.005, r
+    r = SIM.simulate(cat, 10, True, 0.001, 0.05, 10, "levels", seed=3, spike=0.1)
+    assert r["better"] >= 0.95, r  # a real change of a count is still found, with more runs
+
+
+def test_the_exact_test_counts_the_a_a_runs_and_stops_when_they_overlap():
+    w = S.welch([100.0] * 2, [110.0] * 2, exact=True, pool_a=[100.0] * 4)
+    assert abs(w["p"] - 2 / 28) < 1e-12  # C(8, 2) = 28
+    assert S.welch([100.0] * 2, [110.0] * 2, exact=True, pool_a=[100.0, 110.0])["p"] == 1.0
+
+
+class _ConstRunner:
+    """Every run reads the same value for every metric: a switch that changes nothing."""
+
+    def __init__(self, cat: C.Catalog):
+        self.cat = cat
+        self.tools: dict = {}
+
+    def run(self, key, e, side, side_name, purpose, extra_env=None, timeout=None, profile=None):
+        names = self.cat.workloads[e.workload].get("metrics", {})
+        return {"ok": True, "side": side_name, "purpose": purpose, "values": {n: 1000.0 for n in names}, "dir": ""}
+
+    def mapping(self, e, side, out, port):
+        return {}
+
+
+def test_median_bounds_alone_never_confirm_an_experiment(tmp_path):
+    """P0-2 (KV capacity min_ratio = 1.0, decode min_ratio = 0.99) was 'confirmed' for a switch that changes
+    nothing; T70 ('not slower than 1.03 times') likewise."""
+    cat = C.load(CARD / "experiments.toml")
+    ctx = X.Context(root=ROOT, out=tmp_path, gpu="", dry_run=False, fake_profile=None, inputs={})
+    for eid, want in (("P0-2-q8b-w8", "undecided"), ("T70-speed", "within_bound")):
+        sess = SS.Session(cat, ctx, SIM._Journal(tmp_path / eid), ids=[eid])
+        sess.runner = _ConstRunner(cat)
+        e = sess.selected[0]
+        sess.speed(e)
+        assert sess.analyse(e)["outcome"] == want, eid
+
+
+def test_every_expected_gain_of_the_catalog_is_tested():
+    """An expect rule that asks for a gain without a margin (min_ratio = 1.0 and the like) is a median comparison that
+    also holds for an unchanged B; a row without a tested expect rule may only have B-only bounds (its A side cannot
+    run) or 'not worse' bounds, which give 'within_bound', never 'confirmed'."""
+    b_only_rows = {"P0-1-l128", "T68-l128", "T46-ctest"}
+    cat = C.load(CARD / "experiments.toml")
+    for e in cat.experiments:
+        if e.mode != "ab" or not e.expect:
+            continue
+        ms = cat.workloads[e.workload].get("metrics", {})
+        for r in e.expect:
+            assert r.get("min_ratio", 0) != 1.0 and r.get("max_ratio", 0) != 1.0, (e.id, r)
+            assert r.get("min_delta", 1) != 0 and r.get("max_delta", 1) != 0, (e.id, r)
+        if any(S.tested_gain(r, ms.get(r["metric"], {}).get("better")) for r in e.expect):
+            continue
+        if all(S.b_only(r) for r in e.expect):
+            assert e.id in b_only_rows, e.id
+            continue
+        for r in e.expect:
+            better = ms.get(r["metric"], {}).get("better")
+            assert S.not_worse_bound(r, better) or r.get("verdict") == "undecided", (e.id, r)
+
+
+def test_a_sibling_row_is_never_the_big_number():
+    from surogate_card.results_page import view as V
+
+    def metric(gain):
+        side = {"median": 100.0, "min": 99.0, "max": 101.0, "n": 3}
+        b = {"median": 100.0 * (1 + gain), "min": 99.0 * (1 + gain), "max": 101.0 * (1 + gain), "n": 3}
+        return {
+            "a": side,
+            "b": b,
+            "gain": gain,
+            "verdict": "better",
+            "kind": "speed",
+            "better": "higher",
+            "label": "tok/s",
+            "unit": "tok/s",
+        }
+
+    def x(eid):
+        return {
+            "id": eid,
+            "domain": "train",
+            "mode": "ab",
+            "class": "identical",
+            "primary": "tok_s",
+            "a": {"env": {}},
+            "b": {"env": {"V": "1"}},
+            "correctness": {"status": "pass", "gate": True},
+            "speed": {"metrics": {"tok_s": metric(0.02)}},
+        }
+
+    rounds = [
+        {
+            "confirmed": False,
+            "members": ["W"],
+            "groups": [
+                {"experiment": "W", "role": "winner", "confirmed": False, "metric": metric(0.02)},
+                {"experiment": "S", "role": "sibling", "confirmed": False, "metric": metric(0.30)},
+            ],
+        }
+    ]
+    res = {"experiments": [x("W"), x("S")], "combined": {"rounds": rounds, "final": None}}
+    hv = V.hero(res)
+    assert hv["source"] == "unconfirmed"
+    fig = next(f for f in V.family_figures(res, hv) if f["family"] == "train")
+    assert fig["big"] == V.pct(0.02) and "W" in fig["where"], fig
+
+
+def test_kill_of_the_fork_dev_pid_stops_the_session(tmp_path):
+    """card.md: nohup fork/dev card run ... & then kill $! must stop the session, not only a bash wrapper."""
+    piddir = tmp_path / "pids"
+    piddir.mkdir()
+    out = tmp_path / "o"
+    cat = catalog(tmp_path, {"T_SPEED": "1.08", "T_SLEEP": "60"})
+    cmd = [
+        "bash",
+        str(ROOT / "fork/dev"),
+        "card",
+        "--catalog",
+        str(cat),
+        "run",
+        "--out",
+        str(out),
+        "--gpu",
+        "",
+        "--ids",
+        "fast",
+        "--inputs",
+        str(inputs(tmp_path)),
+    ]
+    env = {**os.environ, "T_PIDDIR": str(piddir)}
+    p = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    child = _wait_pid(piddir)
+    session_pid = None
+    try:
+        lock = (out / "state.json.lock").read_text().split()
+        session_pid = int(lock[1])
+        p.send_signal(signal.SIGTERM)
+        assert p.wait(timeout=60) == 130
+        time.sleep(0.3)
+        assert not _alive(session_pid) and not _alive(child)
+        assert "已中断（SIGTERM）" in p.stderr.read()
+    finally:
+        for pid in (session_pid, child):
+            if pid and _alive(pid):
+                os.kill(pid, signal.SIGKILL)
+
+
+def test_a_rebuild_between_resumes_remeasures_the_unfinished_row(tmp_path, monkeypatch, capsys):
+    out = tmp_path / "o"
+    cat = catalog(tmp_path)
+    inp = inputs(tmp_path)
+    assert real(cat, out, "--inputs", str(inp), "--ids", "fast", "--max-new-steps", "4") == 3
+    first = json.loads((out / "state.json").read_text(encoding="utf-8"))
+    old = first["sessions"][0]["build"]["id"]
+    assert all(r.get("build") == old for r in first["steps"].values())
+    real_identity = M.build_identity
+
+    def rebuilt(runner, env):
+        b = real_identity(runner, env)
+        return {**b, "git_head": "f" * 40, "id": "newbuild0000"}
+
+    monkeypatch.setattr(M, "build_identity", rebuilt)
+    capsys.readouterr()
+    assert real(cat, out, "--inputs", str(inp), "--ids", "fast") == 0
+    assert "另一个构建" in capsys.readouterr().err
+    st = json.loads((out / "state.json").read_text(encoding="utf-8"))
+    row = {k: r for k, r in st["steps"].items() if r.get("experiment") == "fast"}
+    # the A/A runs of the old build stay under their key (finished rows of that build keep their floor)
+    kept = {k for k, r in row.items() if k.startswith("noise:") and "@" not in k and r["build"] == old}
+    assert any("@newbuild0000" in k for k in row)
+    assert all(r["build"] == "newbuild0000" for k, r in row.items() if k not in kept), {
+        k: r.get("build") for k, r in row.items()
+    }
+    res = results(out)
+    assert [s["build"]["id"] for s in res["sessions"]] == [old, "newbuild0000"]
+    assert "ffffffffffff" in exp(res, "fast")["build_text"]
+    assert "ffffffffffff" in (out / "index.html").read_text(encoding="utf-8")
+
+
+def test_a_full_disk_at_the_start_of_a_resume_is_exit_3_and_not_done(tmp_path, monkeypatch, capsys):
+    from surogate_card import journal as J
+
+    out = tmp_path / "o"
+    cat = catalog(tmp_path)
+    inp = inputs(tmp_path)
+    assert real(cat, out, "--inputs", str(inp), "--ids", "same") == 0
+
+    def full(self):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(J.Journal, "save", full)
+    assert real(cat, out, "--inputs", str(inp), "--ids", "same") == 3
+    res = results(out)
+    assert res["state"] == "disk_full" and len(res["sessions"]) == 1
+    assert "磁盘空间不够" in capsys.readouterr().err
+
+
+def test_a_full_disk_never_cuts_best_env(tmp_path, monkeypatch):
+    import builtins
+    import io
+
+    out = tmp_path / "o"
+    cat = catalog(tmp_path)
+    inp = inputs(tmp_path)
+    assert real(cat, out, "--inputs", str(inp)) == 0
+    before = (out / "best.env").read_text(encoding="utf-8")
+    assert "export T_SPEED=1.08" in before
+    real_open = builtins.open
+
+    class Full(io.StringIO):
+        def __init__(self, fh):
+            super().__init__()
+            self.fh = fh
+
+        def write(self, text):
+            self.fh.write(text[:10])
+            self.fh.flush()
+            raise OSError(28, "No space left on device")
+
+        def __exit__(self, *a):
+            self.fh.close()
+            return False
+
+    def opener(file, mode="r", *a, **kw):
+        fh = real_open(file, mode, *a, **kw)
+        if "w" in mode and Path(str(file)).name.startswith("best.env"):
+            return Full(fh)
+        return fh
+
+    monkeypatch.setattr(builtins, "open", opener)
+    monkeypatch.setattr(io, "open", opener)
+    assert cli.main(["--root", str(ROOT), "report", "--out", str(out)]) == 3
+    monkeypatch.undo()
+    assert (out / "best.env").read_text(encoding="utf-8") == before
+
+
+def test_braces_in_the_output_path_are_kept_as_typed(tmp_path):
+    out = tmp_path / "we'ir\"d $HOME %s {x} {root}"
+    assert real(catalog(tmp_path), out, "--inputs", str(inputs(tmp_path)), "--ids", "same") == 0
+    c = exp(results(out), "same")["correctness"]
+    assert c["gate"], c
+    assert X.substitute("{work}/a", {"work": "/o/{x}"}) == "/o/{x}/a"
+    assert X.substitute("{v}/b", {"v": "{root}/c", "root": "/r{y}"}) == "/r{y}/c/b"
+
+
+def test_an_empty_state_json_falls_back_to_its_backup(tmp_path, capsys):
+    out = tmp_path / "o"
+    cat = catalog(tmp_path)
+    inp = inputs(tmp_path)
+    assert real(cat, out, "--inputs", str(inp), "--ids", "same") == 0
+    assert (out / "state.json.bak").exists()
+    (out / "state.json").write_text("", encoding="utf-8")  # a power cut after the rename, before the data
+    capsys.readouterr()
+    assert cli.main(["--root", str(ROOT), "report", "--out", str(out)]) == 0
+    assert "改用备份" in capsys.readouterr().err
+    assert real(cat, out, "--inputs", str(inp), "--ids", "same") == 0
+    assert list(out.glob("state.json.broken-*")), "the unreadable file is kept"
+    json.loads((out / "state.json").read_text(encoding="utf-8"))
+    # neither file readable: a clear message, exit 4, nothing overwritten
+    (out / "state.json").write_text("{", encoding="utf-8")
+    (out / "state.json.bak").write_text("", encoding="utf-8")
+    capsys.readouterr()
+    assert real(cat, out, "--inputs", str(inp), "--ids", "same") == 4
+    assert "读不出来" in capsys.readouterr().err
+    assert (out / "state.json").read_text(encoding="utf-8") == "{"
+
+
+def test_the_journal_is_written_durably(tmp_path, monkeypatch):
+    from surogate_card import journal as J
+
+    synced = []
+    real_fsync = os.fsync
+    monkeypatch.setattr(J.os, "fsync", lambda fd: (synced.append(fd), real_fsync(fd)))
+    J.write_json(tmp_path / "x.json", {"a": 1})
+    assert len(synced) >= 2  # the file and its directory
+
+
+def test_the_first_set_up_can_be_followed_in_one_shell():
+    readme = (ROOT / "fork/README.md").read_text(encoding="utf-8")
+    section = readme.split("### 全新 Ubuntu 主机（RTX 5090）", 1)[1].split("\n## ", 1)[0]
+    assert "git clone https://github.com/CatMeow-233/surogate" in section
+    assert '. "$HOME/.cargo/env"' in section and "$HOME/.local/bin" in section
+    assert "/usr/local/cuda/bin" in section
+    assert section.index("git clone") < section.index("uv venv")

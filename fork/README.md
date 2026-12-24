@@ -49,7 +49,8 @@ python3.12 -m venv .venv
 
 Ubuntu 24.04、一张 RTX 5090，从零到 `fork/dev card run --quick`。这些步骤是从构建脚本与文档整理的，没有在一台全新的 GPU 主机上从头走过一遍。
 
-1. 驱动与 CUDA：NVIDIA 驱动 580 或更新（CUDA 13 需要），从 NVIDIA 的 apt 源装 CUDA Toolkit 13.x 与 cuDNN 9（`cuda-toolkit-13-1`、`cudnn9-cuda-13`；发布的 wheel 用 `nvidia/cuda:13.1.1-cudnn-devel-ubuntu24.04` 构建）。`nvidia-smi` 能看到卡，`nvcc --version` 是 13.x。
+0. 取代码：`git clone https://github.com/CatMeow-233/surogate && cd surogate`。下面的命令都在这个检出的根目录里运行。
+1. 驱动与 CUDA：NVIDIA 驱动 580 或更新（CUDA 13 需要），从 NVIDIA 的 apt 源装 CUDA Toolkit 13.x 与 cuDNN 9（`cuda-toolkit-13-1`、`cudnn9-cuda-13`；发布的 wheel 用 `nvidia/cuda:13.1.1-cudnn-devel-ubuntu24.04` 构建）。apt 装的 toolkit 在 `/usr/local/cuda-13.1/bin`（`/usr/local/cuda` 指向它），不在 PATH 上：先 `export PATH=/usr/local/cuda/bin:$PATH`（写进 `~/.bashrc`）。`nvidia-smi` 能看到卡，`nvcc --version` 是 13.x。
 2. 系统包（与 [native/release/build-wheel.sh](native/release/build-wheel.sh) 相同；服务引擎的配置要 cargo、ICU 与 cuDNN，缺一个 cmake 就停）：
    ```bash
    sudo apt-get install -y git wget curl build-essential cmake ninja-build python3-dev ccache zstd \
@@ -57,6 +58,8 @@ Ubuntu 24.04、一张 RTX 5090，从零到 `fork/dev card run --quick`。这些�
      libcurl4-openssl-dev libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev libnuma-dev
    curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.90.0
    curl -LsSf https://astral.sh/uv/install.sh | sh
+   . "$HOME/.cargo/env"                                   # cargo 在 ~/.cargo/bin
+   export PATH="$HOME/.local/bin:/usr/local/cuda/bin:$PATH"  # uv 在 ~/.local/bin；或者开一个新的 shell
    ```
 3. `.venv` 与训练扩展：`uv venv --python 3.12`，然后 `CUDAARCHS=120a uv pip install -e .`（`CUDAARCHS` 只决定训练扩展的架构；同一次安装里的服务引擎仍按 `89;90a;120a` 编），再 `uv pip install pytest aiohttp`（卡上的 pytest 检查与 HTTP 客户端要它们）。
 4. 服务引擎：`make serve-build SERVE_CUDA_ARCHS=120a`（默认 `89;90a;120a`），再 `make serve-test-build`（ctest 条目与 bench）。`fork/dev build train` 以后只在改了训练侧 C++ 时用。

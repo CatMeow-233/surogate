@@ -6,9 +6,12 @@ Every command is optional; a missing tool is recorded as missing, never fatal. T
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import platform
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -93,6 +96,55 @@ def record(runner, env: dict) -> dict:
     except OSError:
         pass
     return m
+
+
+# Built files a run can load (the training extension, libsinfer and the other .so files, the engine binaries): their
+# size and modification time are part of the build identity. Paths relative to the repository root.
+BUILD_PRODUCTS = ("surogate/*.so", "csrc/build-serve/surogate-engine-cli", "csrc/build-serve/*.so", "csrc/build/*.so")
+BIN_ENV = ("SUROGATE_SERVE_BIN", "SUROGATE_ENGINE_CLI_BIN")
+
+
+def _stat(p: Path) -> list[int] | None:
+    try:
+        st = p.stat()
+    except OSError:
+        return None
+    return [st.st_size, st.st_mtime_ns]
+
+
+def build_identity(runner, env: dict) -> dict:
+    """What every step of this session runs on: the commit, a hash of the uncommitted changes of tracked files, the
+    resolved tools and the size and time of the built files (BUILD_PRODUCTS, SUROGATE_SERVE_BIN and the like).
+    "id" hashes all of it: two steps with different ids ran on different builds (Session.step)."""
+    ctx = runner.ctx
+    b: dict = {"git_head": None, "git_dirty_files": None, "git_diff": None}
+    git = runner.tools.get("git")
+    if git:
+        c, head = _run(git + ["rev-parse", "HEAD"], env, ctx.root)
+        if c == 0:
+            b["git_head"] = head.strip()
+            _, status = _run(git + ["status", "--porcelain", "--untracked-files=no"], env, ctx.root)
+            b["git_dirty_files"] = len([x for x in status.splitlines() if x.strip()])
+            _, diff = _run(git + ["diff", "HEAD"], env, ctx.root)
+            b["git_diff"] = hashlib.sha1(diff.encode("utf-8", "replace")).hexdigest()[:12]
+    products = {}
+    for pattern in BUILD_PRODUCTS:
+        for p in sorted(ctx.root.glob(pattern)):
+            products[str(p.relative_to(ctx.root))] = _stat(p)
+    for k in BIN_ENV:
+        if env.get(k):
+            products[f"${k}={env[k]}"] = _stat(Path(env[k]))
+    b["products"] = products
+    tools = {}
+    for name, argv in sorted(runner.tools.items()):
+        if not argv:
+            tools[name] = None
+            continue
+        prog = argv[0] if "/" in argv[0] else (shutil.which(argv[0]) or argv[0])
+        tools[name] = {"argv": list(argv), "stat": _stat(Path(prog))}
+    b["tools"] = tools
+    b["id"] = hashlib.sha1(json.dumps(b, sort_keys=True).encode()).hexdigest()[:12]
+    return b
 
 
 def _parse_csv(code: int, text: str) -> dict | None:

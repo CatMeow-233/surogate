@@ -55,6 +55,7 @@ def build(session, state: str) -> dict:
             "correctness": c,
             "speed": None,
             "checks": {chk["name"]: session.j.done(session.check_key(chk)) for chk in e.checks},
+            "build": session.row_build(e),
         }
         if c["gate"]:
             try:
@@ -92,6 +93,7 @@ def build(session, state: str) -> dict:
                         "budget": "时间预算用完",
                         "interrupted": "被中断",
                         "unfinished": "会话没有正常结束（进程被杀或崩溃）",
+                        "crashed": "会话出错停止",
                     }.get(state, "还没有测完")
                 )
             )
@@ -104,6 +106,13 @@ def build(session, state: str) -> dict:
             item["excluded"] = list(e.excluded)
             item["profiles"] = [str(n) for n in e.raw.get("profiles", [])]
         exps.append(item)
+    from .results_page import view as V
+
+    known = V.builds({"sessions": session.j.data.get("sessions", [])})
+    if len(known) > 1:  # the sessions ran on more than one build: every row names the one it was measured on
+        for item in exps:
+            if item.get("build"):
+                item["build_text"] = V.build_text(known.get(item["build"]), item["build"])
     comb = session.combined_summary()
     all_on = [B.bisect(session, e, run=False) for e in session.selected if e.all_on and e.mode == "ab"]
     m = session.j.data.get("machine") or {}
@@ -251,6 +260,8 @@ def best_env(res: dict) -> str:
 
 
 def write(out: Path, res: dict) -> None:
+    """Every file atomically (a full disk keeps the old one whole); best.env last, after results.json and the page
+    it belongs to were written, because the owner sources it."""
     J.write_json(out / "results.json", res)
-    (out / "best.env").write_text(res["best_env"], encoding="utf-8")
-    (out / "index.html").write_text(page(res), encoding="utf-8")
+    J.write_text(out / "index.html", page(res))
+    J.write_text(out / "best.env", res["best_env"])

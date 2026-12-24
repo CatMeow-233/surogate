@@ -228,7 +228,11 @@ release() {
 # typed; standard library only (python3 >= 3.11 for tomllib).
 card() {
     cd "$CALLER"
-    run env PYTHONPATH="$ROOT/fork/card/src" PYTHONDONTWRITEBYTECODE=1 python3 -P -m surogate_card --root "$ROOT" "$@"
+    # exec: the pid a caller holds (nohup ... & then kill $!) is the session itself, so SIGTERM
+    # and SIGHUP reach its handlers instead of killing only this wrapper.
+    local cmd=(env PYTHONPATH="$ROOT/fork/card/src" PYTHONDONTWRITEBYTECODE=1 python3 -P -m surogate_card --root "$ROOT" "$@")
+    echo "+ ${cmd[*]}" >&2
+    exec "${cmd[@]}"
 }
 
 exp_train() {

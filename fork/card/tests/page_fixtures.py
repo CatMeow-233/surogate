@@ -53,7 +53,9 @@ class Gen:
         av = self.values(a, spread, n)
         bv = self.values(b, spread, nb or n)
         if kind == "capacity" or name == "runtime_mib":
-            floor, av, bv = 0.0, ([a] * n if a is not None else []), ([b] * (nb or n) if b is not None else [])
+            # a count without spread: the exact permutation test needs six runs a side (stats.separation_p)
+            n = nb = 6
+            floor, av, bv = 0.0, ([a] * n if a is not None else []), ([b] * nb if b is not None else [])
         v = S.verdict(av, bv, better, floor, min_n=3, exact=floor == 0.0)  # deterministic counts
         v.update(kind=kind, better=better, unit=unit, floor_source="A/A", label=label)
         return v

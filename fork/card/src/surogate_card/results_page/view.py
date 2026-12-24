@@ -38,7 +38,12 @@ VERDICT_WORDS = {
     "quality": ("更好", "更差"),
     "info": ("更高", "更低"),
 }
-OUTCOME_ZH = {"confirmed": "证实", "refuted": "否定", "undecided": "未定"}
+OUTCOME_ZH = {
+    "confirmed": "证实",
+    "refuted": "否定",
+    "undecided": "未定",
+    "within_bound": "中位数在预期的界内（未经检验，不算证实）",
+}
 CLASS_ZH = {"identical": "逐位相同", "tolerance": "容差内", "different": "结果不同"}
 STATE_ZH = {
     "done": "完成",
@@ -47,12 +52,30 @@ STATE_ZH = {
     "disk_full": "磁盘空间不够（腾出空间后可续跑）",
     "running": "进行中",
     "unfinished": "没有正常结束（进程被杀、崩溃或断电，可续跑）",
+    "crashed": "出错停止（错误信息在终端或日志里，可续跑）",
     "unknown": "结束状态没有记录（旧版本的会话，可续跑）",
 }
 ALL_PREFIX = "ALL-"
 
 
 # -- small accessors -----------------------------------------------------------------------------
+
+
+def builds(res: dict) -> dict[str, dict]:
+    """Build id -> the build identity a session recorded (machine.build_identity), in session order."""
+    out: dict[str, dict] = {}
+    for sx in res.get("sessions") or []:
+        b = sx.get("build") or {}
+        if b.get("id"):
+            out.setdefault(b["id"], b)
+    return out
+
+
+def build_text(b: dict | None, bid: str | None = None) -> str:
+    if not b:
+        return f"构建 {bid}" if bid else "—"
+    dirty = f"，{b['git_dirty_files']} 个未提交的已跟踪文件" if b.get("git_dirty_files") else ""
+    return f"提交 {(b.get('git_head') or '?')[:12]}{dirty}（构建 {b.get('id')}）"
 
 
 def family(x: dict) -> str:
@@ -429,7 +452,9 @@ def family_figures(res: dict, hero_view: dict | None = None) -> list[dict]:
             "unconfirmed": "单项更快，合并运行未确认",
             "single": "单项最大收益，没有合并确认",
         }.get(hv["source"], "")
-        if hv["source"] == "combined":
+        if hv["source"] in ("combined", "unconfirmed"):
+            # A sibling's row is the union run on a workload none of its switches won on: a fresh test outside the
+            # family and not a single-switch result, so it never becomes the big number.
             cands = [r for r in cands if r["role"] == "winner"]
         if not cands:
             cands = [

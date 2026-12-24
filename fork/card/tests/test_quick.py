@@ -187,7 +187,10 @@ def excluded_heads(texts: list[str]) -> set[str]:
 
 
 def test_excluded_heads_ignore_ids_named_only_in_a_reason():
-    lines = ["T58、T62：只作用于 GGUF（T89 不看权重格式，所以它在 profile 里）", "T13–T15（cpu）：只作用于 cpu_training"]
+    lines = [
+        "T58、T62：只作用于 GGUF（T89 不看权重格式，所以它在 profile 里）",
+        "T13–T15（cpu）：只作用于 cpu_training",
+    ]
     assert excluded_heads(lines) == {"T58", "T62", "T13", "T14", "T15"}
     assert "T89" in named_topics(lines)
 
@@ -208,7 +211,6 @@ def test_the_lora_row_names_every_opt_in_lora_switch():
     assert {"T110", "T113", "T114"} <= set(own)
     missing = [t for t in [*lora, *own] if t not in on and t not in left]
     assert not missing, f"ALL-lora-fp8-8b neither turns on nor excludes {missing}"
-
 
 
 # The ledger's serving switches: the variable prefixes of the serve topics.
@@ -332,7 +334,8 @@ def test_quick_runs_the_rows_then_bisects_the_ones_that_fail(quick_run):
     state = json.loads((out / "state.json").read_text(encoding="utf-8"))["steps"]
     assert not any(k.startswith(("noise:", "warm:")) for k in state), "a quick session has no A/A and no warm-up"
     sides = [k.split(":")[3] for k in state if k.startswith("speed:ALL-kv-q8b-w8:")]
-    assert sides == ["A", "B", "B", "A"]
+    # its primary metric is a count without spread: the exact permutation test decides at six runs a side, not two
+    assert sides == ["A", "B", "B", "A"] * 3
     # every row finished (correctness and speed) before the next one started
     order = [r["experiment"] for r in state.values() if r.get("experiment", "").startswith("ALL-")]
     firsts = [order.index(i) for i in ("ALL-nvfp4-27b-mtp1", "ALL-kv-q8b-w8", "ALL-cpu-8b")]

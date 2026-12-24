@@ -557,7 +557,8 @@ def test_quick_session_with_profile_and_resume(tmp_path):
     assert 'id="utilization"' in page and "合成" in page
     # the speed analysis did not take the profile runs
     exp = next(x for x in res["experiments"] if x["id"] == "ALL-kv-q8b-w8")
-    assert exp["speed"]["runs"] == 2 * res["repeats"]
+    # (its KV capacity is a count without spread: six runs a side for the exact test, stats.separation_p)
+    assert exp["speed"]["runs"] == len(speed) == 12
 
 
 def test_counters_base_is_the_sampler_of_before(tmp_path):

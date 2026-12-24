@@ -17,7 +17,8 @@ from the journal: the inputs, tools, catalog snapshot (<out>/catalog/) and prere
 Exit codes: 0 finished; 3 stopped by the time budget, --max-new-steps or a full disk (resume to continue);
 130 interrupted by Ctrl-C, SIGTERM or SIGHUP (resume to continue; a signal ignored at the start, as nohup
 ignores SIGHUP, stays ignored); 2 usage or catalog error; 4 another card in
-the journal, mixed modes, or another session holding the output directory.
+the journal, mixed modes, another session holding the output directory, or a state.json that cannot be read (nor
+its backup state.json.bak).
 """
 
 from __future__ import annotations
@@ -228,6 +229,17 @@ def locked_message(out: Path, who: str) -> str:
     )
 
 
+def _save(journal: J.Journal) -> bool:
+    try:
+        journal.save()
+        return True
+    except OSError as err:
+        print(
+            f"fork/dev card: 磁盘空间不够，写 state.json 失败（{err}）；腾出空间后用同样的命令续跑。", file=sys.stderr
+        )
+        return False
+
+
 def _interrupt(signum, frame):
     raise KeyboardInterrupt(signal.Signals(signum).name)
 
@@ -281,7 +293,8 @@ def _run_locked(args, cat, ctx, journal, fake) -> int:
         journal.data.setdefault("legacy_steps", {}).update(legacy)
         for k in legacy:
             del journal.data["steps"][k]
-        journal.save()
+        if not _save(journal):
+            return 3
     sess = S.Session(
         cat,
         ctx,
@@ -324,7 +337,8 @@ def _run_locked(args, cat, ctx, journal, fake) -> int:
             )
             journal.data["steps"] = {}
             journal.data["machine"] = None
-            journal.save()
+            if not _save(journal):
+                return 3
             sess.card = None
     if not sess.selected:
         print("fork/dev card: --ids 没有选中任何实验", file=sys.stderr)
@@ -349,6 +363,7 @@ def _run_locked(args, cat, ctx, journal, fake) -> int:
         if signal.getsignal(sig) is not signal.SIG_IGN
     }
     try:
+        state = "crashed"  # until run() returns: an error that escapes it must not leave a page that says done
         state = sess.run()
         code = 0 if state == "done" else 3
     except KeyboardInterrupt as err:
@@ -590,6 +605,9 @@ def main(argv=None) -> int:
     except C.CatalogError as err:
         print(f"fork/dev card: 目录表错误：{err}", file=sys.stderr)
         return 2
+    except J.JournalError as err:
+        print(f"fork/dev card: {err}", file=sys.stderr)
+        return 4
 
 
 if __name__ == "__main__":

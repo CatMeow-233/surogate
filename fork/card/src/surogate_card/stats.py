@@ -16,10 +16,13 @@ Rules (also written in fork/docs/card.md):
   the mean difference pointing the same way as d. Otherwise: undecided. The session sets alpha so that
   the chance of a false "better" (or "worse") in a session without real effects stays below its stated
   family rate: alpha = family_alpha / (rows * looks) (Bonferroni over the rows of the session and over the
-  looks of the sequential plan, see plan()). Two sides without any spread differ exactly (p = 0 when their
-  values differ) only for a metric declared deterministic (min_noise = 0 or deterministic = true: counts such
-  as the KV capacity); for any other metric (a sampled memory peak, a quantised timing) equal samples on each
-  side say nothing about the spread, so the comparison stays undecided and the plan may add runs.
+  looks of the sequential plan, see plan()). Two sides without any spread can be tested only for a metric
+  declared deterministic (min_noise = 0 or deterministic = true: counts such as the KV capacity), and then by
+  the exact permutation test of complete separation: p = 2 / C(nA + nB, nB), which holds whatever the noise
+  (a count that follows free device memory and sometimes moves by a page included), so two runs a side
+  (p = 1/3) never decide; the A/A samples of the same baseline count as A samples (p = 1 when one of them is not
+  on A's side of B). For any other metric (a sampled memory peak, a quantised timing) equal samples on each side say
+  nothing about the spread, so the comparison stays undecided and the plan may add runs.
 - Fewer samples than the session's repeats on either side (a series that stopped at a failed run):
   undecided, whatever the numbers say.
 A difference inside the noise is never called a gain, and neither is one the test cannot tell from noise.
@@ -117,12 +120,19 @@ def t_two_sided(t: float, df: float) -> float:
     return betainc(df / 2.0, 0.5, df / (df + t * t))
 
 
-def welch(a: list[float], b: list[float], exact: bool = False) -> dict | None:
+def separation_p(na: int, nb: int) -> float:
+    """Two-sided p of the exact permutation test when every B sample lies beyond every A sample."""
+    return min(1.0, 2.0 / math.comb(na + nb, nb))
+
+
+def welch(a: list[float], b: list[float], exact: bool = False, pool_a: list[float] | None = None) -> dict | None:
     """Welch's t-test of mean(B) - mean(A), on logarithms when every value is positive.
 
     Returns {"t", "df", "p", "diff", "scale"} or None with fewer than two samples on a side. Two sides
-    without spread: with exact (a deterministic count) p = 0 when the means differ, else 1; without it p is
-    None (no test is possible: the spread is unknown, not zero).
+    without spread: with exact (a deterministic count) p is the exact permutation p of complete separation
+    (separation_p; the pool_a samples count as A samples), 1 when the sides are equal or a pool_a sample is not
+    separated from B; without
+    it p is None (no test is possible: the spread is unknown, not zero).
     """
     a, b = clean(a), clean(b)
     if len(a) < 2 or len(b) < 2:
@@ -136,10 +146,15 @@ def welch(a: list[float], b: list[float], exact: bool = False) -> dict | None:
     se2 = va / len(xa) + vb / len(xb)
     scale = "log" if log else "raw"
     if se2 <= 0.0:
+        # The A/A samples join A (a fixed choice: always, never only when they help); when one of them is not
+        # beyond B's value on A's side, A and B are not separated and the test says nothing (p = 1).
+        pool = clean(pool_a or [])
+        sep = all((v < b[0]) if diff > 0 else (v > b[0]) for v in pool)
+        na = len(a) + len(pool)
         return {
             "t": (math.copysign(math.inf, diff) if diff else 0.0) if exact else None,
             "df": None,
-            "p": (0.0 if diff else 1.0) if exact else None,
+            "p": (separation_p(na, len(b)) if diff and sep else 1.0) if exact else None,
             "diff": diff,
             "scale": scale,
         }
@@ -205,10 +220,12 @@ def verdict(
     min_n: int = 2,
     alpha: float | None = None,
     exact: bool = False,
+    pool_a: list[float] | None = None,
 ) -> dict:
     """min_n: samples each side needs before better or worse can be said (the session passes its repeats).
 
-    exact: the metric is deterministic (deterministic()), so two sides without spread differ exactly.
+    exact: the metric is deterministic (deterministic()): two sides without spread get the exact permutation
+    test (welch()), with pool_a (A/A samples of the same baseline) as further A samples.
 
     alpha: the two-sided level of the test (the session's test_alpha()); DEFAULT_ALPHA when None.
     With one sample per side nothing can be said, so a series that stopped early (a failed run) must not
@@ -243,7 +260,7 @@ def verdict(
     if abs(good) <= floor:
         out.update(verdict="undecided", why=f"差异 {good:+.2%} 在噪声底 ±{floor:.2%} 内")
         return out
-    w = welch(sa["values"], sb["values"], exact)
+    w = welch(sa["values"], sb["values"], exact, pool_a)
     if w is None:
         out.update(verdict="undecided", why="样本不足，不能检验")
         return out
@@ -257,7 +274,8 @@ def verdict(
     if finite(w["t"]):
         out["t"] = w["t"]
     same_way = (w["diff"] > 0) == (d > 0) and w["diff"] != 0
-    test = f"t 检验 p={w['p']:.2g}，需要 ≤ {alpha:.2g}"
+    name = "t 检验" if w["df"] is not None else f"两侧各次都相同，精确置换检验（A {sa['n']} 次、B {sb['n']} 次）"
+    test = f"{name} p={w['p']:.2g}，需要 ≤ {alpha:.2g}"
     if w["p"] <= alpha and same_way:
         word = "better" if good > 0 else "worse"
         out.update(verdict=word, why=f"{good:+.2%}，超出噪声底 ±{floor:.2%}，{test}")
@@ -302,15 +320,42 @@ def claims_gain(rule: dict, better: str | None) -> bool:
     )
 
 
+RELATIVE_KEYS = ("min_ratio", "max_ratio", "min_delta", "max_delta")
+
+
+def tested_gain(rule: dict, better: str | None) -> bool:
+    """A rule that holds only on a tested verdict: verdict = "better", or a margin that claims_gain()."""
+    return rule.get("verdict") == "better" or claims_gain(rule, better)
+
+
+def b_only(rule: dict) -> bool:
+    """A bound on B alone (b_min, b_max): for rows whose A side cannot run, so no A/B test exists."""
+    return any(k in rule for k in ("b_min", "b_max")) and not any(k in rule for k in RELATIVE_KEYS + ("verdict",))
+
+
+def not_worse_bound(rule: dict, better: str | None) -> bool:
+    """A median bound that says "not worse than" (min_ratio = 0.99 for a speed and the like): it holds only when the
+    metric is not judged worse, and it can never confirm an experiment by itself."""
+    return any(k in rule for k in RELATIVE_KEYS) and not claims_gain(rule, better)
+
+
 def apply_rule(rule: dict, a: dict | None, b: dict | None, v: dict | None, better: str | None = None) -> bool | None:
     """True/False when the rule can be evaluated on the medians, None when data is missing.
 
     better: the metric's direction. A rule that claims an improvement on the medians (claims_gain) holds
-    only when the verdict is "better" as well, so that noise cannot confirm it.
+    only when the verdict is "better" as well, so that noise cannot confirm it; a "not worse" bound
+    (not_worse_bound) does not hold when the verdict is "worse".
     """
     if b is None:
         return None
     if claims_gain(rule, better) and (v is None or v.get("verdict") != "better"):
+        return False
+    if (
+        better in ("higher", "lower")
+        and not_worse_bound(rule, better)
+        and v is not None
+        and v.get("verdict") == "worse"
+    ):
         return False
     mb = b["median"]
     ok = True

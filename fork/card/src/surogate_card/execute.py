@@ -187,20 +187,35 @@ def _probe(cmd: list[str], cwd: Path) -> bool:
     return r.returncode == 0
 
 
+# Placeholders whose values are paths or other data from outside the catalog (--out, --root, input paths, the
+# experiment id): substitute() fills them in once at the end and never scans them again, so that braces in such a
+# path are kept as typed.
+DATA_KEYS = ("root", "work", "out", "port", "gpu", "label", "python", "model")
+
+
+def is_data_key(k: str) -> bool:
+    return k in DATA_KEYS or k.startswith("input.")
+
+
 def substitute(s: str, mapping: dict[str, str]) -> str:
+    held: list[str] = []
+
     def rep(m):
         k = m.group(1)
         if k not in mapping:
             raise KeyError(f"no value for {{{k}}}")
+        if is_data_key(k):
+            held.append(mapping[k])
+            return f"\0{len(held) - 1}\0"
         return mapping[k]
 
-    # Two passes so that a variable may refer to another variable or to {root}.
+    # Up to three passes so that a catalog variable may refer to another variable or to {root}.
     for _ in range(3):
         new = C.PLACEHOLDER.sub(rep, s)
         if new == s:
             break
         s = new
-    return s
+    return re.sub("\0(\\d+)\0", lambda m: held[int(m.group(1))], s)
 
 
 def argv(

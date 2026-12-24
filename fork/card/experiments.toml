@@ -1149,7 +1149,8 @@ vars = { lanes = "64", max_len = "2304", users = "64", prompt = "2048", output =
 b = { args = ["--offload-embeddings"] }
 primary = "kv_tokens"
 reads = ["kv_tokens", "runtime_mib", "decode_tok_s", "ttft_p50_ms", "ttft_p99_ms", "peak_mib"]
-expect = [{ metric = "kv_tokens", min_ratio = 1.0 }, { metric = "decode_tok_s", min_ratio = 0.99 }]
+# KV 容量要经检验更大；decode tok/s 的 0.99 只是“不变差”的中位数界，不能单独证实。
+expect = [{ metric = "kv_tokens", verdict = "better" }, { metric = "decode_tok_s", min_ratio = 0.99 }]
 refute = [{ metric = "decode_tok_s", verdict = "worse" }, { metric = "ttft_p50_ms", verdict = "worse" }]
 pass = "KV 容量增加约 1.18 GiB（27B，约 38k FP8 token）或 1.16 GiB（8B）（计算）；greedy 输出逐字相同；decode tok/s 与 TTFT 不变差（估计代价 < 1%，未测）。"
 refute_text = "decode tok/s 或 TTFT 在噪声之外变差。"
