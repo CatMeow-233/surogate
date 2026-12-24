@@ -785,6 +785,7 @@ excluded = [
     "T141（FP8 块缩放 GEMM 的 stream-K）：结果不同类（被切开的 tile 的 FP32 和分段相加，BF16 多数差一个 ulp，抵消的输出可差很多 ulp，在 FP32 重新结合的上界之内），不放进逐位相同的一行；只作用于 sm_12x 上块缩放 FP8 权重的 512 token 以上 prompt 轮；单独测在 T141-*",
     "T136（decode 图 executable 的 LRU）：只作用于没有草稿头的引擎，这一行是 MTP",
     "T148（采样排序键只按一个列 tile 预留）：逐位相同，但只在一次采样超过 16 列时起作用；1 个 lane 时没有作用；单独测在 T148-*",
+    "T146（TensorRT-LLM 融合 MoE 的依赖启动与 widen 折叠）：只作用于 MoE 模型的融合路线，这个模型是稠密的；单独测在 T146-*",
 ]
 priority = 1
 est_s = 240
@@ -824,6 +825,7 @@ excluded = [
     "T141（FP8 块缩放 GEMM 的 stream-K）：结果不同类（被切开的 tile 的 FP32 和分段相加，BF16 多数差一个 ulp，抵消的输出可差很多 ulp，在 FP32 重新结合的上界之内），不放进逐位相同的一行；只作用于 sm_12x 上块缩放 FP8 权重的 512 token 以上 prompt 轮；单独测在 T141-*",
     "T136（decode 图 executable 的 LRU）：只作用于没有草稿头的引擎，这一行是 MTP",
     "T148（采样排序键只按一个列 tile 预留）：逐位相同，但只在一次采样超过 16 列时起作用；1 个 lane 时没有作用；单独测在 T148-*",
+    "T146（TensorRT-LLM 融合 MoE 的依赖启动与 widen 折叠）：只作用于 MoE 模型的融合路线，这个模型是稠密的；单独测在 T146-*",
 ]
 priority = 2
 est_s = 180
@@ -864,6 +866,7 @@ excluded = [
     "T141（FP8 块缩放 GEMM 的 stream-K）：结果不同类（被切开的 tile 的 FP32 和分段相加，BF16 多数差一个 ulp，抵消的输出可差很多 ulp，在 FP32 重新结合的上界之内），不放进逐位相同的一行；只作用于 sm_12x 上块缩放 FP8 权重的 512 token 以上 prompt 轮；单独测在 T141-*",
     "T136（decode 图 executable 的 LRU）：只作用于没有草稿头的引擎，这一行是 MTP",
     "T148（采样排序键只按一个列 tile 预留）：逐位相同，但只在一次采样超过 16 列时起作用；1 个 lane 时没有作用；单独测在 T148-*",
+    "T146（TensorRT-LLM 融合 MoE 的依赖启动与 widen 折叠）：只作用于 MoE 模型的融合路线，这个模型是稠密的；单独测在 T146-*",
 ]
 priority = 3
 est_s = 240
@@ -902,6 +905,7 @@ excluded = [
     "T141（FP8 块缩放 GEMM 的 stream-K）：结果不同类（被切开的 tile 的 FP32 和分段相加，BF16 多数差一个 ulp，抵消的输出可差很多 ulp，在 FP32 重新结合的上界之内），不放进逐位相同的一行；只作用于 sm_12x 上块缩放 FP8 权重的 512 token 以上 prompt 轮；单独测在 T141-*",
     "T136（decode 图 executable 的 LRU）：输出逐位相同，但未命中把实例化与上传放进轮里，时间代价没有量过，先单独测在 T136-k32-s27b 与 T136-misses-s27b",
     "T148（采样排序键只按一个列 tile 预留）：逐位相同，也会改变启动时的 KV 容量，但在这个 8B 上省多少没有估过，超过 16 列的一轮还多几次 launch，先单独测在 T148-s27b-c2048 与 T148-s27b-c4096",
+    "T146（TensorRT-LLM 融合 MoE 的依赖启动与 widen 折叠）：只作用于 MoE 模型的融合路线，这个模型是稠密的；单独测在 T146-*",
 ]
 priority = 4
 est_s = 240
@@ -3756,6 +3760,7 @@ excluded = [
     "T141（FP8 块缩放 GEMM 的 stream-K）：结果不同类（被切开的 tile 的 FP32 和分段相加，BF16 多数差一个 ulp，抵消的输出可差很多 ulp，在 FP32 重新结合的上界之内），不放进逐位相同的一行；只作用于 sm_12x 上块缩放 FP8 权重的 512 token 以上 prompt 轮；单独测在 T141-*",
     "T136（decode 图 executable 的 LRU）：1 个 lane 时批容量是 1，K 不小于它，开关不起作用",
     "T148（采样排序键只按一个列 tile 预留）：逐位相同，但只在一次采样超过 16 列时起作用；1 个 lane 时没有作用；单独测在 T148-*",
+    "T146（TensorRT-LLM 融合 MoE 的依赖启动与 widen 折叠）：只作用于 MoE 模型的融合路线，这个模型是稠密的；单独测在 T146-*",
 ]
 priority = 8
 est_s = 240
@@ -5848,8 +5853,8 @@ compare = false
 primary = "ttft_p50_ms"
 reads = ["ttft_p50_ms", "ttft_p99_ms", "decode_tok_s", "peak_mib"]
 expect = [{ metric = "ttft_p50_ms", verdict = "better" }]
-refute = [{ metric = "ttft_p50_ms", verdict = "worse" }, { metric = "decode_tok_s", verdict = "worse" }]
-pass = "TTFT p50 低于 A（prompt chunk 默认回放 prefill 图；启动时的 eager warm-up chunk 先分配工作区，之后捕获的桶里就是孪生）；解码 tok/s 不变（decode 轮不到 512 token，不走孪生）；显存最多多 32 MiB。估计（不是测量）：chunk 2048 时 8B GEMM 时间少 8–12%，8K 冷 prompt 约少 16–26 ms，32K 约少 60–110 ms。"
+refute = [{ metric = "ttft_p50_ms", verdict = "worse" }]
+pass = "TTFT p50 低于 A（prompt chunk 默认回放 prefill 图；启动时的 eager warm-up chunk 先分配工作区，之后捕获的桶里就是孪生）；解码不受影响（decode 轮不到 512 token，不走孪生），decode_tok_s 只作参考：一个用户、每次 16 个 token 时它按整个请求跳变；显存最多多 32 MiB。估计（不是测量）：chunk 2048 时 8B GEMM 时间少 8–12%，8K 冷 prompt 约少 16–26 ms，32K 约少 60–110 ms。"
 refute_text = "TTFT 不变或变差：最后一波的空闲不是 prompt 轮的瓶颈，或 fixup 太贵，开关保持关闭。先确认 B 侧没有设 SUROGATE_SERVE_PREFILL_GRAPH，且日志里 warm-up 之后才有 prefill 图捕获（否则图里是上游的 kernel，这次比较不算数）。"
 priority = 4
 est_s = 600
