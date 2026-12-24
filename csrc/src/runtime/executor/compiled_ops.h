@@ -231,6 +231,7 @@ public:
     // fork ledger T130: plan and slots before a forward, outside any capture (fork/native/src/keep_gemm_dispatch.cpp)
     void fork_keep_gemm_prepare(const CompiledGraph& graph, long T);
     bool fork_keep_gemm_recapture(const CompiledGraph& graph, long T, bool split, bool full_replays);
+    bool fork_keep_gemm_fp8_primes(const CompiledGraph& graph, long T);  // fork ledger T152
     void fork_dispatch_moe_remat(const CompiledOp& op);  // fork ledger T132 (fork/native/src/moe_lean_saves_dispatch.cpp)
     void set_recompute_use_graphs(bool enabled) {
         mRecomputeUseGraphs = enabled;

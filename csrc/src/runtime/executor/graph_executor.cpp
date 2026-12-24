@@ -24,6 +24,7 @@
 #include "surogate_fork/fp8_trainable_images.h"  // fork ledger T135
 #include "surogate_fork/frozen_base_storage.h"  // fork T113
 #include "surogate_fork/keep_attention.h"  // fork T117
+#include "surogate_fork/keep_gemm_fp8.h"  // fork ledger T152
 #include "surogate_fork/lmhead_passes.h"  // fork T134
 #include "surogate_fork/replay_live_mask.h"  // fork ledger T131
 #include "surogate_fork/gdn_keep.h"  // fork ledger T133
@@ -1803,6 +1804,11 @@ void GraphExecutor::execute_forward(long B,
         mWeightCachesPrimed = true;
         prime_profile_fp8_weight_caches(/*backward=*/false, /*transposed=*/false);
     }
+    // fork ledger T152: T130 plans under fp8-hybrid next; the backward's W^T images are primed first, so it sees them
+    if (!in_capture && mCompiledExecutor->fork_keep_gemm_fp8_primes(*mCompiledForward, T) &&
+        surogate_fork::keep_gemm_fp8::primes_transposed_before_forward(
+            true, fp8_weight_cache_enabled(), use_graphs, surogate_fork::fp8_frozen::captures_follow_decision()))
+        prime_fp8_weight_cache_transposed({});
     if (!in_capture) mCompiledExecutor->fork_keep_gemm_prepare(*mCompiledForward, T);  // fork ledger T130
 
     auto run_ops = [&]() {

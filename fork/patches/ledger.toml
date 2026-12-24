@@ -4135,6 +4135,8 @@ switch = "SUROGATE_FORK_KEEP_GEMM=1|on (default unset, 0 or off: upstream; read 
 # evaluation capture, never a loop).
 # Not done from the package: N2's per-layer lean save set for fp8-hybrid (needs the norm and SwiGLU rebuild in the
 # backward, a layer-dependent share policy in the buffer plan before capture, and FP8 recipes; see performance.md).
+# T152 (SUROGATE_FORK_KEEP_GEMM_FP8) later lifted the FP8 conditions for the fp8-hybrid recipe (RunFacts::
+# fp8_hybrid_lifted); the lean save set itself is still not done.
 # The forward-side copy stays (writing the GEMM straight into the slot needs that share policy). GPU-unverified.
 files = [
     "csrc/src/runtime/ops/matmul.cpp",                   # the record call after the LoRA slices (shared with T4, T34-T37, T113, T114)
@@ -4399,4 +4401,55 @@ tests = [
     "fork/patches/tests/native/test_recompute_auto.py",
     "fork/patches/tests/grpo/test_keep_attention_colocate.py",
 ]
+conflict_history = []
+
+[[topic]]
+id = "T152"
+title = "recompute replay under fp8-hybrid: T130's kept qkv, attention-output and gate/up outputs for frozen-base LoRA"
+commits = []
+switch = "SUROGATE_FORK_KEEP_GEMM_FP8=1|on (default unset, empty, 0 or off: T130 stays off under FP8 recipes, upstream's replay; needs SUROGATE_FORK_KEEP_GEMM=1; read once per process; any other value throws std::invalid_argument naming the variable at the first forward, in fork_keep_gemm_prepare, also with T130 off, and surogate/_fork/switch_values.py refuses it when the configuration is built). One stderr line when it acts (with T130's plan), one when it is on but cannot act (T130 off, NVFP4, not fp8-hybrid, recompute off). Expected bit-identical (loss, gradients, amax histories, scales) where the replay reproduces the forward's FP8 GEMM outputs, the recompute contract T117, T130 and T131 rely on; costs T130's slots (Qwen3-8B, 4096 tokens per micro-step: 272 MiB per layer, 9.56 GiB for 36) and one device copy each per micro-step, so it stays off until measured. GPU-unverified"
+# Package P04, idea N2i-1 (the part T130 left open: the 8B fp8-hybrid LoRA workload). Instead of a fourth consumer of
+# the free memory (a per-layer lean save set in the buffer plan), T130's planner, slots, margin and graph rules are
+# used as they are; the switch only lifts T130's FP8 run conditions for the fp8-hybrid recipe (keep_gemm.h
+# RunFacts::fp8_hybrid_lifted, keep_gemm_fp8.h lifts: switch on, is_fp8_hybrid, no FP4 forward). Why the bits hold
+# (read from the code, not run): the delayed scale a projection quantizes with changes only in delayed_scaling_update
+# at the optimizer step; the replay's amax record is an unsigned atomicMax on the float bits into the per-layer slot
+# (FWD_LN1/FWD_ATT/FWD_LN2) the forward already wrote, zeroed once per step by begin_step and read only by the history
+# update (T131's argument, here for the three live projections); the backward never reads fp8_forward_quants()
+# (dispatch_matmul_backward passes no inp_quant; a frozen base has no weight gradient). Under JIT scaling the fused
+# residual norm and SwiGLU pre-quantize and set ready flags: a restore consumes the flag dispatch_matmul would have
+# consumed (T31's rule, keep_gemm_fp8.h restore_consumes_ready_flag); fp8-hybrid always builds the scaling state, so
+# no flag is set there. The fused matmul+SwiGLU restore does not repeat the SwiGLU pre-quantization: the down matmul,
+# dropped by T31/T131 or run, quantizes the same input with the same two kernels. Memory: upstream primes the
+# backward's FP8 W^T images at the first backward, after the slots took the free memory down to the margin; where
+# T152 makes T130 plan, GraphExecutor::execute_forward primes them first (fork_keep_gemm_fp8_primes, under the
+# condition execute_backward primes them with: the cache is on, or a GraphExecutor-captured backward with T35's
+# captures_follow_decision off), as T117 does for its slots. T100's planner keeps the split while it applies
+# (keep_gemm.applies). Combinations: T113/T114 change the GEMM's weight path, not the outputs (the plan sees the
+# memory their images leave); T117 and T133 slots are reserved first by T130's plan; T131 still drops the dead down
+# GEMM (its record index FWD_SWIGLU is untouched); T93's auto choosing false leaves no replay (idle line); a weight
+# manager (cpu_training T121/T122/T137, offload, sharding) keeps T130 off; T107/T134 touch only the LM head; T135 and
+# T132 need no LoRA or no recompute, where T130 is off; co-located GRPO removes SUROGATE_FORK_KEEP_GEMM (T130), so
+# T152 prints its idle line there. Estimate, not measured: 1.17 TFLOP of FP8 GEMM per layer (1.4-1.8 ms at 650-830
+# TFLOPS), three E4M3 input quantizations (~0.1 ms) and six LoRA forward slices (0.3-0.5 ms) per layer, minus the
+# 570 MB forward copy (0.36-0.38 ms): 1.4-2.0 ms per kept layer, -50 to -73 ms per micro-step with all 36 layers
+# kept (T114's free memory), -35 to -73 ms with T113's 6.8-9.6 GiB budget (25-36 layers). Not done: the rest of the
+# lean save set (residual, rstd, qk-norm and RoPE, SwiGLU rebuilt in the backward) needs a layer-dependent share policy
+# in the buffer plan before capture; the replay still runs the norms, qk-norm, RoPE, SwiGLU and (without T117) the
+# attention forward, and the forward copy stays.
+files = [
+    "csrc/src/runtime/executor/compiled_ops.h",      # one member declaration next to T130's (shared with T34, T36, T37, T102, T117, T130, T133)
+    "csrc/src/runtime/executor/graph_executor.cpp",  # the include and the W^T prime before T130's prepare call (shared with T1, T17, T18, T35, T113, T117, T130, T131, T132, T133)
+]
+fork_files = [
+    "fork/native/include/surogate_fork/keep_gemm_fp8.h",
+    "fork/native/include/surogate_fork/keep_gemm.h",       # RunFacts::fp8_hybrid_lifted (shared with T130)
+    "fork/native/src/keep_gemm_dispatch.cpp",              # run facts, the two log lines, the restore's flag, the prime query (shared with T130, T133)
+    "fork/patches/tests/native/test_keep_gemm_fp8.py",
+    "surogate/_fork/keep_gemm.py",                         # applies() under fp8_hybrid (shared with T130)
+    "surogate/_fork/micro_batch_auto.py",                  # the blocker's text (shared with T100, T117, T121, T130, T133)
+    "surogate/_fork/switch_values.py",                     # the start-up value check (shared with T34-T37, T70, T92, T117, T122)
+]
+tests = ["fork/patches/tests/native/test_keep_gemm_fp8.py", "fork/patches/tests/native/test_keep_gemm.py",
+         "fork/patches/tests/native/test_micro_batch_auto.py"]
 conflict_history = []

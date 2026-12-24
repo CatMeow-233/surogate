@@ -248,18 +248,21 @@ struct RunFacts {
     /// No LoRA: a full fine-tune allocates its optimizer state (8 B per parameter for AdamW) and the backward arenas
     /// after the first forward, so slots planned down to the margin before it would leave no room for them.
     bool full_finetune = false;
+    /// Ledger T152 (keep_gemm_fp8.h): SUROGATE_FORK_KEEP_GEMM_FP8 is on and the recipe is fp8-hybrid (no FP4), so
+    /// its FP8 forward and its delayed scaling do not keep T130 off.
+    bool fp8_hybrid_lifted = false;
 };
 
 inline bool run_allows(const RunFacts& r) {
-    return !r.fp8_or_fp4_forward && !r.fp8_delayed_scaling && !r.weight_manager && !r.tiled_mlp &&
-           !r.full_finetune;
+    return (!r.fp8_or_fp4_forward || r.fp8_hybrid_lifted) && (!r.fp8_delayed_scaling || r.fp8_hybrid_lifted) &&
+           !r.weight_manager && !r.tiled_mlp && !r.full_finetune;
 }
 
 /// The first run condition that keeps T130 off (nullptr when run_allows), for the one "off in this run" line.
 inline const char* off_reason(const RunFacts& r) {
     if (r.full_finetune) return "no LoRA";
-    if (r.fp8_or_fp4_forward) return "FP8/FP4 forward recipe";
-    if (r.fp8_delayed_scaling) return "FP8 delayed scaling";
+    if (r.fp8_or_fp4_forward && !r.fp8_hybrid_lifted) return "FP8/FP4 forward recipe";
+    if (r.fp8_delayed_scaling && !r.fp8_hybrid_lifted) return "FP8 delayed scaling";
     if (r.weight_manager) return "weight manager (offload, streaming or sharding)";
     if (r.tiled_mlp) return "tiled MLP";
     return nullptr;

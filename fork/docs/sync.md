@@ -734,6 +734,13 @@ git log --oneline HEAD..MERGE_HEAD -- <文件>                # 上游改了什�
 - 解决：以上游为准，再放回这几处。restore 必须在输出分配（`out_val`、`state_val`、`out_ptr`、`final_state_ptr`）之后、L2 norm 与 decode/parity 分支之前；反向那一行必须紧挨在 T102 的调用之前（`test_gdn_keep.py` pin 住）。上游改了 GDN 前向 kernel 的序言或逐文档循环时先按 T102 的条目处理，再跑 `test_gdn_varlen.py` 的 kept 比较：上游让 fwd_h 的 H/VNew 依赖最终状态的写入、加入原子操作或让前向与反向用不同的 tile 时，保留的字节不再等于反向重算的字节，先关掉再重新判断。上游改了 GDN op 的共享策略（让回放不再运行这个 op，或保存了核心的 o）时，回放一半的收益已经由上游拿到，只剩反向的 fwd_h；上游自己保留 H/VNew 时删去 T133。上游改了 `init_compiled_execution` 的开头时，检查仍在建执行器时、任何前向之前运行。`graph_executor.cpp` 里 T117 在前向之前建 W^T 图像的两行同时问 `gdn_keep::may_keep`：上游改了 FP8 缓存的建立时机（例如在第一次前向之前全部建好）时，两处一起删掉。T93 的 `blockers`（`surogate/_fork/recompute_auto.py`）与 T100 的一样有一项 T133 的条件，开关改名时一起改。
 - 测试：`fork/patches/tests/native/test_gdn_keep.py` 与 `test_gdn_varlen.py`（`fork/dev test patches`，不需要 GPU；后者需要 Triton 与 CPU 的 torch，有 GPU 时多一项 GPU 上的逐位检查）；`test_micro_batch_auto.py`、`fork/patches/tests/grpo/test_keep_attention_colocate.py`。
 
+### T152 回放在 fp8-hybrid 下也用 T130 保留的投影输出（`SUROGATE_FORK_KEEP_GEMM_FP8=1`，默认关闭，需要 T130）
+
+- 文件：`csrc/src/runtime/executor/compiled_ops.h`，紧跟 T130 的 `fork_keep_gemm_recapture` 声明之后一行 `fork_keep_gemm_fp8_primes` 声明；`csrc/src/runtime/executor/graph_executor.cpp`，T117 的 include 之后一行 `#include "surogate_fork/keep_gemm_fp8.h"`，以及 `execute_forward` 里 T130 的 `fork_keep_gemm_prepare` 调用之前的一段：`fork_keep_gemm_fp8_primes` 为真、并且 `primes_transposed_before_forward` 为真时调用 `prime_fp8_weight_cache_transposed({})`。其余都在 fork 自有文件里：`keep_gemm_fp8.h`、T130 的 `keep_gemm.h`（`RunFacts::fp8_hybrid_lifted`）与 `keep_gemm_dispatch.cpp`。原因与 5090 检查见 [performance.md](performance.md#回放在-fp8-hybrid-下也用-t130-保留的投影输出ledger-t152)。
+- 反向回放：还没有做；照“测量依据”的方法补上，记进 T152 的 `conflict_history`。
+- 解决：以上游为准，再放回这两处。预热必须在 T130 的 prepare 之前、捕获之外；条件里用的是 `use_graphs`、`fp8_weight_cache_enabled()` 和 T35 的 `captures_follow_decision()`，与 `execute_backward` 预热 W^T 的条件一致（`test_keep_gemm_fp8.py` pin 住两处）。上游改了反向预热 W^T 的条件或时机时，跟着改 `primes_transposed_before_forward`。逐位相同的论证依赖上游的以下几点，`test_keep_gemm_fp8.py` 都 pin 住了：delayed scale 只在优化器步更新；amax 记录是 atomicMax，每步清零一次；`dispatch_matmul_backward` 不读 `inp_quant`；冻结权重没有权重梯度；norm 与 SwiGLU 的预量化只在 JIT scaling 下做；fp8-hybrid 总是建 scaling 状态。上游改了其中任何一点（例如每个 micro-step 更新 scale、反向用前向的 FP8 缓冲、回放用不同的量化路径），重新判断逐位相同；判断不了就让 `lifts` 返回假。上游自己在 FP8 下保留这些输出时删去 T152。
+- 测试：`fork/patches/tests/native/test_keep_gemm_fp8.py`，以及 T130 的 `test_keep_gemm.py` 与 `test_micro_batch_auto.py`（`fork/dev test patches`，不需要 GPU）。
+
 ### 移动过的上游笔记与删除的文件
 
 - 上游修改已移动的笔记：没有冲突，修改合入 `docs/upstream-notes/` 中的文件。

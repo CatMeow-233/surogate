@@ -71,6 +71,7 @@
 | [采样排序键只按一个列 tile 预留](#采样排序键只按一个列-tile-预留ledger-t148) | T148 |
 | [不开重计算时 MoE 层在反向重建 X 与 A](#不开重计算时-moe-层在反向重建-x-与-aledger-t132) | T132 |
 | [Qwen3.5 GDN 训练保留前向的 o、H 与 VNew](#qwen35-gdn-训练保留前向的-oh-与-vnewledger-t133) | T133 |
+| [回放在 fp8-hybrid 下也用 T130 保留的投影输出](#回放在-fp8-hybrid-下也用-t130-保留的投影输出ledger-t152) | T152 |
 
 尚未实现的改进项、要先在 5090 上跑的零代码实验和研究中发现的缺陷见[性能路线图](perf-roadmap/README.md)（2026 年 10 月无 GPU 的效率研究，按收益排序，标出各项在本分支的状态）。
 
@@ -3691,7 +3692,7 @@ ledger T130，开关 `SUROGATE_FORK_KEEP_GEMM=1`（也认 `on`），默认不设
 
 逐位相同，前提与 T117 相同（重计算的约定）：回放的 GEMM 用前向的输入、同样的 kernel 重新算这些输出，保留的字节就是它会算出的字节；LoRA 的反向从保存的输入重新算 x·A（`backward_lora_layer`），跳过的 LoRA 前向没有留下后面要读的东西；dropout 的种子只取决于层、目标与 micro-step。cuBLASLt 在前向与回放中为同一形状选了不同算法时，回放本来就不逐位重现前向，这时反向读到的是前向自己的字节。
 
-不起作用（上游路径）：`recompute: false`、sequence chunk、MoE rollout parity、FP8 或 FP4 的前向配方（它们在 GEMM 里量化并记录 amax，所以 fp8-hybrid 的 Qwen3-8B 不受影响）、FP8 delayed scaling、有权重管理器（offload、streaming、分片）、tiled MLP、带 bias 的 matmul、单独的 gate 投影、分组（MoE）LoRA slice、后面不跟反向的前向。没有 LoRA 的全量微调也不起作用（日志打印一行 `[fork T130] keep GEMM: off in this run: no LoRA …`）：优化器状态（AdamW 每个参数 8 字节，Qwen3-0.6B 约 4.5 GiB）在第一个优化器步才分配（即时路径在 `step()` 里，`train_step_graphed` 在预热之后），反向的跨层缓冲也在第一次反向时才定大小，都在 T130 分配槽之后；槽把空闲显存填到余量（默认 2 GiB），全量微调会在第一个优化器步 OOM。LoRA 的优化器状态很小，分析与卡上实验也都是 LoRA。
+不起作用（上游路径）：`recompute: false`、sequence chunk、MoE rollout parity、FP8 或 FP4 的前向配方（它们在 GEMM 里量化并记录 amax，所以 fp8-hybrid 的 Qwen3-8B 不受影响；fp8-hybrid 可以用 T152 的开关打开，见[那一节](#回放在-fp8-hybrid-下也用-t130-保留的投影输出ledger-t152)）、FP8 delayed scaling、有权重管理器（offload、streaming、分片）、tiled MLP、带 bias 的 matmul、单独的 gate 投影、分组（MoE）LoRA slice、后面不跟反向的前向。没有 LoRA 的全量微调也不起作用（日志打印一行 `[fork T130] keep GEMM: off in this run: no LoRA …`）：优化器状态（AdamW 每个参数 8 字节，Qwen3-0.6B 约 4.5 GiB）在第一个优化器步才分配（即时路径在 `step()` 里，`train_step_graphed` 在预热之后），反向的跨层缓冲也在第一次反向时才定大小，都在 T130 分配槽之后；槽把空闲显存填到余量（默认 2 GiB），全量微调会在第一个优化器步 OOM。LoRA 的优化器状态很小，分析与卡上实验也都是 LoRA。
 
 其他条件让它不起作用的 LoRA 运行（FP8/FP4 配方、FP8 delayed scaling、权重管理器、tiled MLP）在第一次训练前向时打印一行 `[fork T130] keep GEMM: off in this run: <原因> …`，并且在 matmul 的记录点不建 `Store`：以前这种运行里被捕获的训练前向（例如 fp8-hybrid 的整段前向 graph）会把槽标成不再保留，打印 `ran inside a CUDA graph capture` 那一行，而卡上实验把那一行读成“T130 丢了槽”。那一行现在每个 `Store`（每个执行器）打印一次，另一个执行器先打印不会盖掉训练执行器的那一行。
 
@@ -3924,3 +3925,68 @@ nsys profile -t cuda --stats=true ...   # 两侧各一次：gdr_vl_* 的次数�
 ```
 
 确认：两个 pytest 文件全部通过、没有跳过（含 GPU 上的 kept 一项）；loss 与梯度范数逐位相同；日志有 `[fork T133] keep GDN: layer N kept` 的行，数目等于 GDN 层数（18；文档数超过上限后槽变大时写的是 `slot grown`，不算在内），没有 `ran inside a CUDA graph capture`、`not kept` 与 `off in this run` 的行；nsys 中每个 micro-step 的 `gdr_vl_fwd_h` 从每层 3 次变成 1 次、`gdr_vl_fwd_o` 从 2 次变成 1 次；步时间在噪声之外变短（打包的 32k 一行估计 −0.07 到 −0.13 s，GA = 4 每步 −0.27 到 −0.50 s；只有一个长文档的 32k 行 −0.10 到 −0.20 s；例子配置约为打包 32k 一行的四分之一）；显存峰值多出上表的量而不 OOM。否定：loss 或梯度范数不逐位相同（回放没有重现 GDN 的输入，或前向与反向的 fwd_h 在卡上不确定：先看 `test_gpu_bits_qwen35_shapes` 的 kept 一项）；步时间不变短或变长（复制与额外显存压力抵掉了省下的 kernel，否定这里的估计）；nsys 里 fwd_h 的次数没有变（槽没有被用上，看日志里的 `not kept` 与捕获那一行）。日志有捕获那一行时结论无效而不是否定（第一次训练前向就被捕获了）。
+
+## 回放在 fp8-hybrid 下也用 T130 保留的投影输出（ledger T152）
+
+ledger T152，开关 `SUROGATE_FORK_KEEP_GEMM_FP8=1`（也认 `on`），默认不设（空、`0`、`off` 同样是关：T130 在 FP8 配方下照旧不起作用，走上游的回放）。它只在 T130 打开时（`SUROGATE_FORK_KEEP_GEMM=1`）起作用；每个进程读一次；别的取值在第一次前向开始时（`fork_keep_gemm_prepare` 里，T130 关着也读）抛出 `std::invalid_argument`，消息里写出变量名，建配置时 `surogate/_fork/switch_values.py` 已经先拒绝。来源：性能分析的工作包 P04，想法 N2i-1 里 T130 没有做的那部分（fp8-hybrid 的 Qwen3-8B LoRA r16）。
+
+### 做什么，为什么
+
+fp8-hybrid、LoRA、重计算开启时，每层反向之前的回放要重跑 qkv、注意力输出投影、融合 gate/up 三个冻结 FP8 GEMM（T31/T131 去掉 down），连同它们输入的 E4M3 量化和 LoRA 前向。分析里这是 fp8-hybrid 8B LoRA 剩下的最大一项。原来的想法是一个按层的“精简保存集合”，在上游的缓冲计划里按层改共享策略、在反向里重建 norm 与 SwiGLU。这里没有这样做，因为那样就多了一个和 T117、T130、T133 抢同一块空闲显存的消费者。这里直接用 T130 的计划器、槽、余量和 graph 规则（第一次训练前向之前在捕获之外定计划并分配，前向复制进槽，回放零复制地绑定），只在 fp8-hybrid 配方上去掉 T130 的两条 FP8 运行条件（`keep_gemm.h` 的 `RunFacts::fp8_hybrid_lifted`，由 `keep_gemm_fp8.h` 的 `lifts` 决定：开关打开、配方是 fp8-hybrid、前向没有 FP4）。NVFP4 照旧重算。
+
+Qwen3-8B 在 B=2、T=2048（每个 micro-step 4096 个 token）时，每层保留 qkv 输出 48 MiB、注意力输出投影 32 MiB、gate/up 192 MiB，共 272 MiB；36 层共 9.56 GiB。三种投影的输入都是 4096 维，每字节省下的 FLOP 一样多，所以 T130 的贪心计划按层顺序保留整层，剩下的预算放不下整层时再放更小的投影（预算 8 GiB 时保留 30 整层，再加第 30 层的注意力输出）。T117 与 T133 的槽仍然先预留。
+
+和 BF16 路径相比多做两件事。（1）恢复的 matmul 会消费 `dispatch_matmul` 本来要消费的 FP8 预量化输入标志（与 T31 跳过 matmul 时的规则相同，`restore_consumes_ready_flag`）。否则在 JIT scaling 下，后面一个前面是普通 RMSNorm 的 qkv 会把另一层量化好的 ln1 当成自己已经准备好的输入。fp8-hybrid 总是建 delayed scaling 的状态，所以这个配方下根本不设标志，这一步只是防御。（2）上游在第一次反向时才预热反向用的 FP8 W^T 图像，那时 T130 的槽已经把空闲显存占到余量。所以 T152 让 T130 定计划之前，`GraphExecutor::execute_forward` 先预热这些图像（`fork_keep_gemm_fp8_primes`，条件与 `execute_backward` 预热它们的条件相同：权重缓存打开，或者 GraphExecutor 自己捕获反向且 T35 的 `captures_follow_decision` 关着）。T117 对它的槽也是这样做的。
+
+日志：开关起作用时，和 T130 的计划行一起打印一行 `[fork T152] keep GEMM FP8: T130 keeps N projection outputs (X MiB) under the fp8-hybrid recipe; …`。开关开着却不起作用时，打印一次 `[fork T152] keep GEMM FP8: on but cannot act: <原因>`，原因有：T130 关着、NVFP4、配方不是 fp8-hybrid（BF16 下 T130 自己就会保留）、重计算关着。T130 自己的其他条件（权重管理器、tiled MLP 等）照旧打印 T130 的 `off in this run` 一行。
+
+### 结果是否相同
+
+按读代码的结论（没有在 GPU 上运行），预期逐位相同：loss、梯度、amax 历史、scale 都相同。前提是回放能重现前向的 FP8 GEMM 输出，这正是 T117、T130、T131 依赖的同一个重计算约定。理由如下。
+
+- 投影量化用的 delayed scale 只在优化器步的 `delayed_scaling_update` 里改，一层的前向和它的回放之间不会变。
+- 回放记录的 amax（`quantize_with_delayed_scale` → `handle_absmax_reduction`）是按 float 位做的无符号 atomicMax，写进每层自己的槽（FWD_LN1、FWD_ATT、FWD_LN2）。前向已经把同一个值并了进去，max(a, a) = a。这个记录由 `begin_step` 每步清零一次，只有优化器步的历史更新读它。所以跳过回放的记录，不会改变任何记录、历史或之后的 scale。T131 对死掉的 down GEMM 用的是同一个论证。
+- 反向从不读 `fp8_forward_quants()`：`dispatch_matmul_backward` 不传 `inp_quant`；冻结的 base 没有权重梯度，而只有权重梯度会读前向 FP8 缓冲的统计量。
+- 融合 matmul+SwiGLU 的恢复不重复 SwiGLU 的预量化。down matmul 要么被 T31/T131 去掉，要么照常运行；运行时它用同样两个 kernel（`abs_max` + `quantize_with_abs_max`）量化同样的输入。delayed scaling 下这种预量化本来就不做。
+
+不逐位相同的情况：cuBLASLt 在捕获里拒绝 FP8 GEMM、退回 BF16（日志 `[WARNING] FP8 forward matmul failed`），而即时运行的回放走 FP8。这时上游的回放本来就重现不了前向，反向读到的是前向自己的字节，结果与上游不同。
+
+### 显存与收益（估计，未在 RTX 5090 上测量）
+
+显存：多出 T130 的槽，最多是上面的 9.56 GiB，实际按空闲显存减去余量（默认 max(2 GiB, 6%)）来定。FP8 W^T 图像（如果用）在槽之前分配，大小与上游相同，只是分配得更早。第一次前向之后才分配的 LoRA 优化器状态（8B、r16 约 0.7 GB）和反向的跨层缓冲要放进余量里。T113（best-now）之后约剩 6.8–9.6 GiB 预算，能保留 25–36 层；T114 之后约 12–15 GiB，36 层全部放得下。峰值显存会升到接近卡的容量减去余量，这就是用显存换时间。
+
+时间：每层 4096 个 token 时，去掉的 FP8 GEMM 是 2 × 4096 × 4096 × (6144 + 4096 + 24576) = 1.17 TFLOP，在 650–830 TFLOPS 下约 1.4–1.8 ms；加上三次 E4M3 输入量化（约 151 MB，约 0.1 ms）和六个 LoRA 前向 slice（约 0.3–0.5 ms）；减去前向一侧的复制（272 MiB 读一次写一次，约 570 MB，0.36–0.38 ms）。每保留一层约省 1.4–2.0 ms。36 层全保留时每个 micro-step 约 −50 到 −73 ms（分析给的 best-now 是 360–520 ms）；用 T113 的预算时约 −35 到 −73 ms。GA = 4 时每步约 −0.14 到 −0.29 s。这是按 FLOP 和带宽的估计，待 RTX 5090 实测。
+
+### 和其他开关的组合
+
+- T130：T152 只是放宽 T130 的条件。槽、计划、余量、评估与捕获的规则都是 T130 的，开关、日志、卡上的判断都以 T130 打开为前提。
+- T117、T133：它们的槽在 T130 的计划里先预留，不变。
+- T31、T131：down GEMM 照旧由它们去掉；T131 的记录索引 FWD_SWIGLU 不受影响。两者与 T152 一起时，三个活的投影和死的 down 都不再在回放里运行。
+- T113、T114：它们改变 GEMM 拿权重的方式，不改变输出；它们的图像在导入时建好，计划看到的是之后的空闲显存。
+- T93：`recompute: auto` 选 false 时没有回放，T152 打印不起作用的那一行；选 true 时 T152 照常起作用。
+- T100：开关起作用时（`keep_gemm.applies` 现在在 fp8_hybrid 且有 `SUROGATE_FORK_KEEP_GEMM_FP8` 时也为真）保持配置的拆分，不做探测，理由与 T130 相同。
+- T107、T134：只涉及 LM 头，不相关。T135、T132：分别要求没有 LoRA、没有重计算，这两种情况下 T130 都不起作用。T121、T122、T137（cpu_training）：有权重管理器，T130 不起作用。
+- 原生 co-located GRPO：T130 的开关在两条路径上都被删掉，T152 只打印不起作用的那一行（而且 GRPO 本来就只接受 bf16 配方）。
+
+### 没有做的部分
+
+精简保存集合的其余部分没有做：保存残差、rstd、qk-norm 前的 q/k，在反向里用前向的 kernel 重建两个 RMSNorm 与 SwiGLU，让回放整层消失。这些需要上游缓冲计划里按层的共享策略，并且要在第一次捕获之前定下来。回放仍然运行 norm、qk-norm、RoPE、SwiGLU，以及（没有 T117 时的）注意力前向，前向一侧的复制也还在。
+
+### 本机检查
+
+- `fork/patches/tests/native/test_keep_gemm_fp8.py`（不需要 GPU）：编译 `keep_gemm.h`、`keep_gemm_fp8.h` 和 T117 的 `keep_attention.h`，检查以下各项。开关的取值与 `switch_values.py` 逐个一致。只有开关打开时，fp8-hybrid（FP8 前向与 delayed scaling）才被放行；NVFP4 从不放行，T130 的其他条件仍然生效，T130 原来的行为不变。不起作用的原因、标志规则、W^T 预热规则。Qwen3-8B 4096 token 的计划：每层 272 MiB，9792 MiB 放下 36 层，8 GiB 放下 30 整层加一个注意力输出；一组预算下从不超出预算，预算变大时不会保留得更少；回放 GEMM 共 4.2e13 FLOP。按真实顺序模拟 JIT scaling 下的标志：恢复消费标志时，每个运行的 matmul 看到的标志与上游相同；不消费时，下一层的 qkv 或下一次前向的第一个 qkv 读到过期的缓冲。按真实顺序逐位模拟 amax 记录（每步清零、GA 个 micro-step、前向按层、回放倒序、优化器步更新历史）：跳过三个保留投影的记录后，历史与 scale 逐位相同；回放输入有偏差时则不同。pin 住的代码：恢复里的标志消费、run facts、`graph_executor.cpp` 的预热（在 T130 的 prepare 之前、捕获之外）、`compiled_ops.h` 的声明，以及论证所依赖的上游代码（反向没有 `inp_quant`、norm 与 SwiGLU 的预量化只在 JIT 下做、fp8-hybrid 总是建 scaling 状态、两处量化用同样两个 kernel）。Python 一侧：T100 的阻断条件、启动时的取值检查。
+- 用 `compile_commands.json` 里的真实命令编译了 `keep_gemm_dispatch.cpp` 和 `graph_executor.cpp`（都通过）；没有链接整个库，也没有在 GPU 上运行。
+
+### RTX 5090 上的测量
+
+```bash
+fork/dev card run --ids T152-8b --inputs card-inputs.toml
+# 手动：同一配置（examples/sft/qwen3/qwen3-lora-fp8.yaml，model 换成 Qwen3-8B）跑两次，两侧都开 T130。
+SUROGATE_FORK_KEEP_GEMM=1 surogate sft config.yaml
+SUROGATE_FORK_KEEP_GEMM=1 SUROGATE_FORK_KEEP_GEMM_FP8=1 surogate sft config.yaml
+nsys profile -t cuda --stats=true ...   # 两侧各一次：FP8 GEMM、quantize_with_delayed_scale_kernel、LoRA GEMM 的次数
+```
+
+确认需要同时满足：30 步的 loss 与梯度范数逐位相同；B 侧日志有 `[fork T152] keep GEMM FP8: T130 keeps N projection outputs`（N > 0），并且没有 `on but cannot act`、T130 的 `off in this run` 和 `ran inside a CUDA graph capture` 这几行；步时间在噪声之外变短（估计 GA = 4 时每步 −0.14 到 −0.29 s）；显存峰值多出计划行写的 MiB 而不 OOM。nsys 里每个 micro-step 少了 3 × 保留层数次 FP8 GEMM 和同样多次的输入量化。
+
+否定：loss 或梯度不逐位相同（回放没有重现前向的 FP8 GEMM，或者 amax 记录变了；记下 cuBLASLt 版本与有没有 FP8 退回 BF16 的警告），这时 T152 不是逐位相同类，开关保持关闭；或者步时间不变或变长（复制和更大的显存压力抵掉了省下的 GEMM，否定这里的估计）。在第一个优化器步或反向时 OOM，说明余量装不下之后的分配，调大 `SUROGATE_FORK_KEEP_GEMM_MARGIN_MIB` 再测，结论记为显存不够而不是否定逐位相同。日志有捕获那一行或 `on but cannot act` 一行时，开关在这次运行里没有起作用，结论无效而不是否定。
