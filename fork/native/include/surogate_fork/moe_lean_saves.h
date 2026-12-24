@@ -324,4 +324,26 @@ inline long remat_bytes(long rows, long hidden, long moe_m, long elem_bytes) {
     return rows > 0 && hidden > 0 && moe_m > 0 && elem_bytes > 0 ? rows * (hidden + moe_m) * elem_bytes : 0;
 }
 
+/// Compile-time shape of the remat op's output `index` (0: X' = [rows, C], 1: A' = [rows, M]) from the shapes of its
+/// inputs (saved x [N, C], saved scatter indices [N*K], saved H [N*K, 2M]). GraphCompiler::compile gives the two Mapped
+/// output refs these shapes, the ones the saved X and A carried (the DSL's B*T*K x C and B*T*K x M), so the readers'
+/// refs and the backward stack count see the same sizes as upstream; without a rule they would take the {B,T,C}
+/// default, which the compiler refuses for backward outputs. Empty when the inputs do not tell (the remat op's stack
+/// bound then holds that output's bytes).
+inline std::vector<long> remat_output_shape(std::size_t index, const std::vector<long>& x,
+                                            const std::vector<long>& scatter, const std::vector<long>& h) {
+    long rows = 0;
+    if (h.size() == 2 && h[0] > 0) {
+        rows = h[0];
+    } else if (!scatter.empty()) {
+        rows = 1;
+        for (const long d : scatter) rows = d > 0 ? rows * d : 0;
+    }
+    long cols = 0;
+    if (index == 0 && !x.empty()) cols = x.back();
+    if (index == 1 && h.size() == 2 && h[1] > 0 && h[1] % 2 == 0) cols = h[1] / 2;
+    if (rows <= 0 || cols <= 0) return {};
+    return {rows, cols};
+}
+
 }  // namespace surogate_fork::moe_lean_saves

@@ -235,6 +235,19 @@ int main() {
                 skip_copy(true, false, cand, 1, "blocks[3].permuted_input"));
     std::printf("bytes %ld\n", remat_bytes(4096L * 4, 2048, 1792, 2));
     std::printf("name %s %s\n", remat_name("blocks[3].permuted_input").c_str(), remat_name("x").c_str());
+    // Output shapes from the saved inputs: x [N, C], scatter [N*K], H [N*K, 2M] (LFM2-8B-A1B at B*T = 4096, top-4).
+    auto shape = [](std::size_t i, std::vector<long> x, std::vector<long> s, std::vector<long> h) {
+        std::string r = "[";
+        for (long d : remat_output_shape(i, x, s, h)) r += (r.size() > 1 ? "," : "") + std::to_string(d);
+        return r + "]";
+    };
+    std::printf("shape %s %s\n", shape(0, {4096, 2048}, {16384}, {16384, 3584}).c_str(),
+                shape(1, {4096, 2048}, {16384}, {16384, 3584}).c_str());
+    std::printf("shape-scatter %s %s\n", shape(0, {4096, 2048}, {16384}, {}).c_str(),
+                shape(1, {4096, 2048}, {16384}, {}).c_str());
+    std::printf("shape-unknown %s %s %s %s\n", shape(0, {}, {16384}, {16384, 3584}).c_str(),
+                shape(0, {4096, 2048}, {}, {}).c_str(), shape(1, {4096, 2048}, {16384}, {16384, 3583}).c_str(),
+                shape(2, {4096, 2048}, {16384}, {16384, 3584}).c_str());
 }
 """
 
@@ -408,6 +421,40 @@ def test_patterns_the_rewrite_declines(probe, lfm2_forward, tmp_path):
     bwd = build_backward(forward, params)
     bwd.append(("other_backward", ["d_q", "saved.blocks[2].permuted_input"], ["d_r"]))
     assert chains_of(forward, bwd) == (4, "rewritten 3")
+    # The down GEMM groups by another scatter tensor than the gate/up GEMM's.
+    other_scatter = copy.deepcopy(forward)
+    for op in other_scatter["operations"]:
+        if op_type(op) == "moe_grouped_gemm_down" and op["inputs"][0].startswith("blocks[2]."):
+            op["inputs"][2] = "blocks[2].other_scatter"
+    assert chains_of(other_scatter) == (3, "rewritten 3")
+    # X or A is a graph output: the caller reads it after the forward, so it stays saved.
+    for field in ("permuted_input", "expert_act"):
+        out = copy.deepcopy(forward)
+        out.setdefault("outputs", {})[f"blocks[3].{field}"] = {}
+        assert chains_of(out) == (3, "rewritten 3"), field
+    # The gate/up backward reads saved X at another input than 1: not the rule's layout, the layer is left alone (and
+    # input 1 is not overwritten).
+    bwd = build_backward(forward, params)
+    k = next(i for i, op in enumerate(bwd) if op[0] == "moe_grouped_gemm_gate_up_backward" and
+             op[1][1] == "saved.blocks[4].permuted_input")
+    t, ins, outs = bwd[k]
+    bwd[k] = (t, [ins[0], "saved.blocks[4].other", "saved.blocks[4].permuted_input", ins[3]], outs)
+    path = tmp_path / "g2.txt"
+    write_graph(path, forward, bwd)
+    out = run(probe, "rewrite", path)
+    assert out.splitlines()[0] == "rewritten 3"
+    gate_up = [op for op in parse_backward(out) if op[0] == "moe_grouped_gemm_gate_up_backward"
+               and "saved.blocks[4].permuted_input" in op[1]]
+    assert gate_up and gate_up[0][1][1] == "saved.blocks[4].other"
+    # The gate/up backward before the down backward (not the reverse order autodiff writes).
+    bwd = build_backward(forward, params)
+    g = next(i for i, op in enumerate(bwd) if op[0] == "moe_grouped_gemm_gate_up_backward" and
+             op[1][1] == "saved.blocks[5].permuted_input")
+    d = next(i for i, op in enumerate(bwd) if op[0] == "moe_grouped_gemm_down_backward" and
+             op[1][1] == "saved.blocks[5].expert_act")
+    assert d < g
+    bwd[d], bwd[g] = bwd[g], bwd[d]
+    assert chains_of(forward, bwd) == (4, "rewritten 3")
 
 
 def test_copy_skip_candidates_on_the_compiled_layout(probe, lfm2_forward):
@@ -440,6 +487,10 @@ def test_switch_values_run_conditions_and_bytes(probe):
     # X ([16384, 2048]) + A ([16384, 1792]) in BF16 at B*T = 4096, top-4: 125.8 MB per MoE layer.
     assert "bytes 125829120" in lines
     assert "name blocks[3].fork_remat_permuted_input fork_remat_x" in lines
+    # The shapes the saved X ([B*T*K, C]) and A ([B*T*K, M]) carried; empty (stack bound) when the inputs do not tell.
+    assert "shape [16384,2048] [16384,1792]" in lines
+    assert "shape-scatter [16384,2048] []" in lines
+    assert "shape-unknown [] [] [] []" in lines
     # A wrong value throws on every read, not only the first.
     bad = subprocess.run([str(probe["switch"])], capture_output=True, text=True, timeout=10, check=True,
                          env=dict(env, SUROGATE_FORK_MOE_LEAN_SAVES="yes")).stdout.splitlines()
@@ -556,6 +607,9 @@ def test_pin_the_remat_calls_the_forward_functions_with_the_forward_arguments():
     assert ("swiglu_forward(a_r, h, nullptr, 1, static_cast<int>(total), static_cast<int>(d), mRunState.MainStream);"
             in remat)
     assert 'moe_saved_key(layer, "moe_gather_indices")' in remat
+    # Output 0 is X', output 1 is A': the order of the names rewrite_backward writes ({x_r, a_r}).
+    assert remat.index("store_tensor(op.outputs[0], x_r);") < remat.index("store_tensor(op.outputs[1], a_r);")
+    assert "std::vector<std::string>{x_r, a_r}" in flat(HEADER)
     # moe_permute_backward reads the same persisted gather indices.
     assert 'moe_saved_key(layer_idx, "moe_gather_indices")' in body(
         PERMUTE, r"void CompiledExecutor::dispatch_moe_permute_backward\(const CompiledOp& op\)")
@@ -585,12 +639,43 @@ def test_pin_a_new_op_type_is_needed_and_registered():
     assert "int fork_moe_lean_rewrite(const Graph& forward, Graph& backward, const RuntimeOptions& options, const std::string& model_type);" in ops_h
 
 
+def test_pin_the_compiler_gives_the_outputs_their_shapes():
+    # Without a rule the two Mapped outputs take the {B,T,C} default, which check_shape_fallbacks refuses for a
+    # backward output (and for one that is read): the compile of the rewritten backward would throw.
+    compiler = flat(COMPILER)
+    assert '#include "surogate_fork/moe_lean_saves.h" // fork ledger T132' in compiler
+    rule = ("} else if (compiled.type == CompiledOpType::ForkMoERemat) { // fork ledger T132 "
+            "// X' in x's dtype, A' in H's dtype, with the shapes the saved X and A carried. "
+            "if (compiled.inputs.size() == 3 && i < 2) { ref.dtype = compiled.inputs[i == 0 ? 0 : 2].dtype; "
+            "ref.shape = surogate_fork::moe_lean_saves::remat_output_shape( i, compiled.inputs[0].shape, "
+            "compiled.inputs[1].shape, compiled.inputs[2].shape); } } else { "
+            "// Default for activation tensors")
+    assert rule in compiler
+    # Inside the Mapped-slot chain, before its {B,T,C} default; check_shape_fallbacks refuses the default.
+    mapped = compiler.index("if (ref.slot == TensorSlot::Mapped) {", compiler.index("auto ref = resolve_tensor_ref(op.outputs[i], true, op, *env_ptr);"))
+    assert mapped < compiler.index(rule) < compiler.index("ref.dtype = ETensorDType::BF16; shape_default(); }", mapped)
+    assert "if (fallback.consumed || (is_backward && !fallback.output.empty())) {" in compiler
+    # A shaped output is counted with the Mapped outputs on the stack already; the bound holds only unshaped ones.
+    assert "case TensorSlot::Mapped: on_stack = true; break;" in flat(REPO / "csrc/src/runtime/dsl/buffer_plan.cpp")
+    bound = body(DISPATCH, r"long fork_moe_remat_stack_bound\(const CompiledOp& op, const BufferPlan& plan\)")
+    assert "return (unshaped(0) ? align_stack_bytes(rows * plan.C * elem) : 0) + (unshaped(1) ? align_stack_bytes(rows * plan.MoeM * elem) : 0);" in bound
+
+
 def test_pin_the_hunks_sit_where_the_header_assumes():
     init = body(EXECUTOR, r"void GraphExecutor::init\(const GraphExecutorOptions& options\)")
     derive = init.index("mDerivedBackward = derive_backward_graph(*mForward, derive_opts);")
     rewrite = init.index("fork_moe_lean_rewrite(*mForward, *mDerivedBackward, mOptions, mConfig.ModelTypeName); // fork ledger T132")
     merge = init.index("for (const auto& s : mDerivedBackward->save) {")
     assert derive < rewrite < merge
+    # A module-provided backward reads the switch too: a wrong value throws before the first forward, and an on
+    # switch prints why it does nothing.
+    module = init.index("mBackward = &mModule.backward.value(); fork_moe_lean_module_backward(mOptions, mConfig.ModelTypeName); // fork ledger T132")
+    assert module < init.index("} else if (options.auto_backward) {") < derive
+    assert "void fork_moe_lean_module_backward(const RuntimeOptions& options, const std::string& model_type); // fork ledger T132" in flat(COMPILED_OPS_H)
+    module_fn = body(DISPATCH, r"void fork_moe_lean_module_backward\(const RuntimeOptions& options, const std::string& model_type\)")
+    assert "run_state(options, model_type, /*derived_backward=*/false);" in module_fn
+    assert "if (!run.switch_on) return;" in module_fn and "mls::declined_because(run)" in module_fn
+    assert "mls::RunState{mls::enabled()," in flat(DISPATCH)
     # The rewrite recomputes the save list the merge reads.
     assert "if (rewritten > 0) backward.save = compute_required_saves(forward, backward);" in flat(DISPATCH)
     save_moe = body(SAVE, r"void CompiledExecutor::save_moe_layer_tensors\(")

@@ -5454,6 +5454,21 @@ priority = 2
 est_s = 600
 
 [[experiment]]
+id = "T132-compile"
+topic = "T132"
+title = "开关打开、不开重计算时改写后的反向图能编译（LFM2-MoE 与 Qwen3-MoE 切片，GPU pytest）"
+source = "fork/docs/performance.md#不开重计算时-moe-层在反向重建-x-与-aledger-t132"
+mode = "record"
+workload = "checks-only"
+class = "identical"
+checks = [{ name = "moe-lean-saves-gpu", cmd = ["{tool.check_pytest}", "-q", "-s", "{root}/fork/patches/tests/native/test_moe_lean_saves_gpu.py"], expect = "2 passed", reject = '\d+ (skipped|failed|errors?)\b|no tests ran' }]
+reads = ["wall_s"]
+pass = "两个用例都通过（不能有跳过）：[fork T132] 一行写出每个路由专家层都被改写（3 of 3、4 of 4），两张图里没有被拒绝的 {B,T,C} 默认形状，fork_remat_ 输出都有形状。"
+refute_text = "列出 fork_remat_permuted_input 或 fork_remat_expert_act：编译器的 T132 形状规则没有生效（输入的保存张量没有形状），开关打开时编译会抛出；列出别的输出：改写让下游 op 的输入失去了形状，看 down 反向的 d_inp；日志写 0 of N：这个模型的前向不是 permute → gate_up → swiglu → down，结论无效。"
+priority = 1
+est_s = 120
+
+[[experiment]]
 id = "T132-auto"
 topic = "T132"
 title = "recompute: auto 加 T132：省下 X 与 A 之后探测能否选 false（LFM2-8B-A1B LoRA）"

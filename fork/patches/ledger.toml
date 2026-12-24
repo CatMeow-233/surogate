@@ -3833,7 +3833,7 @@ conflict_history = []
 id = "T132"
 title = "MoE without recompute: the backward rematerializes the permuted expert input and the expert activation instead of saving them"
 commits = ["68645803"]
-switch = "SUROGATE_FORK_MOE_LEAN_SAVES=1 (default unset, empty or 0: upstream; read once per process; any other value throws std::invalid_argument naming the variable when GraphExecutor derives the backward (wrapped in its 'autodiff failed' runtime_error), before the first forward). Acts only with recompute off, a derived backward, EPSize 1 and not glm5_next (routed-FFN tiling); one stderr line [fork T132] MoE lean saves: on, <n> of <m> ... or off for this run (<reason>). Expected bit-identical (loss, gradients): the rebuild calls the forward's moe_permute_tokens over the forward's persisted gather indices and the forward's 2-D swiglu_forward on the saved H; frees X and A of every routed-expert layer (LFM2-8B-A1B at B*T 4096: 125.8 MB a layer, 2.77 GB) and their forward D2D copies, adds a gather and a SwiGLU per layer in the backward; off by default until measured"
+switch = "SUROGATE_FORK_MOE_LEAN_SAVES=1 (default unset, empty or 0: upstream; read once per process; any other value throws std::invalid_argument naming the variable in GraphExecutor::init, before the first forward: when it derives the backward (wrapped in its 'autodiff failed' runtime_error) and, unwrapped, when it takes a module-provided backward). Acts only with recompute off, a derived backward, EPSize 1 and not glm5_next (routed-FFN tiling); one stderr line [fork T132] MoE lean saves: on, <n> of <m> ... or off for this run (<reason>). Expected bit-identical (loss, gradients): the rebuild calls the forward's moe_permute_tokens over the forward's persisted gather indices and the forward's 2-D swiglu_forward on the saved H; frees X and A of every routed-expert layer (LFM2-8B-A1B at B*T 4096: 125.8 MB a layer, 2.77 GB) and their forward D2D copies, adds a gather and a SwiGLU per layer in the backward; off by default until measured"
 # Package P03 (idea N5i-1). With recompute off the save list holds X = moe_permute(x)[0] and A = swiglu(H) of every
 # routed-expert layer because the gate/up and down backward rules read saved_ref(inp); save_moe_layer_tensors copies
 # every MoE-named tensor of a finished layer whatever the save list says. GraphExecutor::init now hands the derived
@@ -3850,18 +3850,29 @@ switch = "SUROGATE_FORK_MOE_LEAN_SAVES=1 (default unset, empty or 0: upstream; r
 # micro-step) is about the forward copies it removes (5.54 GB), so a run that already fits recompute off keeps its speed;
 # where the 2.77 GB lets T93 pick false, the replay (80-110 ms a micro-step by the analysis) goes away. The keep-H slot
 # under recompute (N5i-2) is not done.
+# Review fix: GraphCompiler::compile had no output rule for the new op, so its two Mapped outputs took the {B,T,C}
+# default and check_shape_fallbacks refused the backward compile with the switch on. A ForkMoERemat branch before the
+# default now gives them the dtypes and shapes of the saved X and A (remat_output_shape); shaped outputs are counted on
+# the backward stack as Mapped outputs, and the stack bound (which returned 0 before: remat_bytes with a zero width)
+# holds only an unshaped one. The module-backward branch of GraphExecutor::init reads the switch too
+# (fork_moe_lean_module_backward), so a wrong value is refused there before the first forward.
 files = [
-    "csrc/src/runtime/executor/graph_executor.cpp",   # the rewrite call after derive_backward_graph (shared with T1, T17, T18, T35, T113, T117, T130, T131)
+    "csrc/src/runtime/executor/graph_executor.cpp",   # the rewrite call after derive_backward_graph and the switch read in the module-backward branch (shared with T1, T17, T18, T35, T113, T117, T130, T131)
     "csrc/src/runtime/executor/compiled_ops_save.cpp", # the include, fork_moe_lean_skips and its call in save_moe_layer_tensors (shared with T30)
-    "csrc/src/runtime/executor/compiled_ops.h",        # the rewrite's declaration and the dispatch member (shared with T34, T36, T37, T102, T117, T130)
+    "csrc/src/runtime/executor/compiled_ops.h",        # the rewrite's and the module-backward read's declarations and the dispatch member (shared with T34, T36, T37, T102, T117, T130)
     "csrc/src/runtime/dsl/graph_compiler.h",           # CompiledOpType::ForkMoERemat after the Unknown sentinel
-    "csrc/src/runtime/dsl/graph_compiler.cpp",         # the op name and the capture-unsafe case
+    "csrc/src/runtime/dsl/graph_compiler.cpp",         # the include, the op name, the capture-unsafe case and the output shape rule
 ]
 fork_files = [
     "fork/native/cmake/fork_native.cmake",
     "fork/native/include/surogate_fork/moe_lean_saves.h",
     "fork/native/src/moe_lean_saves_dispatch.cpp",
     "fork/patches/tests/native/test_moe_lean_saves.py",
+    "fork/patches/tests/native/test_moe_lean_saves_gpu.py",
 ]
-tests = ["fork/patches/tests/native/test_moe_lean_saves.py", "fork/patches/tests/native/test_moe_replay_saves.py"]
+tests = [
+    "fork/patches/tests/native/test_moe_lean_saves.py",
+    "fork/patches/tests/native/test_moe_lean_saves_gpu.py",
+    "fork/patches/tests/native/test_moe_replay_saves.py",
+]
 conflict_history = []

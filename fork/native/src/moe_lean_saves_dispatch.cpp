@@ -57,13 +57,25 @@ int layer_of(const CompiledOp& op) {
 
 }  // namespace
 
+namespace {
+
+mls::RunState run_state(const RuntimeOptions& options, const std::string& model_type, bool derived_backward) {
+    return mls::RunState{mls::enabled(), options.Recompute == RecomputeLevel::None, derived_backward,
+                         options.EPSize > 1, model_type == "glm5_next"};
+}
+
+}  // namespace
+
+void fork_moe_lean_module_backward(const RuntimeOptions& options, const std::string& model_type) {
+    // Reads the switch here too, so a wrong value is refused before the first forward with a module backward as well.
+    const mls::RunState run = run_state(options, model_type, /*derived_backward=*/false);
+    if (!run.switch_on) return;
+    log_once(std::string("[fork T132] MoE lean saves: off for this run (") + mls::declined_because(run) + ")");
+}
+
 int fork_moe_lean_rewrite(const Graph& forward, Graph& backward, const RuntimeOptions& options,
                           const std::string& model_type) {
-    const mls::RunState run{mls::enabled(),
-                            options.Recompute == RecomputeLevel::None,
-                            /*derived_backward=*/true,
-                            options.EPSize > 1,
-                            model_type == "glm5_next"};
+    const mls::RunState run = run_state(options, model_type, /*derived_backward=*/true);
     if (!run.switch_on) return 0;
     if (!mls::rewrite_allowed(run)) {
         log_once(std::string("[fork T132] MoE lean saves: off for this run (") + mls::declined_because(run) + ")");
@@ -145,12 +157,15 @@ void fork_bwd_moe_remat(CompiledExecutor& exec, const CompiledOp& op, const void
     exec.fork_dispatch_moe_remat(op);
 }
 
-// X' and A' live on the stack until the layer's gate/up backward; their refs carry no shape, so the bound holds them.
-long fork_moe_remat_stack_bound(const CompiledOp& /*op*/, const BufferPlan& plan) {
+// X' and A' live on the stack until the layer's gate/up backward. An output ref with a shape (GraphCompiler::compile's
+// T132 rule, mls::remat_output_shape) is counted with the graph's Mapped outputs already; the bound holds only the
+// bytes of an output whose ref carries no shape.
+long fork_moe_remat_stack_bound(const CompiledOp& op, const BufferPlan& plan) {
     const long rows = plan.B * plan.T * plan.TopK;
     const long elem = static_cast<long>(get_dtype_size(plan.act_dtype));
-    return align_stack_bytes(mls::remat_bytes(rows, plan.C, 0, elem)) +
-           align_stack_bytes(mls::remat_bytes(rows, 0, plan.MoeM, elem));
+    auto unshaped = [&](std::size_t i) { return i >= op.outputs.size() || op.outputs[i].shape.empty(); };
+    return (unshaped(0) ? align_stack_bytes(rows * plan.C * elem) : 0) +
+           (unshaped(1) ? align_stack_bytes(rows * plan.MoeM * elem) : 0);
 }
 
 }  // namespace

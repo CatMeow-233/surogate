@@ -93,6 +93,7 @@ class DslWeightManager;
 
 // fork ledger T132: rematerialize X and A of routed-expert layers in the derived backward (fork/native/src/moe_lean_saves_dispatch.cpp)
 int fork_moe_lean_rewrite(const Graph& forward, Graph& backward, const RuntimeOptions& options, const std::string& model_type);
+void fork_moe_lean_module_backward(const RuntimeOptions& options, const std::string& model_type);  // fork ledger T132
 
 // ============================================================================
 // Compiled Executor

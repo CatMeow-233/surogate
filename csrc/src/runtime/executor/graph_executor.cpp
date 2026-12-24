@@ -697,6 +697,7 @@ void GraphExecutor::init(const GraphExecutorOptions& options) {
     // Check if module has explicit backward graph
     if (mModule.backward.has_value()) {
         mBackward = &mModule.backward.value();
+        fork_moe_lean_module_backward(mOptions, mConfig.ModelTypeName);  // fork ledger T132
     } else if (options.auto_backward) {
         // Derive backward graph automatically using autodiff
         DeriveBackwardOptions derive_opts;
