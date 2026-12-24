@@ -229,6 +229,11 @@ match = { SUROGATE_SERVE_NVFP4_SM120_RULE = "table" }
 scale = { decode_tok_s = 1.25 }
 message = "[fork T98] SUROGATE_SERVE_NVFP4_SM120_RULE=table: 2-63 token NVFP4 GEMMs take the SM 12.0 tile table (cc 12.0, 170 SMs, measured and derived rows)"
 
+[[effect]]
+match = { SUROGATE_SERVE_NVFP4_SM120_RULE = "table255" }
+scale = { decode_tok_s = 1.3 }
+message = "[fork T98] SUROGATE_SERVE_NVFP4_SM120_RULE=table255: 2-255 token NVFP4 GEMMs take the SM 12.0 tile table (cc 12.0, 170 SMs, measured and derived rows)"
+
 # -- the all-on rows of `fork/dev card run --quick` (synthetic) -------------------------------------
 # T89 slows the NVFP4 row down, so its bisection has a speed culprit to find (the GGUF rows stay faster);
 # the crash of SUROGATE_FORK_HOST_GRAD_ACCUM above gives the cpu_training row a correctness culprit.

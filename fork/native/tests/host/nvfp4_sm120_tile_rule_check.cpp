@@ -1,10 +1,12 @@
 // Host check of ledger T98's CUDA-free table (surogate_fork/nvfp4_sm120_tile_rule.h), the header that
 // nvfp4_cutlass_tile_for compiles through surogate_fork/nvfp4_sm120_tile_rule_device.h: the switch values, the
 // token band, the CTA counts, CUTLASS's stream-K heuristic as the header models it, the derivation on the
-// Qwen3.5-9B and Gemma 3 12B shapes, and the measured rows. Run by
+// Qwen3.5-9B and Gemma 3 12B shapes, table255's 64-255 band on the Qwen3-8B, 9B and 27B shapes, and the measured
+// rows. Run by
 // fork/patches/tests/native/test_nvfp4_sm120_table.py, once against the checked-in rows (empty) and once against a
-// fixture the Python tool writes (-DSUROGATE_FORK_NVFP4_SM120_TILE_ROWS=...); `grid` answers "ROWS K TOKENS SM"
-// lines from stdin so the test can compare the header with the tool's Python copy of the derivation.
+// fixture the Python tool writes (-DSUROGATE_FORK_NVFP4_SM120_TILE_ROWS=...); `grid` answers "ROWS K TOKENS SM LAST"
+// lines from stdin (LAST is the band's last token count, 63 or 255) so the test can compare the header with the
+// tool's Python copy of the derivation.
 
 #include "surogate_fork/nvfp4_sm120_tile_rule.h"
 
@@ -30,16 +32,21 @@ constexpr int kSms = 170;
 
 void switch_values() {
     expect(t::parse_rule(nullptr) == t::Rule::Rows, "unset is the rows rule");
-    for (const char* rows : {"", "rows", "TABLE", "table ", "1", "on"}) {
-        expect(t::parse_rule(rows) == t::Rule::Rows, "anything but table keeps the rows rule");
+    expect(t::parse_rule("") == t::Rule::Rows && t::parse_rule("rows") == t::Rule::Rows, "empty and rows");
+    for (const char* bad : {"TABLE", "table ", "1", "on", "table256", "table63", "255", "Table255"}) {
+        expect(t::parse_rule(bad) == t::Rule::Invalid, "any other value is refused");
     }
     expect(t::parse_rule("table") == t::Rule::Table, "table");
+    expect(t::parse_rule("table255") == t::Rule::Table255, "table255");
+    expect(t::max_tokens(t::Rule::Table) == 63 && t::max_tokens(t::Rule::Table255) == 255, "the two bands");
+    expect(t::max_tokens(t::Rule::Rows) == 0 && t::max_tokens(t::Rule::Invalid) == 0, "no band");
     expect(std::strcmp(t::kSwitch, "SUROGATE_SERVE_NVFP4_SM120_RULE") == 0, "switch name");
 }
 
 void token_band() {
     for (int tokens : {-1, 0, 1, 64, 65, 128, 2048}) {
         expect(t::table_tile(4096, 4096, tokens, kSms) == t::kNoChoice, "outside 2..63 the caller's rule stands");
+        expect(t::table_tile(4096, 4096, tokens, kSms, t::kMaxTokens) == t::kNoChoice, "table's band is 2..63");
     }
     for (int tokens = 2; tokens <= 63; ++tokens) {
         expect(t::table_tile(4096, 4096, tokens, kSms) != t::kNoChoice, "2..63 answer for a 4096-row weight");
@@ -51,11 +58,30 @@ void token_band() {
 }
 
 void ctas() {
-    expect(t::ctas(t::k128swap, 4096) == 32 && t::ctas(t::k128, 4096) == 32 && t::ctas(t::k256, 4096) == 32,
-           "a 4096-row weight is 32 row tiles of 128");
-    expect(t::ctas(t::k256swap, 4096) == 16, "the 256 swap tile halves them (gb10_tile's mid-size choice)");
-    expect(t::ctas(t::k128sk, 24576) == 192 && t::ctas(t::k128swap, 4224) == 33, "rounding up");
+    for (int tokens : {1, 2, 63}) {
+        expect(t::ctas(t::k128swap, 4096, tokens) == 32 && t::ctas(t::k128, 4096, tokens) == 32 &&
+                   t::ctas(t::k256, 4096, tokens) == 32,
+               "a 4096-row weight is 32 row tiles of 128");
+        expect(t::ctas(t::k256swap, 4096, tokens) == 16, "the 256 swap tile halves them (gb10_tile's mid-size choice)");
+        expect(t::ctas(t::k128sk, 24576, tokens) == 192 && t::ctas(t::k128swap, 4224, tokens) == 33, "rounding up");
+    }
     expect(t::busy(32, kSms) == 32.0 / 170.0 && t::busy(340, kSms) == 1.0 && t::busy(0, kSms) == 0.0, "busy share");
+}
+
+void ctas_token_tiles() {
+    // From 129 tokens a 128-token tile has two token tiles; the 256 tiles (1, 2) keep one up to 256.
+    for (int tile : {t::k128, t::k128sk, t::k128swap}) {
+        expect(t::ctas(tile, 6144, 128) == 48 && t::ctas(tile, 6144, 129) == 96 && t::ctas(tile, 6144, 255) == 96 &&
+                   t::ctas(tile, 6144, 256) == 96 && t::ctas(tile, 6144, 257) == 144,
+               "128-token tiles: ceil(tokens / 128)");
+    }
+    for (int tile : {t::k256, t::k256sk}) {
+        expect(t::ctas(tile, 6144, 255) == 48 && t::ctas(tile, 6144, 256) == 48 && t::ctas(tile, 6144, 257) == 96,
+               "256-token tiles: ceil(tokens / 256)");
+    }
+    expect(t::ctas(t::k256swap, 6144, 128) == 24 && t::ctas(t::k256swap, 6144, 129) == 48,
+           "the 256 swap tile: 256 weight rows, 128 tokens");
+    expect(t::ctas(t::k128sk, 24576, 192) == 384 && t::ctas(t::k128swap, 4096, 160) == 64, "the 8B's gate/up and o");
 }
 
 void stream_k_heuristic() {
@@ -74,6 +100,71 @@ struct Shape {
     int rows, k, tile;
     const char* what;
 };
+
+void wide_band() {
+    // table255 at 64-255 tokens. Qwen3-8B (hidden 4096: qkv 6144 if fused, o and q 4096, k and v 1024, gate|up
+    // 24576, down 4096 x 12288), Qwen3.5-9B segments and a 5120-wide weight. At 64-128 tokens one token tile, so
+    // the derivation is the one below 64; at 129-255 two token tiles.
+    struct Band {
+        int rows, k, tile_128, tile_255;
+        const char* what;
+    };
+    const Band bands[] = {
+        {6144, 4096, t::k128sk, t::k128swap, "8B qkv: 48 tiles spread; 96 tiles fill more than half a wave"},
+        {4096, 4096, t::k128sk, t::k128sk, "8B o and q: 32, then 64 tiles"},
+        {24576, 4096, t::k128sk, t::k128sk, "8B gate|up: 192 (22-tile tail), then 384 (44-tile tail)"},
+        {4096, 12288, t::k128sk, t::k128sk, "8B down: 32, then 64 tiles of 96 k-blocks"},
+        {12288, 4096, t::k128swap, t::k128sk, "96 tiles data-parallel; 192 tiles (22-tile tail) spread"},
+        {8192, 4096, t::k128sk, t::k128swap, "9B GDN qkv: 64 tiles; 128 tiles are more than half a wave"},
+        {10240, 5120, t::k128sk, t::k128swap, "a 10240 x 5120 weight: 80 tiles spread; 160 tiles fill 94% of a wave"},
+        {1024, 4096, t::kNoChoice, t::kNoChoice, "k and v: under 4096 rows, cuBLASLt stays"},
+        {21760, 4096, t::k128swap, t::k128swap, "170 then 340 tiles: whole waves"},
+    };
+    for (const Band& b : bands) {
+        for (int tokens : {64, 96, 127, 128}) {
+            expect(t::table_tile(b.rows, b.k, tokens, kSms, t::kMaxTokensWide) == b.tile_128, b.what);
+            expect(t::table_tile(b.rows, b.k, tokens, kSms) == t::kNoChoice, "table (2..63) does not answer");
+        }
+        for (int tokens : {129, 160, 192, 255}) {
+            expect(t::table_tile(b.rows, b.k, tokens, kSms, t::kMaxTokensWide) == b.tile_255, b.what);
+        }
+        for (int tokens : {2, 17, 63}) {
+            expect(t::table_tile(b.rows, b.k, tokens, kSms, t::kMaxTokensWide) ==
+                       t::table_tile(b.rows, b.k, tokens, kSms, t::kMaxTokens),
+                   "below 64 the two bands agree");
+        }
+        for (int tokens : {256, 257, 512, 2048}) {
+            expect(t::table_tile(b.rows, b.k, tokens, kSms, t::kMaxTokensWide) == t::kNoChoice,
+                   "256 and more tokens: the rows rule");
+        }
+    }
+    expect(t::derived_tile(4096, 4096, 64, kSms, 256) == t::kNoChoice &&
+               t::table_tile(4096, 4096, 64, kSms, 256) == t::kNoChoice,
+           "no band past 255");
+}
+
+void streamk_workspace_bound() {
+    // Every split the table can pick fits the 64 MiB per-thread arena (w4fp4_cutlass_gemm.cu's
+    // kStreamKWorkspaceBytes): at most the stream-K tiles' 128 x 128 FP32 partials, and the heuristic leaves fewer
+    // than two waves of them.
+    constexpr std::int64_t kArena = std::int64_t{64} << 20;
+    constexpr std::int64_t kPartial = t::kTileRows * t::kTileRows * 4;
+    std::int64_t worst = 0;
+    for (std::int64_t rows = 4096; rows <= 65536; rows += 128) {
+        for (std::int64_t tokens = 2; tokens <= t::kMaxTokensWide; ++tokens) {
+            if (t::derived_tile(rows, 4096, tokens, kSms, t::kMaxTokensWide) != t::k128sk) {
+                continue;
+            }
+            const std::int64_t tiles = t::ctas(t::k128sk, rows, tokens);
+            const std::int64_t full_waves = tiles / kSms;
+            const std::int64_t dp_waves = full_waves > 1 ? full_waves - 1 : 0;
+            const std::int64_t sk_tiles = tiles - dp_waves * kSms;
+            worst = sk_tiles > worst ? sk_tiles : worst;
+        }
+    }
+    expect(worst > 0 && worst < 2 * kSms, "fewer than two waves of stream-K tiles");
+    expect(worst * kPartial <= kArena, "the partials fit the 64 MiB arena");
+}
 
 void derivation() {
     // Qwen3.5-9B (hidden 4096) and Gemma 3 12B (hidden 3840) projections the generic W4A4 route serves at 2-63
@@ -128,6 +219,14 @@ void measured_rows_fixture() {
     expect(t::table_tile(4096, 4096, 8, 188) == t::k128sk && t::table_tile(4096, 4096, 2, 188) == t::k128sk,
            "rows measured on 170 SMs do not apply to 188");
     expect(t::table_tile(4096, 4096, 64, kSms) == t::kNoChoice, "the band still ends at 63");
+    // The fixture's 64, 128 and 192 widths give rows for 64..255, which only table255 reads.
+    expect(t::table_tile(4096, 4096, 64, kSms, t::kMaxTokensWide) == t::k128sk &&
+               t::table_tile(4096, 4096, 255, kSms, t::kMaxTokensWide) == t::k128sk,
+           "a measured 64-255 stream-K band");
+    expect(t::table_tile(3840, 4096, 100, kSms, t::kMaxTokensWide) == t::k128swap &&
+               t::table_tile(3840, 4096, 100, kSms) == t::kNoChoice,
+           "a measured 64-255 row below 4096 rows, under table255 only");
+    expect(t::table_tile(4096, 4096, 256, kSms, t::kMaxTokensWide) == t::kNoChoice, "the wide band ends at 255");
     expect(t::table_tile(24576, 4096, 8, kSms) == t::k128sk, "an unmeasured shape keeps the derivation");
 }
 
@@ -140,8 +239,11 @@ constexpr Case kCases[] = {
     {"switch_values", switch_values},
     {"token_band", token_band},
     {"ctas", ctas},
+    {"ctas_token_tiles", ctas_token_tiles},
     {"stream_k_heuristic", stream_k_heuristic},
     {"derivation", derivation},
+    {"wide_band", wide_band},
+    {"streamk_workspace_bound", streamk_workspace_bound},
     {"measured_rows_empty", measured_rows_empty},
     {"measured_rows_fixture", measured_rows_fixture},
 };
@@ -156,10 +258,10 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (argc == 2 && std::strcmp(argv[1], "grid") == 0) {
-        // Lines "ROWS K TOKENS SM" on stdin, one table answer per line on stdout.
-        long long rows = 0, k = 0, tokens = 0, sms = 0;
-        while (std::scanf("%lld %lld %lld %lld", &rows, &k, &tokens, &sms) == 4) {
-            std::printf("%d\n", t::table_tile(rows, k, tokens, sms));
+        // Lines "ROWS K TOKENS SM LAST" on stdin, one table answer per line on stdout.
+        long long rows = 0, k = 0, tokens = 0, sms = 0, last = 0;
+        while (std::scanf("%lld %lld %lld %lld %lld", &rows, &k, &tokens, &sms, &last) == 5) {
+            std::printf("%d\n", t::table_tile(rows, k, tokens, sms, last));
         }
         return 0;
     }

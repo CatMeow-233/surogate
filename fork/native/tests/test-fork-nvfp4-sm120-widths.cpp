@@ -1,8 +1,10 @@
 // Copyright (c) 2026, Invergent SA
 // SPDX-License-Identifier: Apache-2.0
 
-// T98's GPU check: every CUTLASS tile `nvfp4_cutlass_gemm` offers against cuBLASLt at every token width the SM 12.0
-// tile table answers (2..63), on the GEMMs the engine runs for Qwen3.5-9B and Gemma 3 12B (the attention and GDN
+// T98's GPU check: every CUTLASS tile `nvfp4_cutlass_gemm` offers against cuBLASLt at the token widths the SM 12.0
+// tile table answers (every width of 2..128, which covers every token residue of a 128-token tile, and nine widths of
+// 129..255, table255's two-token-tile band: see kWideWidths), on the GEMMs the engine runs for Qwen3.5-9B, Gemma 3 12B
+// and Qwen3-8B (6144 x 4096 is its fused q|k|v, should the engine call it whole; the attention and GDN
 // input projections as their segments, which is how nvfp4_attn_input_w4a4_launch and nvfp4_gdn_input_w4a4_launch
 // call nvfp4_cublaslt_gemm on generic shapes). Upstream's sinfer_nvfp4_route_bench checks only T = 8, 32 and 128 and
 // times the other widths unchecked; the table's measured rows come from those timings, so this test is what makes a
@@ -18,14 +20,16 @@
 // misplaced C pass just under the bound on the large down shapes. On the output's scale such a C errs by about the
 // output's size; an error in the W x part is measured against at most twice its scale.
 //
-//   sinfer_fork_nvfp4_sm120_widths_test               the shapes below at T = 2..63
+//   sinfer_fork_nvfp4_sm120_widths_test               the shapes below at T = 2..128 and kWideWidths
 //   sinfer_fork_nvfp4_sm120_widths_test n k [n k ...] other shapes
 //
 // SUROGATE_FORK_NVFP4_CHECK_T=2,3,63 replaces the widths. The test pins SUROGATE_SERVE_NVFP4_CUTLASS=off so
 // `nvfp4_cublaslt_gemm` is cuBLASLt itself (the reference); it does not read SUROGATE_SERVE_NVFP4_SM120_RULE. Each
-// line names the tile the table would pick on this card (surogate_fork/nvfp4_sm120_tile_rule.h) with "<- table". A
+// line names the tile table255 would pick on this card (surogate_fork/nvfp4_sm120_tile_rule.h; below 64 tokens the
+// same as table's) with "<- table". A
 // tile that declines a shape is not an error: nvfp4_cublaslt_gemm then runs cuBLASLt. A tile that runs and is past
-// BF16 rounding of the reference (relative error above 1e-2, the route bench's bound) is WRONG; the exit code is 1
+// BF16 rounding of the reference (relative error above 1e-2, the route bench's bound) is WRONG, and so is the table's
+// tile when a second run of it is not bit-identical to the first (stream-K's reduction order); the exit code is 1
 // when any tile is WRONG, 77 without a usable device.
 
 #include "core/arena.h"
@@ -77,7 +81,8 @@ constexpr Tile kTiles[] = {
 
 // (rows, K) of every generic NVFP4 GEMM of 2..63 tokens the engine runs on the two models: Qwen3.5-9B o, q, gate and
 // z (4096 x 4096), k and v (1024 x 4096), GDN qkv (8192 x 4096), down (4096 x 12288), gate|up (24576 x 4096); Gemma 3
-// 12B q (4096 x 3840), k/v (2048 x 3840), o (3840 x 4096), gate|up (30720 x 3840), down (3840 x 15360).
+// 12B q (4096 x 3840), k/v (2048 x 3840), o (3840 x 4096), gate|up (30720 x 3840), down (3840 x 15360); Qwen3-8B
+// shares the 4096 x 4096, 1024 x 4096, 24576 x 4096 and 4096 x 12288 calls and adds a fused q|k|v (6144 x 4096).
 constexpr std::pair<int, int> kShapes[] = {
     {4096, 4096},
     {1024, 4096},
@@ -89,7 +94,12 @@ constexpr std::pair<int, int> kShapes[] = {
     {3840, 4096},
     {30720, 3840},
     {3840, 15360},
+    {6144, 4096},
 };
+
+// table255's widths past one 128-token tile: both sides of the second tile's start, its middle, the widths whose
+// derivation differs from 128 tokens (6144 and 8192 rows turn data-parallel), and the band's end.
+constexpr int kWideWidths[] = {129, 130, 160, 191, 192, 200, 224, 254, 255};
 
 std::vector<int> widths() {
     std::vector<int> out;
@@ -106,9 +116,10 @@ std::vector<int> widths() {
         }
         return out;
     }
-    for (int t = table::kMinTokens; t <= table::kMaxTokens; ++t) {
+    for (int t = table::kMinTokens; t <= 128; ++t) {
         out.push_back(t);
     }
+    out.insert(out.end(), std::begin(kWideWidths), std::end(kWideWidths));
     return out;
 }
 
@@ -260,7 +271,7 @@ double check(const Problem& p, int t, int sm_count, bool residual, Operands& o, 
     for (const float value : expected) {
         scale = std::max(scale, std::fabs(static_cast<double>(value)));
     }
-    const int picked = table::table_tile(p.n, p.k, t, sm_count);
+    const int picked = table::table_tile(p.n, p.k, t, sm_count, table::kMaxTokensWide);
     for (const Tile& tile : kTiles) {
         const char* mark = tile.index == picked ? "  <- table" : "";
         o.prepare(p, residual);
@@ -268,21 +279,32 @@ double check(const Problem& p, int t, int sm_count, bool residual, Operands& o, 
             std::printf("n=%6d k=%6d T=%4d  %-8s %-16s declines%s\n", p.n, p.k, t, form, tile.name, mark);
             continue;
         }
-        const double error = relative_error(read_bf16(o.out.data, count), expected);
-        const bool bad = !(error <= 1e-2);
+        const std::vector<float> first = read_bf16(o.out.data, count);
+        const double error = relative_error(first, expected);
+        // The table's tile runs twice: a stream-K split must reduce in the same order every run (bit-identical),
+        // or the engine's greedy outputs would change from run to run.
+        bool repeat_differs = false;
+        if (tile.index == picked) {
+            o.prepare(p, residual);
+            const bool ran = o.cutlass(p, tile.index, residual);
+            const std::vector<float> second = ran ? read_bf16(o.out.data, count) : std::vector<float>{};
+            repeat_differs = !ran || std::memcmp(second.data(), first.data(), count * sizeof(float)) != 0;
+        }
+        const bool bad = !(error <= 1e-2) || repeat_differs;
         ++counts.checks;
         if (bad) {
             ++counts.wrong;
             counts.table_wrong += tile.index == picked ? 1 : 0;
         }
-        std::printf("n=%6d k=%6d T=%4d  %-8s %-16s relative error %.2e%s%s\n",
+        std::printf("n=%6d k=%6d T=%4d  %-8s %-16s relative error %.2e%s%s%s\n",
                     p.n,
                     p.k,
                     t,
                     form,
                     tile.name,
                     error,
-                    bad ? "  WRONG" : "",
+                    !(error <= 1e-2) ? "  WRONG" : "",
+                    repeat_differs ? "  WRONG (second run differs)" : "",
                     mark);
     }
     return scale;

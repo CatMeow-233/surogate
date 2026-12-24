@@ -1,5 +1,5 @@
 """Ledger topic T98 (roadmap serve R4: the SM 12.0 tile table of generic NVFP4 weights at 2-63 tokens,
-SUROGATE_SERVE_NVFP4_SM120_RULE=table), runnable without a GPU.
+SUROGATE_SERVE_NVFP4_SM120_RULE=table, and at 2-255 tokens, =table255), runnable without a GPU.
 
 nvfp4_cutlass_tile_for (csrc/src/serve/ops/linear/nvfp4/nvfp4_cublaslt.cpp) asks
 surogate_fork/nvfp4_sm120_tile_rule.h for a tile when the switch is table, the card is SM 12.0 and
@@ -9,9 +9,12 @@ What runs here:
 1. fork/native/tests/host/nvfp4_sm120_tile_rule_check.cpp (host C++), twice: against the checked-in measured rows
    (none yet) and against rows that fork/tools/nvfp4_sm120_table.py writes from a synthetic bench log
    (nvfp4_table_fixtures/route_bench.txt, invented numbers in sinfer_nvfp4_route_bench's format).
-2. The tool: the rows it derives from the fixture, its summary, and its Python copy of the derivation against the
+2. fork/native/tests/host/nvfp4_sm120_tile_rule_device_check.cpp: the device glue itself
+   (nvfp4_sm120_tile_rule_device.h) against a CUDA stand-in, one process per switch value: unset and rows never ask
+   the device or the table, table answers 2-63, table255 2-255, any other value is refused at every call.
+3. The tool: the rows it derives from the fixture, its summary, and its Python copy of the derivation against the
    header's on a grid of shapes, token counts and SM counts.
-3. Source pins: the two hunks of nvfp4_cublaslt.cpp and the prewarm of w4fp4_cutlass_gemm.{h,cu}, upstream's tile
+4. Source pins: the two hunks of nvfp4_cublaslt.cpp and the prewarm of w4fp4_cutlass_gemm.{h,cu}, upstream's tile
    names and indices (SUROGATE_SERVE_NVFP4_CUTLASS's parser, the bench's table) against the header's and the
    tool's, the T46 boundary (one token never reaches the table), the switch documentation and the ledger.
 
@@ -36,6 +39,8 @@ RULE_H = FORK_INCLUDE / "surogate_fork/nvfp4_sm120_tile_rule.h"
 DEVICE_H = FORK_INCLUDE / "surogate_fork/nvfp4_sm120_tile_rule_device.h"
 ROWS_INC = FORK_INCLUDE / "surogate_fork/nvfp4_sm120_tile_rows.inc"
 HOST_CHECK = REPO / "fork/native/tests/host/nvfp4_sm120_tile_rule_check.cpp"
+DEVICE_CHECK = REPO / "fork/native/tests/host/nvfp4_sm120_tile_rule_device_check.cpp"
+CUDA_STUB = REPO / "fork/native/tests/host/nvfp4_sm120_cuda_stub"
 TOOL = REPO / "fork/tools/nvfp4_sm120_table.py"
 FIXTURE = Path(__file__).resolve().parent / "nvfp4_table_fixtures/route_bench.txt"
 SERVE = REPO / "csrc/src/serve"
@@ -47,9 +52,27 @@ LEDGER = REPO / "fork/patches/ledger.toml"
 PERFORMANCE = REPO / "fork/docs/performance.md"
 EXPERIMENTS = REPO / "fork/card/experiments.toml"
 SWITCH = "SUROGATE_SERVE_NVFP4_SM120_RULE"
-EMPTY_CASES = ["switch_values", "token_band", "ctas", "stream_k_heuristic", "derivation", "measured_rows_empty"]
-FIXTURE_CASES = ["switch_values", "token_band", "ctas", "stream_k_heuristic", "derivation", "measured_rows_fixture"]
-FIXTURE_ROWS = [(3840, 4096, 2, 15, -1), (3840, 4096, 16, 63, 5), (4096, 4096, 2, 7, -1), (4096, 4096, 8, 63, 3)]
+_COMMON_CASES = [
+    "switch_values",
+    "token_band",
+    "ctas",
+    "ctas_token_tiles",
+    "stream_k_heuristic",
+    "derivation",
+    "wide_band",
+    "streamk_workspace_bound",
+]
+EMPTY_CASES = _COMMON_CASES + ["measured_rows_empty"]
+FIXTURE_CASES = _COMMON_CASES + ["measured_rows_fixture"]
+# 2-63 (the `table` band) and 64-255 (read only under table255) are filled separately.
+FIXTURE_ROWS = [
+    (3840, 4096, 2, 15, -1),
+    (3840, 4096, 16, 63, 5),
+    (3840, 4096, 64, 255, 5),
+    (4096, 4096, 2, 7, -1),
+    (4096, 4096, 8, 63, 3),
+    (4096, 4096, 64, 255, 3),
+]
 
 
 def _read(path: Path) -> str:
@@ -78,7 +101,7 @@ def _compiler():
     return None
 
 
-def _build(tmp: Path, name: str, extra: list[str]) -> Path:
+def _build(tmp: Path, name: str, extra: list[str], source: Path = HOST_CHECK) -> Path:
     cxx = _compiler()
     if cxx is None:
         pytest.skip("no C++20 compiler")
@@ -93,7 +116,7 @@ def _build(tmp: Path, name: str, extra: list[str]) -> Path:
             "-I",
             str(FORK_INCLUDE),
             *extra,
-            str(HOST_CHECK),
+            str(source),
             "-o",
             str(binary),
         ],
@@ -134,15 +157,17 @@ def test_host_check_lists_every_case(checks):
 
 
 def test_python_derivation_is_the_headers(checks):
+    """The tool's copy against the header on both bands (no measured rows: the empty build)."""
     grid = list(
         itertools.product(
             [128, 1024, 2048, 3840, 4096, 5120, 8192, 10240, 10752, 12288, 21760, 24576, 30720, 43520, 49152],
             [1024, 1152, 2048, 3840, 4096, 12288, 15360],
-            [0, 1, 2, 3, 17, 63, 64, 256],
+            [0, 1, 2, 3, 17, 63, 64, 96, 127, 128, 129, 192, 255, 256, 257],
             [48, 84, 170, 188],
+            [63, 255],
         )
     )
-    lines = "".join(f"{r} {k} {t} {s}\n" for r, k, t, s in grid)
+    lines = "".join(f"{r} {k} {t} {s} {last}\n" for r, k, t, s, last in grid)
     run = subprocess.run([str(checks["empty"]), "grid"], input=lines, capture_output=True, text=True, timeout=60)
     assert run.returncode == 0, run.stderr
     answers = [int(x) for x in run.stdout.split()]
@@ -175,6 +200,13 @@ def test_tool_summary(capsys):
     # 3840 rows cuBLASLt (3 x 8 + 3 x 20). Derived: 128sk for 4096 rows (6 x 10), cuBLASLt for 3840. Table: the best
     # route per width (9 + 9 + 4 x 10, then 3 x 8 + 3 x 12).
     assert (rows_rule, derived, table, best) == (432.0, 144.0, 118.0, 118.0)
+    # The 64-255 band (table255), widths 64, 128 and 192: 4096 rows take the 256 tile under the rows rule (3 x 58),
+    # 128sk derived and measured (3 x 10); 3840 rows cuBLASLt (3 x 20) under the rows rule and the derivation,
+    # 128swap measured (3 x 12).
+    wide = re.search(
+        r"SUMMARY_64_255 rows_rule_us=([\d.]+) derived_us=([\d.]+) table_us=([\d.]+) best_us=([\d.]+)", err
+    )
+    assert tuple(map(float, wide.groups())) == (234.0, 90.0, 66.0, 66.0)
 
 
 def test_tool_reads_the_real_bench_format():
@@ -192,6 +224,40 @@ def test_derive_command_runs(capsys):
     out = capsys.readouterr().out
     assert "ESTIMATE" in out and "table=cutlass_128sk rows_rule=cutlass_256" in out
     assert "n=3840 k=4096 T=2 table=cublaslt rows_rule=cublaslt" in out
+    assert "T=128" not in out
+    assert tool.main(["derive", "--wide", "6144", "4096"]) == 0
+    out = capsys.readouterr().out
+    assert "n=6144 k=4096 T=128 table=cutlass_128sk rows_rule=cutlass_256 ctas128=48 " in out
+    assert "n=6144 k=4096 T=129 table=cutlass_128swap rows_rule=cutlass_256 ctas128=96 " in out
+
+
+def test_wide_band_on_the_8b_shapes():
+    """The package's derivation, by hand: at 128 tokens the four Qwen3-8B shapes spread (48, 32, 192 and 32 tiles);
+    at 129-255 the qkv's 96 tiles fill more than half a wave and go data-parallel."""
+    sk, swap = tool.T128SK, tool.T128SWAP
+    for (n, k), at_128, at_255 in (
+        ((6144, 4096), sk, swap),
+        ((4096, 4096), sk, sk),
+        ((24576, 4096), sk, sk),
+        ((4096, 12288), sk, sk),
+    ):
+        for t in (64, 96, 128):
+            assert tool.derived_tile(n, k, t, last=tool.MAX_TOKENS_WIDE) == at_128, (n, k, t)
+            assert tool.derived_tile(n, k, t) == tool.NO_CHOICE, (n, k, t)
+        for t in (129, 160, 192, 255):
+            assert tool.derived_tile(n, k, t, last=tool.MAX_TOKENS_WIDE) == at_255, (n, k, t)
+        for t in (256, 2048):
+            assert tool.derived_tile(n, k, t, last=tool.MAX_TOKENS_WIDE) == tool.NO_CHOICE
+    assert [tool.ctas(tool.T128SWAP, n, 128) for n in (6144, 4096, 24576)] == [48, 32, 192]
+    assert tool.ctas(tool.T256, 6144, 255) == 48 and tool.ctas(tool.T128SWAP, 6144, 255) == 96
+
+
+def test_segments_without_a_measured_width_get_no_row():
+    """A bench that measured only 2-63 writes no 64-255 row (the derivation keeps that band), and the other way."""
+    narrow = {(4096, 4096): {8: {tool.T128SK: 10.0, tool.CUBLASLT: 14.0}}}
+    assert tool.table_rows(narrow, 0.03) == [(4096, 4096, 2, 63, tool.T128SK)]
+    wide = {(4096, 4096): {96: {tool.T128SK: 10.0, tool.T256: 58.0}, 192: {tool.T128SWAP: 9.0, tool.T128SK: 12.0}}}
+    assert tool.table_rows(wide, 0.03) == [(4096, 4096, 64, 191, tool.T128SK), (4096, 4096, 192, 255, tool.T128SWAP)]
 
 
 # ============================================================================================== source pins
@@ -233,16 +299,79 @@ def test_tile_indices_are_upstreams():
 
 def test_one_token_and_prompt_rounds_never_reach_the_table():
     header = code(_read(RULE_H))
-    assert "kMinTokens = 2;" in header and "kMaxTokens = 63;" in header
+    assert "kMinTokens = 2;" in header and "kMaxTokens = 63;" in header and "kMaxTokensWide = 255;" in header
+    assert tool.MAX_TOKENS == 63 and tool.MAX_TOKENS_WIDE == 255
     for t in (1, 64, 2048):
         assert tool.derived_tile(4096, 4096, t) == tool.NO_CHOICE
+    for t in (1, 256, 2048):
+        assert tool.derived_tile(4096, 4096, t, last=tool.MAX_TOKENS_WIDE) == tool.NO_CHOICE
 
 
 def test_device_glue_reads_once_and_only_on_sm120():
     glue = code(_read(DEVICE_H))
-    assert "static const int sms = [] { if (parse_rule(std::getenv(kSwitch)) != Rule::Table) { return 0; }" in glue
+    assert "static const TableState state = [] {" in glue
+    assert "if (rule == Rule::Rows) { return TableState{}; }" in glue
     assert "const bool on = major == 12 && minor == 0 && count > 0;" in glue
+    assert "return on ? TableState{count, max_tokens(rule)} : TableState{};" in glue
+    assert "table_tile(rows, k, tokens, state.sm_count, state.last)" in glue
     assert f'kSwitch = "{SWITCH}"' in _read(RULE_H)
+
+
+@pytest.fixture(scope="module")
+def device_check(tmp_path_factory):
+    tmp = tmp_path_factory.mktemp("nvfp4_glue")
+    return _build(tmp, "glue", ["-I", str(CUDA_STUB)], DEVICE_CHECK)
+
+
+def _glue(binary: Path, value, **stub) -> tuple[str, str]:
+    env = {k: v for k, v in os.environ.items() if k != SWITCH and not k.startswith("SUROGATE_FORK_STUB_")}
+    if value is not None:
+        env[SWITCH] = value
+    env.update({f"SUROGATE_FORK_STUB_{k.upper()}": str(v) for k, v in stub.items()})
+    run = subprocess.run([str(binary)], capture_output=True, text=True, timeout=60, env=env)
+    assert run.returncode == 0, run.stdout + run.stderr
+    return run.stdout, run.stderr
+
+
+def _tiles(out: str) -> dict[tuple[int, int, int], int]:
+    found = re.findall(r"^TILE (\d+) (\d+) (\d+) (-?\d+)$", out, re.M)
+    return {(int(r), int(k), int(t)): int(tile) for r, k, t, tile in found}
+
+
+@pytest.mark.parametrize("value", [None, "", "rows"])
+def test_glue_rows_rule_never_asks_the_device_or_the_table(device_check, value):
+    out, err = _glue(device_check, value)
+    assert "SMS 0" in out and "QUERIES 0" in out and "[fork T98]" not in err
+    tiles = _tiles(out)
+    assert len(tiles) == 45 and set(tiles.values()) == {tool.NO_CHOICE}
+
+
+@pytest.mark.parametrize("value,last", [("table", 63), ("table255", 255)])
+def test_glue_answers_its_band(device_check, value, last):
+    out, err = _glue(device_check, value)
+    assert "SMS 170" in out and "QUERIES 4" in out
+    assert err.count("[fork T98]") == 1
+    assert f"[fork T98] {SWITCH}={value}: 2-{last} token NVFP4 GEMMs take the SM 12.0 tile table" in err
+    tiles = _tiles(out)
+    for (rows, k, t), tile in tiles.items():
+        assert tile == tool.derived_tile(rows, k, t, 170, last), (rows, k, t, tile)
+    if last == 255:
+        assert tiles[(6144, 4096, 128)] == tool.T128SK and tiles[(6144, 4096, 192)] == tool.T128SWAP
+    assert tiles[(4096, 4096, 64)] == (tool.T128SK if last == 255 else tool.NO_CHOICE)
+    assert tiles[(4096, 4096, 256)] == tool.NO_CHOICE and tiles[(4096, 4096, 1)] == tool.NO_CHOICE
+
+
+def test_glue_keeps_the_rows_rule_off_sm120(device_check):
+    out, err = _glue(device_check, "table255", cc_minor=1, sms=48)  # GB10
+    assert "SMS 0" in out and "not an SM 12.0 card, rows rule kept" in err
+    assert set(_tiles(out).values()) == {tool.NO_CHOICE}
+
+
+@pytest.mark.parametrize("value", ["TABLE", "on", "1", "table256", "table "])
+def test_glue_refuses_other_values(device_check, value):
+    out, err = _glue(device_check, value)
+    assert out.count(f"REFUSED {SWITCH}={value}: expected rows, table or table255") == 2, out
+    assert "QUERIES 0" in out and "TILE" not in out and "[fork T98]" not in err
 
 
 def test_checked_in_rows_are_empty_or_generated():
@@ -250,7 +379,35 @@ def test_checked_in_rows_are_empty_or_generated():
     rows = re.findall(r"^\s*\{(\d+), (\d+), (\d+), (\d+), (-?\d+)\},", text, re.M)
     assert "Generated by fork/tools/nvfp4_sm120_table.py" in text
     for _n, _k, lo, hi, tile in rows:
-        assert 2 <= int(lo) <= int(hi) <= 63 and int(tile) in tool.TILE_NAMES
+        assert 2 <= int(lo) <= int(hi) <= 255 and int(tile) in tool.TILE_NAMES
+        assert int(hi) <= 63 or int(lo) >= 64, "a row never spans both bands"
+
+
+def test_wide_segment_needs_a_width_above_128(capsys, tmp_path):
+    """A bench run with the older width list (2..63, 64, 256) has one 64-255 width; a row read off T=64 alone would
+    reach 255 and, on 6144 rows, keep 128sk at 129-255 where the derivation goes data-parallel (128swap). Such a
+    segment, and one whose widths all lie at or below 128, gets no row and keeps the derivation."""
+    routes = {tool.CUBLASLT: 30.0, tool.T128: 40.0, tool.T256: 58.0, tool.T256SK: 50.0, tool.T128SK: 10.0,
+              tool.T256SWAP: 45.0, tool.T128SWAP: 11.0}
+    old_widths = [2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 63, 64, 256]
+    for n in (6144, 4096):
+        rows = tool.table_rows({(n, 4096): {t: dict(routes) for t in old_widths}}, 0.03)
+        assert all(hi <= tool.MAX_TOKENS for _, _, _, hi, _ in rows), rows
+        rows = tool.table_rows({(n, 4096): {t: dict(routes) for t in (64, 96, 128)}}, 0.03)
+        assert rows == [], rows
+    assert tool.derived_tile(6144, 4096, 129, last=tool.MAX_TOKENS_WIDE) == tool.T128SWAP
+    # Two widths with one above 128 fill the segment.
+    rows = tool.table_rows({(6144, 4096): {64: dict(routes), 160: {**routes, tool.T128SWAP: 10.1}}}, 0.03)
+    assert rows == [(6144, 4096, 64, 159, tool.T128SK), (6144, 4096, 160, 255, tool.T128SWAP)]
+    # from-bench names the segment it left to the derivation.
+    text = "\n".join(
+        f"n=  6144 k=  4096 T={t:4d}  cutlass_128sk         10.0 us   943.7 GB/s     6.7 TFLOP/s" for t in (8, 64)
+    )
+    tmp = tmp_path / "old.txt"
+    tmp.write_text(text)
+    assert tool.main(["from-bench", str(tmp)]) == 0
+    err = capsys.readouterr().err
+    assert "from-bench: n=6144 k=4096: 64-255 measured only at [64]; that band keeps the derivation" in err
 
 
 def test_ledger_and_docs():
@@ -266,6 +423,11 @@ def test_ledger_and_docs():
     assert SWITCH in topic["switch"] and "default" in topic["switch"]
     assert SWITCH in _read(PERFORMANCE)
     assert 'topic = "T98"' in _read(EXPERIMENTS)
+    # Every place that lists the switch's values names table255, and no doc says prompt rounds of 64 tokens or more
+    # never reach the table without the table255 exception.
+    roadmap = _read(REPO / "fork/docs/perf-roadmap/serve.md")
+    assert f"{SWITCH}=table|rows" not in roadmap and roadmap.count(f"{SWITCH}=table|table255|rows") == 2
+    assert "prompt 轮（≥ 64 个 token）与 GB10 不受影响" not in _read(PERFORMANCE)
 
 
 # ============================================================================== card entries and the width check
@@ -282,6 +444,7 @@ SEGMENT_SHAPES = [
     (3840, 4096),
     (30720, 3840),
     (3840, 15360),
+    (6144, 4096),
 ]
 
 
@@ -334,14 +497,21 @@ def test_width_check_covers_every_table_width():
     assert "for (const int t : {8, 32, 128}) { failures += check(p, t, &usable); }" in upstream
     source = _read(WIDTHS_TEST)
     text = code(source)
-    assert "for (int t = table::kMinTokens; t <= table::kMaxTokens; ++t) { out.push_back(t); }" in text
+    assert "for (int t = table::kMinTokens; t <= 128; ++t) { out.push_back(t); }" in text
+    assert "out.insert(out.end(), std::begin(kWideWidths), std::end(kWideWidths));" in text
+    wide = re.search(r"kWideWidths\[\] = \{(.*?)\};", source, re.S).group(1)
+    wide = [int(w) for w in wide.split(",")]
+    assert min(wide) == 129 and max(wide) == 255 and wide == sorted(set(wide))
+    assert "table::table_tile(p.n, p.k, t, sm_count, table::kMaxTokensWide)" in text
     shapes = re.search(r"kShapes\[\] = \{(.*?)\};", source, re.S).group(1)
     assert [tuple(map(int, m)) for m in re.findall(r"\{(\d+), (\d+)\}", shapes)] == SEGMENT_SHAPES
     for n, k in SEGMENT_SHAPES:  # every engine shape of 4096 rows or more gets a CUTLASS tile from the table
         for t in (2, 63):
             assert (tool.derived_tile(n, k, t) >= 0) == (n >= 4096), (n, k, t)
+        for t in (64, 128, 129, 255):
+            assert (tool.derived_tile(n, k, t, last=tool.MAX_TOKENS_WIDE) >= 0) == (n >= 4096), (n, k, t)
     assert 'setenv("SUROGATE_SERVE_NVFP4_CUTLASS", "off", 1);' in text
-    assert "const bool bad = !(error <= 1e-2);" in text
+    assert "const bool bad = !(error <= 1e-2) || repeat_differs;" in text
     assert "return counts.wrong == 0 ? 0 : 1;" in text
     # Both forms the engine calls: the store (input projections, beta 0) and the in-place residual
     # (nvfp4_linear_add_w4a4's o and down at verify widths: C == D, beta 1, CUTLASS's launch<true, ...>), the
@@ -370,3 +540,44 @@ def test_docs_name_the_calls_the_engine_makes():
     assert "| 10240 × 4096" not in section and "| 12288 × 4096" not in section
     assert "| 8192 × 4096（9B GDN 的 qkv 段） | 128sk |" in section
     assert "sinfer_fork_nvfp4_sm120_widths_test" in section
+
+
+def test_width_check_runs_the_tables_tile_twice():
+    """table255's stream-K splits must reduce in the same order every run: the GPU test compares two runs bitwise."""
+    text = code(_read(WIDTHS_TEST))
+    assert "if (tile.index == picked) { o.prepare(p, residual); const bool ran = o.cutlass(p, tile.index, residual);" in text
+    assert "std::memcmp(second.data(), first.data(), count * sizeof(float)) != 0;" in text
+    assert "const bool bad = !(error <= 1e-2) || repeat_differs;" in text
+
+
+def test_card_wide_band_entries():
+    rows = _experiments("T98")
+    assert {"T98w-route-bench", "T98w-u64", "T98w-u96", "T98w-u128", "T98w-u128-vs-128sk", "T98w-det-u128"} <= set(rows)
+    for name in ("T98w-u64", "T98w-u96", "T98w-u128", "T98w-u128-vs-128sk", "T98w-det-u128"):
+        row = rows[name]
+        assert row["model"] == "q8b-nvfp4"
+        assert row["b"]["env"] == {SWITCH: "table255"}
+        assert row["b_expect"] == [r"\[fork T98\] SUROGATE_SERVE_NVFP4_SM120_RULE=table255: 2-255 token"]
+        users = int(row["vars"]["users"].replace("{u}", row["vars"].get("u", "")))
+        assert int(row["vars"]["lanes"]) >= users  # every user decodes in the same round
+    for users in (64, 96, 128):
+        assert {"metric": "decode_tok_s", "min_ratio": 1.1} in rows[f"T98w-u{users}"]["expect"]
+    det = rows["T98w-det-u128"]
+    assert det["class"] == "identical" and det["a"] == det["b"]
+    assert rows["T98w-u128-vs-128sk"]["a"]["env"] == {"SUROGATE_SERVE_NVFP4_CUTLASS": "128sk"}
+    workload = tomllib.loads(_read(EXPERIMENTS))["workload"]["nvfp4-route-bench"]
+    widths = [int(t) for t in workload["env"]["SUROGATE_NVFP4_BENCH_T"].split(",")]
+    assert {64, 96, 128, 160, 192, 255, 256} <= set(widths)
+    # The 8B's four shapes are timed (6144 x 4096 only by this workload).
+    args = [int(a) for a in workload["cmd"][2:]]
+    assert {(6144, 4096), (4096, 4096), (24576, 4096), (4096, 12288)} <= set(zip(args[::2], args[1::2]))
+
+
+def test_fake_card_prints_both_lines():
+    fake = tomllib.loads(_read(REPO / "fork/card/fake/profile.toml"))
+    messages = {e["match"].get(SWITCH): e["message"] for e in fake["effect"] if SWITCH in e.get("match", {})}
+    assert messages["table"].startswith(f"[fork T98] {SWITCH}=table: 2-63 token NVFP4 GEMMs")
+    assert messages["table255"].startswith(f"[fork T98] {SWITCH}=table255: 2-255 token NVFP4 GEMMs")
+    glue = _read(DEVICE_H)
+    assert '"2-255 token NVFP4 GEMMs take the SM 12.0 tile table"' in glue
+    assert '"2-63 token NVFP4 GEMMs take the SM 12.0 tile table"' in glue

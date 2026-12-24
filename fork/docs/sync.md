@@ -485,12 +485,12 @@ git log --oneline HEAD..MERGE_HEAD -- <文件>                # 上游改了什�
 - 解决：以上游为准，再把两处放回。fork 的 kernel 复制了上游 `alpha_ptr::large` 的构建参数：`test_fp4_sched.py` 对上游 `namespace alpha_ptr` 做摘要 pin，并逐项比较元素类型、布局、对齐与两个 builder 的参数（只允许 schedule 与 scheduler 不同）。pin 失败时按上游的新参数改 `nvfp4_sm120_streamk_kernel.cuh`，再更新摘要。头文件里 stream-K 分解的模型照 CUTLASS v4.6.1（`tile_scheduler_params.h` 的 `get_num_sk_tiles`、`get_num_sk_units`）写成：上游升级 CUTLASS 时在有 nvcc 的主机上跑 `fork/native/bench/fp4-streamk/run.sh probe <构建目录>`，`header_mismatches` 不为 0 就按新版改头文件与主机检查里的已知答案。上游自己给 SM120 NVFP4 GEMM 加 stream-K 或按形状选 tile 时，比较两种做法，再决定是否删去 T97。
 - 测试：`fork/patches/tests/native/test_fp4_sched.py`（`fork/dev test patches`，不需要 GPU；找到 nvcc 与 CUTLASS 时还跑探针）；GPU 上 `fork/native/bench/fp4-streamk/run.sh bench csrc/build`。
 
-### T98 服务端 SM 12.0 的 2–63 token NVFP4 tile 表（`SUROGATE_SERVE_NVFP4_SM120_RULE=table`，默认 `rows`）
+### T98 服务端 SM 12.0 的 2–63 token NVFP4 tile 表（`SUROGATE_SERVE_NVFP4_SM120_RULE=table`，2–255 为 `table255`，默认 `rows`）
 
-- 文件：`csrc/src/serve/ops/linear/nvfp4/nvfp4_cublaslt.cpp`，三处：include `surogate_fork/nvfp4_sm120_tile_rule_device.h`；`nvfp4_cublaslt_prewarm` 在表打开时调用 `nvfp4_cutlass_streamk_prewarm`；`nvfp4_cutlass_tile_for` 在 GB10 的规则之后、行规则之前问表。`csrc/src/serve/ops/linear/w8a8/w4fp4_cutlass_gemm.h` 与 `.cu` 各一处：声明与定义 `nvfp4_cutlass_streamk_prewarm()`（为调用线程建立 stream-K 工作区）。表在 `fork/native/include/surogate_fork/nvfp4_sm120_tile_rule.h`，实测行在 `nvfp4_sm120_tile_rows.inc`（由 `fork/tools/nvfp4_sm120_table.py` 生成），原因与 5090 检查见 [performance.md](performance.md#服务端-sm-120-的-nvfp4-tile-表ledger-t98)。
+- 文件：`csrc/src/serve/ops/linear/nvfp4/nvfp4_cublaslt.cpp`，三处：include `surogate_fork/nvfp4_sm120_tile_rule_device.h`；`nvfp4_cublaslt_prewarm` 在表打开时调用 `nvfp4_cutlass_streamk_prewarm`；`nvfp4_cutlass_tile_for` 在 GB10 的规则之后、行规则之前问表（`table255` 的扩展只改了这一处的注释）。`csrc/src/serve/ops/linear/w8a8/w4fp4_cutlass_gemm.h` 与 `.cu` 各一处：声明与定义 `nvfp4_cutlass_streamk_prewarm()`（为调用线程建立 stream-K 工作区）。表在 `fork/native/include/surogate_fork/nvfp4_sm120_tile_rule.h`，实测行在 `nvfp4_sm120_tile_rows.inc`（由 `fork/tools/nvfp4_sm120_table.py` 生成），原因与 5090 检查见 [performance.md](performance.md#服务端-sm-120-的-nvfp4-tile-表ledger-t98)。
 - 反向回放：还没有做；照“测量依据”的方法补上，记进 T98 的 `conflict_history`。
-- 解决：以上游为准，再把各处放回；表必须排在显式的 `SUROGATE_SERVE_NVFP4_CUTLASS` 与 GB10 规则之后。`test_nvfp4_sm120_table.py` pin 住上游的 tile 编号（`cutlass_tile_setting` 的解析与 `bench_nvfp4_routes.cpp` 的表）、stream-K tile 用 CUTLASS 的默认分解（头文件的 `stream_k_spreads` 照它写成）与 `streamk_workspace` 的存在。上游改 tile 编号、增加 tile、改 stream-K 的分解或工作区时，按新代码改头文件与工具；上游自己给 SM 12.0 做了按形状的小 token 规则时，比较两种做法，再决定是否删去 T98。实测行与上游无关，但 tile 编号变了要重新跑一次 route bench。
-- 测试：`fork/patches/tests/native/test_nvfp4_sm120_table.py`（`fork/dev test patches`，不需要 GPU）；GPU 上 ctest `sinfer_fork_nvfp4_sm120_widths_test`（`fork/native/tests/test-fork-nvfp4-sm120-widths.cpp`，serve 测试：六个 tile 在 2–63 的每个宽度上对 cuBLASLt）。它沿用 route bench 的 `Operands` 写法与 `linear_test_common.cpp` 的权重生成；上游改了这两处或让 route bench 自己检查所有宽度时（pin 住的是 `{8, 32, 128}` 那一行），按新代码改它或删去它。
+- 解决：以上游为准，再把各处放回；表必须排在显式的 `SUROGATE_SERVE_NVFP4_CUTLASS` 与 GB10 规则之后。`test_nvfp4_sm120_table.py` pin 住上游的 tile 编号（`cutlass_tile_setting` 的解析与 `bench_nvfp4_routes.cpp` 的表）、stream-K tile 用 CUTLASS 的默认分解（头文件的 `stream_k_spreads` 照它写成）与 `streamk_workspace` 的存在。上游改 tile 编号、增加 tile、改 stream-K 的分解或工作区时，按新代码改头文件与工具；`table255` 的 `ctas()` 假设 256 与 256sk 的 token tile 是 256、其他是 128（`w4fp4_cutlass_gemm.cu` 的 `Wide`/`Narrow` 与 `SwapAB`），stream-K 部分和的上界假设工作区仍是每线程 64 MiB（`kStreamKWorkspaceBytes`）：上游改 tile 形状或工作区大小时，按新值改 `ctas()` 与主机检查的 `ctas_token_tiles`、`streamk_workspace_bound`；上游让 `rows >= 4096 ? 1 : -1` 在 64–255 token 上换了 tile 时，比较两种做法，再决定是否删去 `table255`。上游自己给 SM 12.0 做了按形状的小 token 规则时，比较两种做法，再决定是否删去 T98。实测行与上游无关，但 tile 编号变了要重新跑一次 route bench。
+- 测试：`fork/patches/tests/native/test_nvfp4_sm120_table.py`（`fork/dev test patches`，不需要 GPU；含 `nvfp4_sm120_tile_rule_device_check.cpp`：真的设备胶水头文件配 `nvfp4_sm120_cuda_stub/cuda_runtime.h` 替身，每个开关值一个进程）；GPU 上 ctest `sinfer_fork_nvfp4_sm120_widths_test`（`fork/native/tests/test-fork-nvfp4-sm120-widths.cpp`，serve 测试：六个 tile 在 2–128 的每个宽度与 129–255 的 9 个宽度上对 cuBLASLt，表选的 tile 跑两次逐位比较）。它沿用 route bench 的 `Operands` 写法与 `linear_test_common.cpp` 的权重生成；上游改了这两处或让 route bench 自己检查所有宽度时（pin 住的是 `{8, 32, 128}` 那一行），按新代码改它或删去它。
 
 ### T99 `test_dflash_admission.cpp` 在重载了 `cudaMemcpyAsync` 的 CUDA 上编译（始终开启，只改测试）
 
@@ -662,6 +662,13 @@ git log --oneline HEAD..MERGE_HEAD -- <文件>                # 上游改了什�
 - 反向回放：还没有做；照“测量依据”的方法补上，记进 T129 的 `conflict_history`。
 - 解决：以上游为准，再放回这几处。kernel 中除了那两行不得再读 `blockIdx.x`/`blockIdx.y`（`test_prompt_tile_order.py` 检查）：上游新增读它们的地方时，改成读 `q_block`/`q_head`；上游新增 bf16 kernel 的启动点时，也传 `tile_order()`；上游改变 grid 的维度含义（例如把头放到 x）时，相应修改 `tile_of()`。上游自己改了启动顺序时，删去 T129。
 - 测试：`fork/patches/tests/native/test_prompt_tile_order.py`（`fork/dev test patches`，不需要 GPU）；GPU 上的 `ctest -R '^sinfer_gqa_attention(_prompt_lpt)?_test$'`。
+
+### T144 GDN 融合 prefill 按 value 行分成两条（`SUROGATE_FORK_SERVE_GDN_FUSED_STRIPS=2`，默认关闭）
+
+- 文件：`csrc/src/serve/ops/linear_attention/gated_delta_net/chunked/launch.cu`：一行 include（`surogate_fork/gdn_fused_strips_launch.h`）；`launch_chunked` 开头的 `check_switch()`；融合分支的 `CUDA_CHECK(chunked::launch_fused(fused))` 改成 `CUDA_CHECK(selected(fused.H_v) ? launch(fused) : chunked::launch_fused(fused))`。原因与 5090 检查见 [performance.md](performance.md#gdn-融合-prefill-按-value-行分成两条ledger-t144)。
+- 反向回放：还没有做；照“测量依据”的方法补上，记进 T144 的 `conflict_history`。
+- 解决：以上游为准，再把这三处放回；上游改了融合分支的启动方式（例如新的 config 字段或第二个融合 kernel）时，让孪生的 `launch` 跟着改。`fork/native/serve/gdn_fused_strips.cu` 的 `strips_kernel` 是上游 `fused_kernel` 的副本，`test_gdn_fused_strips.py` pin 住上游的 `fused_kernel`、它之前的设备函数与 `launch_fused` 的摘要，并按列出的替换比较两份全文：上游改了其中之一时，比较 `git diff 35ef8825 HEAD -- csrc/src/serve/ops/linear_attention/gated_delta_net/chunked/`，把改动带进孪生 kernel（替换表随之更新），在卡上重跑 `sinfer_gdn_fused_strips_test`，再更新摘要。上游改变 warp 数、行归属（`kWarps * 16 == kStateDim`）或共享内存布局时，重新检查 `gdn_fused_strips.h` 的下标映射。上游自己把融合 kernel 拆到多个 CTA 一个头时，删去 T144。
+- 测试：`fork/patches/tests/native/test_gdn_fused_strips.py`（`fork/dev test patches`，不需要 GPU）；GPU 上的 `ctest -R '^sinfer_(gdn_fused_strips|gated_delta_net_fused_strips_on)_test$'`。
 
 ### 移动过的上游笔记与删除的文件
 

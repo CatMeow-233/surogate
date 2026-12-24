@@ -32,6 +32,7 @@
 | [cpu_training 的非块权重与梯度](#cpu_training-的非块权重与梯度ledger-t92) | T92 |
 | [recompute: auto](#recompute-autoledger-t93) | T93 |
 | [原生 co-located GRPO 的 rollout 并发](#原生-co-located-grpo-的-rollout-并发ledger-t94) | T94 |
+| [服务端 SM 12.0 的 NVFP4 tile 表](#服务端-sm-120-的-nvfp4-tile-表ledger-t98)（含 [64–255 token：table255](#64255-tokentable255)） | T98 |
 | [同样 B × GA 时更大的 micro-batch](#同样-b--ga-时更大的-micro-batchledger-t100t101) | T100、T101 |
 | [打包文档的 varlen 门控 delta rule](#打包文档的-varlen-门控-delta-ruleledger-t102-与-t103) | T102、T103 |
 | [co-located GRPO 阶段之间的空闲](#co-located-grpo-阶段之间的空闲ledger-t104t105) | T104、T105 |
@@ -43,6 +44,7 @@
 | [宽采样行的有界 top-128 与证书](#宽采样行的有界-top-128-与证书ledger-t127) | T127 |
 | [不截断采样行拆到多个 CTA](#不截断采样行拆到多个-ctaledger-t128) | T128 |
 | [prompt 注意力的 tile 从最长的开始](#prompt-注意力的-tile-从最长的开始ledger-t129) | T129 |
+| [GDN 融合 prefill 按 value 行分成两条](#gdn-融合-prefill-按-value-行分成两条ledger-t144) | T144 |
 
 尚未实现的改进项、要先在 5090 上跑的零代码实验和研究中发现的缺陷见[性能路线图](perf-roadmap/README.md)（2026 年 10 月无 GPU 的效率研究，按收益排序，标出各项在本分支的状态）。
 
@@ -2315,11 +2317,11 @@ M < 512 在每个设置下都是上游的小 kernel。stream-K 用调用者的�
 
 由 CTA 数推出（不是照搬 GB10 的表）：不到 128 个 token 时 `nvfp4_cutlass_gemm` 的每个 tile 都只有一个 token tile，网格只是权重的行 tile 数：128、256、128swap 是 ⌈行/128⌉ 个 CTA，256swap 是 ⌈行/256⌉ 个，128sk 与 256sk 是 ⌈行/128⌉ 个输出 tile、k-block 可能由 CUTLASS 的 stream-K 分给所有 SM（它的默认启发式：最后一波不到一半、每个 tile 多于 8 个 k-block 时）。每 SM 一个 CTA。于是 4096 行的权重在 170 个 SM 上只有 32 个 CTA（19%），而且每个 k-block 都算满 128 或 256 行的 token tile（最多 63 个真 token）：256 tile 每个 k-block 的 MMA 是 128 tile 的两倍。GB10 只有 48 个 SM，同样的 16 到 32 个 CTA 占了三分之一以上，所以它的表（256swap 用于中等权重）在 5090 上不成立。
 
-`SUROGATE_SERVE_NVFP4_SM120_RULE=table`（进程内读一次；默认 `rows`，其他值也是 `rows`）：SM 12.0 的卡、`SUROGATE_SERVE_NVFP4_CUTLASS` 不设、2–63 个 token 时，`nvfp4_cutlass_tile_for` 用 `surogate_fork/nvfp4_sm120_tile_rule.h` 的答案：
+`SUROGATE_SERVE_NVFP4_SM120_RULE=table`（进程内读一次；默认 `rows`；不设、空值与 `rows` 都是行规则；`table255` 见下面的 [64–255 token](#64255-tokentable255)；其他值被拒绝：`nvfp4_cublaslt_prewarm`（引擎绑定程序状态时、每次捕获之前都调用）或第一次 NVFP4 GEMM 抛出 `std::invalid_argument`，以后每次调用都一样）：SM 12.0 的卡、`SUROGATE_SERVE_NVFP4_CUTLASS` 不设、2–63 个 token 时，`nvfp4_cutlass_tile_for` 用 `surogate_fork/nvfp4_sm120_tile_rule.h` 的答案：
 
 - 实测行（`nvfp4_sm120_tile_rows.inc`，按 (行, K, token 区间)，只在 170 个 SM 的卡上用）优先；现在是空的。
 - 否则推导：行数小于 4096 的权重保持 cuBLASLt（行规则本来就给它 cuBLASLt）；4096 行以上，128 行 tile 的网格占满波次的 85% 以上时用 128swap（数据并行，MMA 是 256 tile 的一半），否则 CUTLASS 的启发式会分割时用 128sk，不会分割时用 128swap。
-- 1 个 token 与 64 个以上 token 保持行规则：1 个 token 是 T46 的 GEMV（开关打开时）或上游的路由，两者都不经过表；prompt 轮维持已测过的规则。
+- 1 个 token 与 64 个以上 token（`table255`：256 个以上）保持行规则：1 个 token 是 T46 的 GEMV（开关打开时）或上游的路由，两者都不经过表；prompt 轮维持已测过的规则。
 
 `SUROGATE_SERVE_NVFP4_CUTLASS=<tile>|off|rows` 照旧优先于表。表打开时 `nvfp4_cublaslt_prewarm`（每次捕获之前调用）另外为调用线程建立 stream-K 工作区（64 MiB，`w4fp4_cutlass_gemm.cu` 的 `streamk_workspace`）；没有它，捕获中的第一次 stream-K 启动拿不到工作区，会退回 cuBLASLt。打开后进程打印一行 `[fork T98] SUROGATE_SERVE_NVFP4_SM120_RULE=table: …`（卡、SM 数、是否用实测行）。
 
@@ -2343,20 +2345,52 @@ M < 512 在每个设置下都是上游的小 kernel。stream-K 用调用者的�
 
 ### 一次运行填满表
 
-`sinfer_nvfp4_route_bench bench <形状>`（卡上目录的 T98-route-bench，`SUROGATE_NVFP4_BENCH_T=2,3,4,6,8,12,16,24,32,48,63,64,256`）在 Qwen3.5-9B 与 Gemma 3 12B 引擎实际调用的 GEMM（4096×4096、4096×12288、8192×4096、1024×4096、24576×4096、4096×3840、2048×3840、3840×4096、30720×3840、3840×15360；注意力与 GDN 按分段）上为每个宽度计时 cuBLASLt 与六个 CUTLASS tile。它只在 T = 8、32、128 对 cuBLASLt 检查结果，其余宽度只计时；所以卡上目录的这一项先跑 fork 的 `sinfer_fork_nvfp4_sm120_widths_test`（`fork/native/tests/test-fork-nvfp4-sm120-widths.cpp`，serve 测试，ctest 同名）：同样的十个形状、2–63 的每个宽度，六个 tile 以两种形式（存储，beta 0；原地残差，C == D、beta 1，残差按输出的量级随机取，即存储形式参考的最大 |W x|，丢掉、加倍或放错 C 的误差约等于输出本身的大小）都与 cuBLASLt 比较（相对误差 ≤ 1e-2，与 route bench 相同的界），表在这张卡上选的 tile 标为 `<- table`，有 `WRONG` 时退出码 1，这一项就失败。另外，route bench 的计时循环不在 graph 里，每次直接调用 `nvfp4_cutlass_gemm`：每次都在主机上做 `can_implement`/`initialize`，stream-K tile 还要取工作区并排一个清零屏障标志的 memset。引擎在捕获的解码 graph 里只重放 kernel 与 memset 节点，不付主机那一份。主机这一份比 kernel 短时被异步队列盖住，比 kernel 长时算进了每格的 µs（没有在这里测）；所以只差几微秒的格（尤其 128sk 对 128swap）以引擎 A/B 为准。然后：
+`sinfer_nvfp4_route_bench bench <形状>`（卡上目录的 T98-route-bench，`SUROGATE_NVFP4_BENCH_T=2,3,4,6,8,12,16,24,32,48,63,64,96,128,160,192,255,256`）在 Qwen3.5-9B、Gemma 3 12B 与 Qwen3-8B 引擎实际调用的 GEMM（4096×4096、4096×12288、8192×4096、1024×4096、24576×4096、4096×3840、2048×3840、3840×4096、30720×3840、3840×15360、6144×4096；注意力与 GDN 按分段）上为每个宽度计时 cuBLASLt 与六个 CUTLASS tile。它只在 T = 8、32、128 对 cuBLASLt 检查结果，其余宽度只计时；所以卡上目录的这一项先跑 fork 的 `sinfer_fork_nvfp4_sm120_widths_test`（`fork/native/tests/test-fork-nvfp4-sm120-widths.cpp`，serve 测试，ctest 同名）：同样的十一个形状、2–128 的每个宽度与 129–255 的 9 个宽度，六个 tile 以两种形式（存储，beta 0；原地残差，C == D、beta 1，残差按输出的量级随机取，即存储形式参考的最大 |W x|，丢掉、加倍或放错 C 的误差约等于输出本身的大小）都与 cuBLASLt 比较（相对误差 ≤ 1e-2，与 route bench 相同的界），表（`table255`；2–63 上与 `table` 相同）在这张卡上选的 tile 标为 `<- table` 并再跑一次逐位比较，有 `WRONG` 时退出码 1，这一项就失败。另外，route bench 的计时循环不在 graph 里，每次直接调用 `nvfp4_cutlass_gemm`：每次都在主机上做 `can_implement`/`initialize`，stream-K tile 还要取工作区并排一个清零屏障标志的 memset。引擎在捕获的解码 graph 里只重放 kernel 与 memset 节点，不付主机那一份。主机这一份比 kernel 短时被异步队列盖住，比 kernel 长时算进了每格的 µs（没有在这里测）；所以只差几微秒的格（尤其 128sk 对 128swap）以引擎 A/B 为准。然后：
 
 ```sh
 python3 -I fork/tools/nvfp4_sm120_table.py from-bench <运行目录>/stdout.txt \
     --write fork/native/include/surogate_fork/nvfp4_sm120_tile_rows.inc
 ```
 
-工具对每个 (形状, 宽度) 取最快的路由（推导的 tile 在 3% 之内时保留它），把宽度扩成到下一个测量宽度之前的区间（第一个从 2 开始，最后一个到 63），合并相邻的相同选择，写出 C++ 行，并打印每个形状在所测宽度上行规则、推导、表与逐格最优的时间和（`SUMMARY … derived_speedup=… table_speedup=…`）。bench 反复计时同一个权重，这些权重都小于 96 MB 的 L2，所以是 L2 热的数字，引擎里会更慢；重新编译 serve 后用引擎 A/B 定论。
+工具对每个 (形状, 宽度) 取最快的路由（推导的 tile 在 3% 之内时保留它），把宽度扩成到下一个测量宽度之前的区间（2–63 与 64–255 分开填：每段第一个从段首开始，最后一个到段尾；没有测量宽度的段不写行；64–255 段只在有两个以上测量宽度、其中至少一个大于 128 时才写行，因为 129 起 128 token 的 tile 数翻倍，只测到 64 或 128 的旧宽度列表的运行会把那里的选择带到 255，工具不写这一段并在 stderr 打印 `from-bench: … 64-255 measured only at […]`，这一段保持推导），合并相邻的相同选择，写出 C++ 行，并打印每个形状在所测宽度上行规则、推导、表与逐格最优的时间和（`SUMMARY … derived_speedup=… table_speedup=…`）。bench 反复计时同一个权重，这些权重都小于 96 MB 的 L2，所以是 L2 热的数字，引擎里会更慢；重新编译 serve 后用引擎 A/B 定论。
 
 ### 与已有开关的组合
 
 - T46（`SUROGATE_SERVE_NVFP4_GENERIC_GEMV_FUSED=1`）：只管 1 个 token，表从 2 个 token 起，两者不重叠；一起打开时 1 个 token 走 GEMV、2–63 个 token 走表。
 - `SUROGATE_SERVE_NVFP4_CUBLASLT_MIN_TOKENS` 调低时，注册形状在 64 个 token 以下也会进入 `nvfp4_cublaslt_gemm`，表同样作用于它们（推导只按行数与 K）；`SUROGATE_SERVE_NVFP4_CUBLASLT=0` 只关掉注册形状的这条路由，通用形状照旧经过表。
-- MTP 验证轮（2–4 个 token）与多用户解码都在表的区间里；prompt 轮（≥ 64 个 token）与 GB10 不受影响。
+- MTP 验证轮（2–4 个 token）与多用户解码都在表的区间里；prompt 轮（`table`：≥ 64 个 token；`table255`：≥ 256 个 token）与 GB10 不受影响；`table255` 下 64–255 token 的 prompt 块也经过表。
+
+### 64–255 token（table255）
+
+`SUROGATE_SERVE_NVFP4_SM120_RULE=table255`：同一张表的区间从 2–63 扩到 2–255 token，为 64–255 路的多用户解码（例如 Qwen3-8B 的 128 路）。`table` 的 2–63 不变，两个值在 2–63 上的选择相同；256 个 token 以上（prompt 轮、带 prompt 块的混合轮）仍是行规则，所以 prefill 不变。打开后进程打印 `[fork T98] SUROGATE_SERVE_NVFP4_SM120_RULE=table255: 2-255 token NVFP4 GEMMs take the SM 12.0 tile table (…)`。
+
+为什么：64 个 token 以上表不回答时，`nvfp4_cutlass_tile_for` 落到上游的 `rows >= 4096 ? 1 : -1`，4096 行以上的权重用 256 tile（256×128×128，token 是 M）。Qwen3-8B 的形状（hidden 4096）不在注册的 geometry 里，所以每个宽度都走 `nvfp4_cublaslt_gemm`。128 路时 256 tile 在 170 个 SM 上只有 32–192 个 CTA，每个 k-block 算 256 行 token，其中只有 128 行是真的。推导照旧，只是 `ctas()` 现在数 token tile：256 与 256sk 的 token tile 是 256，其他是 128，所以 129 个 token 起 128 行 tile 的个数翻倍（权重的行 tile 数 × ⌈token/128⌉）。表选出的 tile 与行规则相比：≤ 128 token 时 CTA 数相同，每个 k-block 的 MMA 是一半；129–255 时总 MMA 相同，CTA 多一倍。
+
+推导的结果（`python3 -I fork/tools/nvfp4_sm120_table.py derive --wide <N K>`；估计是模型，不是测量，参数同上；µs 是一次 GEMM）：
+
+| 形状（行 × K） | 64–128 token | 129–255 token | 估计 µs，T = 128：表 / 256 tile（813 速率） | 估计 µs，T = 192：表 / 256 tile（813 速率） |
+|---|---|---|---|---|
+| 6144 × 4096（8B 融合的 q\|k\|v，若整体调用） | 128sk（48 个 tile） | 128swap（96 个，超过半波，数据并行） | 11.6 / 58.0 | 29.9 / 58.0 |
+| 4096 × 4096（8B o 与 q 段） | 128sk（32） | 128sk（64） | 9.9 / 58.0 | 14.3 / 58.0 |
+| 24576 × 4096（8B gate\|up） | 128sk（192，尾波 22） | 128sk（384，尾波 44） | 39.4 / 114.1 | 66.9 / 114.1 |
+| 4096 × 12288（8B down） | 128sk（32，96 个 k-block） | 128sk（64） | 20.6 / 170.3 | 35.3 / 170.3 |
+| 8192 × 4096（9B GDN 的 qkv 段） | 128sk（64） | 128swap（128） | — | — |
+| 1024 行（k、v 段） | cuBLASLt（不变） | cuBLASLt（不变） | — | — |
+
+收益（估计，待 RTX 5090 实测）：8B 一轮 128 路纯解码的 FP4 线性层读 3.91 GB 权重，按字节约 2.44 ms；行规则的 256 tile 按每 CTA 的计算估计约 7–10 ms（这个基线没有实测锚点：上游 27B 的 128 路一行是在 256 tile 成为默认之前测的，用的是 cuBLASLt）。表的 tile 估计约 3.0–4.2 ms（含 stream-K 的 fixup：每个多出的 unit 写读一个 64 KiB 的 FP32 部分和，一轮约 0.3–1.0 ms）。一轮约从 16–24 ms 降到 13–17 ms，纯解码轮约 1.2–1.4 倍 tok/s；64–127 路按比例相同。持续到达的负载里带 prompt 块的轮（≥ 256 token）不变，所以整体倍数更小。32 路以下与 MoE 不受影响。上游的全局开关 `SUROGATE_SERVE_NVFP4_CUTLASS=128sk` 在 ≤ 128 token 的解码轮上给出同样的 tile，但也改变 ≥ 256 token 的 prompt 轮；table255 不改 prompt 轮。
+
+数值：与行规则不同（另一个 tile、另一个累加顺序，stream-K 分割 K），与 `table` 同属一类改变，所以默认关闭。≤ 128 token 时 stream-K 的分解只取决于权重的行数（输出 tile 数不随 token 数变），129–255 时换一个分解，6144 与 8192 行换成 128swap：同一个请求在不同宽度的轮里算出的位可以不同。stream-K 的归约本身是否每次相同由 GPU 测试检查（下面）。
+
+显存：stream-K 的部分和最多是 stream-K tile 数 × 64 KiB；启发式最多留不到两波（< 340 个）tile 给 stream-K，即不到 21.25 MiB，在已有的每线程 64 MiB 工作区内（主机检查 `streamk_workspace_bound` 对 4096–65536 行、2–255 token 逐个验证）；工作区在捕获之前预热，和 `table` 一样多约 64 MiB。其他不变。
+
+检查（不需要 GPU）：`fork/patches/tests/native/test_nvfp4_sm120_table.py` 编译 `nvfp4_sm120_tile_rule_check.cpp`（新的 `ctas_token_tiles`、`wide_band`、`streamk_workspace_bound`）与 `nvfp4_sm120_tile_rule_device_check.cpp`：后者把真的 `nvfp4_sm120_tile_rule_device.h` 和一个 CUDA 替身编在一起，每个开关值一个进程：不设、空值与 `rows` 时既不问设备也不回答（`QUERIES 0`，全部 kNoChoice，默认与上游相同），`table` 只答 2–63，`table255` 答 2–255、256 起不答，GB10 不答，其他值两次都被拒绝。工具的 Python 推导在两个区间上与头文件逐项比较。GPU 测试 `sinfer_fork_nvfp4_sm120_widths_test` 现在检查 2–128 的每个宽度（覆盖 128 token tile 的每个余数）与 129–255 的 9 个宽度，形状多了 6144×4096；表选的 tile 跑两次并逐位比较，不同就是 `WRONG (second run differs)`。
+
+RTX 5090 上的检查（卡上目录）：
+
+1. T98w-route-bench（与 T98-route-bench 是同一次 `sinfer_nvfp4_route_bench` 运行，宽度加了 96、128、160、192、255）：先过 widths 检查；然后 `python3 -I fork/tools/nvfp4_sm120_table.py from-bench <运行目录>/stdout.txt --write fork/native/include/surogate_fork/nvfp4_sm120_tile_rows.inc` 写出两个区间的实测行（64–255 的行只由 `table255` 读），记下 `SUMMARY_64_255`。`cutlass_128sk` 一格就是全局 128sk 开关的时间。否定：64–255 上 256 tile 在多数格上最快（`best_256_wide` 多于 `best_128_wide`）。
+2. 重新编译 serve，跑 T98w-u64、T98w-u96、T98w-u128（Qwen3-8B NVFP4，128 条 lane，A 不设开关，B 为 `table255`）：生成 tok/s 至少 1.1 倍；TTFT 不变差。否定：不快，或 TTFT 变差。
+3. T98w-u128-vs-128sk（A 为全局 `SUROGATE_SERVE_NVFP4_CUTLASS=128sk`）：生成 tok/s 相差不到 3%；比它慢 5% 以上就否定表在 64–255 上的选择。
+4. T98w-det-u128（A 与 B 都是 `table255`，class identical）：128 路的 greedy 输出两次运行逐位相同。不同时先看分歧处两次的轮宽是否相同（129–255 token 换分解）；轮宽相同仍不同，就是 stream-K 的归约不确定。
 
 ### RTX 5090 上的测量
 
@@ -3278,3 +3312,63 @@ done; done
 ```
 
 确认：ctest 通过；d128-h32-kv8 与 d256-h16-kv2（尾部模型都估计为 0.77 倍）在 2,048 个新 token、无缓存时 kernel 时间至少快 5%（路线图的成功标准），缓存 2,048 的续写块不变慢；贪心输出逐字相同。否定：无缓存时快不到 2%，或续写块变慢超出噪声。
+
+## GDN 融合 prefill 按 value 行分成两条（ledger T144）
+
+ledger T144，开关 `SUROGATE_FORK_SERVE_GDN_FUSED_STRIPS=2`，默认不设（或空、`1`：上游的融合 kernel；其他值在第一次 chunked prefill 时抛出 `std::invalid_argument`，消息里有变量名；每个进程读一次）。5090 极限研究的工作包 P12（想法 S3i-D1，按审查者的修正改成 2 条 × 4 个 warp），是路线图 serve R19 的延伸。
+
+### 依据与核查
+
+上游的一 kernel prefill（`csrc/src/serve/ops/linear_attention/gated_delta_net/chunked/fused.cuh`）一个 CTA 走完一个 value 头的整个 prompt：8 个 warp，warp w 拥有 128 × 128 状态的 value 行 [16w, 16w + 16)，S Qᵀ、S Kᵀ、T X、A delta 与状态更新都只用自己的行；与状态无关的部分（K Kᵀ、Q Kᵀ、T 的三角求解）由 warp 0–3（T）与 warp 4–7（Q Kᵀ）分担。核实成立：`static_assert(kWarps * 16 == kStateDim)`，共享内存 88,576 B，sm_120a 构建里 255 个寄存器（`cuobjdump --dump-resource-usage`，B 构建的 `chunked/fused.cu.o`），所以一个 SM 一个 CTA。9B 有 32 个 value 头：融合路线在 170 个 SM 上只用 32 个，每个 sub-partition 两个 warp。
+
+每个 chunk（64 个 token）、每个头实际执行的运算量（按 fused.cuh 的循环数，`test_gdn_fused_strips.py` 里同样算一遍）：`block_gram<RB>` 只算 j ≤ RB 的块，K Kᵀ 与 Q Kᵀ 各算 16 个 16 × 16 块中的 10 个；T X 与 A delta 只算 j ≤ n，64 个 m16n8 tile 中的 36 个。共享部分约 1.48 M FLOP（K Kᵀ 与 Q Kᵀ 各 0.66 M，求解约 0.17 M，其中 tensor 部分 0.13 M），依赖 S 行的部分约 7.5 M FLOP。
+
+做法：每个 value 头两个 CTA，CTA 2h + s 拥有头 h 的 value 行 [64s, 64s + 64)，4 个 warp。每个 warp 仍是自己的 16 行，依赖 S 的工作量和寄存器占用与上游的一个 warp 相同；共享部分每个 CTA 重算一遍。
+
+按 MMA 指令数比较（bf16 m16n8k16 算一个；tf32 m16n8k8 速率减半、FLOP 也减半，也算一个）。假设通常的 warp 到 sub-partition 的映射（warp % 4），上游的 sub-partition s 上是 warp s 与 s + 4；每个阶段都以 CTA 屏障结束，所以每个阶段由最忙的 sub-partition 决定。上游最忙的是 sub-partition 3（warp 3 的 T 第 3 块连同求解、warp 7 的 Q Kᵀ 第 3 块，加上两份 S Qᵀ/S Kᵀ）：第一阶段 420，第二、三阶段 144 + 128，合计 692。孪生 kernel 每个 sub-partition 一个 warp，最忙的 warp 3：第一阶段 244，后面 72 + 64，合计 380。吞吐受限时最好是上游的 0.55（不计求解里的 tf32 MMA 是 344 对 656，0.52）。
+
+- 如果融合 kernel 受每个 SM 的 tensor 吞吐限制（研究的判断，来自 Spark 上的 169 ns/token/层），chunk 时间最好降到 0.55 倍。一个 warp 一个 sub-partition 藏延迟更差，能保住多少数不出来；下面的估计取 0.55–0.88 倍（0.88 是猜的，不是数出来的）。
+- 如果每个 warp 受自己依赖链的延迟限制，就没有收益：第一阶段最长的 warp 链从上游 warp 3 的 228 个 MMA 增加到孪生 warp 3 的 244 个（+7%；不计求解是 192 对 208，+8%），可能还更慢。所以默认关闭。
+- 4 条 × 2 个 warp 的版本没有做：一个 CTA 只用到 4 个 sub-partition 中的 2 个，上限约 1.2 倍（审查者的修正）。
+
+估计（不是测量，待 RTX 5090 实测）：9B 走融合路线时每 token 少 0.5–1.8 µs（24 个 GDN 层 × 169 ns 的 0.12–0.45），8K 冷 prompt 少 4–15 ms，32K 少 16–60 ms，1K 与续写不到 2 ms。注意 5090 上默认走 staged 路线（上游规则 2 × H_v ≥ SM 数，64 < 170），这个开关只作用于融合路线：先跑 R19 的融合对 staged（`R19-gdn-prefill`），融合更快时这一项才有意义。
+
+### 做法
+
+`fork/native/serve/gdn_fused_strips.cu` 的 `strips_kernel` 是上游 `fused_kernel` 加上下面这些改动，此外不改一个字（`test_gdn_fused_strips.py` 在去掉注释、合并空白之后逐项替换并比较全文）：
+
+- 4 个 warp（128 个线程）；头与条号由 `blockIdx.x` 经 `head_of`、`strip_of` 得出，同一个头的两条相邻，一起启动，Q、K 与门控在 L2 里共用；
+- lane 的 value 行与 V tile 的列加上条的偏移（`value_row0`、`v_column`，在 `surogate_fork/gdn_fused_strips.h`）；
+- Q、K tile 按 128 个线程的步长加载；V tile 只加载本条的 64 列，放在上游整行加载时的位置（另一半不读；下一个 chunk 那块 tile 换成 K 时整块重载）；
+- 第一阶段：每个 warp 先算 Q Kᵀ 的第 3 − w 块（上游 warp 4 + (3 − w) 的工作），再算 S Qᵀ 与 S Kᵀ，再算 T 的第 w 块（上游 warp w 的工作，命名屏障与 scratch 按 warp 号，和上游一样）。这样每个 warp 在求解的第一道屏障之前都做 5 个 16 行的 Gram 块。
+
+其余的设备函数（`tile_off`、`load_gates`、`scan_gates`、`block_gram`、`inverse_role`、`qk_role`、`tf32_a_from_acc`、共享内存布局）是从上游 fused.cuh 逐字复制到 namespace `fz` 里的，不是 include：include fused.cuh 会把 `fused_kernel` 的主机端 stub 定义两次。`test_gdn_fused_strips.py` 把这份副本与上游的原文逐字比较，上游的 `fused_kernel`、这些函数与 `launch_fused` 还按摘要 pin 住：上游改了它们，测试就失败，要手工重新复制，改动不会自动带进来。
+
+挂接（`chunked/launch.cu`）：一行 include；`launch_chunked` 开头 `check_switch()`（解析开关，拒绝错误的值）；融合分支的启动改成 `selected(H_v) ? 孪生 : 上游的 launch_fused`。`selected` 在开关为 2 且 2 × H_v ≤ SM 数（两条在一个 wave 内）时为真；否则（例如 Spark 的 48 个 SM 上 32 个头）仍是上游的 kernel。开关为 2 时，第一次 chunked prefill 由 `check_switch()` 打印一行 `gdn fused strips (ledger T144): SUROGATE_FORK_SERVE_GDN_FUSED_STRIPS=2 acts only on the fused GDN prefill route (...)`（不管走哪条路线，每个进程一次），这样在 5090 默认的 staged 路线上开关不起作用时也看得出来；走融合路线时再打印一行决定：`gdn fused strips (ledger T144): on, 2 CTAs of 4 warps a value head (...)`，或者说明 CTA 数超过 SM 数、仍用上游 kernel。staged 路线不看这个开关，只有第一行。
+
+结果：逐位相同。value 行在任何乘积里都不混合；T 与 Q Kᵀ 由上游的同一组设备函数按同样的顺序算出，每条算出的是同样的位；每个 warp 的 S 相关指令序列与上游 warp 的相同。主机上的 float64 模型（固定顺序，含 chunk 边界上状态的 bf16 舍入与 delta 的 bf16 舍入）分两条与不分得到逐位相同的输出与终态；卡上由 `sinfer_gdn_fused_strips_test` 逐字比较。
+
+内存：没有变化（同样的共享内存，没有工作区）。HBM 读量：两条各读一遍 Q、K 与门控（多半在 L2 中命中），V 只读本条的一半。
+
+### 本机检查
+
+- `fork/patches/tests/native/test_gdn_fused_strips.py`：用主机编译器编译 `gdn_fused_strips.h`，检查每个头的每个状态字恰好属于一个（条，warp，lane，寄存器），每条加载的 V 列恰好是它的 warp 用 ldmatrix 读的列，也就是这些 warp 自己的行；T 与 Q Kᵀ 的块分配是双射、每个 warp 5 个 Gram 块；开关的取值与一个 wave 的规则。孪生 kernel 与上游 kernel 的全文比较、摘要 pin、挂接点、构建与 GPU 条目、ledger、文档与卡上条目。float64 模型：分两条与不分逐位相同；改动一条的状态不影响另一条的行；模型与逐 token 的门控 delta rule 一致（只差 bf16 舍入）；本节的 FLOP 数。
+- sm_120a 编译（nvcc 13.5，`chunked/fused.cu` 的真实编译命令换成本文件，`-Xptxas -warn-spills`；`chunked/launch.cu` 带挂接点也照它的真实命令编译通过）：`strips_kernel` 255 个寄存器、STACK 0、LOCAL 0，ptxas 没有溢出报告（上游的 `fused_kernel` 是 255 个寄存器、STACK 8，有 8 B 的溢出）；共享内存同为 88,576 B（动态），所以一个 SM 一个 CTA。SASS 指令计数（`cuobjdump -sass`）：FFMA 781、FMUL 641、FADD 443、MUFU 177、SHFL 40、BAR 21，与上游 kernel 完全相同，说明 nvcc 对逐元素表达式的收缩与上游一致；HMMA 648 对 776、LDSM 324 对 388，差的正是上游两个分支里各一份的 S Qᵀ/S Kᵀ（128 个 HMMA、64 个 LDSM），孪生 kernel 只有一份。这是编译结果，不是在卡上运行的结果。
+
+### RTX 5090 上的测量
+
+```bash
+make serve-test-build
+# 孪生 kernel 与上游融合 kernel 逐字比较；上游的 GDN 用例在融合路线加开关下再跑一次。
+# 第二个条目失败时，先只设 SUROGATE_SERVE_GDN_PREFILL=fused 跑 sinfer_gated_delta_net_test：那时是上游融合路线自己的问题。
+cd csrc/build-serve && ctest -R '^sinfer_(gdn_fused_strips|gated_delta_net_fused_strips_on)_test$' --output-on-failure && cd -
+# kernel 时间：同一构建，两侧都走融合路线，只换开关；先看 R19 的融合对 staged（去掉第一个变量）。
+for h in 16 32 48; do for s in 1 2; do
+  SUROGATE_SERVE_GDN_PREFILL=fused SUROGATE_FORK_SERVE_GDN_FUSED_STRIPS=$s \
+    csrc/build-serve/serve_bench/sinfer_gated_delta_net_bench --chunked-only --qk-heads 16 --value-heads $h \
+    --tokens 4096 --csv > gdn_h${h}_s$s.csv
+done; done
+# 端到端：Qwen3.5-9B 8K 与 32K 冷 prompt 的 TTFT，贪心输出逐字相同（card T144-ttft-p8192、T144-ttft-p32768）。
+```
+
+确认：两个 ctest 条目通过；h32 在 4,096 个 token 时 B 至少快 15%，h16 与 h48 不变慢；9B 的 TTFT 下降。否定：快不到 5%，或任何一个头数变慢超出噪声（每个 sub-partition 一个 warp 藏不住延迟），开关保持关闭；ctest 的逐字比较不通过时孪生 kernel 有缺陷。卡上实验见 `fork/card/experiments.toml` 的 `T144-bench-h*` 与 `T144-ttft-p*`。

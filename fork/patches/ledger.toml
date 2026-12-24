@@ -2551,9 +2551,9 @@ conflict_history = []
 
 [[topic]]
 id = "T98"
-title = "serve: SM 12.0 tile table for generic NVFP4 weights at 2-63 tokens (SUROGATE_SERVE_NVFP4_SM120_RULE)"
-commits = ["9fca5acc"]
-switch = "SUROGATE_SERVE_NVFP4_SM120_RULE=table (default rows: upstream's rule, unchanged; unset or any other value is rows; read once per process). On an SM 12.0 card (GB10 keeps gb10_tile) with SUROGATE_SERVE_NVFP4_CUTLASS unset, a W4A4 GEMM of 2-63 tokens takes the table's tile: a measured row (fork/tools/nvfp4_sm120_table.py, on 170 SMs only) or the derivation (128sk where CUTLASS's stream-K heuristic splits the 128-row tiles of a weight of >= 4096 rows that fill less than 85% of their waves, else 128swap; narrower weights keep cuBLASLt); 1 token and >= 64 tokens keep the rows rule. SUROGATE_SERVE_NVFP4_CUTLASS=<tile>|off|rows overrides the table. Results differ from rows (other tile, other accumulation order; stream-K tiles split K). With the table on, nvfp4_cublaslt_prewarm also allocates the capture thread's 64 MiB stream-K workspace"
+title = "serve: SM 12.0 tile table for generic NVFP4 weights at 2-63 tokens, or 2-255 with table255 (SUROGATE_SERVE_NVFP4_SM120_RULE)"
+commits = ["9fca5acc", "5f891976"]
+switch = "SUROGATE_SERVE_NVFP4_SM120_RULE=table|table255 (default rows: upstream's rule, unchanged; unset, empty and rows are the rows rule and never query the device; any other value is refused with std::invalid_argument from nvfp4_cublaslt_prewarm or the first NVFP4 GEMM; read once per process). table255 answers 2-255 tokens with the same derivation (ctas counts ceil(tokens / token tile) token tiles from 129 tokens), >= 256 tokens keep the rows rule; table keeps 2-63. On an SM 12.0 card (GB10 keeps gb10_tile) with SUROGATE_SERVE_NVFP4_CUTLASS unset, a W4A4 GEMM of 2-63 tokens takes the table's tile: a measured row (fork/tools/nvfp4_sm120_table.py, on 170 SMs only) or the derivation (128sk where CUTLASS's stream-K heuristic splits the 128-row tiles of a weight of >= 4096 rows that fill less than 85% of their waves, else 128swap; narrower weights keep cuBLASLt); 1 token and >= 64 tokens keep the rows rule. SUROGATE_SERVE_NVFP4_CUTLASS=<tile>|off|rows overrides the table. Results differ from rows (other tile, other accumulation order; stream-K tiles split K). With the table on, nvfp4_cublaslt_prewarm also allocates the capture thread's 64 MiB stream-K workspace"
 # Roadmap serve R4. nvfp4_cutlass_tile_for (nvfp4_cublaslt.cpp) keeps upstream's order: an explicit
 # SUROGATE_SERVE_NVFP4_CUTLASS tile, `rows` and `off` first, then GB10's rule, then the fork's table
 # (surogate_fork/nvfp4_sm120_tile_rule_device.h: switch, compute capability and SM count read once), then the rows
@@ -2570,6 +2570,12 @@ switch = "SUROGATE_SERVE_NVFP4_SM120_RULE=table (default rows: upstream's rule, 
 # its own launch<true, ...> instantiations) on a random BF16 residual drawn on the output's scale (plus or minus the
 # store reference's largest |W x|, so a dropped, doubled or misplaced C errs by about the output's size). Compiled here: nvfp4_cublaslt.cpp (g++ 13) and w4fp4_cutlass_gemm.cu
 # (nvcc 13.5, sm_120a); speed GPU-unverified.
+# Extended (package P02, the 8B at 64-255 decode lanes): table255 widens the band to 2-255 for the upstream rows
+# rule's 256 tile on 32-192 CTAs; ctas() counts token tiles; the tool fills 2-63 and 64-255 rows separately; the
+# device glue refuses unknown values (host probe nvfp4_sm120_tile_rule_device_check.cpp against a CUDA stand-in);
+# the GPU width test covers 2..128 and nine widths of 129..255 and runs the table's tile twice bit for bit. The only
+# upstream change is the comment in nvfp4_cutlass_tile_for. Compiled here: nvfp4_cublaslt.cpp and the width test
+# (g++ 13, the real compile commands); speed and determinism GPU-unverified.
 files = [
     "csrc/src/serve/ops/linear/nvfp4/nvfp4_cublaslt.cpp",
     "csrc/src/serve/ops/linear/w8a8/w4fp4_cutlass_gemm.h",
@@ -2580,6 +2586,8 @@ fork_files = [
     "fork/native/include/surogate_fork/nvfp4_sm120_tile_rule_device.h",
     "fork/native/include/surogate_fork/nvfp4_sm120_tile_rows.inc",
     "fork/native/tests/host/nvfp4_sm120_tile_rule_check.cpp",
+    "fork/native/tests/host/nvfp4_sm120_tile_rule_device_check.cpp",
+    "fork/native/tests/host/nvfp4_sm120_cuda_stub/cuda_runtime.h",
     "fork/tools/nvfp4_sm120_table.py",
     "fork/patches/tests/native/test_nvfp4_sm120_table.py",
     "fork/patches/tests/native/nvfp4_table_fixtures/route_bench.txt",
@@ -2588,6 +2596,7 @@ fork_files = [
 tests = [
     "fork/patches/tests/native/test_nvfp4_sm120_table.py",
     "fork/native/tests/host/nvfp4_sm120_tile_rule_check.cpp",
+    "fork/native/tests/host/nvfp4_sm120_tile_rule_device_check.cpp",
     "fork/native/tests/test-fork-nvfp4-sm120-widths.cpp",
 ]
 conflict_history = []
@@ -3745,4 +3754,44 @@ fork_files = [
     "fork/patches/tests/native/test_prompt_tile_order.py",
 ]
 tests = ["fork/patches/tests/native/test_prompt_tile_order.py"]
+conflict_history = []
+
+[[topic]]
+id = "T144"
+title = "serve: the fused Gated DeltaNet prefill split over two value-row strips a head"
+commits = ["deff8428"]
+switch = "SUROGATE_FORK_SERVE_GDN_FUSED_STRIPS=2 (default unset, empty or 1: upstream's fused kernel; any other value throws std::invalid_argument naming the variable at the first chunked prefill; read once per process): wherever the fused route runs (SUROGATE_SERVE_GDN_PREFILL=fused, or upstream's auto rule 2 H_v >= SMs) and 2 H_v <= SMs, chunked/launch.cu launches strips_kernel (fork/native/serve/gdn_fused_strips.cu): 2 CTAs of 4 warps a value head, each owning 64 value rows and recomputing the chunk's T and Q K^T; otherwise upstream's kernel; the staged route ignores the switch (a scope line once per process at 2 says so); one decision line on the fused route; outputs and end state bit-identical to upstream's fused kernel by construction (value rows never mix, T and Q K^T from upstream's device functions, copied verbatim); off until measured, because one warp a sub-partition may hide latency worse than two"
+# Package P12 of the 5090 limit study (idea S3i-D1 with the reviewers' correction: 2 strips x 4 warps, not 4 x 2;
+# 4 x 2 reaches only 2 of 4 sub-partitions a SM and is capped near 1.2x). Extends serve roadmap R19, whose
+# fused-vs-staged A/B (card R19-gdn-prefill) comes first: on a 5090 the default is the staged route (2 x 32 < 170).
+# Upstream's kernel runs 32 CTAs for the 9B's 32 value heads, two warps on each sub-partition; per chunk and head, as
+# executed (block_gram's causal 10 of 16 blocks, T X and A delta's 36 of 64 tiles), about 1.48 MFLOP are shared
+# (K K^T, Q K^T, the solve) and 7.5 MFLOP depend on S rows. The twin gives every warp its 16 rows (same S-dependent
+# work and register footprint) plus five Gram blocks. In MMA slots on the busiest sub-partition (warps s and s + 4
+# under warp % 4; each phase ends at a CTA barrier): 380 against upstream's 692, at best 0.55 of the chunk time if
+# the kernel is throughput-bound (0.52 without the solve's tf32 MMAs); if a warp is latency-bound on its own chain the
+# twin is no faster (the longest phase-1 chain grows from 228 to 244 MMAs, +7%) and can be slower. Estimate (not
+# measured; 0.55-0.88 of 24 x 169 ns): -0.5 to -1.8 us a token on the 9B with fused selected, 4-15 ms at 8k cold,
+# 16-60 ms at 32k.
+# strips_kernel is fused_kernel with a listed set of substitutions (test_gdn_fused_strips.py compares the bodies);
+# its helpers are copied verbatim from fused.cuh (pinned by digest); fused_kernel, the helpers and launch_fused are
+# pinned by digest.
+# Hooks: one include, check_switch() at the top of launch_chunked (at 2 it prints a scope line once, so the switch is
+# not silent on the staged route), and the fused branch's launch through selected().
+# Compiled for sm_120a (nvcc 13.5, the real flags of chunked/fused.cu): 255 registers, STACK 0, no spills (upstream's
+# fused_kernel: 255, STACK 8, an 8 B spill); FFMA/FMUL/FADD/MUFU counts equal upstream's kernel; 128 fewer HMMA (one
+# copy of the state products where upstream has one in each warp-role branch). The twin copies fused.cuh's helpers
+# instead of including it: fused_kernel is a non-inline __global__ whose host stub would be defined twice.
+# GPU test fork/native/tests/test-fork-gdn-fused-strips.cpp (bit comparison with upstream's kernel) and upstream's
+# sinfer_gated_delta_net_test once more with the fused route and the switch.
+files = ["csrc/src/serve/ops/linear_attention/gated_delta_net/chunked/launch.cu"]
+fork_files = [
+    "fork/native/include/surogate_fork/gdn_fused_strips.h",
+    "fork/native/include/surogate_fork/gdn_fused_strips_launch.h",
+    "fork/native/serve/gdn_fused_strips.cu",
+    "fork/native/tests/test-fork-gdn-fused-strips.cpp",
+    "fork/native/cmake/fork_native.cmake",   # _surogate_fork_attach_serve: the sinfer_ops source, the GPU test and two ctest entries (shared with T127-T129 and the topics listed at T16)
+    "fork/patches/tests/native/test_gdn_fused_strips.py",
+]
+tests = ["fork/patches/tests/native/test_gdn_fused_strips.py"]
 conflict_history = []

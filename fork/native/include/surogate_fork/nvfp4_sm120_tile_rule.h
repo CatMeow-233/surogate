@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // T98 (roadmap serve R4): the CUTLASS tile a generic NVFP4 W4A4 GEMM takes at 2 to 63 tokens on an SM 12.0 card
-// (the RTX 5090) when SUROGATE_SERVE_NVFP4_SM120_RULE=table. Pure host code, shared by nvfp4_cutlass_tile_for
+// (the RTX 5090) when SUROGATE_SERVE_NVFP4_SM120_RULE=table, at 2 to 255 tokens when it is table255. Pure host code, shared by nvfp4_cutlass_tile_for
 // (csrc/src/serve/ops/linear/nvfp4/nvfp4_cublaslt.cpp, through surogate_fork/nvfp4_sm120_tile_rule_device.h), the
 // host check (fork/native/tests/host/nvfp4_sm120_tile_rule_check.cpp) and fork/tools/nvfp4_sm120_table.py, which
 // implements the same derivation in Python and turns one sinfer_nvfp4_route_bench run into measured rows.
@@ -27,6 +27,14 @@
 // A measured row (rows, k, token band) from fork/tools/nvfp4_sm120_table.py overrides the derivation on a card of
 // kTableSmCount SMs; the rows are in surogate_fork/nvfp4_sm120_tile_rows.inc, empty until the owner's run.
 // SUROGATE_SERVE_NVFP4_CUTLASS=<tile>|off|rows still overrides everything (nvfp4_cutlass_tile_for reads it first).
+//
+// table255 (T98 extended, the 8B at 64-255 decode lanes) answers 2..255 tokens with the same derivation. From 128
+// tokens a tile has ceil(tokens / token tile) token tiles (128 for every tile but 256 and 256sk, whose token tile
+// is 256), so ctas() counts them: at 128 tokens the derivation is the one below 128, at 129-255 the 128-row tiles
+// double (a 6144-row weight: 96 tiles, more than half a wave, so data-parallel 128swap instead of 128sk). The rows
+// rule's 256 tile on 32-192 CTAs computes 256 token rows per k-block for at most 255 real ones; the 128 tiles run
+// the same or more CTAs with half its MMA per k-block below 129 tokens and the same total MMA above, on twice the
+// CTAs. 256 tokens and more (prompt rounds) keep the rows rule as measured. `table` keeps its 2..63 band unchanged.
 
 #pragma once
 
@@ -39,12 +47,21 @@ inline constexpr const char* kSwitch = "SUROGATE_SERVE_NVFP4_SM120_RULE";
 
 enum class Rule : int {
     Rows = 0,
-    Table = 1
+    Table = 1,     // 2..63 tokens
+    Table255 = 2,  // 2..255 tokens
+    Invalid = 3,   // refused by the device glue
 };
 
-/// Exactly "table" turns the table on; unset, "rows" and any other value keep upstream's rows rule.
+/// Unset, empty and "rows" keep upstream's rows rule; exactly "table" or "table255" turn the table on; any other
+/// value is Invalid (the device glue refuses it at its first read).
 inline Rule parse_rule(const char* raw) noexcept {
-    return raw != nullptr && std::strcmp(raw, "table") == 0 ? Rule::Table : Rule::Rows;
+    if (raw == nullptr || *raw == '\0' || std::strcmp(raw, "rows") == 0) {
+        return Rule::Rows;
+    }
+    if (std::strcmp(raw, "table") == 0) {
+        return Rule::Table;
+    }
+    return std::strcmp(raw, "table255") == 0 ? Rule::Table255 : Rule::Invalid;
 }
 
 /// nvfp4_cutlass_gemm's tile indices (SUROGATE_SERVE_NVFP4_CUTLASS spells them 128, 256, 256sk, 128sk, 256swap,
@@ -63,7 +80,8 @@ enum Tile : int {
 inline constexpr int kNoChoice = -100;
 
 inline constexpr std::int32_t kMinTokens = 2;   // one token: T46's GEMV or upstream's route, never the table
-inline constexpr std::int32_t kMaxTokens = 63;  // 64 and more: prompt rounds, the rows rule as measured
+inline constexpr std::int32_t kMaxTokens = 63;  // `table`: 64 and more keep the rows rule as measured
+inline constexpr std::int32_t kMaxTokensWide = 255;  // `table255`: 256 and more (prompt rounds) keep the rows rule
 inline constexpr std::int32_t kRowsRuleMinRows = 4096;
 inline constexpr std::int64_t kTableSmCount = 170;  // the card the measured rows come from (RTX 5090)
 inline constexpr double kDataParallelMinBusy = 0.85;
@@ -93,9 +111,17 @@ constexpr std::int64_t ceil_div(std::int64_t a, std::int64_t b) {
     return (a + b - 1) / b;
 }
 
-/// CTAs (output tiles) of `tile` below 128 tokens.
-constexpr std::int64_t ctas(int tile, std::int64_t rows) {
-    return tile == k256swap ? ceil_div(rows, 2 * kTileRows) : ceil_div(rows, kTileRows);
+/// The last token count `rule` answers; 0 (nothing) for Rows and Invalid.
+constexpr std::int32_t max_tokens(Rule rule) {
+    return rule == Rule::Table ? kMaxTokens : rule == Rule::Table255 ? kMaxTokensWide : 0;
+}
+
+/// CTAs (output tiles) of `tile` at `tokens` tokens: the weight's row tiles (256 rows for 256swap, else 128) times
+/// the token tiles (256 tokens for 256 and 256sk, else 128); below 129 tokens every tile has one token tile.
+constexpr std::int64_t ctas(int tile, std::int64_t rows, std::int64_t tokens) {
+    const std::int64_t row_tiles = tile == k256swap ? ceil_div(rows, 2 * kTileRows) : ceil_div(rows, kTileRows);
+    const std::int64_t token_tile = tile == k256 || tile == k256sk ? 2 * kTileRows : kTileRows;
+    return row_tiles * ceil_div(tokens > 0 ? tokens : 1, token_tile);
 }
 
 /// Whether CUTLASS's stream-K scheduler with its default heuristic decomposition (v4.6.1 get_num_sk_tiles and
@@ -127,12 +153,17 @@ constexpr double busy(std::int64_t tiles, std::int64_t sm_count) {
                : static_cast<double>(tiles) / static_cast<double>(ceil_div(tiles, sm_count) * sm_count);
 }
 
-/// The derivation above, for 2..63 tokens; kNoChoice where the rows rule does not take the 256 tile.
-constexpr int derived_tile(std::int64_t rows, std::int64_t k, std::int64_t tokens, std::int64_t sm_count) {
-    if (tokens < kMinTokens || tokens > kMaxTokens || rows < kRowsRuleMinRows || sm_count <= 0) {
+/// The derivation above, for 2..last tokens (kMaxTokens for `table`, kMaxTokensWide for `table255`); kNoChoice
+/// outside that band and where the rows rule does not take the 256 tile.
+constexpr int derived_tile(std::int64_t rows,
+                           std::int64_t k,
+                           std::int64_t tokens,
+                           std::int64_t sm_count,
+                           std::int64_t last = kMaxTokens) {
+    if (tokens < kMinTokens || tokens > last || last > kMaxTokensWide || rows < kRowsRuleMinRows || sm_count <= 0) {
         return kNoChoice;
     }
-    const std::int64_t tiles = ctas(k128swap, rows);
+    const std::int64_t tiles = ctas(k128swap, rows, tokens);
     if (busy(tiles, sm_count) >= kDataParallelMinBusy) {
         return k128swap;
     }
@@ -153,9 +184,13 @@ constexpr int measured_tile(std::int64_t rows, std::int64_t k, std::int64_t toke
 }
 
 /// The table: measured rows on the card they were measured on, the derivation elsewhere and for shapes without a
-/// row; kNoChoice outside 2..63 tokens.
-constexpr int table_tile(std::int64_t rows, std::int64_t k, std::int64_t tokens, std::int64_t sm_count) {
-    if (tokens < kMinTokens || tokens > kMaxTokens) {
+/// row; kNoChoice outside 2..last tokens (kMaxTokens for `table`, kMaxTokensWide for `table255`).
+constexpr int table_tile(std::int64_t rows,
+                         std::int64_t k,
+                         std::int64_t tokens,
+                         std::int64_t sm_count,
+                         std::int64_t last = kMaxTokens) {
+    if (tokens < kMinTokens || tokens > last || last > kMaxTokensWide) {
         return kNoChoice;
     }
     if (sm_count == kTableSmCount) {
@@ -163,7 +198,7 @@ constexpr int table_tile(std::int64_t rows, std::int64_t k, std::int64_t tokens,
             return tile;
         }
     }
-    return derived_tile(rows, k, tokens, sm_count);
+    return derived_tile(rows, k, tokens, sm_count, last);
 }
 
 }  // namespace surogate_fork::nvfp4_sm120
