@@ -906,6 +906,16 @@ def test_the_warning_never_recommends_a_planner_that_would_not_run():
         assert warned != bool(cpu_reasons), env
 
 
+def test_the_warning_survives_an_explicit_document_cap():
+    # the T100 document-cap blocker belongs to blockers() alone; the warning once carried a copy that raised NameError
+    cfg = config(cpu_training=True, gradient_accumulation_steps=2, use_cuda_graphs=True, sample_packing=True)
+    cfg.runtime_config.doc_masking = True
+    trainer = SimpleNamespace(get_gpu_info=lambda: [SimpleNamespace(mem_free=20 * GIB, mem_total=CARD)])
+    env = {"SUROGATE_OUTER_CAPTURE_MAX_DOCS": "8"}
+    assert mba.warn_cpu_training_accumulation(SimpleNamespace(config=cfg, trainer=trainer), Log(), env=env)
+    assert any("SUROGATE_OUTER_CAPTURE_MAX_DOCS" in r for r in mba.blockers(cfg, env))
+
+
 def test_the_warning_never_stops_training():
     def broken():
         raise RuntimeError("no GPU info")

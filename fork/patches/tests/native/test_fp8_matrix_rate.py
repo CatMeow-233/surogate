@@ -292,15 +292,16 @@ def test_the_launchers_check_the_loaded_image_first():
     dense = collapse((NATIVE / "src/fp8_bs_gemm.cu").read_text(encoding="utf-8"))
     assert '#include "surogate_fork/fp8_bs_arch.cuh"' in dense
     body = dense[dense.index("bool runnable_on_current_device() {") :]
-    assert ('return kernel::device_is_sm12x(device) && arch::loaded_image_has_kernels(device, "[fp8 gemm] '
-            'SUROGATE_FORK_FP8_GEMM=cutlass_bs", "cuBLASLt");') in body
+    assert ('return arch::device_is_sm12x(device, "[fp8 gemm] SUROGATE_FORK_FP8_GEMM=cutlass_bs", "cuBLASLt") && '
+            'arch::loaded_image_has_kernels(device, "[fp8 gemm] SUROGATE_FORK_FP8_GEMM=cutlass_bs", "cuBLASLt");') in body
     gemm = dense[dense.index("bool gemm(const Problem& problem,") :]
     assert gemm.index("if (!runnable_on_current_device()) {") < gemm.index("kernel::DenseGemm<")
     dispatch = collapse((NATIVE / "src/fp8_bs_dispatch.cpp").read_text(encoding="utf-8"))
     assert dispatch.index("if (!runnable_on_current_device()) {") < dispatch.index("const bool ran = gemm(")
     moe = collapse((NATIVE / "src/moe_fp8_bs_gemm.cu").read_text(encoding="utf-8"))
     assert '#include "surogate_fork/fp8_bs_arch.cuh"' in moe
-    assert ('return major == 12 && fp8_bs::arch::loaded_image_has_kernels(device, "[moe fp8] '
+    assert ('return fp8_bs::arch::device_is_sm12x(device, "[moe fp8] SUROGATE_FORK_MOE_EXPERT_GEMM=fp8_bs", '
+            '"BF16 experts") && fp8_bs::arch::loaded_image_has_kernels(device, "[moe fp8] '
             'SUROGATE_FORK_MOE_EXPERT_GEMM=fp8_bs", "BF16 experts");') in moe
     scratch = moe[moe.index("std::size_t grouped_scratch_bytes(int num_experts) {") :]
     assert scratch.index("if (!runnable_on(device)) { return 0;") < scratch.index("grouped_workspace_bytes(")
@@ -330,6 +331,12 @@ def test_the_image_answer_is_said_once_and_only_a_definite_one_is_kept():
         text = collapse((NATIVE / src).read_text(encoding="utf-8"))
         assert '"built"' not in text, src
         assert f"{flag} ? \"where the device's image has it: the first" in text, src
+    # a device that is not 12.x never reaches the image query; the line the start-up line points to comes from here
+    sm = arch[arch.index("bool device_is_sm12x(int device, const char* what, const char* fallback) {"):]
+    sm = sm[:sm.index("bool loaded_image_has_kernels(")]
+    assert "not 12.x; %s stays for this process" in sm and "const bool ok = major == 12;" in sm
+    assert sm.index("if (!ok) {") < sm.index("known.emplace(device, ok);")
+    assert "known.emplace" not in sm[sm.index("if (e != cudaSuccess) {"):sm.index("const bool ok = major == 12;")]
 
 
 _MARKER_TERMS = {

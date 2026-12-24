@@ -18,7 +18,7 @@
 //      partial sum (the grid is absolute, so small elements of a row with large |K| outliers are coarser)
 //   6. special rows: dO = 0, NaN/Inf in dO, K or V, NaN in Q, bounds beyond 2^156
 //   7. long documents (measured, not a pass/fail check; the test reads the lines): the mean error against fp64 of
-//      the last rows of 16k-64k-token documents with diffuse heads and two K channels 20x the others (RoPE/bias
+//      the last rows of 4k-64k-token documents (head dims 128 and 256) with diffuse heads and two K channels 20x the others (RoPE/bias
 //      channels of Qwen-style K), at the kernel's kBlockN for the head dim (64 for 128, 32 for 256). The grid
 //      step follows max|K| over the whole document and all head dims, not the row's dQ, so its rounding over
 //      C = L / kBlockN adds becomes the larger error there (ratio to the in-order fp32 sum several times 1)
@@ -432,6 +432,7 @@ static void long_document(int L, int D, int bn, float kout, int rows) {
     const float scale = 1.0f / std::sqrt(static_cast<float>(D));
     double err_int = 0.0, err_f32 = 0.0, mag = 0.0;
     long elems = 0;
+    std::int64_t acc_max = 0;  // the largest |int sum| of the row (int64 here; the kernel keeps int32)
     for (int r = 0; r < rows; ++r) {
         const int i = L - 1 - r * 37;
         const int blocks = (i + 1 + bn - 1) / bn;
@@ -496,6 +497,7 @@ static void long_document(int L, int D, int bn, float kout, int rows) {
         }
         for (int d = 0; d < D; ++d) {
             const std::size_t u = static_cast<std::size_t>(d);
+            acc_max = std::max(acc_max, acc[u] < 0 ? -acc[u] : acc[u]);
             const float vi = bf16_round(fi::convert_value(static_cast<std::int32_t>(acc[u]), fi::inverse_scale(sc), scale));
             const float vf = bf16_round(f32[u] * scale);
             const double exact = ref[u] * scale;
@@ -506,9 +508,9 @@ static void long_document(int L, int D, int bn, float kout, int rows) {
         }
     }
     std::printf("long document L=%d D=%d kBlockN=%d K channels x%.0f: mean |dQ - oracle| intgrid %.4g, fp32 in order "
-                "%.4g (ratio %.2f); %.2f%% and %.2f%% of mean |dQ|\n",
+                "%.4g (ratio %.2f); %.2f%% and %.2f%% of mean |dQ|; largest |int sum| %.4g of 2^31\n",
                 L, D, bn, kout, err_int / elems, err_f32 / elems, err_int / err_f32, 100.0 * err_int / mag,
-                100.0 * err_f32 / mag);
+                100.0 * err_f32 / mag, static_cast<double>(acc_max) / 2147483648.0);
 }
 
 int main() {
@@ -569,7 +571,10 @@ int main() {
     long_document(4096, 128, 64, 20.0f, 4);
     long_document(16384, 128, 64, 20.0f, 4);
     long_document(32768, 128, 64, 20.0f, 4);
+    long_document(65536, 128, 64, 20.0f, 4);
     long_document(32768, 128, 64, 1.0f, 4);
+    long_document(16384, 256, 32, 20.0f, 4);
+    long_document(32768, 256, 32, 20.0f, 4);
     long_document(65536, 256, 32, 20.0f, 4);
     std::printf("%s (%d failures)\n", g_fail ? "FAILED" : "ALL CHECKS PASSED", g_fail);
     return g_fail ? 1 : 0;

@@ -85,13 +85,23 @@ def test_host_check_against_fp64_oracle(tmp_path):
     assert mean and float(mean.group(1)) <= 1.01, out
     # Section 7: on long documents with diffuse heads and K outlier channels the grid's rounding is the larger error,
     # growing with the length (the numbers fork/docs/performance.md quotes for T115; host emulation, not a GPU run)
-    long = {(int(m.group(1)), int(m.group(2)), float(m.group(3))): float(m.group(4)) for m in re.finditer(
-        r"long document L=(\d+) D=(\d+) kBlockN=\d+ K channels x(\d+): .*\(ratio ([0-9.]+)\)", out)}
-    assert len(long) == 5, out
+    # and with the head dim at the same length (hdim 256 runs kBlockN 32, twice the adds of hdim 128).
+    lines = list(re.finditer(r"long document L=(\d+) D=(\d+) kBlockN=\d+ K channels x(\d+): .*\(ratio ([0-9.]+)\)"
+                             r".*; largest \|int sum\| (\S+) of 2\^31", out))
+    long = {(int(m.group(1)), int(m.group(2)), float(m.group(3))): float(m.group(4)) for m in lines}
+    assert len(long) == 8, out
     assert long[(4096, 128, 20.0)] < 1.3 and long[(32768, 128, 1.0)] < 1.3, long
     assert 1.2 < long[(16384, 128, 20.0)] < 2.0, long
     assert 2.5 < long[(32768, 128, 20.0)] < 5.0, long
+    assert 5.0 < long[(65536, 128, 20.0)] < 12.0, long
+    assert 3.0 < long[(16384, 256, 20.0)] < 6.0, long
+    assert 5.0 < long[(32768, 256, 20.0)] < 11.0, long
     assert 10.0 < long[(65536, 256, 20.0)] < 30.0, long
+    for (length, hdim, _), ratio in long.items():  # at one length the larger head dim is the larger error
+        if hdim == 256:
+            assert ratio > long[(length, 128, 20.0)], long
+    # the int32 accumulator stays far from overflow (the measured largest |int sum| as a fraction of 2^31)
+    assert max(float(m.group(5)) for m in lines) < 1e-3, out
 
 
 def test_host_check_catches_a_planted_grid_error(tmp_path):

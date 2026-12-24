@@ -2448,8 +2448,8 @@ switch = "SUROGATE_FORK_COLOCATE_CONCURRENCY=auto (default unset: upstream's inf
 # are priced on their own since a review found they took most of the 4 GiB reserve. A guess until the 5090 check. Not done: stopping surplus issue at the batch end (R6 second
 # half), FP8 KV (R17). The FP8 term is unreachable today: validate_configs, the first statement of grpo_native_colocate,
 # refuses every recipe but bf16 before lanes are sized; the code and its tests stay for when upstream lifts that.
-# T117 (SUROGATE_FORK_KEEP_ATTENTION) and T130 (SUROGATE_FORK_KEEP_GEMM) are turned off on the serve path before the
-# trainer is built (see T117 and T130).
+# T117 (SUROGATE_FORK_KEEP_ATTENTION) and T130 (SUROGATE_FORK_KEEP_GEMM) are turned off on both execution paths
+# before the trainer is built (see T117 and T130).
 files = ["surogate/grpo/native_colocate.py"]
 fork_files = [
     "surogate/_fork/colocate_concurrency.py",
@@ -3201,7 +3201,7 @@ conflict_history = [
 id = "T115"
 title = "deterministic FA2 varlen backward: order-free int32 dQ accumulation on the full grid (flash_varlen_intgrid)"
 commits = ["a8c915b6"]
-switch = "SUROGATE_FORK_FLASH_DQ_INTGRID=1|auto (default unset, read once per process): 1 = every deterministic flash-varlen backward runs the new backend, auto = only where the split path is scratch-bound (flash_varlen_max_dq_splits < 4: long rows); dQ results differ from the split path (another summation, partials rounded to a per-row 2^-e grid; error bound in flash_intgrid_arith.h): within tolerance on short documents, but the grid step is absolute, so on long documents with diffuse heads and K outlier channels the dQ error is several times the split path's (host emulation, mean |dQ - fp64| over the in-order fp32 sum: 1.5x at 16k tokens / hdim 128, 3.5x at 32k, 17.9x at 64k / hdim 256); dQ is the same bits across runs, packings, grids and SM counts; dK/dV are expected to equal the split path's bits (same code; not run on a GPU); SUROGATE_FLASH_ATTN_VARLEN_BWD_NONDETERMINISTIC=1 wins (the backend takes deterministic calls only); off by default until measured"
+switch = "SUROGATE_FORK_FLASH_DQ_INTGRID=1|auto (default unset, read once per process): 1 = every deterministic flash-varlen backward runs the new backend, auto = only where the split path is scratch-bound (flash_varlen_max_dq_splits < 4: long rows); dQ results differ from the split path (another summation, partials rounded to a per-row 2^-e grid; error bound in flash_intgrid_arith.h): within tolerance on short documents, but the grid step is absolute, so on long documents with diffuse heads and K outlier channels the dQ error is several times the split path's (host emulation, mean |dQ - fp64| over the in-order fp32 sum: 1.5x at 16k tokens, 3.5x at 32k, 8.3x at 64k with hdim 128; 4.3x at 16k, 7.7x at 32k, 17.9x at 64k with hdim 256); dQ is the same bits across runs, packings, grids and SM counts; dK/dV are expected to equal the split path's bits (same code; not run on a GPU); SUROGATE_FLASH_ATTN_VARLEN_BWD_NONDETERMINISTIC=1 wins (the backend takes deterministic calls only); off by default until measured"
 # train-native #5, python-rl R24. Upstream's deterministic backward gives each of S splits a full fp32 dQ copy and
 # sums them in order; S = clamp(ceil(170 / (rows x Hq)), 1, min(4, 512 MiB / stride)) is 1 for long rows (32k tokens,
 # 16 heads: stride 269 MB), so a packed 24k+8k row runs 1 x 2 x 16 = 32 thread blocks on 170 SMs (16 once the 8k
@@ -3339,7 +3339,7 @@ conflict_history = []
 id = "T110"
 title = "per-tensor FP8 matmuls on the sm_120 block-scaled instruction with unit scales"
 commits = ["8f00c90f"]
-switch = "SUROGATE_FORK_FP8_GEMM=cublaslt|cutlass_bs (default cublaslt, also unset or empty: upstream's cuBLASLt path unchanged; any other value warns once and keeps cuBLASLt); read once per process; SUROGATE_FORK_FP8_GEMM_TRACE=1 prints each shape it ran and each fallback reason once; whether the device's image has the sm_120 kernels is printed once per device without TRACE; within tolerance of cuBLASLt (another tile shape and K order, the same per-tensor scale arithmetic), not bit-identical, hence off"
+switch = "SUROGATE_FORK_FP8_GEMM=cublaslt|cutlass_bs (default cublaslt, also unset or empty: upstream's cuBLASLt path unchanged; any other value warns once and keeps cuBLASLt); read once per process; SUROGATE_FORK_FP8_GEMM_TRACE=1 prints each shape it ran and each fallback reason once; whether the device is 12.x and its image has the sm_120 kernels is printed once per device without TRACE; within tolerance of cuBLASLt (another tile shape and K order, the same per-tensor scale arithmetic), not bit-identical, hence off"
 # train-native #13. matmul(Tensor&, ..., bool accumulate) in kernels.cpp is where every FP8 x FP8 call of
 # fp8_hybrid_recipe.cpp lands (forward E4M3 x E4M3 -> BF16, input gradient and weight gradient E4M3 x E5M2 -> BF16,
 # accumulating), all TN with scalar scale pointers. One hook before the dtype chain: surogate_fork::fp8_bs::
@@ -3367,7 +3367,9 @@ switch = "SUROGATE_FORK_FP8_GEMM=cublaslt|cutlass_bs (default cublaslt, also uns
 # TRACE. It also kept any failed query as 'no image' for the process, so an out-of-memory error while a T93/T100 probe
 # trainer near the margin loaded the module lazily turned the kernel off for the real run; only a definite answer is
 # kept now (a successful query, or an error that means no loadable image: invalid device function, no kernel image,
-# invalid or unsupported PTX, ...), any other failure is said once and asked again at the next call.
+# invalid or unsupported PTX, ...), any other failure is said once and asked again at the next call. A device that is
+# not 12.x never reached that query and printed nothing; arch::device_is_sm12x (fp8_bs_arch.cuh, also used by T112's
+# runnable_on) now says "device N is sm_XY, not 12.x; cuBLASLt stays for this process" once per device.
 files = ["csrc/src/kernels/kernels.cpp"]
 fork_files = [
     "fork/native/include/surogate_fork/fp8_unit_scale_mma.cuh",
@@ -4075,12 +4077,14 @@ switch = "SUROGATE_FORK_KEEP_GEMM=1|on (default unset, 0 or off: upstream; read 
 # RunFacts keep off prints one "off in this run: <reason>" line at its first training forward and creates no Store
 # at a record point: its captured forwards (the full-forward graph under an FP8/FP4 recipe) poison nothing and do
 # not print the "ran inside a CUDA graph capture" line T130-long rejects; that line is once per Store (executor), so
-# another executor's poisoning does not hide the training executor's. Native co-located GRPO on the serve path:
-# grpo_native_colocate calls surogate/_fork/keep_gemm.py turn_off_under_sleeping_server next to T117's
-# disable_under_sleeping_server, before GRPOTrainer is built (unsets the variable, one log line): the first training
-# forward runs while the SharedServer sleeps with its KV released, prepare would plan and allocate the slots from
-# that free memory down to the margin (no row-length floor), and the next publish_shared_adapter wake must map the KV
-# again, which T94's reserve does not cover. The training execution path keeps the switch.
+# another executor's poisoning does not hide the training executor's. Native co-located GRPO, both execution paths
+# (T117's reasons): grpo_native_colocate calls surogate/_fork/keep_gemm.py turn_off_under_sleeping_server next to
+# T117's disable_under_sleeping_server, before GRPOTrainer is built (unsets the variable, one log line naming the
+# path). Serve: the first training forward runs while the SharedServer sleeps with its KV released, prepare would plan
+# and allocate the slots from that free memory down to the margin (no row-length floor), and the next
+# publish_shared_adapter wake must map the KV again, which T94's reserve does not cover. Training: every
+# begin_training calls reset_decode_state (DecodePagePool::trim frees the decode pages), so the slots would take the
+# pages the next rollout phase allocates again. The first version kept the switch on the training path.
 # A training forward whose matmuls replay a captured graph (split-attention segments, the full-forward graph) runs
 # no host record, while an eval forward of a row without document boundaries or a scoring pass clears `valid`: the
 # Store notes per graph cache what each slot's op did at its latest capture (Captures: Writes = a training record

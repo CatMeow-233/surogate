@@ -39,28 +39,6 @@ int device_sm_count(int device) {
     return sms;
 }
 
-namespace {
-
-/// Compute capability 12.x, read once per device: the sm_120a cubin runs on nothing else.
-bool device_is_sm12x(int device) {
-    static std::mutex mutex;
-    static std::unordered_map<int, bool> known;
-    std::lock_guard<std::mutex> lock(mutex);
-    auto it = known.find(device);
-    if (it != known.end()) {
-        return it->second;
-    }
-    int major = 0;
-    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess) {
-        cudaGetLastError();
-        major = 0;
-    }
-    known.emplace(device, major == 12);
-    return major == 12;
-}
-
-}  // namespace
-
 }  // namespace kernel
 
 Backend selected_backend() {
@@ -96,7 +74,9 @@ bool runnable_on_current_device() {
         return false;
     }
     // The compute capability first (the marker query would JIT older PTX on any device), then the image itself.
-    return kernel::device_is_sm12x(device) && arch::loaded_image_has_kernels(device, "[fp8 gemm] SUROGATE_FORK_FP8_GEMM=cutlass_bs", "cuBLASLt");
+    // Both say once per device what they found (fp8_bs_arch.cuh), the word the start-up line points to.
+    return arch::device_is_sm12x(device, "[fp8 gemm] SUROGATE_FORK_FP8_GEMM=cutlass_bs", "cuBLASLt") &&
+           arch::loaded_image_has_kernels(device, "[fp8 gemm] SUROGATE_FORK_FP8_GEMM=cutlass_bs", "cuBLASLt");
 #else
     return false;
 #endif

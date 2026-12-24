@@ -41,8 +41,10 @@
 // elements shrink like 1/sqrt(L), and K outlier channels make c large against the typical |K|. On long documents
 // the grid's rounding then becomes the larger error. Host emulation (fork/native/tests/host/flash_intgrid_check.cpp
 // section 7, last rows of one document, two K channels 20x the others): mean |dQ - fp64| 1.08x the in-order fp32
-// sum's at 4k tokens / hdim 128, 1.53x at 16k, 3.52x at 32k (0.75 % of mean |dQ| against 0.21 %), 17.9x at
-// 64k / hdim 256 (3.9 % against 0.22 %); 1.05x at 32k without the outlier channels. No overflow in any case.
+// sum's with hdim 128 at 4k tokens, 1.53x at 16k, 3.52x at 32k (0.75 % of mean |dQ| against 0.21 %), 8.25x at 64k
+// (1.7 % against 0.20 %); with hdim 256 (kBlockN 32, twice the adds) 4.29x at 16k (0.92 % against 0.21 %), 7.70x at
+// 32k, 17.9x at 64k (3.9 % against 0.22 %); 1.05x at 32k / hdim 128 without the outlier channels. The largest
+// |int sum| measured there is below 4.1e-5 of 2^31 (the fit bound above is what rules out an overflow).
 //
 // Special rows: a, b or c non-finite (NaN/Inf in dO, K or V), or a bound above 2^156 (e_i < -126, no
 // normal float scale), get the NaN scale; so does a row whose Q or forward LSE is not finite (the row-scale

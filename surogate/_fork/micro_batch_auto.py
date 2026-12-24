@@ -570,16 +570,6 @@ def warn_cpu_training_accumulation(wrapper, logger, env: dict | None = None) -> 
     accum = int(config.gradient_accumulation_steps or 1)
     if not getattr(config, "cpu_training", False) or accum <= 1 or enabled(env):
         return False
-    # A packed micro-step of a k-fold micro-batch carries about k times the documents; the probes' rows carry none,
-    # so they cannot see train_step_graphed refuse an explicit document cap ("outer capture doc cap exceeded", not an
-    # OOM) at the real run's first step. Without the variable the cap rises to the next power of two by itself, a
-    # larger pad-to-max capture the probes do not measure either (fork/docs/performance.md, T100).
-    runtime = getattr(config, "runtime_config", None)
-    if (env.get("SUROGATE_OUTER_CAPTURE_MAX_DOCS", "").strip() and getattr(config, "use_cuda_graphs", False)
-            and (getattr(config, "sample_packing", False) or getattr(config, "row_packing", False))
-            and getattr(runtime, "doc_masking", True)):
-        reasons.append("SUROGATE_OUTER_CAPTURE_MAX_DOCS with packed rows and CUDA graphs (a k-fold micro-batch "
-                       "carries k times the documents per micro-step, which the explicit cap would refuse)")
     if cpu_grad_resident(config, env):
         # T121 keeps its device accumulators until about its margin stays free, its resident layers no longer send
         # gradients to the host per micro-step, and the planner this warning recommends keeps the split under it.

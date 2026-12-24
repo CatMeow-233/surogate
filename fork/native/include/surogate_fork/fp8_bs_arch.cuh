@@ -75,6 +75,39 @@ inline bool permanent_query_error(cudaError_t e) {
            e == cudaErrorJitCompilerNotFound || e == cudaErrorInvalidSource || e == cudaErrorSharedObjectInitFailed;
 }
 
+/// Compute capability 12.x, read once per device: the sm_120a/sm_120f kernels run on nothing else. The start-up line
+/// promises a later word per device, so a device that is not 12.x is said once on stderr whatever the trace switch
+/// (`what` names the switch, `fallback` the path that stays). A failed query is false and said once, not kept.
+bool device_is_sm12x(int device, const char* what, const char* fallback) {
+    static std::mutex mutex;
+    static std::unordered_map<int, bool> known;
+    static std::unordered_map<int, bool> said_failure;
+    std::lock_guard<std::mutex> lock(mutex);
+    auto it = known.find(device);
+    if (it != known.end()) {
+        return it->second;
+    }
+    int major = 0, minor = 0;
+    cudaError_t e = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
+    if (e == cudaSuccess) e = cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device);
+    if (e != cudaSuccess) {
+        cudaGetLastError();
+        if (!said_failure[device]) {
+            said_failure[device] = true;
+            std::fprintf(stderr, "%s: the compute capability query on device %d failed (%s); %s stays for this call\n",
+                         what, device, cudaGetErrorString(e), fallback);
+        }
+        return false;
+    }
+    const bool ok = major == 12;
+    if (!ok) {
+        std::fprintf(stderr, "%s: device %d is sm_%d%d, not 12.x; %s stays for this process\n", what, device, major,
+                     minor, fallback);
+    }
+    known.emplace(device, ok);
+    return ok;
+}
+
 /// True when the image loaded for `device` (the current device) holds the real sm_120 kernels of this translation
 /// unit; a definite answer is read once per device and said once on stderr whatever the trace switch (`what` names
 /// the switch, `fallback` the path that stays), so the start-up line is not the last word. False, with no error left
