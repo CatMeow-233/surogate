@@ -58,13 +58,39 @@ def handoff_mode() -> str:
 
 
 def check_switches() -> None:
-    """Called first by grpo_native_colocate: a mistyped value of this switch or of T105's
-    (SUROGATE_FORK_GRPO_STOP_SURPLUS) raises before any model is loaded, not after the server is built. Reads only
-    the environment; the hooks read the same values again where they act."""
+    """Called first by grpo_native_colocate: a mistyped value of a co-located GRPO switch raises before any model is
+    loaded, not after the server is built or the first rollouts ran. Reads only the environment; the hooks read the
+    same values again where they act.
+
+    This switch and T105's (SUROGATE_FORK_GRPO_STOP_SURPLUS); T75's SUROGATE_GRPO_SAMPLE_EXCLUDE (and its _MIN_KEPT
+    when it is 1); T11's SUROGATE_GRPO_DETOK and T12's SUROGATE_GRPO_LIVE_DISPATCH (read by the training-path server,
+    checked on both paths); T28's SUROGATE_SHARED_SERVER_QUEUE / _ABORT and SUROGATE_FORK_COLOCATE_INFLIGHT; T118's
+    SUROGATE_FORK_MOE_ROLLOUT_POLICY (also on a dense model); T94's SUROGATE_FORK_COLOCATE_RESERVE_MIB / _MAX_SEQS
+    only when SUROGATE_FORK_COLOCATE_CONCURRENCY=auto, the only case that reads them."""
+    from surogate._fork import (
+        colocate_concurrency,
+        colocate_inflight,
+        grpo_detok,
+        grpo_live_dispatch,
+        grpo_sample_exclude,
+        moe_rollout_policy,
+        shared_admission,
+    )
     from surogate._fork.grpo_stop_surplus import stop_surplus_requested
 
     handoff_mode()
     stop_surplus_requested()
+    if grpo_sample_exclude.enabled():
+        grpo_sample_exclude.min_kept(2)
+    grpo_detok.detok_mode()
+    grpo_live_dispatch.live_dispatch_enabled()
+    shared_admission._switch(os.environ, shared_admission.QUEUE_ENV, "fifo", ("fifo", "reject"))
+    shared_admission._switch(os.environ, shared_admission.ABORT_ENV, "1", ("0", "1"))
+    colocate_inflight.mode()
+    moe_rollout_policy.policy()
+    if colocate_concurrency.enabled():
+        colocate_concurrency.reserve_bytes(0, os.environ.get(colocate_concurrency.ENV_RESERVE))
+        colocate_concurrency.cap_lanes(None, None, os.environ.get(colocate_concurrency.ENV_CAP))
 
 
 class PolicySignal:

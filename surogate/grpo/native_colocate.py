@@ -199,6 +199,9 @@ def grpo_native_colocate(train_config, infer_config, orch_config):
     # Sized after the address is forced: whether a RULER judge shares this server
     # is decided by comparing its base URL against the one just assigned.
     size_pending_capacity(infer_config, orch_config)
+    from surogate._fork.colocate_inflight import check as fork_check_inflight  # fork ledger T28: demand vs bound
+
+    fork_check_inflight(infer_config, orch_config, logger)
     settings["max_pending_requests"] = infer_config.max_pending_requests
     settings["pending_timeout_ms"] = infer_config.pending_timeout_ms
     trainer, server = None, None
@@ -245,7 +248,7 @@ def grpo_native_colocate(train_config, infer_config, orch_config):
             from surogate._fork import grpo_mismatch, moe_rollout_policy
 
             moe_rollout_policy.install(trainer, config, logger)
-            grpo_mismatch.install(trainer, settings, execution, logger, moe_rollout_policy.policy())
+            grpo_mismatch.install(trainer, settings, execution, logger, moe_rollout_policy.applied_policy(config))
             if execution == "serve":
                 from surogate import _surogate_serve
                 weights = borrow_weights(trainer.trainer, bindings)

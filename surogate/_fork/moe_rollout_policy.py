@@ -205,11 +205,31 @@ class RoutingCoverage:
                                "step had an out-of-range expert id and ran on the trainer's own routing")
 
 
-def install(trainer, model_config: dict, logger, env: dict | None = None) -> RoutingCoverage | None:
-    """native_colocate hook after GRPOTrainer(): arm the coverage gate under r3_corrected for a MoE model."""
-    env = os.environ if env is None else env
+def is_moe(model_config: dict) -> bool:
+    """native_colocate's own test for a model with experts (the branch that calls ``parity_for``)."""
     text = model_config.get("text_config", model_config)
-    moe = text.get("num_experts", text.get("num_local_experts", text.get("n_routed_experts", 0)))
-    gate = RoutingCoverage(max_unrouted(env)) if moe and policy(env) == "r3_corrected" else None
+    return bool(text.get("num_experts", text.get("num_local_experts", text.get("n_routed_experts", 0))))
+
+
+def applied_policy(model_config: dict, env: dict | None = None) -> str:
+    """The policy the run applies: the configured one for a MoE model, ``exact`` for a dense one (nothing to replay).
+
+    This is what T120's ``[grpo mismatch]`` line prints, so a dense run with the variable left set does not claim
+    r3_corrected. An invalid value still raises."""
+    configured = policy(env)
+    return configured if is_moe(model_config) else "exact"
+
+
+def install(trainer, model_config: dict, logger, env: dict | None = None) -> RoutingCoverage | None:
+    """native_colocate hook after GRPOTrainer(): arm the coverage gate under r3_corrected for a MoE model.
+
+    A dense model with r3_corrected set gets one warning that the switch does nothing there (no gate)."""
+    env = os.environ if env is None else env
+    moe = is_moe(model_config)
+    configured = policy(env)
+    if not moe and configured == "r3_corrected":
+        logger.warning(f"{PREFIX} {ENV}=r3_corrected is ignored: the model has no experts, so the run is exact "
+                       "(the [grpo mismatch] line says policy=exact)")
+    gate = RoutingCoverage(max_unrouted(env)) if moe and configured == "r3_corrected" else None
     trainer.fork_r3_coverage = gate
     return gate

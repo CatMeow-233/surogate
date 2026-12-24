@@ -288,6 +288,22 @@ def test_run_evaluation_calls_the_fork_first():
         assert call in upstream, call
 
 
+
+def test_a_bad_value_fails_when_the_wrapper_is_built():
+    # Checked at construction, right after T100's prepare_attempt, not first at step eval_steps (where the run
+    # would end before that step's checkpoint); run_evaluation still reads the value at every evaluation.
+    tree = ast.parse((REPO / "surogate/train/trainer.py").read_text(encoding="utf-8"))
+    wrapper_class = next(node for node in ast.walk(tree) if isinstance(node, ast.ClassDef)
+                         and node.name == "SurogateTrainerWrapper")
+    init = next(node for node in wrapper_class.body if isinstance(node, ast.FunctionDef) and node.name == "__init__")
+    source = [ast.unparse(statement) for statement in init.body[:6]]
+    assert source[2:6] == [
+        "self.config = config",
+        "from surogate._fork.packed_eval import eval_packing_mode",
+        "eval_packing_mode()",
+        "self._block_types = None",
+    ]
+
 def squashed(path: str) -> str:
     return " ".join((REPO / path).read_text(encoding="utf-8").split())
 

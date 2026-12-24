@@ -1124,7 +1124,7 @@ conflict_history = [
 id = "T28"
 title = "SharedModelServer queues requests past its lanes and stops rollouts whose client left"
 commits = ["6bcf5231", "ae28bc19"]
-switch = "SUROGATE_SHARED_SERVER_QUEUE=fifo (default, defect fix) | reject (upstream's admission: 429 at capacity, no disconnect checks); SUROGATE_SHARED_SERVER_ABORT=1 (default) | 0 (an admitted request runs to max_tokens after its client leaves; queued ones are still skipped; no effect under reject); both read and validated when the server is built, in either mode; a run turns the queue off only with reject (the infer config refuses max_pending_requests: 0)"
+switch = "SUROGATE_SHARED_SERVER_QUEUE=fifo (default, defect fix) | reject (upstream's admission: 429 at capacity, no disconnect checks); SUROGATE_SHARED_SERVER_ABORT=1 (default) | 0 (an admitted request runs to max_tokens after its client leaves; queued ones are still skipped; no effect under reject); both read and validated when the server is built, in either mode; a run turns the queue off only with reject (the infer config refuses max_pending_requests: 0); SUROGATE_FORK_COLOCATE_INFLIGHT=warn (default: bit-identical, one extra log line when the run's demand exceeds max_num_seqs + max_pending_requests) | refuse (that run raises before any model is loaded) | bound (orch.max_inflight_rollouts is lowered to the bound minus the eval and judge demand; fewer rollouts in flight at once, so batches can differ), read and validated in grpo_native_colocate right after size_pending_capacity, on both execution paths"
 # Defect (upstream 282f9901, unchanged on upstream/main 82d42c72; errata "训练路径的 SharedModelServer 在满载时拒绝 rollout"):
 # SharedModelServer.admit raised Busy (429) whenever max_concurrency lanes were busy, though the colocated run keeps
 # max_inflight_rollouts (batch_size) requests in flight against min(16, batch_size) lanes, and ignored the
@@ -1143,13 +1143,24 @@ switch = "SUROGATE_SHARED_SERVER_QUEUE=fifo (default, defect fix) | reject (upst
 # refuse while training or closed; summary() adds the admission counters; _generate's token loop calls
 # `self.admission.check_client()` before each decode step. A client that left gets no response (ClientDisconnected is
 # a ConnectionResetError, which do_POST already drops).
-files = ["surogate/grpo/shared_model.py"]
+# The bound itself: capacity.py caps the derived max_pending_requests at 512 and only warns past it (silent when the
+# value is explicit), so a run with more requests in flight than max_num_seqs + max_pending_requests loses the excess
+# to 429s on either server (fork/docs/thor-grpo.md section 4 reached this at batch_size 2048: 2048 against 520).
+# native_colocate.py keeps one hunk: a local import of surogate/_fork/colocate_inflight.py and
+# check(infer_config, orch_config, logger) right after size_pending_capacity, before the settings take the pending
+# values and before GRPOTrainer is built.
+files = [
+    "surogate/grpo/shared_model.py",
+    "surogate/grpo/native_colocate.py",   # the in-flight check after size_pending_capacity
+]
 fork_files = [
     "surogate/_fork/shared_admission.py",
+    "surogate/_fork/colocate_inflight.py",
     "fork/patches/tests/grpo/test_shared_admission.py",
+    "fork/patches/tests/grpo/test_colocate_inflight.py",
     "fork/patches/bench/grpo_shared_admission.py",   # CPU emulation of one batch: reject vs fifo
 ]
-tests = ["fork/patches/tests/grpo/test_shared_admission.py"]
+tests = ["fork/patches/tests/grpo/test_shared_admission.py", "fork/patches/tests/grpo/test_colocate_inflight.py"]
 conflict_history = [
     "2026-10-31 reverse replay of 6bcf5231 onto the 2026-10-23 sync point, conflict blocks at 90/30/14 days: shared_model.py did not exist 90 days back (added 2026-09-09), 0/0 at 30/14 days",
 ]
@@ -1383,8 +1394,9 @@ conflict_history = []
 id = "T50"
 title = "native SFT: opt-in packed, token-weighted evaluation"
 commits = ["beccde04"]
-switch = "SUROGATE_FORK_EVAL_PACKING=off (default: upstream's loop and its mean of batch means) | padded (the same padded batches, token-weighted loss) | packed (the same rows packed with RowPacker, token-weighted loss; falls back to padded for one evaluation with a warning when rows cannot be packed as isolated documents); read at every evaluation"
-# trainer.py keeps one hunk in SurogateTrainerWrapper.run_evaluation: before `if max_steps == 0`, a local import of
+switch = "SUROGATE_FORK_EVAL_PACKING=off (default: upstream's loop and its mean of batch means) | padded (the same padded batches, token-weighted loss) | packed (the same rows packed with RowPacker, token-weighted loss; falls back to padded for one evaluation with a warning when rows cannot be packed as isolated documents); read at every evaluation and checked once when SurogateTrainerWrapper is built (an invalid value raises before training)"
+# trainer.py keeps two hunks: in SurogateTrainerWrapper.__init__ right after `self.config = config` a local import of
+# eval_packing_mode() and one call (validation only); in SurogateTrainerWrapper.run_evaluation: before `if max_steps == 0`, a local import of
 # surogate/_fork/packed_eval.py's run_evaluation and `forked = fork_evaluation(self, in_tokens, out_tokens, pos_ids,
 # max_steps)`, returned when it is not None (always None under `off`). The eval split is always written padded
 # (tokenize.py writes validation with packing False), so short examples spend most of each window on padding.
@@ -2685,10 +2697,11 @@ conflict_history = []
 id = "T101"
 title = "native SFT: cpu_training warns after the first step when it accumulates while the margin stays free"
 commits = ["2e0424da"]
-switch = "always on, log only: under cpu_training with gradient_accumulation_steps > 1 and SUROGATE_FORK_MICRO_BATCH not auto, the first executed step ends with one warning when the smallest mem_free is at least the margin (SUROGATE_FORK_MICRO_BATCH_MARGIN_MIB, else max(2 GiB, 6% of the card)); a failing get_gpu_info is ignored; results identical (nothing but a log line and one get_gpu_info call)"
+switch = "always on, log only: under cpu_training with gradient_accumulation_steps > 1 and SUROGATE_FORK_MICRO_BATCH not auto, the first executed step ends with one warning when the smallest mem_free is at least the margin (SUROGATE_FORK_MICRO_BATCH_MARGIN_MIB, else max(2 GiB, 6% of the card)); a failing get_gpu_info is ignored, and a margin that is not a non-negative integer only logs that it is unusable (no hint; the auto planner still refuses it); results identical (nothing but a log line and one get_gpu_info call)"
 # train-native #2 'Boundary / switch': a GA > 1 warning for cpu_training. Placed after the first step rather than in
 # sft_config.py because only then does the free memory say whether a larger micro-batch could fit. One hunk in
-# trainer.py run_training_loop, after the post-step stack shrink. Silent with SUROGATE_FORK_CPU_GRAD_RESIDENT set
+# trainer.py run_training_loop, after the post-step stack shrink and after step_time is taken (so step 0's time
+# does not include the get_gpu_info call). Silent with SUROGATE_FORK_CPU_GRAD_RESIDENT set
 # (T121): its accumulators hold free memory near their margin, resident layers no longer reach the host per
 # micro-step, and the planner the warning recommends keeps the split there (the same cpu_grad_resident() test).
 files = ["surogate/train/trainer.py"]
@@ -2773,7 +2786,10 @@ switch = "SUROGATE_FORK_GRPO_HANDOFF=memory (default fs, read when the run start
 # and the packer polls rollouts/step_<n>/rollouts.bin every 0.2 s (SinglePacker.pack): about 0.6 s a step of an idle
 # card at the expected phase (an estimate). Five hunks, each a local import of surogate/_fork/grpo_phase_handoff.py:
 # native_colocate.py calls check_switches() right after validate_configs (a mistyped T104 or T105 value raises before
-# the trainer and server are built) and install_handoff(policy, orch_config, logger) right after SharedPolicy(...) is built and
+# the trainer and server are built; so do the other co-located switches that used to fail only after the model load or
+# the first rollouts: T75 SAMPLE_EXCLUDE (and MIN_KEPT when it is 1), T11 DETOK, T12 LIVE_DISPATCH, T28 QUEUE / ABORT /
+# COLOCATE_INFLIGHT, T118 MOE_ROLLOUT_POLICY, T94 RESERVE_MIB / MAX_SEQS under CONCURRENCY=auto; each is read again
+# where it acts) and install_handoff(policy, orch_config, logger) right after SharedPolicy(...) is built and
 # before its first broadcast (it wraps the instance's broadcast to signal the published version after upstream's
 # broadcast returns; STABLE is still touched); scheduler.py's _apply_policy_update asks policy_waiter(inference_pool)
 # and awaits it instead of wait_for_path (same timeout, returns at once when STABLE exists); grpo_orch.py wraps the
@@ -2823,7 +2839,9 @@ commits = ["cd6bdcf9"]
 switch = "SUROGATE_FORK_MOE_ROLLOUT_POLICY=r3_corrected (default exact, also when unset: upstream sets moe_rollout_parity for every MoE model); r3_corrected leaves moe_rollout_parity off for the run (rollout decode, scoring, training forward and recompute run the ordinary FlashAttention, cuBLAS and grouped-LoRA kernels), requires orch routing_replay: true and refuses GLM (glm_rollout_parity keeps the fixed-reduction GEMMs) and models whose top-k uses a correction bias or index sorting (laguna, lfm2_moe, nemotron_h, deepseek_v4, gpt_oss: moe_topk.cpp skips their replay without counting it); the trainer replays the rollout's experts in every training forward (existing R3 plumbing) and GRPO's importance ratio against inference_logprobs (ratio_clip, IPO mask) corrects the remaining arithmetic mismatch; the training-path DecodeScheduler gets a trainer wrapper that keeps each cached prefix's routing rows and prepends them to restored sessions (exact: those experts produced the cached KV) and drops them when begin_training invalidates the prefixes; SampleRouting lets a later request's prefill rows fill generated positions still at -1 (each earlier turn's final sampled token, which only the next turn runs); a coverage gate stops the run before a micro-batch's forward when more than SUROGATE_FORK_R3_MAX_UNROUTED (default 0.01) of its positions that reach a loss token have no recorded routing, and after a step whose native replay reported shape mismatches or out-of-range expert ids (r3_bad_rows); results differ from exact mode (other kernels, so other samples, logprobs and updates): a training-quality switch, off by default"
 # train-native #3, python-rl R13. native_colocate.py keeps one hunk for it: parity_for(config, orch_config, logger)
 # in place of `moe_rollout_parity = True`, and moe_rollout_policy.install(trainer, config, logger) next to T120's
-# install after the T94 call. trainer.py keeps one hunk at the top of _r3_set_rows (fork_r3_coverage.observe),
+# install after the T94 call (install warns once when r3_corrected is set on a model without experts, where nothing is
+# replayed, and T120's line gets moe_rollout_policy.applied_policy(config): exact on such a model).
+# trainer.py keeps one hunk at the top of _r3_set_rows (fork_r3_coverage.observe),
 # shared_model.py two (DecodeScheduler(wrap(trainer), ...) and forget(...) after invalidate_prefixes in
 # begin_training), routing_replay.py two (fill_generated in SampleRouting.__init__ and its use in add_step; exact
 # keeps upstream's take mask). Checked in the code: routing_replay_rows is read in

@@ -116,4 +116,4 @@ def test_install_and_hooks():
     # Before the metrics row is written, which spreads _r3_step_summary into it.
     assert trainer.index(hook) < trainer.index("**self._r3_step_summary,")
     colocate = read("surogate/grpo/native_colocate.py")
-    assert "grpo_mismatch.install(trainer, settings, execution, logger, moe_rollout_policy.policy())" in colocate
+    assert "grpo_mismatch.install(trainer, settings, execution, logger, moe_rollout_policy.applied_policy(config))" in colocate

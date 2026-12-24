@@ -138,6 +138,24 @@ def test_check_step_and_install():
     assert mp.install(t, dict(model_type="qwen3", num_hidden_layers=2), log, {mp.ENV: "r3_corrected"}) is None
 
 
+def test_a_dense_model_reports_the_policy_it_runs():
+    # T120's line prints applied_policy: a dense run with r3_corrected left set is exact, and says so once.
+    dense = dict(model_type="qwen3", num_hidden_layers=2)
+    assert mp.applied_policy(dense, {mp.ENV: "r3_corrected"}) == "exact"
+    assert mp.applied_policy(dense, {}) == "exact"
+    assert mp.applied_policy(MOE, {mp.ENV: "r3_corrected"}) == "r3_corrected"
+    assert mp.applied_policy(MOE, {}) == "exact"
+    with pytest.raises(ValueError, match=mp.ENV):
+        mp.applied_policy(dense, {mp.ENV: "bogus"})
+    lines = []
+    log = SimpleNamespace(warning=lines.append, info=lines.append)
+    mp.install(SimpleNamespace(), dense, log, {mp.ENV: "r3_corrected"})
+    assert len(lines) == 1 and "ignored" in lines[0]
+    mp.install(SimpleNamespace(), dense, log, {})
+    mp.install(SimpleNamespace(), MOE, log, {mp.ENV: "r3_corrected"})
+    assert len(lines) == 1
+
+
 def test_hooks():
     colocate = read("surogate/grpo/native_colocate.py")
     assert "train_config.runtime_config.moe_rollout_parity = parity_for(config, orch_config, logger)" in colocate
