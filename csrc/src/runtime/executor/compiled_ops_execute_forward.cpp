@@ -38,6 +38,7 @@
 #include "runtime/dsl/op_shape_signatures.h"
 #include "runtime/core/backward_hooks.h"
 #include "runtime/core/forward_hooks.h"
+#include "surogate_fork/cpu_embed_split.h"  // fork ledger T137
 #include "runtime/core/fp8_scaling_config.h"
 #include "runtime/lora/lora_config.h"
 #include "runtime/lora/lora_weights_manager.h"
@@ -216,6 +217,8 @@ void CompiledExecutor::gather_forward_non_block_weights(NCCLCommunicator& comm) 
     if (!needs_non_block_weight_transfer() || !mExecutionRequest) {
         return;
     }
+    // Fork ledger T137: this forward's token ids, for the row gather of a split embedding update.
+    const surogate_fork::cpu_embed_split::ForwardIds fork_ids(mExecutionRequest->input_copies);
     for (const auto& group : mExecutionRequest->gather_before_forward_weight_groups) {
         mWeightManager->gather_non_block_group(group, comm, mRunState.MainStream);
     }

@@ -40,6 +40,7 @@
 | [SharedServer 的 KV 精度](#sharedserver-的-kv-精度ledger-t119) | T119 |
 | [失配度量](#失配度量ledger-t120) | T120 |
 | [cpu_training 的 CPU 步与下一步重叠（T121–T123）](#cpu_training-的-cpu-步与下一步重叠t121t123) | T121、T122、T123 |
+| [cpu_training 的 embedding 更新拆成两半（T137）](#cpu_training-的-embedding-更新拆成两半t137) | T137 |
 | [服务调度：成组 prompt 只 prefill 一次、批量收尾、按积压决定轮次窗口](#服务调度成组-prompt-只-prefill-一次批量收尾按积压决定轮次窗口ledger-t124t126) | T124、T125、T126 |
 | [宽采样行的有界 top-128 与证书](#宽采样行的有界-top-128-与证书ledger-t127) | T127 |
 | [不截断采样行拆到多个 CTA](#不截断采样行拆到多个-ctaledger-t128) | T128 |
@@ -3044,6 +3045,63 @@ T38 的 8-bit 状态（10.25 B/参数）时：8B GA=4 基线 8.61 s，T121+T122+
 ### 复现（本机）
 
 `fork/dev test patches` 中的 `fork/patches/tests/native/test_cpu_step_overlap.py`（需要 T21 主机检查所需的 CUDA 头文件、libcudart 与 fmt/json 头文件，没有时跳过；不需要 GPU）。本机（4 vCPU KVM 虚拟机，与其他会话共用）上 37 项全部通过，主机程序约 15 s，其中 2^32 个操作数对的比较占大部分。四个改动的上游编译单元（`dsl_grad_store.cpp`、`dsl_weight_manager.cpp`、`adamw_8bit_optimizer.cpp`）与 fork 的 `cpu_grad_store_fork.cpp`、`cpu_step_pipeline.cpp`、`cpu_step_slot.cpp`、`cpu_norm_partials.cpp`、`cpu_adamw_checkpoint.cpp` 用 `surogate-common` 的编译命令（g++ 13，`-O3 -std=gnu++20 -fopenmp`）编译通过，`cpu_grad_resident.cu` 用 nvcc 13.5 按 sm_120a 编译并读过 SASS；没有链接整个训练库，GPU 上没有运行过。
+
+## cpu_training 的 embedding 更新拆成两半（T137）
+
+建立在 T122 之上。T122 把 CPU AdamW 按张量流水进下一步的前向，顺序是下一步前向的读取顺序：embedding 第一。不 tied 的 embedding 整张表的更新（Qwen3-8B：151936 × 4096 个参数，BF16 master、FP32 矩时每个参数 22 B，主机 DRAM 流量 13.7 GB，65 GB/s 下约 0.21 s）排在 `blocks[0]` 之前；而 `DslGradStore::start_micro_step(0)` 在下一步的反向开始前要等全部任务做完，所以只要更新总时间长于前向，这 0.21 s 就整段算在卡的等待里。下一步的前向只读它的 token id 那几行（16384 个 token 最多 16384 行，通常只占 151936 行的几个百分点）。每一行这一步都要更新（矩的衰减、weight decay），但其余各行在下一步反向把 embedding 梯度拷回主机之前没有人读。
+
+| 开关 | ledger | 作用 | 默认关闭的原因 |
+|---|---|---|---|
+| `SUROGATE_FORK_CPU_EMBED_SPLIT=1`（要与 `SUROGATE_FORK_CPU_STEP_PIPELINE=1` 一起） | T137 | embedding 的更新拆成两个任务：下一步前向读的行先做、只拷这些行；其余的行推迟，可以在下一步的反向中做 | 剩下那半与反向的梯度 D2H、T123 的范数争主机 DRAM；按行拷贝改由一个读映射主机内存的 kernel 做；都没有在卡上测过 |
+
+只读一次；空、`0` 关闭，`1` 打开，其他值抛出 `std::invalid_argument` 并写出变量名。cpu_training 下 grad store 建流式缓冲时就读它（不论 T122 开没开），所以错值在第一步之前就被拒绝。第一次拆分时 stderr 打印一行 `[surogate fork T137] embedding update split: ...`。开着却什么也不做时也打印一行说明原因（每个原因一次）：T122 没打开（`... does nothing: it splits T122's pipelined update ...`，建缓冲时）；构建的基线 ISA 带 FMA（上游 AdamW 循环在那里可能按起点不同而收缩出不同的位，`... is ignored ...`）；T38 的 8-bit 状态（`... does nothing: the CPU AdamW state is 8-bit (T38) ...`）；第一步之前没有前向按行 gather 过未绑定的 embedding，例如 LM head 与 embedding 绑定的模型（Qwen3-4B）、`resident_nonblock`、分片的 master 或被捕获的前向（`... split nothing in the first step ...`）。
+
+### 做了什么
+
+1. 权重管理器第一次为主 embedding（不 tied、`cpu_training`、不分片、不在捕获中）走 `gather_non_block` 时，把它的 master 登记为“可按行收集”（`cpu_embed_split::declare`）。之后每一步 `start_step` 遇到这个槽，若是 FP32 矩（T38 的 8-bit 状态按组量化，组会跨行，不拆）、二维、且循环满足上面的 ISA 条件，就做两个任务，调用的仍是上游为这个槽选的那个函数（`prepare_fp32_range`：同样的 dtype 分支，只是带元素偏移）：
+   - 行任务：不在默认顺序里，只有读者等它时才运行；
+   - 余下任务：标为“推迟”，排在默认顺序的最后，而且行任务没跑之前不会被默认顺序选中（除非有读者等它）。
+2. 前向的 `gather_forward_non_block_weights` 从请求的 `token_ids` 拷贝（主机 → 设备、int32、大小相同）取出这一步前向的主机 id 与设备 id，在它的 gather 期间放在本线程上（`ForwardIds`）。embedding 的 gather 先把主机 id 交给拆分（`post_ids`）：行任务还没开始时这些 id 并入行集合 S 并被接受；之后只有全部 id 都已在 S 中才接受。接受后只等行任务（`wait_master_but_deferred`），行任务按升序更新 S 的每一行；然后一个 kernel 按设备 id 从映射的 pinned master 读这些行写进 work 缓冲（dtype 转换与 `convert_dtype` 是同一个表达式 `static_cast<Dst>(src)`）。被拒的 id、没有主机 id 的前向（例如 decode）、master 不是映射内存，以及其他读者（`get_master`、checkpoint、tied head、导出），都走原来的路：等两个任务都做完再整表转换。
+3. 余下任务更新 S 之外的每一行。它在 worker 做完其他所有任务与行任务之后运行，即前向的后段或下一步的反向中：`start_micro_step(0)` 改调 `drain_for_micro_step(0)`，不等推迟的任务（打开 T13 的上游 memset `SUROGATE_FORK_HOST_GRAD_MEMSET=1` 时仍等全部，因为它紧接着把所有主机梯度清零）；会写主机梯度的 `offload_non_block_grads`（反向末尾 embedding 梯度的 D2H）与 `wait_all_offloads`（T13 的 `zero_rest`）开头 `drain_all`；之后的 micro-step 也等全部。余下任务在反向中运行时与 T123 的主机函数同时跑，所以它的 OpenMP 并行区临时离开 grad store 的 serial group，两边互相算作共享者（`omp_team.h`）。
+
+### 数值：逐位相同
+
+每一行每一步正好更新一次，调用的是上游循环为这个槽调用的同一个函数，参数相同，只是范围是行的区间；每个元素只由它自己的 master、梯度和矩算出。条件是元素的结果不依赖调用从哪里开始：基线 ISA 没有 FMA 时，上游循环与 T15 的循环都只做单独舍入的 IEEE 运算（T5 的 team 切分本来就依赖这一点）；ISA 带 FMA 时不拆（见上）。前向拷的行在拷贝排队之前已经更新（等待在 worker 写完之后返回，互斥锁的 release/acquire）；余下任务只写 S 之外的行，kernel 只读 S 中的行，因为设备 id 就是建出 S 的那些主机 id 的字节（同一个 `token_ids` 拷贝，在同一条 stream 上排在 gather 之前）。重复的 id 与 [0, V) 之外的 id 两边都忽略（上游的查表 kernel 对后者本来就越界读）。work 缓冲中 S 之外的行是旧字节；`cpu_training` 下这块缓冲与 lm_head 共用，lm_head 的 gather 本来就会覆盖它，之后没有读者不经重新 gather 就用 embedding 的 work 副本（T92 的复用记录在按行拷贝后丢掉，`forget_work`）。masters、矩、范数、checkpoint 与串行步逐位相同。
+
+### 内存
+
+主机：每个拆分一个 V 字节的行标记（Qwen3 是 152 KB）；不需要第二块 embedding 梯度缓冲，因为写那块缓冲的 D2H 之前先等余下任务做完。显存：没有新的分配。
+
+### 估计（不是测量）
+
+`fork/native/bench/cpu-step-overlap/model.py` 加了一行策略“T122+T123+T137 (5% rows)”：行的那部分（行的比例是输入）先更新、前向只拷这些行，余下的排在 lm_head 之后，必须在下一步非块梯度的 D2H 之前做完。GA=1、16384 token、FP32 矩、PCIe 45 GB/s：
+
+| 配置 | T122+T123 | 加上 T137（5% 行） |
+|---|---:|---:|
+| 8B，GEMM 150 TF，DRAM 65 GB/s | 8.34 s | 8.13 s（−0.21 s，−2.5%） |
+| 8B，GEMM 180 TF，DRAM 65 GB/s | 7.47 s | 7.27 s（−0.21 s，−2.8%） |
+| 8B，180 TF，DRAM 55 / 75 GB/s | 8.03 / 7.07 s | −0.24 / −0.18 s |
+| 4B（tied） | 4.40 s | 不变 |
+
+行的比例取 2% 或 11% 时差别在 0.03 s 以内（8B，180 TF，65 GB/s：−0.215、−0.194 s）。GA=4（C8）时同样约 −0.21 s（9.84 → 9.63 s，150 TF），但 micro-step 1 起的前向要读其他 id，要等余下任务做完。8-bit 状态（T38）与 tied 的 4B 没有收益：前者不拆，后者的 head 在前向末尾读整张表，等两个任务。模型没有计入：映射内存读取的实际速率、余下任务在反向中与梯度 D2H 和 T123 争 DRAM 时反向本身是否变慢。
+
+### 同一工作包中没有实现的两项
+
+- T138（前几块的优化器状态常驻显存、在卡上做逐位相同的 AdamW）：要把这些块的 master 放到卡上（`gather_block` 跳过）、保留到裁剪为止的设备梯度（12 B/参数，8B 约 16.8 GB）、写一个按 `cpu_step_kernels.cpp` 的运算顺序逐位对齐的设备 kernel，再让 checkpoint 与 T21 的容器把常驻的矩拷回主机。它要改的读写路径（`DslWeightManager` 的 master 放置、`DslGradStore` 的 D2H、T21、T122 的槽表）比本项多得多，这一轮没有做。
+- T139（预期不裁剪时在反向中先做更新，写进第二套状态，范数确定不裁剪再切换）：需要每个推测的张量多一套 master 与矩（10 B/参数，8B 全部推测时约 +76 GB 主机内存），并且在提交时原子地切换所有读者用的指针：T122 的登记表与预取源以 `master.Data` 为键，`gather_block`、`gather_non_block`、`iterate_tensors`、T21 与 checkpoint 都直接持有这些指针。不裁剪的步占多少（p）也还没从日志里量过。这一轮没有做。
+
+### 在 RTX 5090 上检查（未验证）
+
+目录表中的行是 `T137-ga1`（`fork/card/experiments.toml`）：与 `T122-ga1` 相同的配置（`examples/training/cpu-offload.yaml`，Qwen3-8B，`per_device_train_batch_size: 8`、`gradient_accumulation_steps: 1`，20 步），A 侧 `SUROGATE_FORK_CPU_STEP_PIPELINE=1 SUROGATE_FORK_CPU_NORM_IN_BACKWARD=1`，B 侧再加 `SUROGATE_FORK_CPU_EMBED_SPLIT=1`。
+
+1. 正确性：`csrc/build/integration-tests '[embed-split]'`（按行拷贝的行与整表 `convert_to_work` 逐位相同，其余行不动，只等行任务）。再跑 A、B 两侧各 20 步，每步 loss 与梯度范数应逐位相同；加 `save_steps: 10` 时第 10 步 checkpoint 中权重与矩分片的 sha256 应相同。有一位不同就否定 T137。
+2. 时间：每侧 3 次，第 6–20 步 `step_ms` 的中位数。估计 B 比 A 短约 0.2 s（约 2.5%）；在噪声之内不算否定，B 更慢就否定（看 nsys 中 embedding 的拷贝 kernel 的时间、余下任务落在反向中时反向各层是否变慢）。
+3. B 侧日志里应有 `[surogate fork T137] embedding update split`；没有就说明没拆，这一行不算数，日志里另一行 `[surogate fork T137] ...` 会写出原因（T122 没开、ISA 带 FMA、T38 的 8-bit 状态，或第一步之前没有按行 gather）。
+4. 显存：B 与 A 的最小空闲应相同。
+
+### 复现（本机）
+
+`fork/patches/tests/native/test_cpu_step_overlap.py`：主机程序加了 12 项（开关解析、按需与推迟任务的等待语义、拆分接受 id 的规则、BF16/FP32 master 与 1–4 个线程下拆分与上游循环逐位相同、没有前向时等两个任务、余下任务之后的 id 被拒、后一个槽出错时的上游前缀、只拆登记过的 master），另有 pin 检查上游的四处 hook 与 `gather_rows` 的顺序。三个改动的上游编译单元（`dsl_grad_store.cpp`、`dsl_weight_manager.cpp`、`compiled_ops_execute_forward.cpp`）与 fork 的 `cpu_embed_split.cpp`、`cpu_step_slot.cpp`、`cpu_step_pipeline.cpp` 用 `surogate-common` 的编译命令编译通过，`cpu_embed_split.cu` 用 nvcc 13.5 按 sm_120a 编译并读过 SASS；GPU 上没有运行过。
 
 ## 服务调度：成组 prompt 只 prefill 一次、批量收尾、按积压决定轮次窗口（ledger T124–T126）
 

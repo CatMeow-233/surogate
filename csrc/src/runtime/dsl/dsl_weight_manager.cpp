@@ -29,6 +29,7 @@
 #include "utilities/tensor.h"
 #include "utilities/utils.h"
 #include "surogate_fork/nonblock_reuse.h"
+#include "surogate_fork/cpu_embed_split.h"    // fork ledger T137
 #include "surogate_fork/cpu_step_pipeline.h"  // fork ledger T122
 
 #include <cuda_runtime.h>
@@ -1141,6 +1142,17 @@ void DslWeightManager::gather_non_block(WeightGatherStatus& status,
     // have been overwritten by lm_head. With resident_nonblock each tensor owns
     // its buffer, so a matching version means the content is already on device.
     if (!capturing && (!mConfig.cpu_training || mConfig.resident_nonblock) && status.version == mVersion) {
+        return;
+    }
+    // Fork ledger T137 (surogate_fork/cpu_embed_split.h): with the embedding's update split, only the rows this
+    // forward reads are waited for and copied.
+    if (!capturing && mConfig.cpu_training && !mConfig.resident_nonblock && !entry->master_sharded &&
+        name == mEmbeddingName && !is_tied_alias(mLmHeadName) &&
+        surogate_fork::cpu_embed_split::gather_rows(entry->master, entry->work, status.done_event, stream)) {
+        if (mForkStaging) mForkStaging->forget_work(entry->work.Data);
+        status.fetch_pending = true;
+        status.is_ready = false;
+        status.version = mVersion;
         return;
     }
     // Fork ledger T122: its CPU update first; a captured conversion reads the master again at every replay.

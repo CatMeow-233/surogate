@@ -48,6 +48,10 @@ function(surogate_fork_configure_common target)
         "${SUROGATE_FORK_NATIVE_DIR}/src/cpu_step_pipeline.cpp"
         "${SUROGATE_FORK_NATIVE_DIR}/src/cpu_step_slot.cpp"
         "${SUROGATE_FORK_NATIVE_DIR}/src/cpu_norm_partials.cpp")
+    # T137: the split embedding update and its row gather
+    target_sources(${target} PRIVATE
+        "${SUROGATE_FORK_NATIVE_DIR}/src/cpu_embed_split.cpp"
+        "${SUROGATE_FORK_NATIVE_DIR}/src/cpu_embed_split.cu")
     surogate_fork_add_cpu_step_kernels(${target})
     # T115: the integer-grid dQ backward of FA2 varlen (static library plus the backend source)
     surogate_fork_add_flash_intgrid(${target})
@@ -69,6 +73,7 @@ function(_surogate_fork_attach_tests)
             "${SUROGATE_FORK_NATIVE_DIR}/tests/test-fork-kd-tail-bucket.cu"
             "${SUROGATE_FORK_NATIVE_DIR}/tests/test-fork-lmhead-passes.cu"
             "${SUROGATE_FORK_NATIVE_DIR}/tests/test-fork-flash-intgrid.cu"   # T115
+            "${SUROGATE_FORK_NATIVE_DIR}/tests/test-fork-embed-split.cu"     # T137
         )
     endif()
     if(TARGET dsl-run-state-tests)

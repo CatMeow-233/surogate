@@ -609,7 +609,7 @@ git log --oneline HEAD..MERGE_HEAD -- <文件>                # 上游改了什�
 
 ### T122 cpu_training 的 CPU 更新流水进下一步前向（`SUROGATE_FORK_CPU_STEP_PIPELINE=1`，默认关闭）
 
-- 文件：`csrc/src/runtime/optimizers/adamw_8bit_optimizer.cpp`（include；`Impl` 中声明在 `cpu_checkpoint` 之后的 `fork_pipeline`；`step_cpu_streaming` 的参数名 `comm`，以及 `// 5. Per-parameter CPU optimizer step` 之前的流水分支）；`dsl_weight_manager.cpp`（include；`get_master`、`synchronize_master`、`sync_work_from_master`、`gather_full_master`、`gather_block`、`gather_non_block`、`iterate_tensors` 中读写 master 之前的 `wait_master`；两个 `get` 交出 master 本身之前的 `wait_master`，上游的 `if (work.Data)` 改成 work 不是 master 的别名时才直接返回）；`dsl_grad_store.cpp`（include；`start_micro_step` 开头 micro-step 0 的 `drain_all`）。fork 的 `cpu_adamw_checkpoint.cpp` 的矩容器也先 `drain_all`。
+- 文件：`csrc/src/runtime/optimizers/adamw_8bit_optimizer.cpp`（include；`Impl` 中声明在 `cpu_checkpoint` 之后的 `fork_pipeline`；`step_cpu_streaming` 的参数名 `comm`，以及 `// 5. Per-parameter CPU optimizer step` 之前的流水分支）；`dsl_weight_manager.cpp`（include；`get_master`、`synchronize_master`、`sync_work_from_master`、`gather_full_master`、`gather_block`、`gather_non_block`、`iterate_tensors` 中读写 master 之前的 `wait_master`；两个 `get` 交出 master 本身之前的 `wait_master`，上游的 `if (work.Data)` 改成 work 不是 master 的别名时才直接返回）；`dsl_grad_store.cpp`（include；`start_micro_step` 开头 micro-step 0 的 `drain_all`，T137 起这一行改调 `drain_for_micro_step(micro_step)`）。fork 的 `cpu_adamw_checkpoint.cpp` 的矩容器也先 `drain_all`。
 - 反向回放：还没有做；照“测量依据”的方法补上，记进 T122 的 `conflict_history`。
 - 解决：以上游为准，再把各处放回。`fork/native/tests/host/cpu_step_overlap_check.cpp` 的 `reference_step` 是上游每个槽的循环的副本，`test_the_reference_is_upstreams_per_slot_loop` 逐句比较；上游改了这个循环（新的 dtype 分支、新的编码、调用顺序）时测试失败：把改动同时搬进副本与 `cpu_step_slot.cpp` 的 `prepare_fp32`（或 T38 的 `prepare_8bit`）。上游新增读写 master 的路径（另一个 `convert_to_work`、新的 accessor）时 `test_every_master_access_of_the_weight_manager_waits` 的计数失败，在那里加 `wait_master`；`get` 的形状变了时 `test_get_waits_whenever_it_hands_out_the_master` 失败。上游自己把 CPU 更新与前向重叠时，比较两种做法，再决定是否删去 T122。
 - 测试：同上；`test_cpu_adamw_checkpoint.py` 也链接 `cpu_step_pipeline.cpp`。
@@ -620,6 +620,13 @@ git log --oneline HEAD..MERGE_HEAD -- <文件>                # 上游改了什�
 - 反向回放：还没有做；照“测量依据”的方法补上，记进 T123 的 `conflict_history`。
 - 解决：以上游为准，再把各处放回。`combine()` 重复上游 `cpu_gradient_norm_squared` 访问名字的方式（`test_the_norm_hook` pin 住其中三句）；上游改了范数（顺序、去重、跳过的条件、FP32/BF16 之外的 dtype）时，按新代码改 `combine()`，主机检查的逐位比较会失败。
 - 测试：同上。
+
+### T137 cpu_training 的 embedding 更新拆成两半（`SUROGATE_FORK_CPU_EMBED_SPLIT=1`，默认关闭）
+
+- 文件：`csrc/src/runtime/dsl/dsl_weight_manager.cpp`（include 一行；`gather_non_block` 中 T92 的跳过之后、T122 的 `wait_master` 之前的 `cpu_embed_split::gather_rows` 分支，成功时丢掉 T92 的记录、设好 `status` 并返回）；`dsl_grad_store.cpp`（T122 在 `start_micro_step` 开头的那一行改调 `drain_for_micro_step(micro_step)`；`offload_non_block_grads` 与 `wait_all_offloads` 开头各一行 `drain_all`）；`csrc/src/runtime/executor/compiled_ops_execute_forward.cpp`（include 一行；`gather_forward_non_block_weights` 在 gather 循环之前的 `ForwardIds` 作用域）。逻辑在 fork 的 `cpu_embed_split.{h,cpp,cu}`、`cpu_step_pipeline.cpp`（按需与推迟的任务）、`cpu_step_slot.cpp`（`prepare_fp32_range` 与拆分，第一步没拆时说明原因）、`cpu_grad_store_fork.cpp`（`fork_init_streaming` 开头检查开关的值，T122 没开时说一行）。原因与 5090 检查见 [performance.md](performance.md#cpu_training-的-embedding-更新拆成两半t137)。
+- 反向回放：还没有做；照“测量依据”的方法补上，记进 T137 的 `conflict_history`。
+- 解决：以上游为准，再把各处放回。前提由 `test_cpu_step_overlap.py` 的 pin 检查：前向的 `token_ids` 拷贝在 gather 之前排在 MainStream 上（`copy_runtime_inputs(request, rs.MainStream)`）；embedding 梯度的主机写入只有反向末尾的 `offload_non_block_grads` 与 T13 的记录器；`gather_rows` 的顺序（登记、有任务待做、映射指针、`post_ids`、只等行任务、等 `done`、kernel、记录 `done`）；kernel 的转换与 `convert.cu` 的 `static_cast<Dst>(source[tid])` 相同。上游改了 `convert_dtype` 的转换、embedding 的 work 缓冲（不再与 lm_head 共用、或常驻）、embedding 查表读权重的方式（例如反向也读）、或在别处写主机的 embedding 梯度时，先确认拆分仍只让前向读到更新过的行，必要时去掉对应的情况（让它走等两个任务的老路）。上游自己只更新被读的行（稀疏更新）时，比较两种做法，再决定是否删去 T137。
+- 测试：`fork/patches/tests/native/test_cpu_step_overlap.py`（`fork/dev test patches`，不需要 GPU）；卡上 `integration-tests '[embed-split]'`。
 
 ### T124 成组 prompt 的共享前缀扣住（`SUROGATE_FORK_SERVE_PREFIX_HOLD=1`，默认关闭）
 

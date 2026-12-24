@@ -10,7 +10,8 @@
 // moments, whose branches are upstream's (fork/patches/tests/native/test_cpu_step_overlap.py pins them against the
 // loop in adamw_8bit_optimizer.cpp). A check that throws throws here, with upstream's message, after the slots before
 // it ran on the calling thread, so the state and the exception are upstream's. Otherwise the prepared calls become
-// jobs keyed by the master's storage and the pipeline starts.
+// jobs keyed by the master's storage and the pipeline starts. A master that ledger T137 splits (an untied embedding
+// the weight manager declared, surogate_fork/cpu_embed_split.h) becomes two jobs of the same call over row ranges.
 #pragma once
 
 #include <cstddef>
@@ -33,6 +34,19 @@ struct Hyper {
     float weight_decay = 0.f;
     float grad_scale = 1.f;
 };
+
+// One slot's call over the elements [first, first + n) of its arrays (ledger T137; prepare_fp32 runs it over [0, n)).
+using RangeFn = std::function<void(std::size_t first, std::size_t n)>;
+
+// Upstream's FP32-moment branches for one slot, with element offsets into the master, the gradient and the
+// moments: cpu_adamw_step (FP32 master and gradient), cpu_adamw_step_bf16 (FP32 master, BF16 gradient),
+// cpu_adamw_step_bf16_param (BF16 master); any other combination throws upstream's error.
+RangeFn prepare_fp32_range(const std::string& name,
+                           const Tensor& master,
+                           const Tensor& grad,
+                           float* m,
+                           float* v,
+                           const Hyper& h);
 
 // Upstream's FP32-moment branches for one slot: cpu_adamw_step (FP32 master and gradient), cpu_adamw_step_bf16 (FP32
 // master, BF16 gradient), cpu_adamw_step_bf16_param (BF16 master); any other combination throws upstream's error.
