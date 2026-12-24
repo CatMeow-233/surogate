@@ -44,6 +44,7 @@
 | [宽采样行的有界 top-128 与证书](#宽采样行的有界-top-128-与证书ledger-t127) | T127 |
 | [不截断采样行拆到多个 CTA](#不截断采样行拆到多个-ctaledger-t128) | T128 |
 | [prompt 注意力的 tile 从最长的开始](#prompt-注意力的-tile-从最长的开始ledger-t129) | T129 |
+| [GDN 融合 prefill 按 value 行分成两条](#gdn-融合-prefill-按-value-行分成两条ledger-t144) | T144 |
 
 尚未实现的改进项、要先在 5090 上跑的零代码实验和研究中发现的缺陷见[性能路线图](perf-roadmap/README.md)（2026 年 10 月无 GPU 的效率研究，按收益排序，标出各项在本分支的状态）。
 
@@ -3302,3 +3303,61 @@ done; done
 ```
 
 确认：ctest 通过；d128-h32-kv8 与 d256-h16-kv2（尾部模型都估计为 0.77 倍）在 2,048 个新 token、无缓存时 kernel 时间至少快 5%（路线图的成功标准），缓存 2,048 的续写块不变慢；贪心输出逐字相同。否定：无缓存时快不到 2%，或续写块变慢超出噪声。
+
+## GDN 融合 prefill 按 value 行分成两条（ledger T144）
+
+ledger T144，开关 `SUROGATE_FORK_SERVE_GDN_FUSED_STRIPS=2`，默认不设（或空、`1`：上游的融合 kernel；其他值在第一次 chunked prefill 时抛出 `std::invalid_argument`，消息里有变量名；每个进程读一次）。5090 极限研究的工作包 P12（想法 S3i-D1，按审查者的修正改成 2 条 × 4 个 warp），是路线图 serve R19 的延伸。
+
+### 依据与核查
+
+上游的一 kernel prefill（`csrc/src/serve/ops/linear_attention/gated_delta_net/chunked/fused.cuh`）一个 CTA 走完一个 value 头的整个 prompt：8 个 warp，warp w 拥有 128 × 128 状态的 value 行 [16w, 16w + 16)，S Qᵀ、S Kᵀ、T X、A delta 与状态更新都只用自己的行；与状态无关的部分（K Kᵀ、Q Kᵀ、T 的三角求解）由 warp 0–3（T）与 warp 4–7（Q Kᵀ）分担。核实成立：`static_assert(kWarps * 16 == kStateDim)`，共享内存 88,576 B，sm_120a 构建里 255 个寄存器（`cuobjdump --dump-resource-usage`，B 构建的 `chunked/fused.cu.o`），所以一个 SM 一个 CTA。9B 有 32 个 value 头：融合路线在 170 个 SM 上只用 32 个，每个 sub-partition 两个 warp。
+
+每个 chunk（64 个 token）、每个头的运算量（按 fused.cuh 的形状数，`test_gdn_fused_strips.py` 里同样算一遍）：共享部分 2.27 M FLOP（K Kᵀ 与 Q Kᵀ 各 1.05 M，求解约 0.17 M），依赖 S 行的部分 8.4 M FLOP。上游每个 sub-partition 承担 2.66 M FLOP。
+
+做法：每个 value 头两个 CTA，CTA 2h + s 拥有头 h 的 value 行 [64s, 64s + 64)，4 个 warp。每个 warp 仍是自己的 16 行，依赖 S 的工作量和寄存器占用与上游的一个 warp 相同；共享部分每个 CTA 重算一遍。每个 sub-partition 一个 warp，承担 1.62 M FLOP，是上游的 0.61。
+
+- 如果融合 kernel 受每个 SM 的 tensor 吞吐限制（研究的判断，来自 Spark 上的 169 ns/token/层），chunk 时间最好降到 0.61 倍，考虑到一个 warp 藏延迟更差，估计 0.65–0.85 倍。
+- 如果每个 warp 受自己依赖链的延迟限制，就没有收益：每个 warp 的工作从约 1.3 M 增加到 1.6 M FLOP，可能还更慢。所以默认关闭。
+- 4 条 × 2 个 warp 的版本没有做：一个 CTA 只用到 4 个 sub-partition 中的 2 个，上限约 1.2 倍（审查者的修正）。
+
+估计（不是测量，待 RTX 5090 实测）：9B 走融合路线时每 token 少 0.5–1.6 µs（24 个 GDN 层），8K 冷 prompt 少 4–13 ms，32K 少 17–52 ms，1K 与续写不到 1 ms。注意 5090 上默认走 staged 路线（上游规则 2 × H_v ≥ SM 数，64 < 170），这个开关只作用于融合路线：先跑 R19 的融合对 staged（`R19-gdn-prefill`），融合更快时这一项才有意义。
+
+### 做法
+
+`fork/native/serve/gdn_fused_strips.cu` 的 `strips_kernel` 是上游 `fused_kernel` 加上下面这些改动，此外不改一个字（`test_gdn_fused_strips.py` 在去掉注释、合并空白之后逐项替换并比较全文）：
+
+- 4 个 warp（128 个线程）；头与条号由 `blockIdx.x` 经 `head_of`、`strip_of` 得出，同一个头的两条相邻，一起启动，Q、K 与门控在 L2 里共用；
+- lane 的 value 行与 V tile 的列加上条的偏移（`value_row0`、`v_column`，在 `surogate_fork/gdn_fused_strips.h`）；
+- Q、K tile 按 128 个线程的步长加载；V tile 只加载本条的 64 列，放在上游整行加载时的位置（另一半不读；下一个 chunk 那块 tile 换成 K 时整块重载）；
+- 第一阶段：每个 warp 先算 Q Kᵀ 的第 3 − w 块（上游 warp 4 + (3 − w) 的工作），再算 S Qᵀ 与 S Kᵀ，再算 T 的第 w 块（上游 warp w 的工作，命名屏障与 scratch 按 warp 号，和上游一样）。这样每个 warp 在求解的第一道屏障之前都做 5 个 16 行的 Gram 块。
+
+其余的设备函数（`tile_off`、`load_gates`、`scan_gates`、`block_gram`、`inverse_role`、`qk_role`、`tf32_a_from_acc`、共享内存布局）都直接 include 上游的 fused.cuh。上游的 `fused_kernel`、这些函数与 `launch_fused` 按摘要 pin 住，上游改动时测试失败，要重新复制。
+
+挂接（`chunked/launch.cu`）：一行 include；`launch_chunked` 开头 `check_switch()`（解析开关，拒绝错误的值）；融合分支的启动改成 `selected(H_v) ? 孪生 : 上游的 launch_fused`。`selected` 在开关为 2 且 2 × H_v ≤ SM 数（两条在一个 wave 内）时为真；否则（例如 Spark 的 48 个 SM 上 32 个头）仍是上游的 kernel。开关为 2 时每个进程打印一行 `gdn fused strips (ledger T144): on, 2 CTAs of 4 warps a value head (...)`，或者说明 CTA 数超过 SM 数、仍用上游 kernel。staged 路线不看这个开关，也不打印。
+
+结果：逐位相同。value 行在任何乘积里都不混合；T 与 Q Kᵀ 由上游的同一组设备函数按同样的顺序算出，每条算出的是同样的位；每个 warp 的 S 相关指令序列与上游 warp 的相同。主机上的 float64 模型（固定顺序，含 chunk 边界上状态的 bf16 舍入与 delta 的 bf16 舍入）分两条与不分得到逐位相同的输出与终态；卡上由 `sinfer_gdn_fused_strips_test` 逐字比较。
+
+内存：没有变化（同样的共享内存，没有工作区）。HBM 读量：两条各读一遍 Q、K 与门控（多半在 L2 中命中），V 只读本条的一半。
+
+### 本机检查
+
+- `fork/patches/tests/native/test_gdn_fused_strips.py`：用主机编译器编译 `gdn_fused_strips.h`，检查每个头的每个状态字恰好属于一个（条，warp，lane，寄存器），每条加载的 V 列恰好是它的 warp 用 ldmatrix 读的列，也就是这些 warp 自己的行；T 与 Q Kᵀ 的块分配是双射、每个 warp 5 个 Gram 块；开关的取值与一个 wave 的规则。孪生 kernel 与上游 kernel 的全文比较、摘要 pin、挂接点、构建与 GPU 条目、ledger、文档与卡上条目。float64 模型：分两条与不分逐位相同；改动一条的状态不影响另一条的行；模型与逐 token 的门控 delta rule 一致（只差 bf16 舍入）；本节的 FLOP 数。
+- sm_120a 编译（nvcc 13.5，`chunked/fused.cu` 的真实编译命令换成本文件，`-Xptxas -warn-spills`；`chunked/launch.cu` 带挂接点也照它的真实命令编译通过）：`strips_kernel` 255 个寄存器、STACK 0、LOCAL 0，ptxas 没有溢出报告（上游的 `fused_kernel` 是 255 个寄存器、STACK 8，有 8 B 的溢出）；共享内存同为 88,576 B（动态），所以一个 SM 一个 CTA。SASS 指令计数（`cuobjdump -sass`）：FFMA 781、FMUL 641、FADD 443、MUFU 177、SHFL 40、BAR 21，与上游 kernel 完全相同，说明 nvcc 对逐元素表达式的收缩与上游一致；HMMA 648 对 776、LDSM 324 对 388，差的正是上游两个分支里各一份的 S Qᵀ/S Kᵀ（128 个 HMMA、64 个 LDSM），孪生 kernel 只有一份。这是编译结果，不是在卡上运行的结果。
+
+### RTX 5090 上的测量
+
+```bash
+make serve-test-build
+# 孪生 kernel 与上游融合 kernel 逐字比较；上游的 GDN 用例在融合路线加开关下再跑一次。
+# 第二个条目失败时，先只设 SUROGATE_SERVE_GDN_PREFILL=fused 跑 sinfer_gated_delta_net_test：那时是上游融合路线自己的问题。
+cd csrc/build-serve && ctest -R '^sinfer_(gdn_fused_strips|gated_delta_net_fused_strips_on)_test$' --output-on-failure && cd -
+# kernel 时间：同一构建，两侧都走融合路线，只换开关；先看 R19 的融合对 staged（去掉第一个变量）。
+for h in 16 32 48; do for s in 1 2; do
+  SUROGATE_SERVE_GDN_PREFILL=fused SUROGATE_FORK_SERVE_GDN_FUSED_STRIPS=$s \
+    csrc/build-serve/serve_bench/sinfer_gated_delta_net_bench --chunked-only --qk-heads 16 --value-heads $h \
+    --tokens 4096 --csv > gdn_h${h}_s$s.csv
+done; done
+# 端到端：Qwen3.5-9B 8K 与 32K 冷 prompt 的 TTFT，贪心输出逐字相同（card T144-ttft-p8192、T144-ttft-p32768）。
+```
+
+确认：两个 ctest 条目通过；h32 在 4,096 个 token 时 B 至少快 15%，h16 与 h48 不变慢；9B 的 TTFT 下降。否定：快不到 5%，或任何一个头数变慢超出噪声（每个 sub-partition 一个 warp 藏不住延迟），开关保持关闭；ctest 的逐字比较不通过时孪生 kernel 有缺陷。卡上实验见 `fork/card/experiments.toml` 的 `T144-bench-h*` 与 `T144-ttft-p*`。

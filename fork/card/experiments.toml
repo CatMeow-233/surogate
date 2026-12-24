@@ -749,6 +749,7 @@ excluded = [
     "T125（同一轮结束的 prompt 一起采样首个 token，容差类）：一个用户时一轮最多结束一个 prompt；带草稿头的引擎也不走它",
     "T126（混合轮的 prompt 窗口按积压定，容差类）：一个用户时没有既有解码行又有待算 prompt 的轮",
     "T127（有界 top-128 采样）与 T128（不截断的整词表一行拆给几个 CTA）：逐位相同，但只作用于温度 > 0 的宽采样行与不截断的行；这里的客户端是贪心的，开着只多几次 launch",
+    "T144（GDN 融合 prefill 按 value 行分成两条）：逐位相同，但只作用于融合路线；5090 上默认走 staged 路线，SUROGATE_SERVE_GDN_PREFILL=fused 与 staged 结果不同，不放进 profile，所以开关在这一行没有作用；单独测在 T144-*",
 ]
 priority = 1
 est_s = 240
@@ -783,6 +784,7 @@ excluded = [
     "T125（同一轮结束的 prompt 一起采样首个 token，容差类）：一个用户时一轮最多结束一个 prompt；带草稿头的引擎也不走它",
     "T126（混合轮的 prompt 窗口按积压定，容差类）：一个用户时没有既有解码行又有待算 prompt 的轮",
     "T127（有界 top-128 采样）与 T128（不截断的整词表一行拆给几个 CTA）：逐位相同，但只作用于温度 > 0 的宽采样行与不截断的行；这里的客户端是贪心的，开着只多几次 launch",
+    "T144（GDN 融合 prefill 按 value 行分成两条）：逐位相同，但只作用于融合路线；5090 上默认走 staged 路线，SUROGATE_SERVE_GDN_PREFILL=fused 与 staged 结果不同，不放进 profile，所以开关在这一行没有作用；单独测在 T144-*",
 ]
 priority = 2
 est_s = 180
@@ -819,6 +821,7 @@ excluded = [
     "T125（同一轮结束的 prompt 一起采样首个 token，容差类）：一个用户时一轮最多结束一个 prompt；带草稿头的引擎也不走它",
     "T126（混合轮的 prompt 窗口按积压定，容差类）：一个用户时没有既有解码行又有待算 prompt 的轮",
     "T127（有界 top-128 采样）与 T128（不截断的整词表一行拆给几个 CTA）：逐位相同，但只作用于温度 > 0 的宽采样行与不截断的行；这里的客户端是贪心的，开着只多几次 launch",
+    "T144（GDN 融合 prefill 按 value 行分成两条）：逐位相同，但只作用于融合路线；5090 上默认走 staged 路线，SUROGATE_SERVE_GDN_PREFILL=fused 与 staged 结果不同，不放进 profile，所以开关在这一行没有作用；单独测在 T144-*",
 ]
 priority = 3
 est_s = 240
@@ -852,6 +855,7 @@ excluded = [
     "T95（细分解码分区）：结果不同类",
     "T124（同一 prompt 同时到达的请求只 prefill 一次，容差类）：要前缀复用，serve-board 用 --no-prefix-reuse",
     "T125、T126（容差类：同一轮结束的 prompt 一起采样、混合轮的 prompt 窗口）：32 个用户时会起作用（prompt 的切块、首个 token 的 head 计算），但不改变启动时的显存规划；不是逐位相同，不放进这一行",
+    "T144（GDN 融合 prefill 按 value 行分成两条）：逐位相同，但只作用于融合路线；5090 上默认走 staged 路线，SUROGATE_SERVE_GDN_PREFILL=fused 与 staged 结果不同，不放进 profile，所以开关在这一行没有作用；单独测在 T144-*",
 ]
 priority = 4
 est_s = 240
@@ -3575,6 +3579,7 @@ excluded = [
     "T125（同一轮结束的 prompt 一起采样首个 token，容差类）：一个用户时一轮最多结束一个 prompt",
     "T126（混合轮的 prompt 窗口按积压定，容差类）：一个用户时没有既有解码行又有待算 prompt 的轮",
     "T127（有界 top-128 采样）与 T128（不截断的整词表一行拆给几个 CTA）：逐位相同，但只作用于温度 > 0 的宽采样行与不截断的行；这里的客户端是贪心的，开着只多几次 launch",
+    "T144（GDN 融合 prefill 按 value 行分成两条）：逐位相同，但只作用于融合路线；5090 上默认走 staged 路线，SUROGATE_SERVE_GDN_PREFILL=fused 与 staged 结果不同，不放进 profile，所以开关在这一行没有作用；单独测在 T144-*",
 ]
 priority = 8
 est_s = 240
@@ -5469,3 +5474,68 @@ pass = "贪心输出逐字相同；TTFT p50 低于开关 0（估计 prefill −0
 refute_text = "TTFT 不变或变差：尾部不是 prefill 的瓶颈，开关保持关闭。"
 priority = 4
 est_s = 420
+
+# -- serve：GDN 融合 prefill 按 value 行分两条（T144） ------------------------------------------------
+[tool.gdn_bench]
+candidates = [["csrc/build-serve/serve_bench/sinfer_gated_delta_net_bench"]]
+
+# T144 的 kernel 时间：公开的预归一化 chunked 流水线（launch_chunked，走融合路线时经过 T144 的挂接点）。
+[workload.gdn-chunked-bench]
+kind = "command"
+domain = "serve"
+desc = "sinfer_gated_delta_net_bench --chunked-only（GDN prefill 核心，T144）"
+cmd = ["{tool.gdn_bench}", "--chunked-only", "--qk-heads", "{qk_heads}", "--value-heads", "{value_heads}", "--tokens", "{tokens}", "--csv"]
+compare = false
+vars = { qk_heads = "16", value_heads = "32", tokens = "4096" }
+warmup_runs = 1
+est_s = 120
+[workload.gdn-chunked-bench.metrics]
+wall_s = { reader = "run", field = "wall_s", better = "none", kind = "info", unit = "s", label = "墙钟（kernel 时间见 stdout 的 CSV）" }
+
+[[experiment]]
+id = "T144-bench-h{h}"
+topic = "T144"
+title = "GDN 融合 prefill 分两条 value 行：kernel 时间（A 是上游的融合 kernel，B 是两条的孪生 kernel），输出逐位相同"
+source = "fork/docs/performance.md#gdn-融合-prefill-按-value-行分成两条ledger-t144"
+workload = "gdn-chunked-bench"
+class = "identical"
+matrix = { h = [16, 32, 48] }
+id_format = "T144-bench-h{h}"
+needs = ["csrc/build-serve/serve_bench/sinfer_gated_delta_net_bench"]
+vars = { value_heads = "{h}" }
+checks = [{ name = "ctest-t144", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_(gdn_fused_strips|gated_delta_net_fused_strips_on)_test$", "--output-on-failure"], expect = 'OK T144 cases', reject = 'No tests were found|\*\*\*Skipped|The following tests did not run' }]
+a = { env = { SUROGATE_SERVE_GDN_PREFILL = "fused" } }
+b = { env = { SUROGATE_SERVE_GDN_PREFILL = "fused", SUROGATE_FORK_SERVE_GDN_FUSED_STRIPS = "2" } }
+b_expect = ['gdn fused strips \(ledger T144\): on, 2 CTAs']
+compare = false
+primary = "wall_s"
+reads = ["wall_s"]
+refute = [{ metric = "wall_s", verdict = "worse" }]
+pass = "两个 ctest 条目通过（孪生 kernel 与上游融合 kernel 的 out 与终态逐字相同；上游的 GDN 用例在融合路线加开关下通过）；stdout 的 CSV 中 4096 个 token 的时间 B 至少比 A 快 15%（估计：吞吐受限时最多 0.61 倍，延迟受限时不变）。h16 与 h48 也要不变慢。R19-gdn-prefill（融合对 staged）要先测。"
+refute_text = "B 快不到 5%，或任何一个 h 变慢超出噪声：每个 sub-partition 一个 warp 藏不住延迟，开关保持关闭。ctest 不通过（位不同）：孪生 kernel 有缺陷，不能用。"
+reads_text = "stdout 的 CSV（每行一个 T 的 kernel 时间）：人工比较两侧；wall_s 只是整个 bench 的墙钟。"
+priority = 3
+est_s = 120
+
+[[experiment]]
+id = "T144-ttft-p{p}"
+topic = "T144"
+title = "GDN 融合 prefill 分两条 value 行：Qwen3.5-9B 冷 prompt 的 TTFT（两侧都走融合路线），贪心输出逐字相同"
+source = "fork/docs/performance.md#gdn-融合-prefill-按-value-行分成两条ledger-t144"
+workload = "serve-board"
+model = "q35-9b-nvfp4"
+class = "identical"
+matrix = { p = [8192, 32768] }
+id_format = "T144-ttft-p{p}"
+vars = { lanes = "1", users = "1", greedy_conc = "1", prompt = "{p}", output = "16", max_len = "33280", warmup_s = "30", window_s = "120" }
+a = { env = { SUROGATE_SERVE_GDN_PREFILL = "fused" } }
+b = { env = { SUROGATE_SERVE_GDN_PREFILL = "fused", SUROGATE_FORK_SERVE_GDN_FUSED_STRIPS = "2" } }
+b_expect = ['gdn fused strips \(ledger T144\): on, 2 CTAs']
+primary = "ttft_p50_ms"
+reads = ["ttft_p50_ms", "ttft_p99_ms", "decode_tok_s", "peak_mib"]
+expect = [{ metric = "ttft_p50_ms", verdict = "better" }]
+refute = [{ metric = "ttft_p50_ms", verdict = "worse" }, { metric = "peak_mib", verdict = "worse" }]
+pass = "贪心输出逐字相同；TTFT p50 低于 A。估计（不是测量）：8K 少 4–13 ms，32K 少 17–52 ms（每 token 0.5–1.6 µs）；显存不变。"
+refute_text = "TTFT 不变或变差：融合 kernel 不受每个 SM 的吞吐限制，开关保持关闭。"
+priority = 4
+est_s = 600

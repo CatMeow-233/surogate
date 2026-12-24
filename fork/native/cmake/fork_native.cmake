@@ -176,6 +176,9 @@ function(_surogate_fork_attach_serve)
         # undefined reference at link without it).
         target_sources(sinfer_ops PRIVATE
             "${SUROGATE_FORK_NATIVE_DIR}/serve/nvfp4_generic_gemv_fused.cu")
+        # T144: the two-strip twin of the fused Gated DeltaNet prefill kernel that chunked/launch.cu
+        # calls under SUROGATE_FORK_SERVE_GDN_FUSED_STRIPS=2 (an undefined reference at link without it).
+        target_sources(sinfer_ops PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/serve/gdn_fused_strips.cu")
     endif()
     # sinfer_engine compiles the serve files that include fork headers: registry.cpp, the family
     # runtime headers the variant TUs instantiate and decoder_state.cpp (T66-T68; program.h also
@@ -279,6 +282,32 @@ function(_surogate_fork_attach_serve)
         add_test(NAME sinfer_gqa_attention_prompt_lpt_test COMMAND sinfer_gqa_attention_test)
         set_tests_properties(sinfer_gqa_attention_prompt_lpt_test PROPERTIES
             SKIP_RETURN_CODE 77 ENVIRONMENT "SUROGATE_SERVE_GQA_PROMPT_ORDER=lpt")
+    endif()
+    # T144's GPU cases (serve tests only): tests/test-fork-gdn-fused-strips.cpp runs the two-strip twin and upstream's
+    # fused kernel on the same inputs and compares out and the end state word for word; it copies
+    # sinfer_gated_delta_net_test's include directories, options and libraries and lands beside it. Upstream's own
+    # Gated DeltaNet cases run once more on the fused route with the twin (the hook in chunked/launch.cu).
+    if(TARGET sinfer_gated_delta_net_test)
+        add_executable(sinfer_gdn_fused_strips_test EXCLUDE_FROM_ALL
+            "${SUROGATE_FORK_NATIVE_DIR}/tests/test-fork-gdn-fused-strips.cpp")
+        foreach(property INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS LINK_LIBRARIES)
+            get_target_property(value sinfer_gated_delta_net_test ${property})
+            if(value)
+                set_property(TARGET sinfer_gdn_fused_strips_test PROPERTY ${property} "${value}")
+            endif()
+        endforeach()
+        target_include_directories(sinfer_gdn_fused_strips_test PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/include")
+        get_target_property(test_dir sinfer_gated_delta_net_test BINARY_DIR)
+        set_target_properties(sinfer_gdn_fused_strips_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${test_dir}")
+        if(TARGET serve-tests)
+            add_dependencies(serve-tests sinfer_gdn_fused_strips_test)
+        endif()
+        add_test(NAME sinfer_gdn_fused_strips_test COMMAND sinfer_gdn_fused_strips_test)
+        add_test(NAME sinfer_gated_delta_net_fused_strips_on_test COMMAND sinfer_gated_delta_net_test)
+        set_tests_properties(sinfer_gdn_fused_strips_test sinfer_gated_delta_net_fused_strips_on_test PROPERTIES
+            SKIP_RETURN_CODE 77 TIMEOUT 600)
+        set_tests_properties(sinfer_gated_delta_net_fused_strips_on_test PROPERTIES
+            ENVIRONMENT "SUROGATE_SERVE_GDN_PREFILL=fused;SUROGATE_FORK_SERVE_GDN_FUSED_STRIPS=2")
     endif()
     # T95, T96 GPU cases (serve tests only): upstream's GQA tests (precision against a reference,
     # query and packed-prompt batch invariance, contexts past 256K) with the fine and long partition

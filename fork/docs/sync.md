@@ -663,6 +663,13 @@ git log --oneline HEAD..MERGE_HEAD -- <文件>                # 上游改了什�
 - 解决：以上游为准，再放回这几处。kernel 中除了那两行不得再读 `blockIdx.x`/`blockIdx.y`（`test_prompt_tile_order.py` 检查）：上游新增读它们的地方时，改成读 `q_block`/`q_head`；上游新增 bf16 kernel 的启动点时，也传 `tile_order()`；上游改变 grid 的维度含义（例如把头放到 x）时，相应修改 `tile_of()`。上游自己改了启动顺序时，删去 T129。
 - 测试：`fork/patches/tests/native/test_prompt_tile_order.py`（`fork/dev test patches`，不需要 GPU）；GPU 上的 `ctest -R '^sinfer_gqa_attention(_prompt_lpt)?_test$'`。
 
+### T144 GDN 融合 prefill 按 value 行分成两条（`SUROGATE_FORK_SERVE_GDN_FUSED_STRIPS=2`，默认关闭）
+
+- 文件：`csrc/src/serve/ops/linear_attention/gated_delta_net/chunked/launch.cu`：一行 include（`surogate_fork/gdn_fused_strips_launch.h`）；`launch_chunked` 开头的 `check_switch()`；融合分支的 `CUDA_CHECK(chunked::launch_fused(fused))` 改成 `CUDA_CHECK(selected(fused.H_v) ? launch(fused) : chunked::launch_fused(fused))`。原因与 5090 检查见 [performance.md](performance.md#gdn-融合-prefill-按-value-行分成两条ledger-t144)。
+- 反向回放：还没有做；照“测量依据”的方法补上，记进 T144 的 `conflict_history`。
+- 解决：以上游为准，再把这三处放回；上游改了融合分支的启动方式（例如新的 config 字段或第二个融合 kernel）时，让孪生的 `launch` 跟着改。`fork/native/serve/gdn_fused_strips.cu` 的 `strips_kernel` 是上游 `fused_kernel` 的副本，`test_gdn_fused_strips.py` pin 住上游的 `fused_kernel`、它之前的设备函数与 `launch_fused` 的摘要，并按列出的替换比较两份全文：上游改了其中之一时，比较 `git diff 35ef8825 HEAD -- csrc/src/serve/ops/linear_attention/gated_delta_net/chunked/`，把改动带进孪生 kernel（替换表随之更新），在卡上重跑 `sinfer_gdn_fused_strips_test`，再更新摘要。上游改变 warp 数、行归属（`kWarps * 16 == kStateDim`）或共享内存布局时，重新检查 `gdn_fused_strips.h` 的下标映射。上游自己把融合 kernel 拆到多个 CTA 一个头时，删去 T144。
+- 测试：`fork/patches/tests/native/test_gdn_fused_strips.py`（`fork/dev test patches`，不需要 GPU）；GPU 上的 `ctest -R '^sinfer_(gdn_fused_strips|gated_delta_net_fused_strips_on)_test$'`。
+
 ### 移动过的上游笔记与删除的文件
 
 - 上游修改已移动的笔记：没有冲突，修改合入 `docs/upstream-notes/` 中的文件。

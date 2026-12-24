@@ -2,6 +2,7 @@
 
 #include "core/device.h"
 #include "ops/linear_attention/gated_delta_net/chunked/launch.h"
+#include "surogate_fork/gdn_fused_strips_launch.h" // fork ledger T144
 
 #include <cuda_bf16.h>
 #include <cstddef>
@@ -40,6 +41,7 @@ void launch_chunked(const Tensor& q, const Tensor& k, const Tensor& v, const Ten
                     const Tensor& beta, float scale, const Tensor& ssm_state_in,
                     Tensor& ssm_state_out, Tensor& out, void* workspace,
                     std::size_t workspace_bytes, cudaStream_t stream) {
+    surogate_fork::gdn_fused_strips::check_switch(); // fork ledger T144: refuses a bad value
     if (fused_prefill(v.ne[1])) {
         chunked::fused_config fused{};
         fused.H_qk         = q.ne[1];
@@ -56,7 +58,9 @@ void launch_chunked(const Tensor& q, const Tensor& k, const Tensor& v, const Ten
         fused.scale        = scale;
         fused.valid_tokens = out.ne[2];
         fused.stream       = stream;
-        CUDA_CHECK(chunked::launch_fused(fused));
+        CUDA_CHECK(surogate_fork::gdn_fused_strips::selected(fused.H_v) // fork ledger T144
+                       ? surogate_fork::gdn_fused_strips::launch(fused)
+                       : chunked::launch_fused(fused));
         return;
     }
 
