@@ -357,6 +357,67 @@ def test_build_wiring_and_ledger():
     assert 'topic = "T145"' in experiments
 
 
+def _t145_section() -> str:
+    text = _read(PERFORMANCE)
+    start = text.index("## NVFP4 单 token GEMV 的依赖启动（ledger T145）")
+    end = text.index("\n## ", start + 1)
+    return text[start:end]
+
+
+def test_gdn_input_projection_has_no_norm_twin_predecessor():
+    """The edge account matches the code: on nvfp4-all a GDN layer's input norm is the fused gating kernel,
+    which is launched plainly (no T89 twin, no trigger), so only attention input norms and post norms
+    precede a GEMV twin."""
+    variant = _read(SERVE / "targets/qwen3_5/impl/variant.cpp")
+    control = variant[variant.index("::gdn_norm_control_projection(") :]
+    control = control[: control.index("\nvoid Variant::post_mixer(")]
+    quantized = control[control.index("if (const auto* split =") :]
+    assert "ops::gdn_norm_gating_proj(" in quantized and "ops::rmsnorm(" not in quantized
+    wrapper = _read(OPS / "wrapper/gdn_gating_proj.cpp")
+    for root in (OPS / "gdn_gating_proj", OPS / "wrapper/gdn_gating_proj.cpp"):
+        files = [root] if root.is_file() else sorted(root.rglob("*.c*"))
+        for path in files:
+            body = _read(path)
+            assert "launch_dependent" not in body and "griddepcontrol" not in body and "fork ledger" not in body, path
+    assert "bf16_gdn_gating_proj_generic_launch" in wrapper
+    section = _t145_section()
+    assert "128 条" not in section and "0.06–0.19" not in section
+    assert "共 80 条" in section and "gdn_norm_gating_proj" in section
+    card = {e["id"]: e for e in tomllib.loads(_read(EXPERIMENTS))["experiment"]}["T145-{m}-p{p}"]
+    assert "0.06–0.19" not in card["pass"] and "80 条" in card["pass"]
+    assert "0.06" not in _read(LEDGER).split('id = "T145"')[1].split("[[topic]]")[0]
+
+
+def test_card_models_reach_the_hooks():
+    """q8b-nvfp4 cannot load (the Qwen3 target takes groupwise-int only), and generic NVFP4 shapes at T=1
+    leave linear_add on W4A4: the T145 rows run the 27B and the hidden-2560 4B instead."""
+    package = _read(SERVE / "targets/qwen3/impl/package.cpp")
+    assert 'identity.weights_id == "groupwise-int"' in package and "nvfp4" not in package.lower()
+    plan = _read(OPS / "linear_add/nvfp4/nvfp4_linear_add_plan.cpp")
+    assert "tokens == 1 && is_nvfp4_gemv_only_problem(output_rows, input_rows)" in plan
+    assert "if (is_nvfp4_generic_problem(output_rows, input_rows)) { return Nvfp4LinearAddRoute::W4A4; }" in plan
+    card = tomllib.loads(_read(EXPERIMENTS))
+    rows = {e["id"]: e for e in card["experiment"]}["T145-{m}-p{p}"]
+    assert rows["matrix"]["m"] == ["s27b-nvfp4", "q35-4b-nvfp4"]
+    assert "2560" in card["input"]["q35-4b-nvfp4"]["desc"]
+    section = _t145_section()
+    assert "Qwen3-8B NVFP4（通用形状" not in section and "Qwen3.5-4B NVFP4（hidden 2560" in section
+
+
+def test_prefetch_in_every_cta_is_documented():
+    """The prologue prefetches in every CTA (no blockIdx test), so the docs must not credit the first wave only."""
+    device = _read(DEVICE_H)
+    for enter in ("gemv_enter(", "swiglu_enter("):
+        body = device[device.index(f"__device__ __forceinline__ void {enter}") :]
+        body = body[body.index("if constexpr (Prefetch) {") + 1 : body.index("decode_pdl::enter<true>();")]
+        # The only branch is the compile-time mode: no CTA-dependent condition guards prefetch_rows.
+        assert "prefetch_rows<" in body and "if (" not in body and "?" not in body, enter
+    section = _t145_section()
+    assert "第一批 block 的权重行同时流进 L2" not in section and "每个 block 都发" in section
+    assert "every CTA" in _read(LEDGER).split('id = "T145"')[1].split("[[topic]]")[0]
+
+
+
 # ============================================================================================== nvcc
 def _nvcc():
     for root in (os.environ.get("CUDA_HOME"), os.environ.get("CUDA_PATH")):

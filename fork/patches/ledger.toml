@@ -4422,6 +4422,14 @@ switch = "SUROGATE_FORK_SERVE_NVFP4_DECODE_PDL=1|2 (default off: unset, empty or
 # MTP-1 verify round), W4A4 and the CUTLASS GEMMs (idea S2i-3: enabling CUTLASS_ENABLE_GDC_FOR_SM100 on
 # sinfer_nvfp4_cutlass changes upstream's GEMM code with the switch off, and a twin instantiation in a fork TU would
 # share the CUTLASS kernels' mangled names with different bodies), T46's fused generic GEMV. Not a defect fix.
+# Edges (27B nvfp4-all, code reading): 80 norm twin -> GEMV twin (16 attention input norms -> attention input
+# projection, 64 post norms -> gate|up); the GDN input projection follows gdn_norm_gating_proj's bf16 gating kernel,
+# which never triggers, so the 48 GDN layers give that edge nothing. 80 new GEMV twin -> norm twin edges (o or GDN
+# out -> post norm, down -> an attention layer's input norm). Estimate, unmeasured: 0.04-0.12 ms/token from the first
+# kind, at most about 0.24 ms/token with the second. Mode 2 prefetches in every CTA, not only the first resident wave:
+# later CTAs add redundant L2 requests, which the p2-vs-p1 card rows test. Generic NVFP4 shapes at T=1 mostly stay
+# off the hooks (linear_add and the fused input projections run W4A4); the card measures the 27B and the hidden-2560
+# 4B, whose every one-token route is the decode GEMV.
 # GPU-unverified; the RTX 5090 measurement is in fork/docs/performance.md ("NVFP4 单 token GEMV 的依赖启动").
 files = [
     "csrc/src/serve/ops/linear/nvfp4/nvfp4_gemv.cu",

@@ -11,6 +11,8 @@
 // Each twin is the upstream kernel's body unchanged behind one prologue call (gemv_enter or
 // swiglu_enter): with Prefetch, an L2 prefetch of the code bytes of the rows the warp reads; then
 // T89's decode_pdl::enter<true>() (griddepcontrol.wait, then griddepcontrol.launch_dependents).
+// Every CTA prefetches, not only the first resident wave: in later CTAs the wait returns at once
+// and the prefetch is a redundant L2 request for bytes the body loads right after.
 // A twin takes upstream's parameters and one more, prefetch_codes: the hook passes the same codes
 // pointer again. The prefetch's inline asm reads that copy, not `codes`: a pointer derived from
 // `codes` that reaches an asm statement costs the body's code loads their read-only form

@@ -164,6 +164,10 @@ local = true
 kind = "artifact"
 desc = "Qwen3.5-9B NVFP4（GDN 与注意力输入为融合父矩阵的导出）"
 local = true
+[input.q35-4b-nvfp4]
+kind = "artifact"
+desc = "Qwen3.5-4B NVFP4 的 .sinfer（hidden 2560：单 token 的每条 NVFP4 路线都是解码 GEMV）"
+local = true
 [input.q35-small-nvfp4]
 kind = "artifact"
 desc = "Qwen3.5-2B 或 0.8B 的 NVFP4 .sinfer（4096 行以下的形状）"
@@ -3294,7 +3298,7 @@ source = "fork/docs/performance.md#nvfp4-单-token-gemv-的依赖启动ledger-t1
 workload = "serve-fusion"
 model = "{m}"
 class = "identical"
-matrix = { m = ["s27b-nvfp4", "q8b-nvfp4"], p = [1, 2] }
+matrix = { m = ["s27b-nvfp4", "q35-4b-nvfp4"], p = [1, 2] }
 id_format = "T145-{m}-p{p}"
 args = ["--spec", "none"]
 checks = [{ name = "ctest-t145", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_fork_nvfp4_decode_pdl(_sass)?_test$", "--output-on-failure"], expect = '100% tests passed', reject = 'No tests were found|\*\*\*Skipped|The following tests did not run' }]
@@ -3306,8 +3310,8 @@ primary = "ms_per_token"
 reads = ["ms_per_token", "peak_mib", "sm_mhz"]
 expect = [{ metric = "ms_per_token", verdict = "better" }]
 refute = [{ metric = "ms_per_token", verdict = "worse" }, { metric = "peak_mib", verdict = "worse" }]
-pass = "ctest 两项通过（GPU 测试：六种设置的输出逐位相同、次数对；SASS 检查：每个架构 80 个 twin）；比较输出 IDENTICAL；ms/token 在噪声之外下降（估计，未测量：每层 norm 到输入投影、norm 到 gate|up 两条边，每条 0.5–1.5 us；27B 按 64 层约 0.06–0.19 ms/token，约 0.5–1.5%；8B 走通用形状的 launch_generic，每层的边数按代码阅读，未确认）。p2 应不慢于 p1；p2 比 p1 快说明等待期间的 L2 预取有用。"
-refute_text = "输出有任何不同（缺陷，停用并报告）；ms/token 变慢（等待中的 block 占住 SM，或 p2 的预取与前一个 kernel 抢带宽）；显存峰值变大（不应该：没有新分配）。"
+pass = "ctest 两项通过（GPU 测试：六种设置的输出逐位相同、次数对；SASS 检查：每个架构 80 个 twin）；比较输出 IDENTICAL；ms/token 在噪声之外下降（估计，未测量：27B 有 80 条 norm twin → GEMV twin 的边，即 16 个注意力层的输入 norm → 注意力输入投影与 64 个 post norm → gate|up，每条 0.5–1.5 us，约 0.04–0.12 ms/token；GDN 层的输入投影跟在不触发的 gating kernel 后面，没有这条边；另有 80 条 GEMV twin → norm twin 的边，每条最多同样多，合计上限约 0.24 ms/token，约 0.3–1.8%；4B 的单 token 路线都是解码 GEMV，每层的边数按代码阅读，未确认）。p2 应不慢于 p1：每个 block 都预取，之后的 block 的预取是多余的 L2 请求，p2 对 p1 检验它们有没有代价；p2 比 p1 快说明等待期间的 L2 预取有用。"
+refute_text = "输出有任何不同（缺陷，停用并报告）；ms/token 变慢（等待中的 block 占住 SM，或 p2 的预取与前一个 kernel 抢带宽，或后面 block 多余的预取请求有代价）；显存峰值变大（不应该：没有新分配）。"
 reads_text = "nsys --cuda-graph-trace=node 的节点间隙（performance.md 第 3 步）：norm twin 结束到 GEMV twin 开始的间隙应缩小或为负，人工看。"
 priority = 3
 est_s = 200

@@ -2128,10 +2128,12 @@ twin（`fork/native/include/surogate_fork/nvfp4_decode_pdl.cuh`）是上游 kern
 
 ### 能藏住什么
 
-- 有收益的位置是 T89 的 norm twin 后面（`SUROGATE_FORK_SERVE_DECODE_PDL=1`）：norm twin 的第一条语句就触发，norm 只有一个或几个 block，GEMV 的 block 可以在 norm 运行时就驻留在其他 SM 上；模式 2 时第一批 block 的权重行同时流进 L2。每层两条这样的边：输入 norm → 注意力或 GDN 输入投影，post norm → gate|up。
+- 有收益的位置是 T89 的 norm twin 后面（`SUROGATE_FORK_SERVE_DECODE_PDL=1`）：norm twin 的第一条语句就触发，norm 只有一个或几个 block，GEMV 的 block 可以在 norm 运行时就驻留在其他 SM 上；模式 2 时这些 block 的权重行同时流进 L2。这样的边（按代码计数，27B nvfp4-all，64 层中 16 层注意力、48 层 GDN）：注意力层的输入 norm → 注意力输入投影（16 条），post norm → gate|up（64 条），共 80 条。GDN 层没有这条边：nvfp4-all 的 GDN 层先调 `gdn_norm_control_projection`，即 `ops::gdn_norm_gating_proj`，它以 bf16 的 gating 投影 kernel 结束（普通启动，不触发），GDN 输入投影的 twin 紧跟在它后面，和 T89 一节“GDN 层只有 MLP 一段”一致。
+- 反方向的新边：T145 的 GEMV twin 也在第一条语句之后触发，所以后面的 norm twin 可以提前被调度（只能挤进 GEMV 的尾部，藏住的是启动间隙）：o 或 GDN 输出投影 → post norm（64 条），down → 下一层注意力层的输入 norm（16 条），共 80 条。down → GDN 层的输入 norm（48 条）没有收益，因为那个 norm 就是上面那个不等待的 gating kernel。
 - GEMV twin 后面的 GEMV twin（gate|up → down）：后者的 block 只能挤进前者的尾部，预取还会和前者抢带宽，预计收益很小。
 - T89 关闭时 GEMV twin 的 norm 前驱是普通启动、不触发，基本没有可藏的；日志那一行会提示这一点。
-- 估计（未测量）：每条 norm → GEMV 边 0.5–1.5 us。27B 按 64 层算约 128 条，约 0.06–0.19 ms/token；不带草稿时约 13–14 ms/token，约 0.5–1.5%。待 RTX 5090 实测。
+- 模式 2 的预取：每个 block 都发（序言没有按 block 区分）。只有在前驱运行时就驻留的第一批 block 能把预取和前驱重叠；之后的 block 的等待立即返回，它们的预取只是在主体再读同样的字节之前多出一份 L1 → L2 请求（27B 的 gate|up 有 2176 个 block，每个 warp 约 42 条行预取）。p2 对 p1 的比较因此同时检验这些多余的请求有没有代价。
+- 估计（未测量）：每条 norm → GEMV 边 0.5–1.5 us，27B 的 80 条约 0.04–0.12 ms/token；GEMV → norm 的 80 条每条最多同样多，合计上限约 0.24 ms/token。不带草稿时约 13–14 ms/token，约 0.3–1.8%。待 RTX 5090 实测。
 
 ### 没有做的
 
@@ -2186,18 +2188,19 @@ python fork/patches/bench/ggml_decode_fusion_client.py compare t145_0.json t145_
 grep -h '\[fork T145\]' serve_t145_1.log serve_t145_2.log                               # 各一行，"T89's norm twins are on"
 
 # 3. 节点间隙：解码中段录 10 秒，看 norm twin（名字含 rmsnorm_cta_twin）结束到下一个 nvfp4_gemv_twin /
-#    nvfp4_swiglu_gemv_twin 开始的间隙。
+#    nvfp4_swiglu_gemv_twin 开始的间隙，以及 GEMV twin 结束到下一个 norm twin 开始的间隙。GDN 输入投影的
+#    GEMV twin 跟在 gating kernel（名字含 bf16_gdn_gating_proj）后面，它的间隙应没有变化。
 SUROGATE_FORK_SERVE_DECODE_PDL=1 SUROGATE_FORK_SERVE_NVFP4_DECODE_PDL=$p nsys profile --cuda-graph-trace=node \
   --delay 30 --duration 10 -o t145_$p surogate serve ...   # 同上，另开 client
 nsys stats -r cuda_gpu_trace t145_$p.nsys-rep > trace_t145_$p.csv
 ```
 
-模型：27B nvfp4-all（hidden 5120，注册形状）与 Qwen3-8B NVFP4（通用形状，`launch_generic`）；hidden 2560 的 4B 也走这里。`serve_t145_$p.log` 的读法与 T62/T63 一节相同（`round-timing: ... decode <ms>ms/<rounds>`，丢掉前两行）。
+模型：27B nvfp4-all（hidden 5120，注册形状）与 Qwen3.5-4B NVFP4（hidden 2560，单 token 的每条路线都是解码 GEMV）。其他通用形状在 T=1 时大多不经过本开关：`linear_add` 与融合的注意力、GDN 输入投影走 W4A4（`nvfp4_linear_add_plan.cpp` 的 `resolve_route`、`nvfp4_attn_input_plan.cpp`），只有普通的 `ops::linear` 调用到 `launch_generic`；Qwen3-8B 的 NVFP4 导出连加载都不行（`targets/qwen3/impl/package.cpp` 只接受 `groupwise-int`），所以不用它。`serve_t145_$p.log` 的读法与 T62/T63 一节相同（`round-timing: ... decode <ms>ms/<rounds>`，丢掉前两行）。
 
 判定：
 
-- 证实：第 0 步通过，第 1 步 ok，第 2 步两次 IDENTICAL，模式 1 或 2 的 ms/token 在 3 次运行的离散之外比 0 低，第 3 步 norm → GEMV 的间隙缩小或为负。模式 2 不慢于模式 1 时预取有用；两种模式都在所有模型上不变慢时，才考虑默认打开。
-- 否定：第 0 步失败（这个编译器把内存访问或退出放到了等待之前：不要打开开关，报告编译器版本与检查器输出）；任何一次比较不同（停用并报告，这是缺陷）；ms/token 没有下降或变慢（等待中的 block 占住了 SM，或模式 2 的预取拖慢了前一个 kernel 的尾部）；第 3 步间隙没有变化（GEMV 的 block 在 norm 运行时没能驻留）。
+- 证实：第 0 步通过，第 1 步 ok，第 2 步两次 IDENTICAL，模式 1 或 2 的 ms/token 在 3 次运行的离散之外比 0 低，第 3 步 norm → GEMV 的间隙缩小或为负。模式 2 不慢于模式 1 时预取（包括后面 block 多余的请求）没有净代价，快于模式 1 时预取有用；两种模式都在所有模型上不变慢时，才考虑默认打开。
+- 否定：第 0 步失败（这个编译器把内存访问或退出放到了等待之前：不要打开开关，报告编译器版本与检查器输出）；任何一次比较不同（停用并报告，这是缺陷）；ms/token 没有下降或变慢（等待中的 block 占住了 SM，或模式 2 的预取拖慢了前一个 kernel 的尾部，或后面 block 多余的 L2 请求有代价）；第 3 步间隙没有变化（GEMV 的 block 在 norm 运行时没能驻留）。
 
 ## 开关值的检查（ledger T34–T37、T70、T92、T117、T122）
 
