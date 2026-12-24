@@ -200,13 +200,13 @@ def test_tool_summary(capsys):
     # 3840 rows cuBLASLt (3 x 8 + 3 x 20). Derived: 128sk for 4096 rows (6 x 10), cuBLASLt for 3840. Table: the best
     # route per width (9 + 9 + 4 x 10, then 3 x 8 + 3 x 12).
     assert (rows_rule, derived, table, best) == (432.0, 144.0, 118.0, 118.0)
-    # The 64-255 band (table255), widths 64 and 128: 4096 rows take the 256 tile under the rows rule (2 x 58), 128sk
-    # derived and measured (2 x 10); 3840 rows cuBLASLt (2 x 20) under the rows rule and the derivation, 128swap
-    # measured (2 x 12).
+    # The 64-255 band (table255), widths 64, 128 and 192: 4096 rows take the 256 tile under the rows rule (3 x 58),
+    # 128sk derived and measured (3 x 10); 3840 rows cuBLASLt (3 x 20) under the rows rule and the derivation,
+    # 128swap measured (3 x 12).
     wide = re.search(
         r"SUMMARY_64_255 rows_rule_us=([\d.]+) derived_us=([\d.]+) table_us=([\d.]+) best_us=([\d.]+)", err
     )
-    assert tuple(map(float, wide.groups())) == (156.0, 60.0, 44.0, 44.0)
+    assert tuple(map(float, wide.groups())) == (234.0, 90.0, 66.0, 66.0)
 
 
 def test_tool_reads_the_real_bench_format():
@@ -383,6 +383,33 @@ def test_checked_in_rows_are_empty_or_generated():
         assert int(hi) <= 63 or int(lo) >= 64, "a row never spans both bands"
 
 
+def test_wide_segment_needs_a_width_above_128(capsys, tmp_path):
+    """A bench run with the older width list (2..63, 64, 256) has one 64-255 width; a row read off T=64 alone would
+    reach 255 and, on 6144 rows, keep 128sk at 129-255 where the derivation goes data-parallel (128swap). Such a
+    segment, and one whose widths all lie at or below 128, gets no row and keeps the derivation."""
+    routes = {tool.CUBLASLT: 30.0, tool.T128: 40.0, tool.T256: 58.0, tool.T256SK: 50.0, tool.T128SK: 10.0,
+              tool.T256SWAP: 45.0, tool.T128SWAP: 11.0}
+    old_widths = [2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 63, 64, 256]
+    for n in (6144, 4096):
+        rows = tool.table_rows({(n, 4096): {t: dict(routes) for t in old_widths}}, 0.03)
+        assert all(hi <= tool.MAX_TOKENS for _, _, _, hi, _ in rows), rows
+        rows = tool.table_rows({(n, 4096): {t: dict(routes) for t in (64, 96, 128)}}, 0.03)
+        assert rows == [], rows
+    assert tool.derived_tile(6144, 4096, 129, last=tool.MAX_TOKENS_WIDE) == tool.T128SWAP
+    # Two widths with one above 128 fill the segment.
+    rows = tool.table_rows({(6144, 4096): {64: dict(routes), 160: {**routes, tool.T128SWAP: 10.1}}}, 0.03)
+    assert rows == [(6144, 4096, 64, 159, tool.T128SK), (6144, 4096, 160, 255, tool.T128SWAP)]
+    # from-bench names the segment it left to the derivation.
+    text = "\n".join(
+        f"n=  6144 k=  4096 T={t:4d}  cutlass_128sk         10.0 us   943.7 GB/s     6.7 TFLOP/s" for t in (8, 64)
+    )
+    tmp = tmp_path / "old.txt"
+    tmp.write_text(text)
+    assert tool.main(["from-bench", str(tmp)]) == 0
+    err = capsys.readouterr().err
+    assert "from-bench: n=6144 k=4096: 64-255 measured only at [64]; that band keeps the derivation" in err
+
+
 def test_ledger_and_docs():
     ledger = tomllib.loads(_read(LEDGER))
     topic = {t["id"]: t for t in ledger["topic"]}["T98"]
@@ -396,6 +423,11 @@ def test_ledger_and_docs():
     assert SWITCH in topic["switch"] and "default" in topic["switch"]
     assert SWITCH in _read(PERFORMANCE)
     assert 'topic = "T98"' in _read(EXPERIMENTS)
+    # Every place that lists the switch's values names table255, and no doc says prompt rounds of 64 tokens or more
+    # never reach the table without the table255 exception.
+    roadmap = _read(REPO / "fork/docs/perf-roadmap/serve.md")
+    assert f"{SWITCH}=table|rows" not in roadmap and roadmap.count(f"{SWITCH}=table|table255|rows") == 2
+    assert "prompt 轮（≥ 64 个 token）与 GB10 不受影响" not in _read(PERFORMANCE)
 
 
 # ============================================================================== card entries and the width check

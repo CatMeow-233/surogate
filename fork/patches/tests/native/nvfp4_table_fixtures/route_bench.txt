@@ -72,6 +72,15 @@ n=  4096 k=  4096 T= 128  cutlass_128sk         10.0 us   943.7 GB/s   429.5 TFL
 n=  4096 k=  4096 T= 128  cutlass_256swap       55.0 us   171.6 GB/s    78.1 TFLOP/s
 n=  4096 k=  4096 T= 128  cutlass_128swap       29.0 us   325.4 GB/s   148.1 TFLOP/s
 n=  4096 k=  4096 T= 128  best cutlass_128sk 10.0 us
+n=  4096 k=  4096 T= 192  quantise               2.0 us
+n=  4096 k=  4096 T= 192  cublaslt              14.0 us   674.1 GB/s   306.8 TFLOP/s
+n=  4096 k=  4096 T= 192  cutlass_128           30.0 us   314.6 GB/s   143.2 TFLOP/s
+n=  4096 k=  4096 T= 192  cutlass_256           58.0 us   162.7 GB/s    74.1 TFLOP/s
+n=  4096 k=  4096 T= 192  cutlass_256sk         16.0 us   589.8 GB/s   268.4 TFLOP/s
+n=  4096 k=  4096 T= 192  cutlass_128sk         10.0 us   943.7 GB/s   429.5 TFLOP/s
+n=  4096 k=  4096 T= 192  cutlass_256swap       55.0 us   171.6 GB/s    78.1 TFLOP/s
+n=  4096 k=  4096 T= 192  cutlass_128swap       29.0 us   325.4 GB/s   148.1 TFLOP/s
+n=  4096 k=  4096 T= 192  best cutlass_128sk 10.0 us
 n=  3840 k=  4096 T=   8  cutlass_128      relative error 1.00e-03
 n=  3840 k=  4096 T=   2  quantise               2.0 us
 n=  3840 k=  4096 T=   2  cublaslt               8.0 us  1105.9 GB/s     7.9 TFLOP/s
@@ -145,3 +154,12 @@ n=  3840 k=  4096 T= 128  cutlass_128sk         24.0 us   368.6 GB/s   167.8 TFL
 n=  3840 k=  4096 T= 128  cutlass_256swap       54.0 us   163.8 GB/s    74.6 TFLOP/s
 n=  3840 k=  4096 T= 128  cutlass_128swap       12.0 us   737.3 GB/s   335.5 TFLOP/s
 n=  3840 k=  4096 T= 128  best cutlass_128swap 12.0 us
+n=  3840 k=  4096 T= 192  quantise               2.0 us
+n=  3840 k=  4096 T= 192  cublaslt              20.0 us   442.4 GB/s   201.3 TFLOP/s
+n=  3840 k=  4096 T= 192  cutlass_128           30.0 us   294.9 GB/s   134.2 TFLOP/s
+n=  3840 k=  4096 T= 192  cutlass_256           57.0 us   155.2 GB/s    70.6 TFLOP/s
+n=  3840 k=  4096 T= 192  cutlass_256sk         25.0 us   353.9 GB/s   161.1 TFLOP/s
+n=  3840 k=  4096 T= 192  cutlass_128sk         24.0 us   368.6 GB/s   167.8 TFLOP/s
+n=  3840 k=  4096 T= 192  cutlass_256swap       54.0 us   163.8 GB/s    74.6 TFLOP/s
+n=  3840 k=  4096 T= 192  cutlass_128swap       12.0 us   737.3 GB/s   335.5 TFLOP/s
+n=  3840 k=  4096 T= 192  best cutlass_128swap 12.0 us

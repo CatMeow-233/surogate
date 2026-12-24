@@ -16,7 +16,8 @@ SMs and lets measured rows override the derivation on a 170-SM card; this tool w
       the tolerance of the fastest, widens each width to the band up to the next measured width inside its
       segment (2-63, the `table` band, and 64-255, which only table255 reads: the first width of a segment
       starts its band at the segment's start, the last ends it at the segment's end; a segment without a
-      measured width gets no row and keeps the derivation), merges neighbouring bands with the same tile and prints (or writes to
+      measured width gets no row and keeps the derivation, and so does 64-255 unless it has two or more measured
+      widths, one of them above 128, where the 128-token tiles double), merges neighbouring bands with the same tile and prints (or writes to
       PATH, normally fork/native/include/surogate_fork/nvfp4_sm120_tile_rows.inc) the C++ rows. It also prints
       per shape the summed time over the measured widths of the rows rule, the derivation, the table and the
       best route per width ("SUMMARY ..."), so one run shows what the table buys on that card.
@@ -37,6 +38,11 @@ from pathlib import Path
 MIN_TOKENS, MAX_TOKENS = 2, 63
 MAX_TOKENS_WIDE = 255  # table255
 SEGMENTS = ((MIN_TOKENS, MAX_TOKENS), (MAX_TOKENS + 1, MAX_TOKENS_WIDE))
+# At 129 tokens the 128-token tiles double, so a 64-255 band read off widths up to 128 alone would carry their
+# pick across that change; the wide segment is filled only from two or more widths with one of them above 128
+# (a bench list that ended at 64 or 128 leaves the whole segment to the derivation).
+WIDE_SEGMENT_MIN_WIDTHS = 2
+WIDE_SEGMENT_ABOVE = 128
 ROWS_RULE_MIN_ROWS = 4096
 TABLE_SM_COUNT = 170
 DATA_PARALLEL_MIN_BUSY = 0.85
@@ -172,11 +178,18 @@ def choose(routes: dict[int, float], derived: int, tolerance: float) -> int:
     return best
 
 
+def segment_is_covered(measured: list[int]) -> bool:
+    """Whether the 64-255 widths of one shape may fill that segment (see WIDE_SEGMENT_ABOVE)."""
+    return len(measured) >= WIDE_SEGMENT_MIN_WIDTHS and measured[-1] > WIDE_SEGMENT_ABOVE
+
+
 def table_rows(bench: dict, tolerance: float) -> list[tuple[int, int, int, int, int]]:
     rows: list[tuple[int, int, int, int, int]] = []
     for (n, k), widths in sorted(bench.items()):
         for first, last in SEGMENTS:
             measured = sorted(t for t in widths if first <= t <= last)
+            if first > MAX_TOKENS and not segment_is_covered(measured):
+                continue
             bands: list[list[int]] = []
             for i, t in enumerate(measured):
                 lo = first if i == 0 else t
@@ -218,11 +231,9 @@ def summarize(bench: dict, rows: list[tuple[int, int, int, int, int]], first: in
         for t, routes in sorted(widths.items()):
             if not first <= t <= last:
                 continue
-            picks = {
-                "rows": rows_rule_tile(n),
-                "derived": effective_tile(n, k, t, last=MAX_TOKENS_WIDE),
-                "table": table[(n, k, t)],
-            }
+            derived = effective_tile(n, k, t, last=MAX_TOKENS_WIDE)
+            # A width without a row (a 64-255 segment left to the derivation) takes the derived tile, as the header does.
+            picks = {"rows": rows_rule_tile(n), "derived": derived, "table": table.get((n, k, t), derived)}
             for key, tile in picks.items():
                 if tile in routes:
                     sums[key] += routes[tile]
@@ -287,6 +298,14 @@ def cmd_from_bench(args) -> int:
         print("from-bench: no timing lines in the log", file=sys.stderr)
         return 1
     rows = table_rows(bench, args.tolerance)
+    for (n, k), widths in sorted(bench.items()):
+        wide = sorted(t for t in widths if MAX_TOKENS < t <= MAX_TOKENS_WIDE)
+        if wide and not segment_is_covered(wide):
+            print(
+                f"from-bench: n={n} k={k}: 64-255 measured only at {wide}; that band keeps the derivation "
+                f"(it needs two or more widths, one above {WIDE_SEGMENT_ABOVE})",
+                file=sys.stderr,
+            )
     inc = render_inc(rows, f"{Path(args.log).name}, tolerance {args.tolerance}")
     if args.write:
         Path(args.write).write_text(inc)

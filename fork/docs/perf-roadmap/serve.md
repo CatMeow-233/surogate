@@ -214,7 +214,7 @@ Dependencies:
 
 ### R4. A 5090 size rule for generic NVFP4 from existing tiles
 
-**Status: implemented (T98), default off: `SUROGATE_SERVE_NVFP4_SM120_RULE=table|rows`. The table is derived from CTA counts on the card's SMs (128sk where CUTLASS's stream-K heuristic splits a >= 4096-row weight's 128-row tiles, else 128swap; narrower weights keep cuBLASLt), measured rows from one route-bench run override it (fork/tools/nvfp4_sm120_table.py), and the stream-K workspace is prewarmed before captures. Unmeasured; see [performance.md](../performance.md#服务端-sm-120-的-nvfp4-tile-表ledger-t98).**
+**Status: implemented (T98), default off: `SUROGATE_SERVE_NVFP4_SM120_RULE=table|table255|rows` (`table`: 2-63 tokens; `table255`: 2-255 tokens, so 64-255 token decode rounds and prompt chunks take the table too, while >= 256 tokens keep the rows rule; unknown values are refused). The table is derived from CTA counts on the card's SMs (128sk where CUTLASS's stream-K heuristic splits a >= 4096-row weight's 128-row tiles, else 128swap; narrower weights keep cuBLASLt), measured rows from one route-bench run override it (fork/tools/nvfp4_sm120_table.py), and the stream-K workspace is prewarmed before captures. Unmeasured; see [performance.md](../performance.md#服务端-sm-120-的-nvfp4-tile-表ledger-t98).**
 
 - **Evidence.**
   - `nvfp4_cutlass_tile_for` returns `rows >= 4096 ? 1 : -1` off GB10. `device_is_gb10` checks 12.1, so the 5090 (12.0) keeps the rows rule, which #134 measured on prompt rounds only.
@@ -224,7 +224,7 @@ Dependencies:
   - The whitepaper lists dense FP4 with FP32 accumulate at 1676 TFLOPS, not half rate.
 - **Boundary and switch.**
   - The table data lives in a new header under `fork/native/include/surogate_fork`. A ledger topic changes `nvfp4_cutlass_tile_for` in `nvfp4_cublaslt.cpp` to read it.
-  - Switch: `SUROGATE_SERVE_NVFP4_SM120_RULE=table|rows` (new; default `rows` until measured). The existing `SUROGATE_SERVE_NVFP4_CUTLASS=<id>|off` still overrides.
+  - Switch: `SUROGATE_SERVE_NVFP4_SM120_RULE=table|table255|rows` (new; default `rows` until measured; `table255` extends the band to 2-255 tokens, >= 256 keeps the rows rule; unknown values are refused). The existing `SUROGATE_SERVE_NVFP4_CUTLASS=<id>|off` still overrides.
 - **Measure.**
   - `sinfer_nvfp4_route_bench` over cuBLASLt, the six tiles and the GEMV, on the 9B shapes (4096², 12288×4096, 4096×12288, 24576×4096) and the Gemma 3 12B shapes, at T=1..64. Record µs and DRAM throughput.
   - Engine A/B at 1/4/8/16 users and with MTP verify; nsys per round.

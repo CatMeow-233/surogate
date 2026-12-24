@@ -2351,13 +2351,13 @@ python3 -I fork/tools/nvfp4_sm120_table.py from-bench <运行目录>/stdout.txt 
     --write fork/native/include/surogate_fork/nvfp4_sm120_tile_rows.inc
 ```
 
-工具对每个 (形状, 宽度) 取最快的路由（推导的 tile 在 3% 之内时保留它），把宽度扩成到下一个测量宽度之前的区间（2–63 与 64–255 分开填：每段第一个从段首开始，最后一个到段尾；没有测量宽度的段不写行），合并相邻的相同选择，写出 C++ 行，并打印每个形状在所测宽度上行规则、推导、表与逐格最优的时间和（`SUMMARY … derived_speedup=… table_speedup=…`）。bench 反复计时同一个权重，这些权重都小于 96 MB 的 L2，所以是 L2 热的数字，引擎里会更慢；重新编译 serve 后用引擎 A/B 定论。
+工具对每个 (形状, 宽度) 取最快的路由（推导的 tile 在 3% 之内时保留它），把宽度扩成到下一个测量宽度之前的区间（2–63 与 64–255 分开填：每段第一个从段首开始，最后一个到段尾；没有测量宽度的段不写行；64–255 段只在有两个以上测量宽度、其中至少一个大于 128 时才写行，因为 129 起 128 token 的 tile 数翻倍，只测到 64 或 128 的旧宽度列表的运行会把那里的选择带到 255，工具不写这一段并在 stderr 打印 `from-bench: … 64-255 measured only at […]`，这一段保持推导），合并相邻的相同选择，写出 C++ 行，并打印每个形状在所测宽度上行规则、推导、表与逐格最优的时间和（`SUMMARY … derived_speedup=… table_speedup=…`）。bench 反复计时同一个权重，这些权重都小于 96 MB 的 L2，所以是 L2 热的数字，引擎里会更慢；重新编译 serve 后用引擎 A/B 定论。
 
 ### 与已有开关的组合
 
 - T46（`SUROGATE_SERVE_NVFP4_GENERIC_GEMV_FUSED=1`）：只管 1 个 token，表从 2 个 token 起，两者不重叠；一起打开时 1 个 token 走 GEMV、2–63 个 token 走表。
 - `SUROGATE_SERVE_NVFP4_CUBLASLT_MIN_TOKENS` 调低时，注册形状在 64 个 token 以下也会进入 `nvfp4_cublaslt_gemm`，表同样作用于它们（推导只按行数与 K）；`SUROGATE_SERVE_NVFP4_CUBLASLT=0` 只关掉注册形状的这条路由，通用形状照旧经过表。
-- MTP 验证轮（2–4 个 token）与多用户解码都在表的区间里；prompt 轮（≥ 64 个 token）与 GB10 不受影响。
+- MTP 验证轮（2–4 个 token）与多用户解码都在表的区间里；prompt 轮（`table`：≥ 64 个 token；`table255`：≥ 256 个 token）与 GB10 不受影响；`table255` 下 64–255 token 的 prompt 块也经过表。
 
 ### 64–255 token（table255）
 

@@ -3778,7 +3778,7 @@ checks = [{ name = "widths", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/b
 reads = ["wrong", "best_128_wide", "best_256_wide"]
 pass = "widths 检查通过（含 129–255 与表选 tile 的第二次运行逐位相同）；wrong 为 0。在 6144×4096、4096×4096、24576×4096、4096×12288 的 T = 64、96、128、160、192、255 上，表的 tile（T ≤ 128 全是 128sk；129–255 时 6144 行是 128swap，其余 128sk）比行规则的 256 tile 快：估计（模型，不是测量）是 o 与 down 快 4–8 倍、gate|up 约 1.4–3 倍，qkv 在 129–255 约 1.9 倍；cutlass_128sk 一格就是上游全局开关 SUROGATE_SERVE_NVFP4_CUTLASS=128sk 在这些宽度上的时间。T = 256 一格只作对照（行规则不变）。"
 refute_text = "64–255 token 中 256 tile 在多数格上最快（best_256_wide 多于 best_128_wide）：从 129 起 token tile 翻倍后 128 tile 的估计不成立，table255 应只在 64–128 用，或只放实测行；128sk 的格比 128swap 慢：stream-K 的 fixup 比估计的 1 µs 大，把那些形状的实测行写成 128swap。"
-reads_text = "python3 -I fork/tools/nvfp4_sm120_table.py from-bench <运行目录>/stdout.txt --write fork/native/include/surogate_fork/nvfp4_sm120_tile_rows.inc：64–255 的行只由 table255 读；记下 SUMMARY_64_255（行规则、推导、表与最优在 64–255 宽度上的时间和）。与 T98-route-bench 是同一次运行。"
+reads_text = "python3 -I fork/tools/nvfp4_sm120_table.py from-bench <运行目录>/stdout.txt --write fork/native/include/surogate_fork/nvfp4_sm120_tile_rows.inc：64–255 的行只由 table255 读，且只在这一段有两个以上测量宽度、其中一个大于 128 时才写（用含 96–255 新宽度的 stdout.txt；旧列表只到 64 的运行这一段不写行，stderr 有 from-bench: … 64-255 measured only at）；记下 SUMMARY_64_255（行规则、推导、表与最优在 64–255 宽度上的时间和）。与 T98-route-bench 是同一次运行。"
 priority = 3
 est_s = 900
 

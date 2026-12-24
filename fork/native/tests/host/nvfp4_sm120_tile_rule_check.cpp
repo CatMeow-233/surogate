@@ -219,7 +219,7 @@ void measured_rows_fixture() {
     expect(t::table_tile(4096, 4096, 8, 188) == t::k128sk && t::table_tile(4096, 4096, 2, 188) == t::k128sk,
            "rows measured on 170 SMs do not apply to 188");
     expect(t::table_tile(4096, 4096, 64, kSms) == t::kNoChoice, "the band still ends at 63");
-    // The fixture's 64 and 128 widths give rows for 64..255, which only table255 reads.
+    // The fixture's 64, 128 and 192 widths give rows for 64..255, which only table255 reads.
     expect(t::table_tile(4096, 4096, 64, kSms, t::kMaxTokensWide) == t::k128sk &&
                t::table_tile(4096, 4096, 255, kSms, t::kMaxTokensWide) == t::k128sk,
            "a measured 64-255 stream-K band");
