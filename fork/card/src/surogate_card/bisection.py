@@ -25,7 +25,8 @@ The search halves the row's switches (in the order of the profile files):
     (correctness and speed): the set to try next.
 
 The tests of a node are judged at the node's own level (Session.bisect_alpha: the bisection's share of the
-session's family rate, weighted by the node's share of the row's switches), never at a row's: a culprit is a
+session's family rate, weighted by the node's share of the row's switches; in a row judged worse, at least the
+row's own level weighted the same way, as in hierarchical testing), never at a whole row's: a culprit is a
 verdict of the family as well. A culprit of a row that was itself only not better (row_bad false) is a switch
 that may slow the row; the page says so.
 
@@ -153,10 +154,12 @@ def _correct(sess, row: C.Experiment, n: C.Experiment, run: bool) -> dict:
     return {"gate": True, "status": "pass", "identical": identical, "why": "", "detail": detail}
 
 
-def _evaluate(sess, row: C.Experiment, subset: list, speed: bool, run: bool, role: str) -> dict:
+def _evaluate(
+    sess, row: C.Experiment, subset: list, speed: bool, run: bool, role: str, row_worse: bool = False
+) -> dict:
     n = node(row, subset)
     sess.parent[n.id] = row.id  # the node is part of the row: the row's build, the row's re-measurement
-    a = sess.bisect_alpha(row, len(subset), role)
+    a = sess.bisect_alpha(row, len(subset), role, row_worse)
     sess.node_alpha[n.id] = min(a, sess.node_alpha.get(n.id, a))  # a set measured twice keeps the stricter level
     out = {
         "id": n.id,
@@ -197,6 +200,14 @@ def refuted_and_decided(an: dict) -> bool:
     """A refute rule that holds on a metric whose verdict passed the test (stats.verdict): noise in the medians
     alone never makes a set bad."""
     return any(r["kind"] == "refute" and r["holds"] is True and r.get("decided") for r in an.get("rules", []))
+
+
+def row_is_worse(sess, row: C.Experiment, kind: str) -> bool:
+    """Whether the row's primary metric was judged worse (a speed bisection): its tree may use the row's own level
+    (Session.bisect_alpha)."""
+    if kind != "speed":
+        return False
+    return (sess.analyse(row)["metrics"].get(row.primary) or {}).get("verdict") == "worse"
 
 
 def row_is_bad(sess, row: C.Experiment, kind: str) -> bool:
@@ -277,13 +288,14 @@ def bisect(sess, row: C.Experiment, run: bool) -> dict:
     speed = kind == "speed"
     names = {v.name: v for v in row.profile_vars}
     out["build"] = sess.row_build(row)
+    worse = row_is_worse(sess, row, kind)
     if speed and len(row.profile_vars) >= 2:
         # A deterministic count (the KV capacity) is judged by the exact test, whose smallest p at the last look of the
         # plan may be above the level of every node: such a bisection could never find anything, so it runs nothing.
         an = sess.analyse(row)
         reach = sess.exact_reach(row)
         k = len(row.profile_vars)
-        level = sess.bisect_alpha(row, k - k // 2, "half")  # the largest half has the loosest level of the tree
+        level = sess.bisect_alpha(row, k - k // 2, "half", worse)  # the largest half has the loosest level of the tree
         if reach is not None and reach > level and not an["failed_runs"] and an["outcome"] != "refuted":
             out.update(
                 state="done",
@@ -307,7 +319,8 @@ def bisect(sess, row: C.Experiment, run: bool) -> dict:
             pm = an["metrics"].get(row.primary) or {}
             out["row_crashed"] = pm.get("verdict") != "worse" and not refuted_and_decided(an)
             out["failed_runs"] = an["failed_runs"]
-        out["alpha_half"] = sess.bisect_alpha(row, len(row.profile_vars) // 2 or 1, "half")
+        out["alpha_half"] = sess.bisect_alpha(row, len(row.profile_vars) // 2 or 1, "half", worse)
+        out["hierarchical"] = worse  # the tree uses the row's own level (Session.bisect_alpha)
         while frontier:
             s = frontier.pop(0)
             if len(s) == 1:
@@ -321,7 +334,7 @@ def bisect(sess, row: C.Experiment, run: bool) -> dict:
             halves = [s[: len(s) // 2], s[len(s) // 2 :]]
             results = []
             for h in halves:
-                r = _evaluate(sess, row, h, speed, run, "half")
+                r = _evaluate(sess, row, h, speed, run, "half", worse)
                 r["parent"] = [v.name for v in s]
                 results.append(r)
                 out["steps"].append(r)

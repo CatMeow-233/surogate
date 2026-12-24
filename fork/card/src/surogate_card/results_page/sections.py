@@ -829,7 +829,8 @@ def not_measured(res: dict) -> str:
 def _alpha_text(res: dict | None) -> str:
     """The level of one test as the session set it (stats.test_alpha), in words."""
     r = res or {}
-    a, fam, rows, looks = r.get("alpha"), r.get("family_alpha"), r.get("rows_tested"), r.get("looks")
+    a, fam, rows = r.get("alpha"), r.get("family_alpha"), r.get("rows_tested")
+    looks = r.get("deciding_looks") or r.get("looks")  # results of an older card have only the looks
     share = r.get("bisect_share") or 0.0
     if not isinstance(a, (int, float)):
         return "family_alpha / (行数 × 判定次数)"
@@ -849,7 +850,8 @@ def _rate_text(res: dict | None) -> str:
     text = f"一次没有任何真实效果的会话里，至少一行被误判为更好的概率不超过 {rows:.0%}，误判为更差的也不超过 {rows:.0%}"
     if share:
         text += (
-            f"；二分的每一次检验另用自己的 α（family_alpha 的 {share:g} 按可二分的行、开关数与判定次数分下去），"
+            f"；二分的每一次检验另用自己的 α（family_alpha 的 {share:g} 按可二分的行、开关数与判定次数分下去；"
+            "这一行自己判为更差时，至少是这一行的 α 乘以这一半的开关数占这一行的比例），"
             f"点错原因（误判一半更差）的概率不超过 {fam * share / 2:.0%}，合计都不超过 {fam / 2:.0%}"
         )
     return text
@@ -864,9 +866,12 @@ def rules(res: dict | None = None) -> str:
         "<p>噪声底来自同一基线测两遍（A/A）：基线按 A B B A 的顺序再测几次，分成两个假的一侧，看它们自己差多少。"
         "噪声底取最小噪声（通常 1%，确定性的计数如 KV 容量为 0）、两半中位数的相对差、两半各自相对范围的一半中最大的一个。</p>"
         "<p>B 相对 A 的变化不超过噪声底时是“未定”。</p>"
-        "<p>超过时还要过检验：两侧取对数的 Welch t 统计量，按自由度 min(A 次数, B 次数) − 1 查 t 分布（两侧离散不同时也不放宽），双侧 p ≤ α（页面的每个指标写出 p 与 α）才是“更好”（“更差”），否则仍是“未定”。"
+        "<p>超过时还要过检验：两侧取对数的 Welch t 统计量，按 Welch–Satterthwaite 自由度查 t 分布，但不是在 α 本身，而是在校准过的更严的水平 α × k 上判"
+        "（k 按每侧次数与 α 查表，使两侧离散之比无论多大，误判率都不超过 α；页面的每个指标写出 p 与这个水平），"
+        "双侧 p ≤ α × k 才是“更好”（“更差”），否则仍是“未定”。"
         f"α = {esc(_alpha_text(res))}：{esc(_rate_text(res))}"
-        "（fork/docs/card.md 的“怎么判定”有模拟的误判率）。未定而变化超出噪声底的行再加 A B B A 再判，最多三次；"
+        "（fork/docs/card.md 的“怎么判定”有模拟的误判率）。未定而变化超出噪声底的行再加 A B B A 再判，最多三轮；"
+        "每侧只有 2 次的那一轮只决定是否加测，不判定，也不占 α。"
         "变化在噪声底以内的行不加测。少于规定次数的一串（中途失败或被中断）一律是“未定”。噪声内的、检验分不出的差异都不算收益。</p>"
         "<p>正确性先于速度：输出比较没有通过的开关不测速度。“逐位相同”的开关才可能进入 best.env；"
         "还要求只改环境变量、对照组是默认设置、主指标是速度且更快，并且同一开关的其他实验没有反对（失败、没测完、输出不同、某个指标变差）。"
@@ -885,9 +890,12 @@ def quick_rules(res: dict) -> str:
         "<p>快速会话不做 A/A：噪声底取 A 侧自身的离散，即最小噪声（通常 1%，确定性的计数如 KV 容量为 0）"
         "与 A 侧相对范围的一半中较大的一个。次数少，所以噪声底比完整会话粗。</p>"
         "<p>B 相对 A 的变化不超过噪声底时是“未定”。</p>"
-        "<p>超过时还要过检验：两侧取对数的 Welch t 统计量，按自由度 min(A 次数, B 次数) − 1 查 t 分布（两侧离散不同时也不放宽），双侧 p ≤ α（页面的每个指标写出 p 与 α）才是“更好”（“更差”），否则仍是“未定”。"
+        "<p>超过时还要过检验：两侧取对数的 Welch t 统计量，按 Welch–Satterthwaite 自由度查 t 分布，但不是在 α 本身，而是在校准过的更严的水平 α × k 上判"
+        "（k 按每侧次数与 α 查表，使两侧离散之比无论多大，误判率都不超过 α；页面的每个指标写出 p 与这个水平），"
+        "双侧 p ≤ α × k 才是“更好”（“更差”），否则仍是“未定”。"
         f"α = {esc(_alpha_text(res))}：{esc(_rate_text(res))}"
-        "（fork/docs/card.md 的“怎么判定”有模拟的误判率）。未定而变化超出噪声底的行再加 A B B A 再判，最多三次；"
+        "（fork/docs/card.md 的“怎么判定”有模拟的误判率）。未定而变化超出噪声底的行再加 A B B A 再判，最多三轮；"
+        "每侧只有 2 次的那一轮只决定是否加测，不判定，也不占 α。"
         "变化在噪声底以内的行不加测。少于规定次数的一串（中途失败或被中断）一律是“未定”。噪声内的、检验分不出的差异都不算收益。</p>"
         "<p>正确性先于速度：B 的输出与 A 不逐位相同的行不测速度。没有合并运行，best.env 不导出任何开关；"
         "要导出开关，跑一次完整会话（<code>fork/dev card run</code>）。</p>"

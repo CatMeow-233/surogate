@@ -131,6 +131,7 @@ def build(session, state: str) -> dict:
         "family_alpha": getattr(session, "family_alpha", None),
         "rows_tested": getattr(session, "rows", None),
         "looks": getattr(session, "looks", None),
+        "deciding_looks": getattr(session, "deciding", None),
         "bisect_share": getattr(session, "bisect_share", 0.0),
         "errors": dict(getattr(session, "errors", {})),
         "skipped_steps": session.skipped,

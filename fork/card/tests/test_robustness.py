@@ -10,6 +10,7 @@ the experiment's sides. Nothing here needs a GPU.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import signal
@@ -167,35 +168,67 @@ def test_the_simulated_false_positive_rate_is_small_and_stated(tmp_path):
 
 
 def test_the_t_test_keeps_its_level_when_only_the_spread_changes():
-    """A switch that adds jitter but does not move the mean (sigma 0.5 % on A, 3 % on B). With the
-    Welch-Satterthwaite df the test rejected in about 0.5 % of draws at 4 runs a side against alpha = 0.27 %;
-    with df = min(nA, nB) - 1 it stays below alpha."""
+    """A switch that adds jitter but does not move the mean. With the Welch-Satterthwaite df at the level itself
+    the test is liberal (about 2 alpha at 4 runs a side and the worst spread ratio, about 7); at the calibrated
+    level alpha * k (stats.K_TABLE) it keeps alpha for every ratio. Checked twice: by the quadrature that made the
+    table, at the levels a quick session uses (rows and bisection nodes), and by drawing through welch() itself."""
     import random
 
-    alpha = 0.08 / 30
+    for alpha, n in ((0.004, 4), (0.004, 6), (0.0009, 4), (0.0003, 6), (0.00025, 4)):
+        rate, rho = SIM.worst_rate(S.test_level(alpha, n, n)[1], n)
+        assert S.test_level(alpha, n, n)[0] == "satterthwaite"
+        assert rate <= alpha, (alpha, n, rate, rho)
+        assert SIM.worst_rate(alpha, n)[0] >= 1.3 * alpha, (alpha, n)  # k = 1 would not keep the level
+    # draws: 4 runs a side, spreads 0.5 % and 3.5 % (ratio 7) on the log scale, no effect
+    alpha, n, draws = 0.004, 4, 40000
     rnd = random.Random(5)
-    for n in (4, 6):
-        hits = 0
-        draws = 20000
-        for _ in range(draws):
-            a = [1000 * (1 + 0.005 * rnd.gauss(0, 1)) for _ in range(n)]
-            b = [1000 * (1 + 0.03 * rnd.gauss(0, 1)) for _ in range(n)]
-            hits += S.welch(a, b)["p"] <= alpha
-        assert hits / draws <= alpha, (n, hits / draws)
+    hits = liberal = 0
+    for _ in range(draws):
+        a = [math.exp(0.005 * rnd.gauss(0, 1)) for _ in range(n)]
+        b = [math.exp(0.035 * rnd.gauss(0, 1)) for _ in range(n)]
+        w = S.welch(a, b, alpha=alpha)
+        hits += w["p"] <= w["level"]
+        liberal += w["p"] <= alpha  # the Satterthwaite df at alpha itself
+    # expected about 0.97 alpha and 2.0 alpha: the bounds are four standard errors away from both
+    assert hits / draws <= 1.3 * alpha, hits / draws
+    assert liberal / draws >= 1.6 * alpha, liberal / draws
+    # unequal n, a table without the cell, alpha below the grid: the conservative df at alpha itself
     assert S.welch([1.0, 1.1, 1.2], [1.0, 1.3, 1.5, 1.7])["df"] == 2.0
+    assert S.test_level(0.004, 4, 5) == ("conservative", 0.004)
+    assert S.test_level(1e-6, 4, 4) == ("conservative", 1e-6) and S.test_level(0.004, 40, 40)[0] == "conservative"
+
+
+def test_the_calibration_table_is_what_the_quadrature_gives():
+    """stats.K_TABLE is reproducible (simulate --calibrate), and its interpolation stays below the calibrated factor:
+    log k is concave in log alpha, so the line between two cells lies under the curve."""
+    for n, row in S.K_TABLE.items():
+        logs = [math.log(k) for k in row]
+        assert all(logs[i - 1] - 2 * logs[i] + logs[i + 1] <= 1e-9 for i in range(1, len(logs) - 1)), n
+        assert all(x >= y for x, y in zip(row, row[1:])), n  # k grows with alpha
+    for n, i in ((4, 4), (6, 9)):
+        k = SIM.calibrate(S.K_ALPHAS[i], n)
+        assert S.K_TABLE[n][i] == SIM._round_down(k * S.K_MARGIN), (n, i, k)
+        mid = math.sqrt(S.K_ALPHAS[i] * S.K_ALPHAS[i + 1])
+        assert S.k_factor(mid, n) <= SIM.calibrate(mid, n), (n, mid)
+    # a look of two runs a side decides nothing when the plan goes further
+    assert S.decision_looks([2, 4, 6]) == [4, 6] and S.decision_looks([3, 5, 7]) == [3, 5, 7]
+    assert S.decision_looks([2]) == [2]
+    v = S.verdict([100.0, 100.1], [140.0, 140.1], "higher", 0.01, alpha=0.004, n_max=6)
+    assert v["verdict"] == "undecided" and v.get("screen") and S.wants_more(v, 2, 6), v
 
 
 def test_a_noisier_b_side_without_a_mean_change_stays_within_the_stated_rate(tmp_path):
-    """Through the real quick Session, sigma 0.5 % on A and 3 % on B, no effect: the share of rows judged better
-    stays at or below the Bonferroni share of the rows (4 % over 10 rows). The reviewer measured 0.73 % with the
-    Satterthwaite df."""
+    """Through the real quick Session, sigma 0.5 % on A and 3 % on B, no effect: the share of rows judged better or
+    worse stays at or below the Bonferroni share of the rows (0.08 over 10 rows, two-sided). The reviewer measured
+    0.73 % better with the Satterthwaite df at the level itself; at the calibrated level about 0.55 % in all is
+    expected (the bound is more than two standard errors away)."""
     defaults = {"quick_repeats": 2, "looks": 3, "family_alpha": 0.10, "min_noise": 0.01, "bisect_share": 0.2}
     path = tmp_path / "sim.toml"
     path.write_text(SIM.catalog_text(10, defaults), encoding="utf-8")
     cat = C.load(path)
-    r = SIM.simulate(cat, 10, True, 0.005, 0.0, 200, "normal", seed=11, sigma_b=0.03)
+    r = SIM.simulate(cat, 10, True, 0.005, 0.0, 600, "normal", seed=11, sigma_b=0.03)
     assert r["sigma_b"] == 0.03
-    assert r["better"] <= 0.04 / 10 and r["worse"] <= 0.04 / 10, r
+    assert r["better"] + r["worse"] <= 0.08 / 10, r
     text = (ROOT / "fork/docs/card.md").read_text(encoding="utf-8")
     assert "--sigma-b" in text
 
@@ -762,13 +795,19 @@ def test_the_bisection_has_its_own_share_of_the_family_rate(tmp_path):
     rows = [e for e in sess.selected if len(e.profile_vars) >= 2]
     assert sess.splits == len(rows) >= 2 and 0 < sess.bisect_share < 1
     # the rows and the bisections together spend family_alpha: Bonferroni over every verdict of the session
-    total = sess.alpha * sess.rows * sess.looks
+    assert sess.deciding == 2  # the plan 2, 4, 6 decides at 4 and 6 runs a side
+    total = sess.alpha * sess.rows * sess.deciding
     for row in rows:
         k = len(row.profile_vars)
         h = k // 2
         halves = sess.bisect_alpha(row, h, "half") + sess.bisect_alpha(row, k - h, "half")
-        total += (halves + sess.bisect_alpha(row, k - 1, "final")) * sess.looks
+        total += (halves + sess.bisect_alpha(row, k - 1, "final")) * sess.deciding
     assert abs(total - sess.family_alpha) < 1e-12
+    # a row judged worse: its tree may use the row's own level, weighted by the node's share of the switches
+    row = rows[0]
+    k = len(row.profile_vars)
+    assert sess.bisect_alpha(row, 1, "half", row_worse=True) == max(sess.alpha / k, sess.bisect_alpha(row, 1, "half"))
+    assert sess.bisect_alpha(row, k - 1, "final", row_worse=True) == sess.bisect_alpha(row, k - 1, "final")
     # a node is judged at its own level, not at the level of a row
     row = rows[0]
     n = B.node(row, row.profile_vars[:1])

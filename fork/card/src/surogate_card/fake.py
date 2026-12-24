@@ -29,12 +29,13 @@ import os
 import random
 import re
 import signal
-import subprocess
 import sys
 import time
 import tomllib
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+# http.server and subprocess are imported where they are used: every fake process starts Python, and most of them
+# (nvidia-smi queries, clients) need neither, so a dry run spends less of its time starting tools.
 
 
 def profile() -> dict:
@@ -193,6 +194,8 @@ def nsys(args: list[str]) -> int:
             cmd = rest[i:]
             break
     if sub == "profile":
+        import subprocess
+
         code = subprocess.call(cmd)
         _nsys_report(opts["o"])
         return code
@@ -330,18 +333,6 @@ def nvidia_smi(args: list[str]) -> int:
     return 0
 
 
-class _Health(BaseHTTPRequestHandler):
-    def do_GET(self):  # noqa: N802
-        body = b'{"status":"ok"}'
-        self.send_response(200)
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def log_message(self, *a):
-        pass
-
-
 def arg(args: list[str], name: str, default=None):
     if name in args:
         return args[args.index(name) + 1]
@@ -383,6 +374,19 @@ def serve(args: list[str]) -> int:
         ms = value("ms_per_token", prof)
         for _ in range(6):
             print(f"round-timing: boundary 0ms admit 0ms mixed 0ms/0 decode {ms * 500:.0f}ms/500", flush=True)
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class _Health(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            body = b'{"status":"ok"}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
     srv = ThreadingHTTPServer(("127.0.0.1", port), _Health)
     try:
         srv.serve_forever(poll_interval=0.05)

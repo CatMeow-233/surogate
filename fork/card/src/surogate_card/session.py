@@ -158,8 +158,9 @@ class Session:
         self.fake = fake_profile_data or {}
         self.card: str | None = M.fingerprint(journal.data.get("machine"))  # UUID every new step records
         # The statistics (stats.py): looks of the sequential plan and the two-sided level of one test, Bonferroni
-        # over the rows of every session of this output directory and over the looks. A quick session with rows
-        # of two or more switches gives bisect_share of family_alpha to the tests of their bisections
+        # over the rows of every session of this output directory and over the deciding looks of the plan
+        # (stats.decision_looks: a look of two runs a side only decides whether to add runs). A quick session with
+        # rows of two or more switches gives bisect_share of family_alpha to the tests of their bisections
         # (bisect_alpha), the rest to the rows, so that the family rate covers the bisection's verdicts as well.
         self.looks = max(1, int(cat.defaults.get("looks", 3)))
         self.family_alpha = float(cat.defaults.get("family_alpha", 0.10))
@@ -217,22 +218,37 @@ class Session:
         self.rows = self.family_rows()
         self.splits = self.split_rows()
         self.bisect_share = float(self.cat.defaults.get("bisect_share", 0.2)) if self.splits else 0.0
-        self.alpha = S.test_alpha(self.family_alpha * (1.0 - self.bisect_share), self.rows, self.looks)
+        self.deciding = len(S.decision_looks(self.plan()))
+        self.alpha = S.test_alpha(self.family_alpha * (1.0 - self.bisect_share), self.rows, self.deciding)
 
-    def bisect_alpha(self, row: C.Experiment, size: int, role: str) -> float:
+    def bisect_alpha(self, row: C.Experiment, size: int, role: str, row_worse: bool = False) -> float:
         """The two-sided level of one test of a bisection node of `row` (bisection.py).
 
         The bisection's share of family_alpha is split evenly over the rows that can be bisected; within a row,
         half of it goes to the halving tree and half to the final measurement of the remaining switches. A node
         of `size` of the row's k switches gets the tree's part times size / k (a weighted Bonferroni over the
         nodes; only bad halves are split further, so the true-null nodes whose parents were all rightly found
-        bad are disjoint and their weights add up to at most 1); every level is divided by the looks of the plan.
-        The chance of any false verdict of a bisection in a session without real effects is at most
-        family_alpha * bisect_share, and the rows keep the rest."""
+        bad are disjoint and their weights add up to at most 1); every level is divided by the deciding looks.
+
+        row_worse: the row itself was judged worse. Its tree then also may use the row's own level times size / k
+        (hierarchical testing, Meinshausen 2008: a node is tested only after its parent, the row first, was found
+        bad, so a false culprit needs a false verdict of the largest node without a real culprit, and those nodes
+        are disjoint with weights adding up to at most 1; the row's level already counts the row's own false
+        "worse"). The larger of the two levels is used: either way the chance of a false culprit stays inside the
+        bound of its scheme. The final measurement always uses the share.
+
+        The nodes tested at the share falsely call a half worse with a chance of at most family_alpha *
+        bisect_share / 2; a false culprit at a row's level shares that row's chance of a false "worse" (it needs either
+        a false "worse" of the row itself or, in a row that really is slower, a false verdict of a node without the
+        culprit). So in any session a false "worse" anywhere (a row or a culprit) has a chance of at most
+        family_alpha / 2, and the same holds for a false "better" (a row or a final measurement)."""
         k = max(1, len(row.profile_vars))
         share = self.family_alpha * self.bisect_share / max(1, self.splits)
         weight = 0.5 if role == "final" else 0.5 * size / k
-        return share * weight / self.looks
+        level = share * weight / self.deciding
+        if row_worse and role != "final":
+            level = max(level, self.alpha * size / k)
+        return level
 
     def exact_reach(self, e: C.Experiment, metric: str | None = None) -> float | None:
         """The smallest p the exact test of e's metric (default: its primary) can reach at the last look of the plan,
@@ -712,6 +728,7 @@ class Session:
             "alpha": self.alpha,
             "bisect_share": self.bisect_share,
             "looks": self.looks,
+            "deciding_looks": self.deciding,
         }
         self.j.data["sessions"].append(session)
         self.j.data["dry_run"] = self.j.data.get("dry_run", False) or self.ctx.dry_run
