@@ -271,6 +271,37 @@ def test_the_card_page_table_matches_the_catalog(tmp_path, capsys):
         assert r["hours"] == hours[r["id"]], f"{r['id']}: card.md {r['hours']} h, card list {hours[r['id']]} h"
 
 
+def test_the_documented_quick_budget_covers_the_rows_with_their_extra_looks(tmp_path):
+    """card.md's quick command gives a budget that covers the ten rows on an average night: their first rounds
+    (est_s, as card list --quick) plus the extra looks of the sequential plan, simulated through the real Session
+    for rows without an effect at 1 % noise (about 1.1 more runs a row; real gains add more). fork/README.md gives the
+    same budget."""
+    from surogate_card import execute as X
+    from surogate_card import simulate as SIM
+
+    cat = C.load(CARD / "experiments.toml")
+    ctx = X.Context(root=ROOT, out=tmp_path, gpu="", dry_run=False, fake_profile=None, inputs={})
+    sess = SS.Session(cat, ctx, SIM._Journal(tmp_path / "j"), quick=True)
+    first = one_run = 0.0
+    for e in sess.selected:
+        if e.mode != "ab":
+            continue
+        cmp = sess.compare_spec(e)
+        runs = 2 + (1 if isinstance(cmp, dict) and cmp.get("baseline_twice") else 0) + 2 * sess.repeats
+        first += runs * sess.estimate(e) + 60 * len(e.checks)
+        one_run += sess.estimate(e)
+    sim = tmp_path / "sim.toml"
+    sim.write_text(SIM.catalog_text(10, cat.defaults), encoding="utf-8")
+    r = SIM.simulate(C.load(sim), 10, True, 0.01, 0.0, 120, "normal", seed=2)
+    expected_h = (first + (r["runs_per_row"] - r["first_look_runs"]) * one_run) / 3600
+    assert 9.5 < expected_h < 10.5, expected_h
+    text = (ROOT / "fork/docs/card.md").read_text(encoding="utf-8")
+    budget = re.search(r"^fork/dev card run --quick --inputs card-inputs.toml --budget (\d+)h", text, re.MULTILINE)
+    assert budget and int(budget.group(1)) >= expected_h, (budget and budget.group(0), expected_h)
+    readme = (ROOT / "fork/README.md").read_text(encoding="utf-8")
+    assert f"--budget {budget.group(1)}h > card-quick.log" in readme
+
+
 def test_profile_and_catalog_errors(tmp_path):
     good = PROFILES / "serve-nvfp4.env"
     text = good.read_text(encoding="utf-8")
@@ -389,7 +420,7 @@ def test_list_quick_names_the_rows(tmp_path, capsys):
         "ALL-cpu-8b",
         "ALL-lora-fp8-8b",
     ]
-    assert "不含二分" in text
+    assert "不含加测与二分" in text
 
 
 def test_the_quick_page_states_the_quick_rules(quick_run):

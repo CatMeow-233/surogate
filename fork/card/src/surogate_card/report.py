@@ -90,6 +90,7 @@ def build(session, state: str) -> dict:
                     else {
                         "running": "会话还在进行",
                         "disk_full": "磁盘空间不够，会话停止",
+                        "card_lost": "卡没有响应，会话停止",
                         "budget": "时间预算用完",
                         "interrupted": "被中断",
                         "unfinished": "会话没有正常结束（进程被杀或崩溃）",
@@ -131,7 +132,10 @@ def build(session, state: str) -> dict:
         "family_alpha": getattr(session, "family_alpha", None),
         "rows_tested": getattr(session, "rows", None),
         "looks": getattr(session, "looks", None),
+        "deciding_looks": getattr(session, "deciding", None),
         "bisect_share": getattr(session, "bisect_share", 0.0),
+        "extra_tests": dict(getattr(session, "extra_tests", None) or {}),
+        "splits": getattr(session, "splits", None),
         "errors": dict(getattr(session, "errors", {})),
         "skipped_steps": session.skipped,
         "experiments": exps,

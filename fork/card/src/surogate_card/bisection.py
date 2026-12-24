@@ -8,8 +8,12 @@ The search halves the row's switches (in the order of the profile files):
   - a node is a subset of the switches, run against the row's own A: correctness first (one capture of B,
     compared with the row's A capture, or with A and A2 for training series), then, when the row was not
     better, its speed series (A B B A, the row's repeats);
-  - a node is bad when its correctness fails, or when (speed) a run fails, its primary metric is worse or a
-    refute rule holds on a metric whose verdict passed the test (worse or better, see stats.py);
+  - a node is bad when its correctness fails, or when (speed) a B run fails (reason "crash": nothing was
+    measured, the page says the switch failed when on), its primary metric is worse or a refute rule holds on a
+    metric whose verdict passed the test (worse or better, see stats.py). A failed run of the node's A side (the
+    row's default; Session.health has already run it once more) says nothing about the switches: the node stays
+    open, without a split, until --retry-failed measures it again. A speed series is judged only once it is
+    finished as planned (Session.series_done): one stopped between looks or inside a round stays open;
   - both halves of a bad set are evaluated and every bad half is halved again, down to single switches: the
     culprits. When neither half is bad:
       correctness: the switches fail only together, and a pair search follows (see pair()): the first half
@@ -25,7 +29,8 @@ The search halves the row's switches (in the order of the profile files):
     (correctness and speed): the set to try next.
 
 The tests of a node are judged at the node's own level (Session.bisect_alpha: the bisection's share of the
-session's family rate, weighted by the node's share of the row's switches), never at a row's: a culprit is a
+session's family rate, weighted by the node's share of the row's switches; in a row judged worse, at least the
+row's own level weighted the same way, as in hierarchical testing), never at a whole row's: a culprit is a
 verdict of the family as well. A culprit of a row that was itself only not better (row_bad false) is a switch
 that may slow the row; the page says so.
 
@@ -41,6 +46,7 @@ import json
 from dataclasses import replace
 
 from . import catalog as C
+from . import stats as S
 
 STATES = ("not_needed", "waiting", "baseline", "running", "done")
 
@@ -80,17 +86,11 @@ def trigger(sess, row: C.Experiment) -> tuple[str | None, str]:
     if not c["gate"]:
         return ("waiting", "") if c["status"] == "pending" else (None, "")
     an = sess.analyse(row)
-    if an["failed_runs"]:
-        spec_a = sess.spec(row, row.a)
-        a_failed = any(
-            r.get("side") == "A" and not r.get("ok") and r.get("spec") == spec_a
-            for k, r in sess.j.steps.items()
-            if k.startswith(f"speed:{row.id}:")
-        )
-        if a_failed:
-            return "baseline", f"A 侧（默认）的速度运行失败 {an['failed_runs']} 次"
-        return "speed", f"B 侧的速度运行失败 {an['failed_runs']} 次"
-    if an["runs"] < 2 * sess.repeats:
+    if an["failed_a"]:
+        return "baseline", f"A 侧（默认）的速度运行失败 {an['failed_a']} 次"
+    if an["failed_b"]:
+        return "speed", f"B 侧的速度运行失败 {an['failed_b']} 次"
+    if not sess.series_done(row, an):
         return "waiting", ""
     pm = an["metrics"].get(row.primary) or {}
     if an["outcome"] == "refuted":
@@ -121,7 +121,7 @@ def _correct(sess, row: C.Experiment, n: C.Experiment, run: bool) -> dict:
     if b is None:
         return {"gate": False, "status": "pending", "why": "对照运行未完成"}
     if not b.get("ok"):
-        return {"gate": False, "status": "fail", "why": f"B 侧运行失败：{b.get('error', '')}"}
+        return {"gate": False, "status": "fail", "why": f"B 侧运行失败：{b.get('error', '')}", "crashed": True}
     cmp = sess.compare_spec(row)
     if cmp is None:
         return {"gate": True, "status": "unproven", "identical": None, "why": "没有输出比较"}
@@ -153,10 +153,12 @@ def _correct(sess, row: C.Experiment, n: C.Experiment, run: bool) -> dict:
     return {"gate": True, "status": "pass", "identical": identical, "why": "", "detail": detail}
 
 
-def _evaluate(sess, row: C.Experiment, subset: list, speed: bool, run: bool, role: str) -> dict:
+def _evaluate(
+    sess, row: C.Experiment, subset: list, speed: bool, run: bool, role: str, row_worse: bool = False
+) -> dict:
     n = node(row, subset)
     sess.parent[n.id] = row.id  # the node is part of the row: the row's build, the row's re-measurement
-    a = sess.bisect_alpha(row, len(subset), role)
+    a = sess.bisect_alpha(row, len(subset), role, row_worse)
     sess.node_alpha[n.id] = min(a, sess.node_alpha.get(n.id, a))  # a set measured twice keeps the stricter level
     out = {
         "id": n.id,
@@ -174,7 +176,7 @@ def _evaluate(sess, row: C.Experiment, subset: list, speed: bool, run: bool, rol
         out["state"] = "pending"
         return out
     if not c["gate"]:
-        out.update(bad=True, reason="correctness")
+        out.update(bad=True, reason="crash" if c.get("crashed") else "correctness")
         return out
     if not speed:
         return out
@@ -184,9 +186,13 @@ def _evaluate(sess, row: C.Experiment, subset: list, speed: bool, run: bool, rol
     pm = an["metrics"].get(row.primary)
     out["metric"] = pm
     out["runs"], out["failed_runs"], out["outcome"] = an["runs"], an["failed_runs"], an["outcome"]
-    if an["failed_runs"]:
-        out.update(bad=True, reason="failed_runs")
-    elif an["runs"] < 2 * sess.repeats:
+    if an["failed_a"]:
+        # The node's A is the row's default: its failure says nothing about the node's switches. The node stays
+        # open (no split, no culprit); --retry-failed runs the failed step again.
+        out.update(state="pending", baseline_failed=an["failed_a"])
+    elif an["failed_b"]:
+        out.update(bad=True, reason="crash")
+    elif not sess.series_done(n, an):
         out["state"] = "pending"
     elif refuted_and_decided(an) or (pm or {}).get("verdict") == "worse":
         out.update(bad=True, reason="worse")
@@ -197,6 +203,14 @@ def refuted_and_decided(an: dict) -> bool:
     """A refute rule that holds on a metric whose verdict passed the test (stats.verdict): noise in the medians
     alone never makes a set bad."""
     return any(r["kind"] == "refute" and r["holds"] is True and r.get("decided") for r in an.get("rules", []))
+
+
+def row_is_worse(sess, row: C.Experiment, kind: str) -> bool:
+    """Whether the row's primary metric was judged worse (a speed bisection): its tree may use the row's own level
+    (Session.bisect_alpha)."""
+    if kind != "speed":
+        return False
+    return (sess.analyse(row)["metrics"].get(row.primary) or {}).get("verdict") == "worse"
 
 
 def row_is_bad(sess, row: C.Experiment, kind: str) -> bool:
@@ -270,20 +284,32 @@ def bisect(sess, row: C.Experiment, run: bool) -> dict:
         "switches": len(row.profile_vars),
         "row_bad": False,  # the row itself was measured bad (row_is_bad), not only not better
         "row_crashed": False,  # row_bad only because a B speed run failed: no slowdown was measured
+        # culprit -> why it was named: "worse" (measured slower or a decided refute rule), "correctness" (outputs
+        # differ) or "crash" (a B run with it failed: nothing was measured)
+        "culprit_reasons": {},
+        "baseline_failed": 0,  # failed A (default) runs in the nodes: those nodes stay open (--retry-failed)
         "alpha_half": None,  # the level of a test of one half of the row (Session.bisect_alpha)
     }
+    if kind == "baseline":
+        # a default that timed out while the card check right after it worked: most likely one transient hang
+        out["card_ok_after"] = any(
+            r.get("experiment") == row.id and r.get("side") == "A" and not r.get("ok", True) and r.get("card_ok_after")
+            for r in sess.j.steps.values()
+        )
     if kind not in ("correctness", "speed"):
         return out
     speed = kind == "speed"
     names = {v.name: v for v in row.profile_vars}
     out["build"] = sess.row_build(row)
+    worse = row_is_worse(sess, row, kind)
     if speed and len(row.profile_vars) >= 2:
         # A deterministic count (the KV capacity) is judged by the exact test, whose smallest p at the last look of the
         # plan may be above the level of every node: such a bisection could never find anything, so it runs nothing.
         an = sess.analyse(row)
         reach = sess.exact_reach(row)
         k = len(row.profile_vars)
-        level = sess.bisect_alpha(row, k - k // 2, "half")  # the largest half has the loosest level of the tree
+        level = sess.bisect_alpha(row, k - k // 2, "half", worse)  # the largest half has the loosest level of the tree
+        level = S.look_level(level, sess.plan(), sess.plan()[-1])  # the level of its last look
         if reach is not None and reach > level and not an["failed_runs"] and an["outcome"] != "refuted":
             out.update(
                 state="done",
@@ -307,7 +333,14 @@ def bisect(sess, row: C.Experiment, run: bool) -> dict:
             pm = an["metrics"].get(row.primary) or {}
             out["row_crashed"] = pm.get("verdict") != "worse" and not refuted_and_decided(an)
             out["failed_runs"] = an["failed_runs"]
-        out["alpha_half"] = sess.bisect_alpha(row, len(row.profile_vars) // 2 or 1, "half")
+        out["alpha_half"] = sess.bisect_alpha(row, len(row.profile_vars) // 2 or 1, "half", worse)
+        out["hierarchical"] = worse  # the tree uses the row's own level (Session.bisect_alpha)
+        if kind == "correctness":
+            c = sess.correct(row)
+            row_reason = "crash" if str(c.get("why", "")).startswith("B 侧运行失败") else "correctness"
+        else:
+            row_reason = "crash" if out["row_crashed"] else "worse"
+        reason_of = {tuple(v.name for v in row.profile_vars): row_reason}
         while frontier:
             s = frontier.pop(0)
             if len(s) == 1:
@@ -317,14 +350,17 @@ def bisect(sess, row: C.Experiment, run: bool) -> dict:
                     out["in_noise"].append(s[0].name)
                 else:
                     out["culprits"].append(s[0].name)
+                    out["culprit_reasons"][s[0].name] = reason_of.get((s[0].name,), row_reason)
                 continue
             halves = [s[: len(s) // 2], s[len(s) // 2 :]]
             results = []
             for h in halves:
-                r = _evaluate(sess, row, h, speed, run, "half")
+                r = _evaluate(sess, row, h, speed, run, "half", worse)
                 r["parent"] = [v.name for v in s]
                 results.append(r)
                 out["steps"].append(r)
+                out["baseline_failed"] += r.get("baseline_failed", 0)
+                reason_of[tuple(r["vars"])] = r["reason"]
                 if r["state"] == "pending":
                     break
             if any(r["state"] == "pending" for r in results):
@@ -357,13 +393,12 @@ def bisect(sess, row: C.Experiment, run: bool) -> dict:
         out["state"] = "done" if complete else "running"
     except BudgetExceeded:
         out["state"] = "running"
-    measured = [r for r in out["steps"] + ([out["final"]] if out["final"] else []) if r.get("metric")]
-    good = [
-        r for r in measured if r["state"] == "done" and not r["bad"] and (r["metric"] or {}).get("verdict") == "better"
-    ]
-    if good:
-        best = max(good, key=lambda r: r["metric"].get("gain") or 0.0)
-        out["best"] = {"id": best["id"], "vars": best["vars"], "topics": best["topics"], "metric": best["metric"]}
+    # Only the final measurement may be reported as a gain: its "better" is tested at its own share of the family
+    # rate (bisect_alpha). A half is tested against a false "worse" (a culprit); its "better" is in no family bound,
+    # so a half that happened to look faster is never offered as the best combination.
+    f = out["final"]
+    if f and f.get("metric") and f["state"] == "done" and not f["bad"] and f["metric"].get("verdict") == "better":
+        out["best"] = {"id": f["id"], "vars": f["vars"], "topics": f["topics"], "metric": f["metric"]}
     out["culprit_topics"] = [names[c].topic for c in out["culprits"]]
     out["pair_topics"] = [[names[n].topic for n in p] for p in out["pairs"]]
     return out

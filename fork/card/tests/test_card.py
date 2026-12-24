@@ -416,6 +416,53 @@ def test_a_row_judged_only_by_a_refute_rule_cannot_confirm_on_its_primary_alone(
         assert S.apply_rule(e.expect[0], None, good["b"], {"verdict": "undecided"}) is None  # A missing: not confirmed
 
 
+# Rows whose one user comes from a matrix axis (users = "{u}" with u = 1, 2, 8, ...): the primary metric cannot
+# change with the axis. They are of priority 4 to 6, in neither the quick session nor the first full one.
+WINDOW_COUNT_ROWS = ("P0-3-", "P0-5-u1", "R4-")
+
+
+def test_one_user_serve_rows_are_not_judged_on_a_throughput_counted_in_whole_requests(tmp_path):
+    """serve_http_bench's decode_tok_s is completion tokens of the requests that END inside the window / window_s:
+    every request has output_tokens tokens, so the reading moves in steps of output_tokens / window_s (128 / 45 s =
+    2.8 tok/s, 3.4 % of the 27B GGUF row). With one user a run's count changes only when its speed crosses a step,
+    each side mostly repeats one value and no test is possible. Those rows are judged on the server's per-request
+    rate (serve_tok_s from requests.jsonl), which is not on a grid; decode_tok_s stays a read for BENCHMARKS.md."""
+    cat = C.load(CARD / "experiments.toml")
+    ms = cat.workloads["serve-board"]["metrics"]
+    assert ms["serve_tok_s"]["reader"] == "jsonl" and ms["serve_tok_s"]["better"] == "higher"
+    # every serve workload whose client counts whole requests in a window: serve_sampling_http.py's output_tok_s is
+    # built the same way (ignore_eos without a schema: every request has max_tokens tokens, 256 / 60 s = 4.3 tok/s a step)
+    window_metric = {"serve-board": "decode_tok_s", "serve-sampling": "output_tok_s", "serve-sampled": "output_tok_s"}
+    for w in window_metric:
+        sv = cat.workloads[w]["metrics"]["serve_tok_s"]
+        assert sv == ms["serve_tok_s"], w
+        assert "--request-log-jsonl" in cat.workloads[w]["server"], w
+    one_user = []
+    for e in cat.experiments:
+        m = window_metric.get(e.workload or "")
+        if m is None or e.mode != "ab" or C.merged_vars(cat, e).get("users") != "1":
+            continue
+        one_user.append(e.id)
+        if e.id.startswith(WINDOW_COUNT_ROWS):
+            continue
+        assert e.primary != m, e.id
+        assert all(r["metric"] != m for r in e.expect + e.refute), e.id
+        assert m in e.reads, e.id
+    for eid in ("ALL-gguf-27b-mtp1", "ALL-gguf-9b-mtp1", "ALL-nvfp4-27b-mtp1", "ALL-ring-06b", "T58-d1-m1"):
+        assert eid in one_user and cat.experiment(eid).primary == "serve_tok_s", eid
+    for eid in ("T42-llama3-8b-fp8-u1", "T42-llama32-1b-u1", "T127-gemma3-12b-u1", "T127-llama3-8b-fp8-u1"):
+        assert eid in one_user and cat.experiment(eid).primary == "serve_tok_s", eid
+    assert cat.experiment("T42-llama3-8b-fp8-u8").primary == "output_tok_s"  # many users: a fine grid
+    # the reader: completion tokens over the requests' total seconds, the first two (warm-up) requests left out
+    rows = [{"event": "request_start"}] + [
+        {"event": "request_done", "result": {"completion_tokens": 128}, "timings_seconds": {"total": t}}
+        for t in (9.0, 9.0, 1.0, 1.0, 2.0)
+    ]
+    (tmp_path / "requests.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    spec = {**ms["serve_tok_s"], "file": str(tmp_path / "requests.jsonl")}
+    assert RD.read(tmp_path, spec, {}) == pytest.approx(3 * 128 / 4.0)
+
+
 def test_priority_one_is_the_first_session_in_the_documented_order():
     """Priority 1 runs in catalog order: the 27B one-user rows, then serving memory at 128 lanes, then training."""
     cat = C.load(CARD / "experiments.toml")
@@ -540,12 +587,13 @@ def test_passing_switches_are_measured_with_abba_and_a_noise_floor(full_run):
     good = exp(res, "good")
     assert good["correctness"]["status"] == "pass" and good["correctness"]["identical"] is True
     m = good["speed"]["metrics"]["tok_s"]
-    assert m["verdict"] == "better" and m["a"]["n"] == 3 and m["b"]["n"] == 3
+    # the first look (three a side) only screens: a clear gain is decided at the next look, five a side
+    assert m["verdict"] == "better" and m["a"]["n"] == 5 and m["b"]["n"] == 5
     assert m["floor_source"] == "A/A" and m["floor"] >= 0.01
     assert m["a"]["median"] == pytest.approx(10000, rel=0.02)  # the leaked CARD_TEST_GOOD=1 did not reach A
     steps = json.loads((out / "state.json").read_text(encoding="utf-8"))["steps"]
     sides = [k.split(":")[3] for k in steps if k.startswith("speed:good:")]
-    assert sides == ["A", "B", "B", "A", "A", "B"]
+    assert sides == ["A", "B", "B", "A", "A", "B", "B", "A", "A", "B"]
     assert any(k.startswith("warm:good:") for k in steps)
 
 
@@ -935,3 +983,20 @@ def test_a_run_gives_its_port_back(monkeypatch, tmp_path):
     out = tmp_path / "o"
     assert cli.main(["run", "--dry-run", "--out", str(out), "--ids", "ALL-ring-06b"]) == 0
     assert picked and all(p.lock is None for p in picked)
+
+
+def test_t95_rows_are_judged_on_decode_time_alone():
+    """T95 changes decode attention only. serve_tok_s divides by each request's total time, which includes the 32K
+    (100K) prompt's prefill: an estimated 1.38x decode reads as about 1.21x there, on the 1.2 gate. The rows are judged
+    on completion tokens over timings_seconds.decode (request_log.cpp writes it for every request_done)."""
+    cat = C.load(CARD / "experiments.toml")
+    m = cat.workloads["serve-board"]["metrics"]["decode_only_tok_s"]
+    assert m["den"] == "timings_seconds.decode" and m["agg"] == "ratio_of_sums" and m["better"] == "higher"
+    for eid in ("T95-gemma12b-32k", "T95-gemma12b-100k-long"):
+        e = cat.experiment(eid)
+        assert e.primary == "decode_only_tok_s", eid
+        assert all(r["metric"] == "decode_only_tok_s" for r in e.expect), eid
+        assert "serve_tok_s" in e.reads, eid
+    assert '{"decode", outcome.metrics.decode_seconds}' in (ROOT / "csrc/src/serve/serve/request_log.cpp").read_text(
+        encoding="utf-8"
+    )

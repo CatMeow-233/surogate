@@ -829,7 +829,8 @@ def not_measured(res: dict) -> str:
 def _alpha_text(res: dict | None) -> str:
     """The level of one test as the session set it (stats.test_alpha), in words."""
     r = res or {}
-    a, fam, rows, looks = r.get("alpha"), r.get("family_alpha"), r.get("rows_tested"), r.get("looks")
+    a, fam, rows = r.get("alpha"), r.get("family_alpha"), r.get("rows_tested")
+    looks = r.get("deciding_looks") or r.get("looks")  # results of an older card have only the looks
     share = r.get("bisect_share") or 0.0
     if not isinstance(a, (int, float)):
         return "family_alpha / (行数 × 判定次数)"
@@ -840,17 +841,53 @@ def _alpha_text(res: dict | None) -> str:
     return f"{fam:g} / ({rows} 行 × {looks} 次判定) = {a:.2g}"
 
 
+def _shares_text(res: dict | None) -> str:
+    """How the deciding looks share a row's level (stats.look_level), in words."""
+    from .. import stats as S
+
+    looks = (res or {}).get("deciding_looks")
+    if not isinstance(looks, int) or looks < 2:
+        return ""
+    w = S.look_weights(looks)
+    parts = "、".join(f"{x:.0%}" for x in w)
+    return f"判定的 {looks} 轮不平分一行的 α（{looks} × α）：从前到后各占 {parts}，大部分留给最后一轮；"
+
+
 def _rate_text(res: dict | None) -> str:
-    """The false-verdict rates the levels promise (stats.py), in words."""
+    """The false-verdict rates the levels promise (stats.py), in words, rounded up. Rules that test a metric other than
+    a row's primary (Session.rule_tests) are tests at that row's level as well: each adds one row's share to its
+    direction, and each further test of a bisection node one bisectable row's share of the bisection."""
+    import math
+
     r = res or {}
     fam = r.get("family_alpha") if isinstance(r.get("family_alpha"), (int, float)) else 0.10
     share = r.get("bisect_share") or 0.0
+    n = r.get("rows_tested") if isinstance(r.get("rows_tested"), int) and r.get("rows_tested") > 0 else None
+    splits = r.get("splits") if isinstance(r.get("splits"), int) and r.get("splits") > 0 else None
+    extra = r.get("extra_tests") or {}
+    eb, ew = (int(extra.get(w) or 0) if n else 0 for w in ("better", "worse"))
+    en = int(extra.get("nodes") or 0) if splits else 0
     rows = fam * (1 - share) / 2
-    text = f"一次没有任何真实效果的会话里，至少一行被误判为更好的概率不超过 {rows:.0%}，误判为更差的也不超过 {rows:.0%}"
+    rb, rw = (rows * (n + x) / n if n else rows for x in (eb, ew))
+    tree = fam * share / 2 * ((splits + en) / splits if splits else 1.0)
+    fin = fam * share / 2
+
+    def pct(x: float) -> str:
+        return f"{math.ceil(x * 1000 - 1e-6) / 10:.1f}%".replace(".0%", "%")
+
+    text = f"一次没有任何真实效果的会话里，至少一行被误判为更好的概率不超过 {pct(rb)}，误判为更差的不超过 {pct(rw)}"
+    if eb or ew:
+        parts = "、".join(f"{x} 个判{w}的" for x, w in ((eb, "更好"), (ew, "更差")) if x)
+        text += f"（规则另外检验主指标以外的指标：{parts}检验，各自也用这一行的 α，所以各算一行的份额）"
     if share:
         text += (
-            f"；二分的每一次检验另用自己的 α（family_alpha 的 {share:g} 按可二分的行、开关数与判定次数分下去），"
-            f"点错原因（误判一半更差）的概率不超过 {fam * share / 2:.0%}，合计都不超过 {fam / 2:.0%}"
+            f"；二分的每一次检验另用自己的 α（family_alpha 的 {share:g} 按可二分的行、开关数与判定次数分下去；"
+            "这一行自己判为更差时，至少是这一行的 α 乘以这一半的开关数占这一行的比例），"
+            f"只用这份 α 检验的那一半误判为更差（点错原因）的概率不超过 {pct(tree)}"
+            + ("（一半还要看别的指标的行，每个指标算一次）" if en else "")
+            + "；用这一行自己的 α 检验的那一半与这一行自己误判为更差共用这一行的那一份；"
+            f"合计起来，一次会话里任何误判为更差（一行或一个原因）的概率不超过 {pct(rw + tree)}，"
+            f"误判为更好（一行或二分最后的复测；二分里的一半只检验是否更差，页面不把它当作收益）的不超过 {pct(rb + fin)}"
         )
     return text
 
@@ -864,9 +901,14 @@ def rules(res: dict | None = None) -> str:
         "<p>噪声底来自同一基线测两遍（A/A）：基线按 A B B A 的顺序再测几次，分成两个假的一侧，看它们自己差多少。"
         "噪声底取最小噪声（通常 1%，确定性的计数如 KV 容量为 0）、两半中位数的相对差、两半各自相对范围的一半中最大的一个。</p>"
         "<p>B 相对 A 的变化不超过噪声底时是“未定”。</p>"
-        "<p>超过时还要过检验：两侧取对数的 Welch t 统计量，按自由度 min(A 次数, B 次数) − 1 查 t 分布（两侧离散不同时也不放宽），双侧 p ≤ α（页面的每个指标写出 p 与 α）才是“更好”（“更差”），否则仍是“未定”。"
+        "<p>超过时还要过检验：两侧取对数的 Welch t 统计量，按 Welch–Satterthwaite 自由度查 t 分布，但不是在 α 本身，而是在校准过的更严的水平 α × k 上判"
+        "（k 按每侧次数与 α 查表，使两侧离散之比无论多大，误判率都不超过 α；页面的每个指标写出 p 与这个水平），"
+        "双侧 p ≤ α × k 才是“更好”（“更差”），否则仍是“未定”。"
         f"α = {esc(_alpha_text(res))}：{esc(_rate_text(res))}"
-        "（fork/docs/card.md 的“怎么判定”有模拟的误判率）。未定而变化超出噪声底的行再加 A B B A 再判，最多三次；"
+        "（fork/docs/card.md 的“怎么判定”有模拟的误判率）。未定而变化超出噪声底的行再加 A B B A 再判，最多三轮；"
+        "每侧少于 4 次的那一轮（快速会话的 2 次、完整会话的 3 次）只决定是否加测，不判定，也不占 α；"
+        f"{esc(_shares_text(res))}"
+        "没测完的一轮（会话在一轮中间停下）不计入，续跑时补齐再判。"
         "变化在噪声底以内的行不加测。少于规定次数的一串（中途失败或被中断）一律是“未定”。噪声内的、检验分不出的差异都不算收益。</p>"
         "<p>正确性先于速度：输出比较没有通过的开关不测速度。“逐位相同”的开关才可能进入 best.env；"
         "还要求只改环境变量、对照组是默认设置、主指标是速度且更快，并且同一开关的其他实验没有反对（失败、没测完、输出不同、某个指标变差）。"
@@ -885,9 +927,14 @@ def quick_rules(res: dict) -> str:
         "<p>快速会话不做 A/A：噪声底取 A 侧自身的离散，即最小噪声（通常 1%，确定性的计数如 KV 容量为 0）"
         "与 A 侧相对范围的一半中较大的一个。次数少，所以噪声底比完整会话粗。</p>"
         "<p>B 相对 A 的变化不超过噪声底时是“未定”。</p>"
-        "<p>超过时还要过检验：两侧取对数的 Welch t 统计量，按自由度 min(A 次数, B 次数) − 1 查 t 分布（两侧离散不同时也不放宽），双侧 p ≤ α（页面的每个指标写出 p 与 α）才是“更好”（“更差”），否则仍是“未定”。"
+        "<p>超过时还要过检验：两侧取对数的 Welch t 统计量，按 Welch–Satterthwaite 自由度查 t 分布，但不是在 α 本身，而是在校准过的更严的水平 α × k 上判"
+        "（k 按每侧次数与 α 查表，使两侧离散之比无论多大，误判率都不超过 α；页面的每个指标写出 p 与这个水平），"
+        "双侧 p ≤ α × k 才是“更好”（“更差”），否则仍是“未定”。"
         f"α = {esc(_alpha_text(res))}：{esc(_rate_text(res))}"
-        "（fork/docs/card.md 的“怎么判定”有模拟的误判率）。未定而变化超出噪声底的行再加 A B B A 再判，最多三次；"
+        "（fork/docs/card.md 的“怎么判定”有模拟的误判率）。未定而变化超出噪声底的行再加 A B B A 再判，最多三轮；"
+        "每侧少于 4 次的那一轮（快速会话的 2 次、完整会话的 3 次）只决定是否加测，不判定，也不占 α；"
+        f"{esc(_shares_text(res))}"
+        "没测完的一轮（会话在一轮中间停下）不计入，续跑时补齐再判。"
         "变化在噪声底以内的行不加测。少于规定次数的一串（中途失败或被中断）一律是“未定”。噪声内的、检验分不出的差异都不算收益。</p>"
         "<p>正确性先于速度：B 的输出与 A 不逐位相同的行不测速度。没有合并运行，best.env 不导出任何开关；"
         "要导出开关，跑一次完整会话（<code>fork/dev card run</code>）。</p>"

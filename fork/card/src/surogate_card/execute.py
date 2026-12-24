@@ -102,12 +102,11 @@ def leftovers(pidfile: Path, kill: bool = True) -> list[dict]:
     return alive
 
 
-def _kill(p: subprocess.Popen, grace: float = 20.0) -> None:
+def _kill(p: subprocess.Popen, grace: float = 20.0, signalled: bool = False) -> None:
+    """Stop p's process group: TERM (unless the caller already sent it, signalled), KILL after grace seconds."""
     if p.poll() is None:
-        try:
-            os.killpg(p.pid, signal.SIGTERM)
-        except (ProcessLookupError, PermissionError):
-            pass
+        if not signalled:
+            _term(p)
         try:
             p.wait(timeout=grace)
         except subprocess.TimeoutExpired:
@@ -118,6 +117,13 @@ def _kill(p: subprocess.Popen, grace: float = 20.0) -> None:
             p.wait()
     _LIVE.discard(p)
     _save_pids()
+
+
+def _term(p: subprocess.Popen) -> None:
+    try:
+        os.killpg(p.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        pass
 
 
 @dataclass
@@ -266,30 +272,44 @@ def yaml_set(text: str, key: str, value: str) -> str:
 
 
 def gpu_used_and_procs(ctx: Context, smi: list[str] | None, env: dict) -> tuple[float | None, list[str]]:
+    """The memory in use on the card and its compute processes: two nvidia-smi queries, run at the same time."""
     if smi is None:
         return None, []
     sel = ["-i", ctx.gpu] if ctx.gpu != "" else []
-    used = None
-    procs: list[str] = []
+    queries = (
+        ["--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+        ["--query-compute-apps=pid,process_name,used_memory", "--format=csv,noheader"],
+    )
+    procs_: list[subprocess.Popen] = []
+    outs: list[str | None] = [None, None]
     try:
-        r = subprocess.run(
-            smi + sel + ["--query-gpu=memory.used", "--format=csv,noheader,nounits"],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        used = float(r.stdout.strip().splitlines()[0])
-        r = subprocess.run(
-            smi + sel + ["--query-compute-apps=pid,process_name,used_memory", "--format=csv,noheader"],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        procs = [x.strip() for x in r.stdout.splitlines() if x.strip()]
-    except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
+        for q in queries:
+            procs_.append(
+                subprocess.Popen(
+                    smi + sel + q,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                )
+            )
+        deadline = time.monotonic() + 30
+        for i, p in enumerate(procs_):
+            outs[i] = p.communicate(timeout=max(0.1, deadline - time.monotonic()))[0]
+    except (OSError, subprocess.TimeoutExpired):
         pass
+    finally:
+        for p in procs_:
+            if p.poll() is None:
+                p.kill()
+                p.communicate()
+    used = None
+    try:
+        used = float((outs[0] or "").strip().splitlines()[0])
+    except (ValueError, IndexError):
+        pass
+    procs = [x.strip() for x in (outs[1] or "").splitlines() if x.strip()]
     return used, procs
 
 
@@ -332,11 +352,16 @@ class Sampler:
             _save_pids()
 
     def stop(self) -> None:
+        # both are told to stop first, then both are waited for (each prints its last sample when it stops)
+        procs = [p for p in (self.proc, self.dmon) if p is not None]
+        running = [p for p in procs if p.poll() is None]
+        for p in running:
+            _term(p)
+        for p in procs:
+            _kill(p, grace=5, signalled=p in running)
         if self.proc is not None:
-            _kill(self.proc, grace=5)
             self.fh.close()
         if self.dmon is not None:
-            _kill(self.dmon, grace=5)
             self.dfh.close()
 
 
@@ -419,7 +444,10 @@ def wait_ready(url: str, proc: subprocess.Popen, timeout: float) -> tuple[bool, 
                     return True, time.monotonic() - start
         except OSError:
             pass
-        time.sleep(0.2 if time.monotonic() - start < 5 else 1.0)
+        # A local server starts in well under a second when it starts quickly at all (the fakes of a dry run in
+        # about 0.1 s): ask often at first, then every 0.2 s and, after 5 s, every second.
+        waited = time.monotonic() - start
+        time.sleep(0.02 if waited < 1 else 0.2 if waited < 5 else 1.0)
     return False, time.monotonic() - start
 
 
@@ -430,6 +458,27 @@ class Runner:
         self.tools = {name: resolve_tool(ctx, cat, name) for name in {**BUILTIN_TOOLS, **cat.tools}}
         self.smi = self.tools.get("nvidia_smi")
         self._extras: list[str] | None = None
+        # (experiment, purpose) -> the timeout of a run in seconds, or None for the catalog's (Session.run_timeout)
+        self.timeout_for = None
+        # experiment -> how long its server may take to start, or None for the catalog's (Session.ready_timeout)
+        self.ready_timeout_for = None
+
+    def card_uuid(self, env: dict) -> tuple[int, str] | None:
+        """(exit code, output) of an nvidia-smi query of the card's UUID; None without nvidia-smi (Session.health)."""
+        if self.smi is None:
+            return None
+        sel = ["-i", self.ctx.gpu] if self.ctx.gpu != "" else []
+        try:
+            r = subprocess.run(
+                self.smi + sel + ["--query-gpu=uuid", "--format=csv,noheader"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            return r.returncode, r.stdout + r.stderr
+        except (OSError, subprocess.TimeoutExpired) as err:
+            return -1, str(err)
 
     def sampler_fields(self, env: dict) -> list[str] | None:
         """The extra nvidia-smi fields this machine answers (probed once per process); None without nvidia-smi and
@@ -508,7 +557,12 @@ class Runner:
         env_shown = {k: v for k, v in {**w.get("env", {}), **side.env, **(extra_env or {})}.items()}
         rec["env"] = env_shown
         rec["counters"] = self.ctx.counters
-        timeout = timeout or float(w.get("timeout_s", self.cat.defaults.get("run_timeout_s", 3600)))
+        timeout = (
+            timeout
+            or (self.timeout_for(e, purpose) if self.timeout_for else None)
+            or float(w.get("timeout_s", self.cat.defaults.get("run_timeout_s", 3600)))
+        )
+        rec["timeout_s"] = timeout
         used, procs = gpu_used_and_procs(self.ctx, self.smi, env)
         rec["gpu_used_before_mib"] = used
         rec["other_processes"] = procs
@@ -536,7 +590,7 @@ class Runner:
                     rec.update(exit_code=code, timed_out=to, ready=code == 0)
                     rec["ok"] = (code == 0 or w.get("allow_exit", False)) and not to
                     if not rec["ok"]:
-                        rec["error"] = f"退出码 {code}" + ("（超时）" if to else "") + "：" + last_line(work)
+                        rec["error"] = f"退出码 {code}" + (timeout_text(timeout) if to else "") + "：" + last_line(work)
                 else:
                     self._serve(rec, w, e, side, mp, env, work, purpose, timeout, nsys)
             finally:
@@ -567,18 +621,22 @@ class Runner:
         log = open(work / "server.log", "w", encoding="utf-8")
         proc = _spawn(server, env, self.ctx.root, log, subprocess.STDOUT)
         try:
-            ready_to = float(w.get("ready_timeout_s", self.cat.defaults.get("ready_timeout_s", 900)))
+            ready_to = (self.ready_timeout_for(e) if self.ready_timeout_for else None) or float(
+                w.get("ready_timeout_s", self.cat.defaults.get("ready_timeout_s", 900))
+            )
+            rec["ready_timeout_s"] = ready_to
             ready, ready_s = wait_ready(substitute(w["ready"], mp), proc, ready_to)
             rec.update(ready=ready, ready_s=ready_s)
             if not ready:
                 rec["exit_code"] = proc.poll()
                 rec["ok"] = bool(w.get("allow_exit")) and proc.poll() is not None
                 if not rec["ok"]:
-                    rec["error"] = (
-                        ("服务没有就绪" if proc.poll() is None else f"服务在就绪前退出（{proc.poll()}）")
-                        + "："
-                        + last_line(work)
-                    )
+                    if proc.poll() is None:
+                        # still alive at its start-up timeout: a hang, handled as a timed-out run (Session.health)
+                        rec.update(timed_out=True, ready_timed_out=True)
+                        rec["error"] = "服务没有就绪" + timeout_text(ready_to) + "：" + last_line(work)
+                    else:
+                        rec["error"] = f"服务在就绪前退出（{proc.poll()}）：" + last_line(work)
                 return
             clients = w.get("capture", []) if purpose == "capture" else w.get("client", [])
             ok = True
@@ -592,7 +650,7 @@ class Runner:
                 shutil.copyfile(work / "client.out", work / f"client{i}.out")
                 if code != 0 or to:
                     ok = False
-                    rec["error"] = f"客户端 {i} 退出码 {code}" + ("（超时）" if to else "")
+                    rec["error"] = f"客户端 {i} 退出码 {code}" + (timeout_text(timeout) if to else "")
                     break
                 if proc.poll() is not None:
                     ok = False
@@ -725,6 +783,10 @@ class Runner:
             "output_tail": tail,
             "dir": str(work.relative_to(self.ctx.out)),
         }
+
+
+def timeout_text(timeout: float) -> str:
+    return f"（超时，{timeout / 60:.0f} 分钟）" if timeout >= 60 else f"（超时，{timeout:.0f} 秒）"
 
 
 def last_line(work: Path) -> str:

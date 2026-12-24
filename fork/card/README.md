@@ -11,8 +11,8 @@
 | `src/surogate_card/execute.py` | 运行一步：命令或服务加客户端，`nvidia-smi` 与 `dmon` 采样，可选的 nsys 运行，进程组与中断 |
 | `src/surogate_card/readers.py` | 从日志中读出指标 |
 | `src/surogate_card/utilization.py` | 卡用得多满：采样的字段与探测、工作窗口、nsys 时间线与 GPU 指标、回答与下一步的规则 |
-| `src/surogate_card/stats.py` | 中位数、范围、A/A 噪声底、t 检验与逐次加测的判定、规则 |
-| `src/surogate_card/simulate.py` | 误判率的模拟：真实的 Session 与判定，只换掉运行器（`python3 -m surogate_card.simulate`，数字在 docs/card.md 的“怎么判定”） |
+| `src/surogate_card/stats.py` | 中位数、范围、A/A 噪声底、t 检验（校准过的水平表 `K_TABLE`）与逐次加测的判定、规则 |
+| `src/surogate_card/simulate.py` | 误判率的模拟：真实的 Session 与判定，只换掉运行器（`python3 -m surogate_card.simulate`，数字在 docs/card.md 的“怎么判定”）；`--calibrate` 按积分重算 `K_TABLE` |
 | `src/surogate_card/session.py` | 顺序（机器、正确性、速度与显存、合并运行）与分析 |
 | `src/surogate_card/profiles.py` | 读 `profiles/*.env`（ALL-* 行的 B 侧） |
 | `src/surogate_card/bisection.py` | 快速路径中不通过或不更好的 ALL-* 行的二分 |
