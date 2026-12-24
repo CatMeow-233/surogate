@@ -15,7 +15,8 @@
 Running `run` again with the same --out resumes: finished steps are kept, the rest runs. `report` judges
 from the journal: the inputs, tools, catalog snapshot (<out>/catalog/) and prerequisites a session used.
 Exit codes: 0 finished; 3 stopped by the time budget, --max-new-steps or a full disk (resume to continue);
-130 interrupted by Ctrl-C, SIGTERM or SIGHUP (resume to continue); 2 usage or catalog error; 4 another card in
+130 interrupted by Ctrl-C, SIGTERM or SIGHUP (resume to continue; a signal ignored at the start, as nohup
+ignores SIGHUP, stays ignored); 2 usage or catalog error; 4 another card in
 the journal, mixed modes, or another session holding the output directory.
 """
 
@@ -265,6 +266,22 @@ def _run_locked(args, cat, ctx, journal, fake) -> int:
             file=sys.stderr,
         )
         return 4
+    legacy = J.legacy_steps(journal.data)
+    if legacy:
+        # Written by a card that did not record what a step ran: they cannot be told apart from steps of a changed
+        # catalog, so they are measured again. The records stay in state.json under legacy_steps.
+        eids = sorted({str(r.get("experiment") or k.split(":")[1]) for k, r in legacy.items()})
+        print(
+            f"fork/dev card: {len(legacy)} 个步骤由旧版本的 card 写成（没有记下运行的内容），不再使用，重测："
+            + "、".join(eids[:8])
+            + ("等" if len(eids) > 8 else "")
+            + "；原始记录留在 state.json 的 legacy_steps。",
+            file=sys.stderr,
+        )
+        journal.data.setdefault("legacy_steps", {}).update(legacy)
+        for k in legacy:
+            del journal.data["steps"][k]
+        journal.save()
     sess = S.Session(
         cat,
         ctx,
@@ -324,7 +341,13 @@ def _run_locked(args, cat, ctx, journal, fake) -> int:
         return 3
     state = "done"
     code = 0
-    old = {sig: signal.signal(sig, _interrupt) for sig in (signal.SIGTERM, signal.SIGHUP)}
+    # A signal that the caller ignores (nohup ignores SIGHUP) stays ignored: an unattended session started under
+    # nohup must survive the ssh logout it was started for.
+    old = {
+        sig: signal.signal(sig, _interrupt)
+        for sig in (signal.SIGTERM, signal.SIGHUP)
+        if signal.getsignal(sig) is not signal.SIG_IGN
+    }
     try:
         state = sess.run()
         code = 0 if state == "done" else 3
@@ -399,12 +422,42 @@ def cmd_list(args) -> int:
     return 0
 
 
+def result_dirs(root: Path) -> list[Path]:
+    """The directories under build/card that hold at least one session."""
+    found = []
+    base = root / "build" / "card"
+    for st in sorted(base.glob("*/" + J.STATE)) if base.is_dir() else []:
+        try:
+            if J.Journal(st.parent).data.get("sessions"):
+                found.append(st.parent)
+        except (OSError, ValueError):
+            continue
+    return found
+
+
 def cmd_report(args) -> int:
     """Rebuild results.json, the page and best.env from the journal, with what the sessions used: their inputs,
     tools, catalog snapshot, prerequisites, dry-run flag and fake profile, and the last session's end state."""
     out = out_dir(args)
-    journal = J.Journal(out)
-    sessions = journal.data.get("sessions") or []
+    journal = J.Journal(out) if (out / J.STATE).exists() else None
+    sessions = (journal.data.get("sessions") or []) if journal else []
+    if not sessions:
+        # Nothing to judge: writing a page of live prerequisites here would look like a result.
+        print(f"fork/dev card: {out} 里没有任何会话的结果，没有写页面。", file=sys.stderr)
+        dirs = [d for d in result_dirs(Path(args.root).resolve()) if d != out]
+        if dirs:
+            print("有结果的目录：" + "  ".join(str(d) for d in dirs) + "（用 --out 指定）", file=sys.stderr)
+        return 2
+    legacy = J.legacy_steps(journal.data)
+    if legacy:
+        eids = sorted({str(r.get("experiment") or k.split(":")[1]) for k, r in legacy.items()})
+        print(
+            f"fork/dev card: {out} 里有 {len(legacy)} 个步骤由旧版本的 card 写成（没有记下运行的内容），"
+            f"这个版本不能判定它们（{'、'.join(eids[:6])}{'等' if len(eids) > 6 else ''}）；没有改写页面与 best.env。"
+            "用同样的 run 命令续跑会重测这些步骤，之后再 report。",
+            file=sys.stderr,
+        )
+        return 4
     if journal.data.get("dry_run") and not args.dry_run:
         args.dry_run = True
         out = out_dir(args) if args.out is None else out
@@ -444,15 +497,20 @@ def _report_locked(args) -> int:
     if journal.data.get("sessions") and not args.ids:
         seen = {i for sx in journal.data["sessions"] for i in sx["ids"]}
         sess.selected = [e for e in cat.experiments if e.id in seen]
-        sess.rows = sess.family_rows()
-        sess.alpha = S.S.test_alpha(sess.family_alpha, sess.rows, sess.looks)
+        sess.set_family()
     for name, tool in recorded_tools.items():
         sess.runner.tools[name] = tool
     if not args.inputs:
         sess.recorded_prereq = journal.data.get("prereq") or None
     last = sessions[-1] if sessions else {}
     sess.skipped = dict(last.get("skipped") or {})
-    state = last.get("state") or ("done" if not sess.skipped else "budget")
+    # A session ends through finish(), which records its state and end time. Without them it was killed (kill -9,
+    # OOM, a crash, a power cut): it cannot still be running, because report holds the lock that run holds.
+    # A session of a card older than that rule (no "catalog" either) recorded no end state at all.
+    if last.get("ended"):
+        state = last.get("state") or "done"
+    else:
+        state = "unfinished" if "catalog" in last else "unknown"
     try:
         res = R.build(sess, state)
         R.write(ctx.out, res)

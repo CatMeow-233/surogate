@@ -16,8 +16,10 @@ Rules (also written in fork/docs/card.md):
   the mean difference pointing the same way as d. Otherwise: undecided. The session sets alpha so that
   the chance of a false "better" (or "worse") in a session without real effects stays below its stated
   family rate: alpha = family_alpha / (rows * looks) (Bonferroni over the rows of the session and over the
-  looks of the sequential plan, see plan()). Two sides without any spread (deterministic counts) differ
-  exactly: p = 0 when their values differ.
+  looks of the sequential plan, see plan()). Two sides without any spread differ exactly (p = 0 when their
+  values differ) only for a metric declared deterministic (min_noise = 0 or deterministic = true: counts such
+  as the KV capacity); for any other metric (a sampled memory peak, a quantised timing) equal samples on each
+  side say nothing about the spread, so the comparison stays undecided and the plan may add runs.
 - Fewer samples than the session's repeats on either side (a series that stopped at a failed run):
   undecided, whatever the numbers say.
 A difference inside the noise is never called a gain, and neither is one the test cannot tell from noise.
@@ -115,11 +117,12 @@ def t_two_sided(t: float, df: float) -> float:
     return betainc(df / 2.0, 0.5, df / (df + t * t))
 
 
-def welch(a: list[float], b: list[float]) -> dict | None:
+def welch(a: list[float], b: list[float], exact: bool = False) -> dict | None:
     """Welch's t-test of mean(B) - mean(A), on logarithms when every value is positive.
 
     Returns {"t", "df", "p", "diff", "scale"} or None with fewer than two samples on a side. Two sides
-    without spread: p = 0 when the means differ, else 1 (a deterministic count).
+    without spread: with exact (a deterministic count) p = 0 when the means differ, else 1; without it p is
+    None (no test is possible: the spread is unknown, not zero).
     """
     a, b = clean(a), clean(b)
     if len(a) < 2 or len(b) < 2:
@@ -134,9 +137,9 @@ def welch(a: list[float], b: list[float]) -> dict | None:
     scale = "log" if log else "raw"
     if se2 <= 0.0:
         return {
-            "t": math.copysign(math.inf, diff) if diff else 0.0,
+            "t": (math.copysign(math.inf, diff) if diff else 0.0) if exact else None,
             "df": None,
-            "p": 0.0 if diff else 1.0,
+            "p": (0.0 if diff else 1.0) if exact else None,
             "diff": diff,
             "scale": scale,
         }
@@ -195,9 +198,17 @@ def wants_more(v: dict, n: int, n_max: int) -> bool:
 
 
 def verdict(
-    a: list[float], b: list[float], better: str, floor: float | None, min_n: int = 2, alpha: float | None = None
+    a: list[float],
+    b: list[float],
+    better: str,
+    floor: float | None,
+    min_n: int = 2,
+    alpha: float | None = None,
+    exact: bool = False,
 ) -> dict:
     """min_n: samples each side needs before better or worse can be said (the session passes its repeats).
+
+    exact: the metric is deterministic (deterministic()), so two sides without spread differ exactly.
 
     alpha: the two-sided level of the test (the session's test_alpha()); DEFAULT_ALPHA when None.
     With one sample per side nothing can be said, so a series that stopped early (a failed run) must not
@@ -232,9 +243,15 @@ def verdict(
     if abs(good) <= floor:
         out.update(verdict="undecided", why=f"差异 {good:+.2%} 在噪声底 ±{floor:.2%} 内")
         return out
-    w = welch(sa["values"], sb["values"])
+    w = welch(sa["values"], sb["values"], exact)
     if w is None:
         out.update(verdict="undecided", why="样本不足，不能检验")
+        return out
+    if w["p"] is None:
+        out.update(
+            verdict="undecided",
+            why=f"{good:+.2%} 超出噪声底，但两侧各次的值都相同，不能检验（这个指标不是确定性的计数）",
+        )
         return out
     out["p"] = w["p"]
     if finite(w["t"]):
@@ -249,6 +266,13 @@ def verdict(
     else:
         out.update(verdict="undecided", why=f"{good:+.2%} 超出噪声底，但证据不够（{test}）")
     return out
+
+
+def deterministic(spec: dict, default_min_noise: float) -> bool:
+    """Whether a metric of the catalog is a deterministic count: deterministic = true, or min_noise = 0."""
+    if "deterministic" in spec:
+        return bool(spec["deterministic"])
+    return float(spec.get("min_noise", default_min_noise)) == 0.0
 
 
 def abba(n: int) -> list[str]:

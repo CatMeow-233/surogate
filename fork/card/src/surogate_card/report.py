@@ -91,6 +91,7 @@ def build(session, state: str) -> dict:
                         "disk_full": "磁盘空间不够，会话停止",
                         "budget": "时间预算用完",
                         "interrupted": "被中断",
+                        "unfinished": "会话没有正常结束（进程被杀或崩溃）",
                     }.get(state, "还没有测完")
                 )
             )
@@ -121,6 +122,7 @@ def build(session, state: str) -> dict:
         "family_alpha": getattr(session, "family_alpha", None),
         "rows_tested": getattr(session, "rows", None),
         "looks": getattr(session, "looks", None),
+        "bisect_share": getattr(session, "bisect_share", 0.0),
         "errors": dict(getattr(session, "errors", {})),
         "skipped_steps": session.skipped,
         "experiments": exps,

@@ -49,6 +49,19 @@ def write_json(path: Path, data) -> None:
         raise
 
 
+# Steps that record what they ran (Session.spec): a record of one of these without "spec" was written by a card
+# older than that rule and is never reused (legacy_steps).
+SPEC_PREFIXES = ("capture:", "compare:", "noise:", "warm:", "speed:", "record:", "profile:")
+
+
+def legacy_steps(data: dict) -> dict:
+    return {
+        k: r
+        for k, r in (data.get("steps") or {}).items()
+        if k.startswith(SPEC_PREFIXES) and isinstance(r, dict) and "spec" not in r
+    }
+
+
 class Journal:
     def __init__(self, out: Path):
         self.out = out

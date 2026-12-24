@@ -151,21 +151,63 @@ class Session:
         self.fake = fake_profile_data or {}
         self.card: str | None = M.fingerprint(journal.data.get("machine"))  # UUID every new step records
         # The statistics (stats.py): looks of the sequential plan and the two-sided level of one test, Bonferroni
-        # over the rows of every session of this output directory and over the looks.
+        # over the rows of every session of this output directory and over the looks. A quick session with rows
+        # of two or more switches gives bisect_share of family_alpha to the tests of their bisections
+        # (bisect_alpha), the rest to the rows, so that the family rate covers the bisection's verdicts as well.
         self.looks = max(1, int(cat.defaults.get("looks", 3)))
         self.family_alpha = float(cat.defaults.get("family_alpha", 0.10))
-        self.rows = self.family_rows()
-        self.alpha = S.test_alpha(self.family_alpha, self.rows, self.looks)
+        self.node_alpha: dict[str, float] = {}  # bisection node id -> the level of its tests (bisect_alpha)
+        self.set_family()
         self.recorded_prereq: dict | None = None  # report: the prerequisites as the sessions found them
         self.errors: dict[str, str] = {}  # experiment id -> an error that stopped its analysis (not persisted)
         self.stale: set[str] = set()  # experiments whose recorded steps no longer match what they run
 
-    def family_rows(self) -> int:
-        """The A/B rows judged in this output directory: the ones selected now and in every earlier session."""
+    def family_ids(self) -> set[str]:
         ids = {e.id for e in self.selected}
         for sx in self.j.data.get("sessions", []):
             ids.update(sx.get("ids", []))
+        return ids
+
+    def family_rows(self) -> int:
+        """The A/B rows judged in this output directory: the ones selected now and in every earlier session."""
+        ids = self.family_ids()
         return max(1, sum(1 for e in self.cat.experiments if e.id in ids and e.mode == "ab" and e.primary))
+
+    def split_rows(self) -> int:
+        """The rows of the family that a quick session can bisect over two or more switches."""
+        if not self.quick:
+            return 0
+        ids = self.family_ids()
+        return sum(
+            1
+            for e in self.cat.experiments
+            if e.id in ids and e.all_on and e.mode == "ab" and e.primary and len(e.profile_vars) >= 2
+        )
+
+    def set_family(self) -> None:
+        """rows, splits, the share of the bisection and alpha, the level of one test of a row."""
+        self.rows = self.family_rows()
+        self.splits = self.split_rows()
+        self.bisect_share = float(self.cat.defaults.get("bisect_share", 0.2)) if self.splits else 0.0
+        self.alpha = S.test_alpha(self.family_alpha * (1.0 - self.bisect_share), self.rows, self.looks)
+
+    def bisect_alpha(self, row: C.Experiment, size: int, role: str) -> float:
+        """The two-sided level of one test of a bisection node of `row` (bisection.py).
+
+        The bisection's share of family_alpha is split evenly over the rows that can be bisected; within a row,
+        half of it goes to the halving tree and half to the final measurement of the remaining switches. A node
+        of `size` of the row's k switches gets the tree's part times size / k (a weighted Bonferroni over the
+        nodes; only bad halves are split further, so the true-null nodes whose parents were all rightly found
+        bad are disjoint and their weights add up to at most 1); every level is divided by the looks of the plan.
+        The chance of any false verdict of a bisection in a session without real effects is at most
+        family_alpha * bisect_share, and the rows keep the rest."""
+        k = max(1, len(row.profile_vars))
+        share = self.family_alpha * self.bisect_share / max(1, self.splits)
+        weight = 0.5 if role == "final" else 0.5 * size / k
+        return share * weight / self.looks
+
+    def alpha_of(self, e: C.Experiment) -> float:
+        return self.node_alpha.get(e.id, self.alpha)
 
     def plan(self) -> list[int]:
         return S.plan(self.repeats, self.looks)
@@ -250,8 +292,8 @@ class Session:
             raise BudgetExceeded(key)
         self.check_space(key)
         rec = fn()
-        if not rec.get("ok", True) and self.out_of_space(rec):
-            raise DiskFull(f"{key} 失败时输出目录 {self.ctx.out} 的空间不够；这一步不记录，腾出空间后续跑")
+        if not rec.get("ok", True):
+            self.space_failure(key, rec)
         if e is not None:
             rec["experiment"] = e.id
         if spec is not None:
@@ -283,16 +325,56 @@ class Session:
                 f"，{key} 没有开始"
             )
 
-    def out_of_space(self, rec: dict) -> bool:
-        """A failed run that failed because the disk is full: no space left now, or the error says so."""
+    def out_of_space(self, rec: dict) -> str | None:
+        """Why a failed run failed for lack of space: "out" when the output file system is short now, the
+        ENOSPC line of its error or logs when another file system ran out, None otherwise."""
         free = self.free_bytes()
         if free is not None and free < self.min_free():
-            return True
+            return "out"
         text = str(rec.get("error", ""))
         d = self.ctx.out / rec.get("dir", "") if rec.get("dir") else None
         if d is not None and d.is_dir():
-            text += X.logs_text(self.ctx.out, rec)[-20000:]
-        return "No space left on device" in text or "ENOSPC" in text
+            text += "\n" + X.logs_text(self.ctx.out, rec)[-20000:]
+        for line in text.splitlines():
+            if "No space left on device" in line or "ENOSPC" in line:
+                return line.strip()[:300] or "ENOSPC"
+        return None
+
+    def space_failure(self, key: str, rec: dict) -> None:
+        """A run that failed for lack of space stops the session, unrecorded, so that a resume after cleaning
+        up runs it again. When --out has room, the full file system is another one (the .sinfer cache, /tmp):
+        the message quotes the log line, and the same step failing that way again is recorded as a failure, so
+        that one experiment cannot stop every resume of the session."""
+        why = self.out_of_space(rec)
+        if why is None:
+            return
+        out = self.ctx.out
+        if why == "out":
+            free = self.free_bytes() or 0.0
+            raise DiskFull(
+                f"{key} 失败时输出目录 {out} 只剩 {free / 2**30:.1f} GiB（需要至少 {self.min_free() / 2**30:.1f} GiB）"
+                "；这一步不记录，腾出空间后续跑"
+            )
+        seen = self.j.data.setdefault("enospc", {})
+        free = self.free_bytes()
+        room = f"还有 {free / 2**30:.1f} GiB" if free is not None else "空间够"
+        if not seen.get(key):
+            seen[key] = J.now()
+            try:
+                self.j.save()
+            except OSError:
+                pass
+            raise DiskFull(
+                f"{key} 失败，日志里写着“{why}”，而输出目录 {out} {room}：写满的是别的文件系统"
+                "（例如 ~/.cache/surogate/serve 里转换出的 .sinfer、Hugging Face 缓存或 /tmp），不是 --out。"
+                "腾出空间后续跑；这一步再因此失败时记为失败，会话继续"
+            )
+        rec["enospc"] = why
+        print(
+            f"fork/dev card: {key} 又因为别的文件系统写满而失败（{why}），记为失败，会话继续；"
+            "腾出空间后用 --retry-failed 重跑。",
+            file=sys.stderr,
+        )
 
     # -- prerequisites --------------------------------------------------------------------------
     def host_mem_need(self, e: C.Experiment) -> float | None:
@@ -479,6 +561,7 @@ class Session:
             "fake_profile": str(self.ctx.fake_profile) if self.ctx.fake_profile else None,
             "rows": self.rows,
             "alpha": self.alpha,
+            "bisect_share": self.bisect_share,
             "looks": self.looks,
         }
         self.j.data["sessions"].append(session)
@@ -593,6 +676,14 @@ class Session:
             detail = r.get("output_tail", "")[-400:]
         else:
             identical, detail, status2 = self.series_compare(e, cmp, a, b)
+            if status2 in ("nonfinite", "nonfinite_a"):
+                return {
+                    "gate": False,
+                    "status": "fail",
+                    "why": f"输出比较不通过：{detail}",
+                    "detail": detail,
+                    "baseline": status2 == "nonfinite_a",
+                }
             if status2:
                 status = status2
         if identical is False:
@@ -615,7 +706,8 @@ class Session:
         def maxrel(x, y):
             """The largest relative difference of two series; inf where they differ in a value that is not a
             finite number (a NaN or inf loss, written as a number or as the string "nan"), 0 where both hold
-            the same such value. None when a series is missing or the lengths differ."""
+            the same such value (the caller fails such series first: nonfinite()). None when a series is missing
+            or the lengths differ."""
             if x is None or y is None or not isinstance(x, list) or not isinstance(y, list) or len(x) != len(y):
                 return None
             if not x:
@@ -633,10 +725,26 @@ class Session:
                 worst = float("inf")
             return worst
 
+        def nonfinite(x) -> bool:
+            return isinstance(x, list) and any(v is not None and not S.finite(v) for v in x)
+
+        # A NaN or inf loss (or gradient norm) on any side fails the comparison, also when both sides diverge the
+        # same way: a run whose default diverges proves nothing about the switch.
+        a2 = self.capture(e, "A2") if cmp.get("baseline_twice") else None
+        for name, r in (("A", a), ("A2", a2), ("B", b)):
+            if not r or not r.get("ok"):
+                continue
+            bad = [s for s in cmp["series"] if nonfinite((r.get("values") or {}).get(s))]
+            if bad:
+                return (
+                    False,
+                    f"{name} 侧的序列 {'、'.join(bad)} 里有 NaN 或 inf",
+                    ("nonfinite" if name == "B" else "nonfinite_a"),
+                )
+
         envelope = None
         status = None
         if cmp.get("baseline_twice"):
-            a2 = self.capture(e, "A2")
             if a2 and a2.get("ok"):
                 diffs = [maxrel(a["values"].get(s), a2["values"].get(s)) for s in cmp["series"]]
                 if any(d is None for d in diffs):
@@ -781,7 +889,16 @@ class Session:
             if floor is None:
                 floor = S.own_floor(a, float(spec.get("min_noise", self.cat.defaults.get("min_noise", 0.01))))
                 floor_src = "A 侧自身的离散"
-            v = S.verdict(a, b, spec.get("better", "none"), floor, min_n=max(2, self.repeats), alpha=self.alpha)
+            mn = float(self.cat.defaults.get("min_noise", 0.01))
+            v = S.verdict(
+                a,
+                b,
+                spec.get("better", "none"),
+                floor,
+                min_n=max(2, self.repeats),
+                alpha=self.alpha_of(e),
+                exact=S.deterministic(spec, mn),
+            )
             v.update(
                 kind=spec.get("kind", "info"),
                 better=spec.get("better", "none"),

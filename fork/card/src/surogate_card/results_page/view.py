@@ -46,6 +46,8 @@ STATE_ZH = {
     "budget": "时间预算用完（可续跑）",
     "disk_full": "磁盘空间不够（腾出空间后可续跑）",
     "running": "进行中",
+    "unfinished": "没有正常结束（进程被杀、崩溃或断电，可续跑）",
+    "unknown": "结束状态没有记录（旧版本的会话，可续跑）",
 }
 ALL_PREFIX = "ALL-"
 
@@ -605,7 +607,7 @@ def _headline(res: dict, hv: dict, c: dict) -> str:
     worse = f"，{c['worse']} 项更差" if c["worse"] else ""
     if not c["ab"]:
         return f"没有 A/B 比较，只有 {c['record']} 个只记录的测量；best.env 不导出任何开关。"
-    return f"没有开关超出噪声：测完的 {c['ab']} 个 A/B 里 0 个更好{worse}，其余都在噪声内或样本重叠。"
+    return f"没有开关超出噪声：测完的 {c['ab']} 个 A/B 里 0 个更好{worse}，其余在噪声底内，或超出噪声底但检验分不出（p > α）。"
 
 
 def _short_label(label: str) -> str:
@@ -1246,9 +1248,17 @@ def bisect_view(row: dict) -> dict | None:
     lines = []
     if b.get("state") != "done":
         lines.append("二分还没有做完（时间预算用完、被中断或还在进行）；用同样的命令续跑会接着做。")
+    row_bad = b.get("row_bad", True)
     if culprits:
-        what = {"correctness": "一起打开时不通过", "speed": "让这一行变差"}[kind]
-        lines.append(f"{what}的是 {_switch_names(row, culprits)}。")
+        if kind == "correctness":
+            lines.append(f"一起打开时不通过的是 {_switch_names(row, culprits)}。")
+        elif row_bad:
+            lines.append(f"让这一行变差的是 {_switch_names(row, culprits)}。")
+        else:
+            lines.append(
+                f"可能让这一行变慢的是 {_switch_names(row, culprits)}：它所在的那一半单独测出变差，"
+                "这一行本身没有判为更差（其余开关的收益可能抵消了它）。"
+            )
         lines.append("下一步：先不打开它，用单项的条目（fork/dev card run --ids <topic>）查原因。")
     for pr in pairs:
         lines.append(
@@ -1265,10 +1275,16 @@ def bisect_view(row: dict) -> dict | None:
                 f"相互作用涉及两个以上的开关（{_switch_names(row, inv)} 一起打开时不通过）。"
                 "下一步：把这些开关两两、三三组合，对照默认设置查原因；单项的条目各自只开一个，查不出来。"
             )
+        elif row_bad:
+            lines.append(
+                f"这一行判为更差，但 {_switch_names(row, s)} 的两半单独都没有判为更差：变慢要两半的开关一起打开才出现，"
+                "或者每一半的运行次数不够判定（二分的检验更严，见“怎么判定”）。"
+                "下一步：用单项的条目或更多次数（--repeats）分别测这些开关。"
+            )
         else:
             lines.append(
-                f"{_switch_names(row, s)} 的两半都没有超出噪声地变差：不更快是因为这些开关在这个负载上的收益在噪声内，"
-                "不是某一个开关拖慢了它。"
+                f"{_switch_names(row, s)} 的两半单独都没有判为更差：没有找到拖慢这一行的单个开关；"
+                "这一行不更快可能是收益太小或次数不够判定，不能说某一个开关拖慢了它。"
             )
     in_noise = b.get("in_noise") or []
     if in_noise:

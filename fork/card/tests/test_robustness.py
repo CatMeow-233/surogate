@@ -270,6 +270,7 @@ def test_a_nan_loss_fails_that_experiment_and_nothing_else(tmp_path):
 # -- one session per output directory (X5-8) -----------------------------------------------------------------
 def test_a_second_session_on_the_same_out_is_refused(tmp_path, capsys):
     out = tmp_path / "o"
+    assert real(catalog(tmp_path), out, "--inputs", str(inputs(tmp_path)), "--ids", "same") == 0
     held, _ = cli.lock_out(out)
     try:
         assert real(catalog(tmp_path), out, "--inputs", str(inputs(tmp_path))) == 4
@@ -281,7 +282,7 @@ def test_a_second_session_on_the_same_out_is_refused(tmp_path, capsys):
 
 
 # -- signals and leftovers (X5-10) ------------------------------------------------------------------------------
-def _card_process(tmp: Path, out: Path, piddir: Path) -> subprocess.Popen:
+def _card_process(tmp: Path, out: Path, piddir: Path, ignore_hup: bool = False) -> subprocess.Popen:
     cat = catalog(tmp, {"T_SPEED": "1.08", "T_SLEEP": "60"})
     env = {**os.environ, "PYTHONPATH": str(CARD / "src"), "T_PIDDIR": str(piddir)}
     cmd = [
@@ -303,7 +304,8 @@ def _card_process(tmp: Path, out: Path, piddir: Path) -> subprocess.Popen:
         "--inputs",
         str(inputs(tmp)),
     ]
-    return subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    pre = (lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN)) if ignore_hup else None  # as nohup does
+    return subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, preexec_fn=pre)
 
 
 def _wait_pid(piddir: Path, timeout: float = 60) -> int:
@@ -584,3 +586,203 @@ def test_the_first_set_up_lists_the_packages_the_release_build_installs():
         assert pkg in section, pkg
     for word in ("rustup", "cudnn", "SERVE_CUDA_ARCHS=120a", "card run --quick", "pytest"):
         assert word in section, word
+
+
+# -- review CARD-r1 ------------------------------------------------------------------------------------------------
+def test_equal_samples_of_a_sampled_metric_are_not_an_exact_difference():
+    """A sampled memory peak takes two levels: two equal runs a side say nothing about its spread."""
+    v = S.verdict([30600.0, 30600.0], [30000.0, 30000.0], "lower", 0.003, min_n=2, alpha=0.003)
+    assert v["verdict"] == "undecided" and "不能检验" in v["why"]
+    assert S.wants_more(v, 2, 6)  # more runs can still decide it
+    exact = S.verdict([30600.0, 30600.0], [30000.0, 30000.0], "lower", 0.0, min_n=2, alpha=0.003, exact=True)
+    assert exact["verdict"] == "better" and exact["p"] == 0.0  # a deterministic count differs exactly
+    assert S.deterministic({"min_noise": 0.0}, 0.01) and not S.deterministic({"min_noise": 0.003}, 0.01)
+    assert not S.deterministic({}, 0.01) and S.deterministic({"deterministic": True, "min_noise": 0.01}, 0.01)
+
+
+def _sim_catalog(tmp_path: Path, min_noise: float | None = None) -> C.Catalog:
+    import tomllib
+
+    defaults = tomllib.loads(Path(SIM.REPO_CATALOG).read_text(encoding="utf-8")).get("defaults", {})
+    p = tmp_path / "sim.toml"
+    p.write_text(SIM.catalog_text(10, defaults, min_noise), encoding="utf-8")
+    return C.load(p)
+
+
+def test_a_sampled_peak_with_two_levels_is_rarely_called_better(tmp_path):
+    """Through the real Session (simulate --noise levels, the floor of peak_mib): the reviewer found 6% of such
+    rows called better."""
+    cat = _sim_catalog(tmp_path, 0.003)
+    r = SIM.simulate(cat, 10, True, 0.02, 0.0, 150, "levels", seed=5, spike=0.5)
+    assert r["better"] <= 0.01 and r["worse"] <= 0.01, r
+
+
+def _quick_session(tmp_path: Path, ids: list[str]) -> SS.Session:
+    cat = C.load(CARD / "experiments.toml")
+    ctx = X.Context(root=ROOT, out=tmp_path, gpu="", dry_run=True, fake_profile=None, inputs={})
+    return SS.Session(cat, ctx, SIM._Journal(tmp_path / "j"), ids=ids, quick=True)
+
+
+def test_the_bisection_has_its_own_share_of_the_family_rate(tmp_path):
+    sess = _quick_session(tmp_path, ["ALL-*"])
+    rows = [e for e in sess.selected if len(e.profile_vars) >= 2]
+    assert sess.splits == len(rows) >= 2 and 0 < sess.bisect_share < 1
+    # the rows and the bisections together spend family_alpha: Bonferroni over every verdict of the session
+    total = sess.alpha * sess.rows * sess.looks
+    for row in rows:
+        k = len(row.profile_vars)
+        h = k // 2
+        halves = sess.bisect_alpha(row, h, "half") + sess.bisect_alpha(row, k - h, "half")
+        total += (halves + sess.bisect_alpha(row, k - 1, "final")) * sess.looks
+    assert abs(total - sess.family_alpha) < 1e-12
+    # a node is judged at its own level, not at the level of a row
+    row = rows[0]
+    n = B.node(row, row.profile_vars[:1])
+    sess.node_alpha[n.id] = sess.bisect_alpha(row, 1, "half")
+    assert sess.alpha_of(n) < sess.alpha and sess.alpha_of(row) == sess.alpha
+
+
+def test_the_bisection_rarely_names_a_switch_without_effect(tmp_path):
+    """The real bisection on ten quick rows of two switches and no effect: before, about 5% of such sessions named
+    a wrong culprit (the halves were tested at the level of a row, outside the family)."""
+    cat = _sim_catalog(tmp_path)
+    r = SIM.simulate_bisect(cat, 10, 2, 0.01, 0.0, 120, seed=11)
+    assert r["wrong_sessions"] <= 0.02, r
+    r = SIM.simulate_bisect(cat, 10, 2, 0.01, 0.08, 20, seed=11)
+    assert r["found"] >= 0.8 and r["wrong_rows"] == 0.0, r  # a real culprit is still found
+
+
+def _row(culprits=(), unexplained=(), row_bad=True):
+    sw = [{"name": f"V{i}", "topic": f"T{i}", "value": "1"} for i in range(2)]
+    b = {
+        "kind": "speed",
+        "state": "done",
+        "why": "x",
+        "culprits": list(culprits),
+        "unexplained": [list(u) for u in unexplained],
+        "row_bad": row_bad,
+        "steps": [],
+    }
+    return {"id": "ALL-x", "switches": sw, "bisect": b}
+
+
+def test_the_page_says_may_slow_when_the_row_itself_was_not_worse():
+    from surogate_card.results_page import view as V
+
+    text = V.bisect_view(_row(["V0"], row_bad=False))["next"]
+    assert "可能让这一行变慢" in text and "让这一行变差的是" not in text
+    assert "让这一行变差的是" in V.bisect_view(_row(["V0"], row_bad=True))["next"]
+
+
+def test_an_unexplained_slowdown_of_a_worse_row_is_not_a_gain_in_the_noise():
+    from surogate_card.results_page import view as V
+
+    text = V.bisect_view(_row(unexplained=[["V0", "V1"]], row_bad=True))["next"]
+    assert "这一行判为更差" in text and "收益在噪声内" not in text
+    text = V.bisect_view(_row(unexplained=[["V0", "V1"]], row_bad=False))["next"]
+    assert "收益在噪声内" not in text and "没有找到拖慢这一行的单个开关" in text
+
+
+def test_undecided_rows_are_not_said_to_overlap():
+    from surogate_card.results_page import sections as SEC
+
+    assert "重叠" not in SEC.SOURCE_TEXT["none"] and "检验分不出" in SEC.SOURCE_TEXT["none"]
+
+
+def test_a_session_started_under_nohup_survives_sighup(tmp_path):
+    piddir = tmp_path / "pids"
+    piddir.mkdir()
+    p = _card_process(tmp_path, tmp_path / "o", piddir, ignore_hup=True)
+    child = _wait_pid(piddir)
+    p.send_signal(signal.SIGHUP)
+    time.sleep(1.0)
+    assert p.poll() is None and _alive(child)  # still running
+    p.send_signal(signal.SIGTERM)
+    assert p.wait(timeout=60) == 130
+
+
+def test_report_after_kill_9_does_not_call_the_session_finished(tmp_path):
+    piddir = tmp_path / "pids"
+    piddir.mkdir()
+    out = tmp_path / "o"
+    p = _card_process(tmp_path, out, piddir)
+    child = _wait_pid(piddir)
+    p.kill()
+    p.wait(timeout=30)
+    try:
+        assert cli.main(["--root", str(ROOT), "report", "--out", str(out)]) == 0
+        res = results(out)
+        assert res["state"] == "unfinished"
+        assert "没有正常结束" in (out / "index.html").read_text(encoding="utf-8")
+    finally:
+        if _alive(child):
+            os.killpg(child, signal.SIGKILL)
+
+
+def test_steps_of_an_older_card_are_named_and_not_silently_dropped(tmp_path, capsys):
+    cat = catalog(tmp_path)
+    out = tmp_path / "o"
+    inp = inputs(tmp_path)
+    assert real(cat, out, "--inputs", str(inp)) == 0
+    # the journal as the card before a16e1ee8 wrote it: no "spec" in any record
+    st = json.loads((out / "state.json").read_text(encoding="utf-8"))
+    for r in st["steps"].values():
+        r.pop("spec", None)
+    (out / "state.json").write_text(json.dumps(st), encoding="utf-8")
+    env_before = (out / "best.env").read_text(encoding="utf-8")
+    assert "export T_SPEED=1.08" in env_before
+    capsys.readouterr()
+    assert cli.main(["--root", str(ROOT), "report", "--out", str(out)]) == 4
+    assert "旧版本" in capsys.readouterr().err
+    assert (out / "best.env").read_text(encoding="utf-8") == env_before  # not replaced by an empty one
+    assert real(cat, out, "--inputs", str(inp)) == 0
+    assert "旧版本" in capsys.readouterr().err
+    st = json.loads((out / "state.json").read_text(encoding="utf-8"))
+    assert st["legacy_steps"] and all("spec" in r for k, r in st["steps"].items() if k.startswith("speed:"))
+    assert "export T_SPEED=1.08" in (out / "best.env").read_text(encoding="utf-8")
+
+
+def test_nan_on_both_sides_is_not_identical(tmp_path):
+    extra = """
+[[experiment]]
+id = "diverge"
+topic = "Y3"
+title = "both sides diverge"
+source = "test"
+workload = "cmd"
+model = "art"
+a = { env = { T_NAN = "1" } }
+b = { env = { T_NAN = "1", T_SPEED = "1.08" } }
+primary = "tok_s"
+priority = 1
+"""
+    cat = catalog(tmp_path, extra=extra)
+    out = tmp_path / "o"
+    assert real(cat, out, "--inputs", str(inputs(tmp_path)), "--ids", "diverge") == 0
+    c = exp(results(out), "diverge")["correctness"]
+    assert c["status"] == "fail" and "NaN" in c["why"] and not c.get("identical")
+    assert "T_SPEED" not in (out / "best.env").read_text(encoding="utf-8")
+
+
+def test_enospc_on_another_file_system_names_it_and_does_not_block_every_resume(tmp_path, capsys):
+    out = tmp_path / "o"
+    cat = catalog(tmp_path, {"T_SPEED": "1.08", "T_ENOSPC": "1"})
+    inp = inputs(tmp_path)
+    assert real(cat, out, "--inputs", str(inp), "--ids", "fast") == 3
+    err = capsys.readouterr().err
+    assert "不是 --out" in err and "No space left on device" in err
+    assert real(cat, out, "--inputs", str(inp), "--ids", "fast") == 0  # the same failure again is recorded
+    state = json.loads((out / "state.json").read_text(encoding="utf-8"))
+    rec = state["steps"]["capture:fast:B"]
+    assert not rec["ok"] and "No space left" in rec["enospc"]
+
+
+def test_report_of_a_directory_without_a_session_writes_nothing(tmp_path, capsys):
+    root = tmp_path / "root"
+    quick = root / "build" / "card" / "quick"
+    assert real(catalog(tmp_path), quick, "--inputs", str(inputs(tmp_path)), "--ids", "same") == 0
+    capsys.readouterr()
+    assert cli.main(["--root", str(root), "report"]) == 2
+    err = capsys.readouterr().err
+    assert "没有任何会话的结果" in err and str(quick) in err
+    assert not (root / "build" / "card" / "run").exists()

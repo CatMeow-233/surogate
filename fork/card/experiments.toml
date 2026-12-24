@@ -27,6 +27,9 @@ min_noise = 0.01
 # and the chance of a false "better" or "worse" in a session without real effects at most family_alpha / 2 each.
 looks = 3
 family_alpha = 0.10
+# A quick session gives this share of family_alpha to the tests of its bisections (Session.bisect_alpha): the rows
+# keep the rest, and a wrong culprit counts in the family rate as well.
+bisect_share = 0.2
 # Host memory a full-parameter cpu_training run needs beyond 12 bytes a parameter (pinned staging, the OS).
 host_mem_slack_gib = 8
 # Free space the output directory needs before a step starts.

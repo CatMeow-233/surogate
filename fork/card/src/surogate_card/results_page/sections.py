@@ -18,7 +18,7 @@ SOURCE_TEXT = {
     "combined": "合并运行：全部入选的开关一起打开，在每个受影响的负载上对基线重新测量（收益不能相加）。",
     "unconfirmed": "合并运行的最后一轮：没有在每个负载上再次确认，所以 best.env 不导出这些开关。",
     "single": "没有合并运行：这些是单项判为更好的开关，各自对自己的基线测量，没有一起确认过。",
-    "none": "没有开关超出噪声：这些是变化最大的几项，B 的范围与基线重叠或差异在噪声内。",
+    "none": "没有开关判为更好：这些是变化最大的几项，B 的变化在噪声底内，或超出噪声底但检验分不出（p > α）。",
 }
 
 
@@ -638,7 +638,7 @@ def rule_text(r: dict, m: dict) -> str:
     parts = []
     if r.get("verdict"):
         if r["verdict"] == "undecided":
-            parts.append("判为未定（在噪声内或样本重叠）")
+            parts.append("判为未定（在噪声内或检验分不出）")
         else:
             parts.append("判为" + V.verdict_word({"kind": m.get("kind", "info"), "verdict": r["verdict"]}))
     for k, fmt_ in RULE_KEYS_ZH.items():
@@ -821,9 +821,29 @@ def _alpha_text(res: dict | None) -> str:
     """The level of one test as the session set it (stats.test_alpha), in words."""
     r = res or {}
     a, fam, rows, looks = r.get("alpha"), r.get("family_alpha"), r.get("rows_tested"), r.get("looks")
+    share = r.get("bisect_share") or 0.0
     if not isinstance(a, (int, float)):
         return "family_alpha / (行数 × 判定次数)"
-    return f"{fam:g} / ({rows} 行 × {looks} 次判定) = {a:.2g}" if fam and rows and looks else f"{a:.2g}"
+    if not (fam and rows and looks):
+        return f"{a:.2g}"
+    if share:
+        return f"{fam:g} × (1 − {share:g}) / ({rows} 行 × {looks} 次判定) = {a:.2g}"
+    return f"{fam:g} / ({rows} 行 × {looks} 次判定) = {a:.2g}"
+
+
+def _rate_text(res: dict | None) -> str:
+    """The false-verdict rates the levels promise (stats.py), in words."""
+    r = res or {}
+    fam = r.get("family_alpha") if isinstance(r.get("family_alpha"), (int, float)) else 0.10
+    share = r.get("bisect_share") or 0.0
+    rows = fam * (1 - share) / 2
+    text = f"一次没有任何真实效果的会话里，至少一行被误判为更好的概率不超过 {rows:.0%}，误判为更差的也不超过 {rows:.0%}"
+    if share:
+        text += (
+            f"；二分的每一次检验另用自己的 α（family_alpha 的 {share:g} 按可二分的行、开关数与判定次数分下去），"
+            f"点错原因（误判一半更差）的概率不超过 {fam * share / 2:.0%}，合计都不超过 {fam / 2:.0%}"
+        )
+    return text
 
 
 def rules(res: dict | None = None) -> str:
@@ -836,7 +856,7 @@ def rules(res: dict | None = None) -> str:
         "噪声底取最小噪声（通常 1%，确定性的计数如 KV 容量为 0）、两半中位数的相对差、两半各自相对范围的一半中最大的一个。</p>"
         "<p>B 相对 A 的变化不超过噪声底时是“未定”。</p>"
         "<p>超过时还要过检验：两侧取对数的 Welch t 检验，双侧 p ≤ α（页面的每个指标写出 p 与 α）才是“更好”（“更差”），否则仍是“未定”。"
-        f"α = {esc(_alpha_text(res))}：一次没有任何真实效果的会话里，至少一行被误判为更好的概率不超过 5%，误判为更差的也不超过 5%"
+        f"α = {esc(_alpha_text(res))}：{esc(_rate_text(res))}"
         "（fork/docs/card.md 的“怎么判定”有模拟的误判率）。未定而变化超出噪声底的行再加 A B B A 再判，最多三次；"
         "变化在噪声底以内的行不加测。少于规定次数的一串（中途失败或被中断）一律是“未定”。噪声内的、检验分不出的差异都不算收益。</p>"
         "<p>正确性先于速度：输出比较没有通过的开关不测速度。“逐位相同”的开关才可能进入 best.env；"
@@ -857,7 +877,7 @@ def quick_rules(res: dict) -> str:
         "与 A 侧相对范围的一半中较大的一个。次数少，所以噪声底比完整会话粗。</p>"
         "<p>B 相对 A 的变化不超过噪声底时是“未定”。</p>"
         "<p>超过时还要过检验：两侧取对数的 Welch t 检验，双侧 p ≤ α（页面的每个指标写出 p 与 α）才是“更好”（“更差”），否则仍是“未定”。"
-        f"α = {esc(_alpha_text(res))}：一次没有任何真实效果的会话里，至少一行被误判为更好的概率不超过 5%，误判为更差的也不超过 5%"
+        f"α = {esc(_alpha_text(res))}：{esc(_rate_text(res))}"
         "（fork/docs/card.md 的“怎么判定”有模拟的误判率）。未定而变化超出噪声底的行再加 A B B A 再判，最多三次；"
         "变化在噪声底以内的行不加测。少于规定次数的一串（中途失败或被中断）一律是“未定”。噪声内的、检验分不出的差异都不算收益。</p>"
         "<p>正确性先于速度：B 的输出与 A 不逐位相同的行不测速度。没有合并运行，best.env 不导出任何开关；"
