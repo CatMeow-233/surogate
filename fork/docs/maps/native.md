@@ -194,6 +194,7 @@
 | `sinfer_gqa_attention_test` | PRIVATE | `"${SUROGATE_FORK_NATIVE_DIR}/include"` | `fork/native/cmake/fork_native.cmake` |
 | `sinfer_gdn_fused_strips_test` | PRIVATE | `"${SUROGATE_FORK_NATIVE_DIR}/include"` | `fork/native/cmake/fork_native.cmake` |
 | `sinfer_fp8bs_streamk_test` | PRIVATE | `"${SUROGATE_FORK_NATIVE_DIR}/include"` | `fork/native/cmake/fork_native.cmake` |
+| `sinfer_prompt_kv_split_test` | PRIVATE | `"${SUROGATE_FORK_NATIVE_DIR}/include"` | `fork/native/cmake/fork_native.cmake` |
 | `sinfer_nvfp4_generic_gemv_fused_test` | PRIVATE | `"${SUROGATE_FORK_NATIVE_DIR}/include"` | `fork/native/cmake/fork_native.cmake` |
 | `sinfer_fork_ggml_decode_fusion_test` | PRIVATE | `"${SUROGATE_FORK_NATIVE_DIR}/include"` | `fork/native/cmake/fork_native.cmake` |
 | `sinfer_executor_failure_lock_test` | PRIVATE | `"${SUROGATE_FORK_NATIVE_DIR}/include"` | `fork/native/cmake/fork_native.cmake` |

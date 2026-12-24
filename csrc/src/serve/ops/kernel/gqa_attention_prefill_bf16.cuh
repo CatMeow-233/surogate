@@ -27,6 +27,7 @@
 #include "ops/kernel/gqa_attention_prefill_common.cuh"
 #include "ops/kernel/gqa_attention_kv_quant.cuh"
 #include "surogate_fork/prompt_tile_order.h" // ledger T129
+#include "surogate_fork/prompt_kv_split.h" // fork ledger T142
 
 // ldmatrix .m16n16 .trans .b8, which the e4m3 P V product reads V's codes with, is an sm_12x
 // family instruction (120a, 121a and the family targets); the launcher gates the path on the
@@ -320,7 +321,7 @@ __device__ __forceinline__ void gqa_prefill_widen_fp8_slice(__nv_bfloat16* dst,
 // long as the whole kernel.
 template <typename Geometry, typename Metadata, typename CacheT = __nv_bfloat16,
           bool Sparse = false, int SparseBlock = 4, bool QkFp8 = false, bool Gather = false,
-          bool PvFp8 = false>
+          bool PvFp8 = false, bool KvSplit = false /* fork ledger T142 */>
 __launch_bounds__(kGqaPrefillThreads, QkFp8 ? 2 : 1) __global__
     void gqa_attention_prefill_bf16_kernel(const __nv_bfloat16* __restrict__ q,
                                            const CacheT* __restrict__ cache_k,
@@ -329,7 +330,8 @@ __launch_bounds__(kGqaPrefillThreads, QkFp8 ? 2 : 1) __global__
                                            const std::int32_t* __restrict__ positions, float scale,
                                            __nv_bfloat16* __restrict__ out, std::int32_t width,
                                            GqaBlockMask block_mask = GqaBlockMask{},
-                                           int tile_order = 0 /* ledger T129 */) {
+                                           int tile_order = 0 /* ledger T129 */,
+                                           surogate_fork::prompt_kv_split::Args kv_split = {} /* fork ledger T142 */) {
     constexpr int D             = Geometry::HeadDim;
     constexpr int Br            = kGqaPrefillBr;      // 64 query rows
     constexpr int Bc            = kGqaPrefillBcFor<Geometry::HeadDim>;      // 64 key cols
@@ -409,7 +411,7 @@ __launch_bounds__(kGqaPrefillThreads, QkFp8 ? 2 : 1) __global__
     const auto fork_tile = surogate_fork::prompt_order::tile_of(Sparse ? 0 : tile_order, blockIdx.x, blockIdx.y, gridDim.x, gridDim.y);
     const int q_block = fork_tile.q_block;
     const int q_head  = fork_tile.q_head;
-    const int d_out0  = static_cast<int>(blockIdx.z) * DOut;
+    const int d_out0  = KvSplit ? 0 : static_cast<int>(blockIdx.z) * DOut; // fork ledger T142: z is the piece
     const int tid     = static_cast<int>(threadIdx.x);
     const int warp    = tid >> 5;
     const int lane    = tid & 31;
@@ -420,8 +422,11 @@ __launch_bounds__(kGqaPrefillThreads, QkFp8 ? 2 : 1) __global__
 
     if (q0 >= width) { return; }
     if (q0 >= tokens) {
-        gqa_prefill_zero_output_rows<Geometry, DOut>(out, q_head, q0, min(q0 + Br, width), tid,
-                                                     Threads, q_heads, d_out0);
+        // fork ledger T142: under KvSplit only piece 0 zeroes the pad tile (every piece has d_out0 0)
+        if (surogate_fork::prompt_kv_split::zeroes_pad_rows<KvSplit>(static_cast<int>(blockIdx.z))) {
+            gqa_prefill_zero_output_rows<Geometry, DOut>(out, q_head, q0, min(q0 + Br, width), tid,
+                                                         Threads, q_heads, d_out0);
+        }
         return;
     }
     const int base_pos              = positions[0];
@@ -507,7 +512,7 @@ __launch_bounds__(kGqaPrefillThreads, QkFp8 ? 2 : 1) __global__
         tile_list = block_mask.tile_blocks + static_cast<std::int64_t>(q_block) * block_mask.tile_stride;
         tile_selected = block_mask.tile_counts[q_block];
     }
-    const int n_block_max =
+    const int n_block_max_all = // fork ledger T142: the whole range, cut below
         Gather ? (tile_selected * SparseBlock + Bc - 1) / Bc : (max_query_abs / Bc) + 1;
     // A window makes the oldest keys invisible to every query in this tile, so
     // the loop need not start at zero. The tile's earliest query sits at
@@ -519,7 +524,14 @@ __launch_bounds__(kGqaPrefillThreads, QkFp8 ? 2 : 1) __global__
     // keeps starting at zero.
     const int first_visible_key =
         metadata.window > 0 ? (base_pos + q0) - metadata.window + 1 : 0;
-    const int n_block_min = !Gather && first_visible_key > 0 ? (first_visible_key / Bc) : 0;
+    const int n_block_min_all = !Gather && first_visible_key > 0 ? (first_visible_key / Bc) : 0;
+    // fork ledger T142: this CTA's piece of the key blocks (the whole range unless KvSplit; written as
+    // ternaries because reading the range out of the piece also when KvSplit is false changed the SASS).
+    const auto fork_piece = surogate_fork::prompt_kv_split::piece_of<KvSplit>(
+        kv_split, static_cast<int>(blockIdx.z), base_pos, width, Bc, n_block_min_all, n_block_max_all);
+    if (KvSplit && fork_piece.idle) { return; }
+    const int n_block_min = KvSplit ? fork_piece.lo : n_block_min_all;
+    const int n_block_max = KvSplit ? fork_piece.hi : n_block_max_all;
 
 
     // A key block and a KV page were the same thing while a block was 64 keys; at 16 they are
@@ -1274,6 +1286,18 @@ __launch_bounds__(kGqaPrefillThreads, QkFp8 ? 2 : 1) __global__
         // P met V scaled by kGqaPrefillPv8Scale; l was summed from the unscaled probabilities.
         l0 *= kGqaPrefillPv8Scale;
         l1 *= kGqaPrefillPv8Scale;
+    }
+    if constexpr (KvSplit) { // fork ledger T142: a piece of a live split stores its rows for the combine
+        if (fork_piece.partial) {
+            surogate_fork::prompt_kv_split::store_partial<PVNt>(
+                kv_split, static_cast<int>(blockIdx.z), width, q_heads, D, q_head, q0 + warp_row0 + gid,
+                q0 + warp_row0 + gid + 8, tokens, lid, acc, m0, m1, l0, l1);
+            if (surogate_fork::prompt_kv_split::zeroes_pad_rows<KvSplit>(static_cast<int>(blockIdx.z))) {
+                gqa_prefill_zero_output_rows<Geometry, DOut>(out, q_head, tokens, min(q0 + Br, width), tid,
+                                                             Threads, q_heads, d_out0);
+            }
+            return;
+        }
     }
 #pragma unroll
     for (int n = 0; n < PVNt; ++n) {

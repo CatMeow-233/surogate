@@ -97,7 +97,11 @@ def collapse(text: str) -> str:
 def test_the_kernel_reads_its_tile_through_the_map():
     text = collapse(KERNEL.read_text(encoding="utf-8"))
     assert '#include "surogate_fork/prompt_tile_order.h"' in KERNEL.read_text(encoding="utf-8")
-    assert "GqaBlockMask block_mask = GqaBlockMask{}, int tile_order = 0 /* ledger T129 */) {" in text
+    # T142 appends its workspace argument after the order
+    assert (
+        "GqaBlockMask block_mask = GqaBlockMask{}, int tile_order = 0 /* ledger T129 */, "
+        "surogate_fork::prompt_kv_split::Args kv_split = {} /* fork ledger T142 */) {" in text
+    )
     assert (
         "const auto fork_tile = surogate_fork::prompt_order::tile_of(Sparse ? 0 : tile_order, blockIdx.x, blockIdx.y, "
         "gridDim.x, gridDim.y); const int q_block = fork_tile.q_block; const int q_head = fork_tile.q_head;" in text
@@ -113,7 +117,8 @@ def test_the_kernel_reads_its_tile_through_the_map():
 
 def test_every_bf16_and_e4m3_prompt_launch_passes_the_order_and_the_int8_one_does_not():
     text = collapse(LAUNCHER.read_text(encoding="utf-8"))
-    assert text.count("surogate_fork::prompt_order::tile_order()") == 3
+    # three upstream launches and T142's split launch of the e4m3 Q K^T kernel
+    assert text.count("surogate_fork::prompt_order::tile_order()") == 4
     i8 = text[text.index("gqa_attention_prefill_i8_kernel<Geometry, Metadata> <<<") :]
     i8 = i8[: i8.index(");") + 2]
     assert "tile_order" not in i8

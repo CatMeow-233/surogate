@@ -387,6 +387,29 @@ function(_surogate_fork_attach_serve)
                 SKIP_RETURN_CODE 77 TIMEOUT 900 ENVIRONMENT "SUROGATE_FORK_SERVE_FP8BS_STREAMK=${_value}")
         endforeach()
     endif()
+    # T142's GPU cases (serve tests only): tests/test-fork-prompt-kv-split.cpp runs ops::gqa_attention_cached on
+    # e4m3 caches of Qwen3-8B's and Qwen3.5-9B's query groups with the prompt KV split off and on (its test hook) in one
+    # process: upstream's bits where the device rule does not split, a float64 bound where it does, the census, and a
+    # graph captured at a short history replayed at a long one. It copies sinfer_gqa_long_context_test's include
+    # directories, options and libraries and lands beside it.
+    if(TARGET sinfer_gqa_long_context_test)
+        add_executable(sinfer_prompt_kv_split_test EXCLUDE_FROM_ALL
+            "${SUROGATE_FORK_NATIVE_DIR}/tests/test-fork-prompt-kv-split.cpp")
+        foreach(property INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS LINK_LIBRARIES)
+            get_target_property(value sinfer_gqa_long_context_test ${property})
+            if(value)
+                set_property(TARGET sinfer_prompt_kv_split_test PROPERTY ${property} "${value}")
+            endif()
+        endforeach()
+        target_include_directories(sinfer_prompt_kv_split_test PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/include")
+        get_target_property(test_dir sinfer_gqa_long_context_test BINARY_DIR)
+        set_target_properties(sinfer_prompt_kv_split_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${test_dir}")
+        if(TARGET serve-tests)
+            add_dependencies(serve-tests sinfer_prompt_kv_split_test)
+        endif()
+        add_test(NAME sinfer_prompt_kv_split_test COMMAND sinfer_prompt_kv_split_test)
+        set_tests_properties(sinfer_prompt_kv_split_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+    endif()
     # T95, T96 GPU cases (serve tests only): upstream's GQA tests (precision against a reference,
     # query and packed-prompt batch invariance, contexts past 256K) with the fine and long partition
     # tables and with the decode ring. Their unset runs are upstream's entries.
