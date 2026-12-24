@@ -784,7 +784,7 @@ void CompiledExecutor::dispatch_fused_lm_head_loss_backward(const CompiledOp& op
         Tensor kd_tail_ratio{};  // fork ledger T71: the tail-bucket KL (SUROGATE_FORK_KD_TAIL_BUCKET=1)
         if (kd_enabled && !mKdCandidateOnly && surogate_fork::kd_tail::enabled()) {
             surogate_fork::kd_tail::require_unit_temperature(mKdTemperature);
-            kd_tail_ratio = mRunState.temp_alloc(ETensorDType::FP32, {nano_batch_size}, "kd_tail_ratio");
+            kd_tail_ratio = mRunState.temp_alloc(ETensorDType::FP32, {2 * nano_batch_size}, "kd_tail_ratio");
             const long kd_row0 = token_offset * static_cast<long>(mKdTopK);
             surogate_fork::kd_tail::prepare_rows(kd_tail_ratio.get<float>(),
                                                  kd_q.get<float>() + kd_row0,

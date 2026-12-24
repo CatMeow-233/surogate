@@ -1513,9 +1513,14 @@ fork_files = [
     "fork/native/cmake/fork_native.cmake",
     "fork/native/include/surogate_fork/sampling_row_pool.h",
     "fork/patches/tests/native/test_sampling_row_pool.py",
-    "fork/patches/bench/serve_greedy_diff.py",   # greedy outputs with and without the switch (5090 check)
+    "fork/patches/bench/serve_greedy_diff.py",   # greedy outputs with and without the switch: the bias column (5090 check)
+    "fork/patches/bench/serve_sampled_diff.py",  # sampled outputs with penalties: the counts column (5090 check, shared with T127)
+    "fork/patches/tests/native/test_serve_bench_clients.py",
 ]
-tests = ["fork/patches/tests/native/test_sampling_row_pool.py"]
+tests = [
+    "fork/patches/tests/native/test_sampling_row_pool.py",
+    "fork/patches/tests/native/test_serve_bench_clients.py",
+]
 conflict_history = [
     "2026-12-22 reverse replay of the T67 hunks onto the 2026-10-23 sync point, conflict blocks at 90/30/14 days: all three files absent 90 days back (path); layouts_impl.h, program.h, program_impl.h 0/0 against 52349be1 (30 days) and 7076a14a (14 days); upstream changed them 11/4, 10/7 and 20/9 times in those windows",
 ]
@@ -1975,12 +1980,13 @@ switch = "SUROGATE_FORK_KD_TAIL_BUCKET=1 (default off, read once per process; of
 # Q_T = 1 - sum exp(lp) is known without a sidecar change. With the switch, rows with Q_T >= min_mass minimize
 # sum_k Q_k log(Q_k / p_k) + Q_T log(Q_T / P_T), P_T = 1 - sum_k p_k: the exact KL of both distributions merged into
 # K + 1 outcomes, a LOWER BOUND of the full-vocabulary KL (data-processing inequality), not the full KL. Gradient:
-# p - Q at kept ids, p (1 - r) elsewhere, r = Q_T / max(P_T, min_mass); math and edge cases in
-# surogate_fork/kd_tail_bucket.h. Code: fork/native/src/kd_tail_bucket.cu (compiled into surogate-common) runs one
-# block per row before the KD backward of each LM-head chunk (fused_lm_head_loss.cpp): row sums in double, r, the
+# p - Q at kept ids, p (1 - r) elsewhere, r = Q_T / P_T; for a student tail below min_mass the tail term follows its
+# tangent there (c p - Q and (c - r) p, r = Q_T / min_mass, c = 1 - Q_T + r P_T), so the gradient stays that of a
+# stated loss and still sums to zero; math and edge cases in surogate_fork/kd_tail_bucket.h. Code: fork/native/src/kd_tail_bucket.cu (compiled into surogate-common) runs one
+# block per row before the KD backward of each LM-head chunk (fused_lm_head_loss.cpp): row sums in double, r and c, the
 # tail KL term into kd_loss_accum, q rewritten to exp(lp) for tail rows. kernels.h's KdBackwardArgs gains
 # `tail_ratio` (null = upstream); kd_cross_entropy_backward_kernel and kd_chunked_cross_entropy_backward_kernel take
-# `bool kTail = false`: kTail scales the dense KD term by 1 - r and rewrites the kept ids of tail rows whole (CE part
+# `bool kTail = false`: kTail scales the dense KD term by c - r and rewrites the kept ids of tail rows whole (CE part
 # included), rows with r = 0 keep upstream's arithmetic. Evidence (nvcc 13.5, sm_120a, no GPU): cuobjdump -sass of
 # fused_classifier.cu before and after, all 37 upstream kernels instruction-identical; the 4 kTail instantiations
 # use 36-40 registers, no spills. Host probe (test_kd_tail_bucket.py): gradient and KD loss within 2e-5 (FP32) and
@@ -2098,8 +2104,12 @@ fork_files = [
     "fork/native/bench/lookup-draft/replay.py",
     "fork/patches/bench/serve_lookup_draft.py",   # copy-heavy chat requests and the greedy diff (5090 check)
     "fork/patches/tests/native/test_lookup_draft.py",
+    "fork/patches/tests/native/test_serve_bench_clients.py",  # shared with T67
 ]
-tests = ["fork/patches/tests/native/test_lookup_draft.py"]
+tests = [
+    "fork/patches/tests/native/test_lookup_draft.py",
+    "fork/patches/tests/native/test_serve_bench_clients.py",
+]
 conflict_history = [
     "2026-12-22 patch --dry-run of the T78 hunks on the file versions at 282f9901 and 14 days (7076a14a) and 30 days (52349be1) before it: program_impl.h's two launch_mtp_round hunks apply at all three; the consume_mtp_round hunk applies at 282f9901 and fails at 14 and 30 days (upstream rewrote the row loop around validate_licensed_tokens since); program.h's member applies with fuzz 1, its include hunk sits after T67's fork include and so has no upstream context",
 ]

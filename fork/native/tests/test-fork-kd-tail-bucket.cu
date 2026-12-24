@@ -5,8 +5,9 @@
 // surogate_fork::kd_tail::prepare_rows, fused_cross_entropy_backward for V <= 65536 and
 // chunked_cross_entropy_backward above) on FP32 logits, and the test requires:
 //   - tail rows: dlogits within 2e-5 (relative to the row's largest gradient) of the float64 gradient
-//     dloss * (ce_w (p - onehot) + kd_w g), g = p - Q at kept ids and p (1 - Q_T / max(P_T, 1e-3)) elsewhere, and
-//     the KD loss within 1e-4 of the float64 bucket KL;
+//     dloss * (ce_w (p - onehot) + kd_w g), g = p - Q at kept ids and p (1 - Q_T / P_T) elsewhere, and the KD loss
+//     within 1e-4 of the float64 bucket KL; for a student tail P_T below 1e-3 the tail term follows its tangent
+//     (surogate_fork/kd_tail_bucket.h), compared within 2e-3 because P_T carries the FP32 logsumexp's error;
 //   - rows without a resolvable tail (K covering the vocabulary, a teacher tail below 1e-3) and masked rows: bitwise
 //     equal dlogits to the zero-policy launch (tail_ratio null, upstream's kernels), and the same KD loss within 1e-6
 //     relative (the row blocks add it with atomicAdd in completion order, so its last bit is not reproducible);
@@ -119,7 +120,7 @@ struct Result {
 
 Result run(const Batch& b, bool tail) {
     const size_t n = static_cast<size_t>(b.rows) * b.V, nk = static_cast<size_t>(b.rows) * b.K;
-    Buffer<float> logits(n), lp(nk), q(nk), lse(b.rows), dloss(b.rows), ratio(b.rows), accum(1);
+    Buffer<float> logits(n), lp(nk), q(nk), lse(b.rows), dloss(b.rows), ratio(2 * static_cast<size_t>(b.rows)), accum(1);
     Buffer<int> ids(nk), targets(b.rows);
     logits.put(b.logits);
     lp.put(b.lp);
@@ -128,7 +129,7 @@ Result run(const Batch& b, bool tail) {
     ids.put(b.ids);
     targets.put(b.targets);
     require_cuda(cudaMemset(accum.ptr, 0, sizeof(float)));
-    require_cuda(cudaMemset(ratio.ptr, 0, b.rows * sizeof(float)));
+    require_cuda(cudaMemset(ratio.ptr, 0, ratio.count * sizeof(float)));
     kd_normalize_teacher_topk(q.ptr, lp.ptr, ids.ptr, targets.ptr, b.rows, b.K, b.V, 1.0f, nullptr);
     KdBackwardArgs kd;
     kd.ids = ids.ptr;
@@ -187,7 +188,9 @@ Result run(const Batch& b, bool tail) {
                                      &kd);
     }
     require_cuda(cudaDeviceSynchronize());
-    return {logits.get(), ratio.get(), accum.get()[0]};
+    std::vector<float> r = ratio.get();
+    r.resize(b.rows);  // the second half holds c
+    return {logits.get(), r, accum.get()[0]};
 }
 
 /// float64 tail-bucket gradient and loss of one row (rows without a tail use the renormalized loss, as the kernels).
@@ -213,11 +216,12 @@ double reference_row(const Batch& b, int r, std::vector<double>& grad) {
     }
     const double qt = 1 - sq;
     const bool tail = K < V && qt >= kMinMass;
-    const double pt = std::max(1 - sp, double(kMinMass));
-    const double rr = tail ? qt / pt : 0.0;
-    double kl = tail ? qt * std::log(qt / pt) : 0.0;
+    const double mm = kMinMass, pt = 1 - sp;
+    const double rr = tail ? qt / std::max(pt, mm) : 0.0;
+    const double cc = tail && pt < mm ? 1 - qt * (1 - pt / mm) : 1.0;
+    double kl = !tail ? 0.0 : pt < mm ? qt * (std::log(qt / mm) + 1 - pt / mm) : qt * std::log(qt / pt);
     for (int i = 0; i < V; ++i)
-        grad[i] = kKd * (kept[i] ? p[i] : p[i] * (1 - rr)) + kCe * (p[i] - (i == b.targets[r]));
+        grad[i] = kKd * p[i] * (kept[i] ? cc : cc - rr) + kCe * (p[i] - (i == b.targets[r]));
     for (int k = 0; k < K; ++k) {
         const int id = b.ids[static_cast<size_t>(r) * K + k];
         if (!(std::exp(b.lp[static_cast<size_t>(r) * K + k]) > 0.0f)) continue;
@@ -253,7 +257,29 @@ void add_capture_placeholders(Batch& b, int count) {
     }
 }
 
-void require_reference(const Batch& b, const Result& got) {
+/// Shift each row's kept logits so that the student's mass outside them is `mass`, and renew the logsumexp.
+void make_student_confident(Batch& b, double mass) {
+    for (int r = 0; r < b.rows; ++r) {
+        float* z = b.logits.data() + static_cast<size_t>(r) * b.V;
+        std::vector<char> kept(b.V, 0);
+        for (int k = 0; k < b.K; ++k)
+            kept[b.ids[static_cast<size_t>(r) * b.K + k]] = 1;
+        double in = 0, out = 0;
+        for (int i = 0; i < b.V; ++i)
+            (kept[i] ? in : out) += std::exp(double(z[i]));
+        const float shift = static_cast<float>(std::log(out / in) + std::log1p(-mass) - std::log(mass));
+        double zm = -INFINITY, zs = 0;
+        for (int i = 0; i < b.V; ++i) {
+            if (kept[i]) z[i] += shift;
+            zm = std::max(zm, double(z[i]));
+        }
+        for (int i = 0; i < b.V; ++i)
+            zs += std::exp(double(z[i]) - zm);
+        b.lse[r] = static_cast<float>(zm + std::log(zs));
+    }
+}
+
+void require_reference(const Batch& b, const Result& got, double rtol = 2e-5, double loss_rtol = 1e-4) {
     double kl = 0;
     std::vector<double> grad;
     for (int r = 0; r < b.rows; ++r) {
@@ -265,10 +291,10 @@ void require_reference(const Batch& b, const Result& got) {
             err = std::max(err, std::fabs(grad[i] - double(got.d[static_cast<size_t>(r) * b.V + i])));
         }
         INFO("V " << b.V << " row " << r << " max error " << err << " scale " << scale);
-        REQUIRE(err <= 2e-5 * scale);
+        REQUIRE(err <= rtol * scale);
     }
     INFO("kd loss " << got.kd_loss << " reference " << kl);
-    REQUIRE(std::fabs(got.kd_loss - kl) <= 1e-4 * std::max(1.0, std::fabs(kl)));
+    REQUIRE(std::fabs(got.kd_loss - kl) <= loss_rtol * std::max(1.0, std::fabs(kl)));
 }
 
 }  // namespace
@@ -287,6 +313,17 @@ TEST_CASE("KD tail bucket: capture's -inf placeholders are not kept", "[kd-tail-
         Batch b = make_batch(4, V, 64, 1.5f, static_cast<uint32_t>(V) + 1);
         add_capture_placeholders(b, 3);
         require_reference(b, run(b, true));
+    }
+}
+
+TEST_CASE("KD tail bucket: a vanishing student tail follows the tangent", "[kd-tail-bucket][cuda]") {
+    if (!have_gpu()) SKIP("no CUDA device");
+    for (const int V : {32000, 151936}) {
+        for (const double mass : {1.1e-3, 5e-4, 1e-5}) {
+            Batch b = make_batch(4, V, 64, 1.5f, static_cast<uint32_t>(V) + 2);
+            make_student_confident(b, mass);
+            require_reference(b, run(b, true), 2e-3, 2e-3);
+        }
     }
 }
 

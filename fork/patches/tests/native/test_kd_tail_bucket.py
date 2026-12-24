@@ -19,7 +19,8 @@ the header. It then checks:
   zero policy (upstream's arithmetic), so is the whole batch when every row is such a row;
 - the zero-policy instantiation (kTail = false) is upstream's kernel on this probe: its output matches the oracle of
   the renormalized loss (the SASS of the default instantiations is unchanged, see the ledger entry);
-- a vanishing student tail is floored: r <= Q_T / min_mass and the gradient stays bounded;
+- a vanishing student tail (P_T < min_mass) follows the tangent of the tail term at min_mass: the same oracle, a
+  gradient that still sums to zero, stays bounded and raises the tail, and no jump at min_mass;
 - teacher ids outside the student vocabulary count as tail mass, and capture's placeholders for them (id 0 with
   logprob -inf, also next to a real kept id 0) are neither kept nor student mass;
 - the row pass as launched (256 threads: strided loop, warp shuffles, cross-warp sum) equals the one-thread run;
@@ -214,7 +215,7 @@ static int run(int rows, int V, int K, bool tail, bool chunked, int prep_threads
         for (int i = 0; i < V; ++i) s += exp((double)maybe_softcap_value((float)logits[(size_t)r * P + i], softcap) - m);
         lse[r] = (float)(m + log(s));
     }
-    std::vector<float> q((size_t)rows * K), ratio(rows, 0.0f);
+    std::vector<float> q((size_t)rows * K), ratio((size_t)rows * 2, 0.0f);  // r, then c
     float accum = 0.0f;
     for (int r = 0; r < rows; ++r) {
         blockIdx.x = r;
@@ -264,7 +265,7 @@ static int run(int rows, int V, int K, bool tail, bool chunked, int prep_threads
     }
     std::vector<float> d(logits.begin(), logits.end());
     std::fwrite(d.data(), 4, d.size(), out);
-    std::fwrite(ratio.data(), 4, ratio.size(), out);
+    std::fwrite(ratio.data(), 4, rows, out);
     std::fwrite(q.data(), 4, q.size(), out);
     std::fwrite(&accum, 4, 1, out);
     return 0;
@@ -442,7 +443,9 @@ def oracle(logits, ids, lp, targets, dloss, *, tail, softcap=0.0, ce_w=0.5, kd_w
         use_tail = tail and len(keep) < z.shape[1] and qt >= min_mass
         if use_tail:
             pt = 1.0 - torch.exp(lpp).sum()
-            kl = (Q * (lpk - lpp)).sum() + qt * (np.log(qt) - torch.log(pt))
+            # below min_mass, -log P_T continues along its tangent
+            neg_log_pt = -torch.log(pt) if float(pt.detach()) >= min_mass else -np.log(min_mass) + 1.0 - pt / min_mass
+            kl = (Q * (lpk - lpp)).sum() + qt * (np.log(qt) + neg_log_pt)
         else:
             qn = Q / Q.sum()
             kl = (qn * (torch.log(qn) - lpp)).sum()
@@ -543,18 +546,65 @@ def test_mixed_batch_changes_only_the_tail_rows(probe, tmp_path):
         assert not np.array_equal(a[0][r], b[0][r])
 
 
-def test_vanishing_student_tail_is_floored(probe, tmp_path):
+def confident_student(logits, ids, tail_mass):
+    """Shift each row's kept logits so that the student's mass outside them is tail_mass[row]."""
+    z = logits.astype(np.float64)
+    for r, mass in enumerate(tail_mass):
+        kept = np.zeros(z.shape[1], bool)
+        kept[ids[r]] = True
+        a, b = np.log(np.exp(z[r, kept]).sum()), np.log(np.exp(z[r, ~kept]).sum())
+        z[r, kept] += b - a + np.log1p(-mass) - np.log(mass)
+    return z.astype(np.float32)
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+@pytest.mark.parametrize("ce_w, kd_w", [(0.0, 1.0), (0.5, 0.5)])
+def test_vanishing_student_tail_follows_the_tangent(probe, tmp_path, chunked, ce_w, kd_w):
+    """P_T from just above min_mass to far below it: gradient and loss of the tangent-continued bucket KL."""
     rng = np.random.default_rng(17)
-    V, K = 300, 8
-    logits, ids, lp, targets, dloss, _ = make_batch(rng, 3, V, K, teacher_temp=1.0)
-    for r in range(3):  # the student puts (almost) all its mass on the teacher's top-K
-        logits[r] = -30.0
-        logits[r, ids[r]] = 10.0
-    d, ratio, _, kl = run_probe(probe, tmp_path, logits, ids, lp, targets, dloss, tail=True, ce_w=0.0, kd_w=1.0)
+    V, K = 9000 if chunked else 300, 8
+    masses = [2e-3, 1.01e-3, 9.9e-4, 5e-4, 1e-4, 1e-12]
+    logits, ids, lp, targets, dloss, _ = make_batch(rng, len(masses), V, K, teacher_temp=1.0)
+    logits = confident_student(logits, ids, masses)
+    d, ratio, _, kl = run_probe(
+        probe, tmp_path, logits, ids, lp, targets, dloss, tail=True, chunked=chunked, ce_w=ce_w, kd_w=kd_w
+    )
     qt = 1.0 - np.exp(lp.astype(np.float64)).sum(1)
-    assert np.allclose(ratio, qt / MIN_MASS, rtol=1e-5), (ratio, qt / MIN_MASS)
-    assert np.all(np.isfinite(d)) and np.abs(d).max() <= 1.0
-    assert kl > 0 and np.isfinite(kl)
+    assert np.all(qt > 0.1)
+    assert np.allclose(ratio, qt / np.maximum(masses, MIN_MASS), rtol=2e-3), (ratio, qt)
+    want, kl_want = oracle(logits, ids, lp, targets, dloss, tail=True, ce_w=ce_w, kd_w=kd_w)
+    # P_T = 1 - sum p_k carries the FP32 logsumexp's error (about 1e-6 here), 1e-3 of min_mass
+    assert_close(d, want, 2e-3)
+    assert abs(kl - kl_want) <= 2e-3 * max(1.0, abs(kl_want)), (kl, kl_want)
+    g = d.astype(np.float64) / dloss[:, None]
+    assert np.abs(g).max() <= 1.0 + 1e-6
+    assert np.abs(g.sum(1)).max() < 3e-3, g.sum(1)
+    if ce_w == 0.0:
+        tail = np.ones_like(g, bool)
+        np.put_along_axis(tail, ids, False, 1)
+        pull = np.where(tail, g, 0.0).sum(1)
+        assert np.all(pull[:-1] < 0), pull  # descent raises the tail (nothing is left to raise at 1e-12)
+
+
+def test_decide_is_continuous_at_min_mass_and_stays_below_the_bucket_kl():
+    """The arithmetic of decide() for P_T < min_mass, restated: value, r and c meet the plain branch at min_mass."""
+    header = FORK_H.read_text(encoding="utf-8")
+    for line in (
+        "d.r = static_cast<float>(qt / m);",
+        "d.c = static_cast<float>(1.0 - qt * (1.0 - pt / m));",
+        "d.kl_tail = qt * (log(qt / m) + 1.0 - pt / m);",
+    ):
+        assert header.count(line) == 1, line
+    m = MIN_MASS
+    for qt in (1e-3, 0.1, 0.9):
+        for pt in (0.0, 1e-9, 1e-4, 9.999e-4, m):
+            c = 1.0 - qt * (1.0 - pt / m)
+            kl = qt * (np.log(qt / m) + 1.0 - pt / m)
+            if pt > 0:
+                assert kl <= qt * np.log(qt / pt) + 1e-15
+            r = qt / m
+            assert abs(c * (1 - pt) - (1 - qt) + (c - r) * pt) < 1e-12  # the gradient sums to zero
+        assert c == 1.0 and abs(kl - qt * np.log(qt / m)) < 1e-15
 
 
 def test_ids_outside_the_student_vocabulary_are_tail_mass(probe, tmp_path):
@@ -682,6 +732,7 @@ def test_the_lm_head_loss_runs_the_row_pass_before_the_backward():
     assert "surogate_fork::kd_tail::require_unit_temperature(mKdTemperature);" in src
     assert "fuse_softcap_backward ? op.attrs.softcap : 0.0f," in src[i_pass : i_pass + 1200]
     assert src.index("kd_args.tail_ratio = kd_tail_ratio.get<float>();") > i_pass
+    assert '{2 * nano_batch_size}, "kd_tail_ratio")' in src  # r and c of every row
     # LIFO temp frees: the ratio goes before the logsumexp buffers allocated earlier
     assert src.index("if (kd_tail_ratio.Data) mRunState.temp_free(kd_tail_ratio);") < src.index(
         "            mRunState.temp_free(kd_lse_scratch);"

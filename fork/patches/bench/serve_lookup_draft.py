@@ -6,9 +6,13 @@
 `run` builds its requests from files of this checkout (so two runs at one revision send the same text): a rename
 in a source file with the whole file as the answer (rewrite), copying one section of a document verbatim (extract),
 and a control with nothing to copy (prose). It streams each reply at --temperature (default 0), one at a time by
-default, and writes one JSON line per request: the text, the completion tokens, the time to the first content and
-the decode rate after it. The summary prints the decode rate per kind. The lines have the fields
-serve_greedy_diff.py's `diff` compares (key, variant, text). Standard library only.
+default, and writes one JSON line per request: the reasoning and the text, the completion tokens, the time to the
+first piece of either and the decode rate after it. The summary prints the decode rate per kind. The lines have the
+fields serve_greedy_diff.py's `diff` compares (key, variant, reasoning, text).
+
+Start the server with --no-thinking. A model that thinks first spends much of --max-tokens on reasoning, which copies
+little: the rates are then correct for the whole reply but say little about copying, and the summary says so. It also
+counts the replies cut off at --max-tokens. `run` exits 1 when a kind has no reply it could time. Standard library only.
 """
 
 from __future__ import annotations
@@ -94,7 +98,7 @@ def post(url: str, model: str, max_tokens: int, temperature: float, key: str, pr
     )
     started = time.perf_counter()
     first = last = None
-    parts, tokens, finish = [], None, None
+    parts, thoughts, tokens, finish = [], [], None, None
     with OPENER.open(request, timeout=1800) as response:
         for raw in response:
             line = raw.decode("utf-8").strip()
@@ -107,12 +111,14 @@ def post(url: str, model: str, max_tokens: int, temperature: float, key: str, pr
             if chunk.get("usage"):
                 tokens = chunk["usage"].get("completion_tokens")
             for choice in chunk.get("choices", []):
-                piece = (choice.get("delta") or {}).get("content")
-                if piece:
+                delta = choice.get("delta") or {}
+                piece, thought = delta.get("content"), delta.get("reasoning_content") or delta.get("reasoning")
+                if piece or thought:  # usage counts the tokens of both, so the clock runs over both
                     now = time.perf_counter()
                     first = first if first is not None else now
                     last = now
-                    parts.append(piece)
+                    parts.append(piece or "")
+                    thoughts.append(thought or "")
                 finish = choice.get("finish_reason") or finish
     ttft = (first - started) if first is not None else None
     rate = None
@@ -122,6 +128,7 @@ def post(url: str, model: str, max_tokens: int, temperature: float, key: str, pr
         "key": key,
         "variant": {"temperature": temperature},
         "text": "".join(parts),
+        "reasoning": "".join(thoughts),
         "finish": finish,
         "tokens": tokens,
         "ttft_s": ttft,
@@ -139,13 +146,25 @@ def run(args) -> int:
     by_kind: dict[str, list[dict]] = {}
     for row in results:
         by_kind.setdefault(row["key"].split(":", 1)[0], []).append(row)
+    untimed = []
     for kind, rows in by_kind.items():
         timed = [r for r in rows if r["decode_tok_s"]]
         tokens = sum(r["tokens"] - 1 for r in timed)
         seconds = sum((r["tokens"] - 1) / r["decode_tok_s"] for r in timed)
         rate = tokens / seconds if seconds else float("nan")
         print(f"{kind}: {len(rows)} requests, {tokens} decode tokens, {rate:.1f} tok/s after the first token")
+        if not timed:
+            untimed.append(kind)
     print(f"{len(results)} requests written to {args.out}")
+    thinking = sum(1 for r in results if r["reasoning"])
+    if thinking:
+        print(f"{thinking} replies hold reasoning: start the server with --no-thinking to time the copying itself")
+    cut = sum(1 for r in results if r["finish"] == "length")
+    if cut:
+        print(f"{cut} replies were cut off at {args.max_tokens} tokens")
+    if untimed:
+        print(f"no reply of kind {', '.join(untimed)} could be timed", file=sys.stderr)
+        return 1
     return 0
 
 

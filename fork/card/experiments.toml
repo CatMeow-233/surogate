@@ -640,12 +640,13 @@ peak_mib = { reader = "gpu", field = "peak_mib", better = "lower", kind = "memor
 
 # MTP 轮的查找草稿（T78）：一个用户，fork 的 serve_lookup_draft.py 发复制为主的请求（rewrite、extract）与对照
 # （prose），每类报告首 token 之后的 decode tok/s；输出用 serve_greedy_diff.py diff 比较（温度 0 时应逐字相同）。
+# --no-thinking：Qwen 的模板默认先思考，思考的内容几乎没有可复制的，会占掉 --max-tokens 并冲淡 rewrite 与 extract 的速度。
 # _TRACE=1 只在开关打开时被读，让 B 侧的 server.log 有 “lookup draft (ledger T78)” 的计数行。
 [workload.serve-lookup]
 kind = "serve"
 domain = "serve"
 desc = "surogate serve --spec mtp + serve_lookup_draft.py"
-server = ["{tool.surogate}", "serve", "{model}", "--host", "127.0.0.1", "--port", "{port}", "--served-model-name", "bench", "--no-prefix-reuse", "--max-num-seqs", "{lanes}", "--max-model-len", "{max_len}", "--spec", "mtp", "--draft-tokens", "{d}", "--request-log-jsonl", "{work}/requests.jsonl", "{args}"]
+server = ["{tool.surogate}", "serve", "{model}", "--host", "127.0.0.1", "--port", "{port}", "--served-model-name", "bench", "--no-thinking", "--no-prefix-reuse", "--max-num-seqs", "{lanes}", "--max-model-len", "{max_len}", "--spec", "mtp", "--draft-tokens", "{d}", "--request-log-jsonl", "{work}/requests.jsonl", "{args}"]
 ready = "http://127.0.0.1:{port}/health"
 env = { SUROGATE_FORK_SERVE_LOOKUP_DRAFT_TRACE = "1" }
 client = [["{tool.lookup_client}", "run", "--url", "http://127.0.0.1:{port}", "--model", "bench", "--out", "{work}/lookup.jsonl", "--concurrency", "{users}", "--max-tokens", "{max_tokens}", "--temperature", "{temperature}", "--per-kind", "{per_kind}"]]
@@ -2116,9 +2117,31 @@ reads = ["kv_tokens", "runtime_mib", "decode_tok_s", "peak_mib"]
 # --kv-capacity auto：runtime= 含 KV 页，省下的固定预留变成 KV，runtime= 几乎不动；所以判 resolved=（kv_tokens）。
 expect = [{ metric = "kv_tokens", verdict = "better" }]
 refute = [{ metric = "decode_tok_s", verdict = "worse" }]
-pass = "resolved= 增加约 139 MiB 的 KV（计算；BF16 KV 每 token 144 KiB 时约 1k token，按页组取整），runtime= 基本不变；启动日志有 sampling row pool 一行；greedy 对照逐字相同（serve_greedy_diff 的请求里有 bias 与 penalty，并发 32 ≥ K 时会排队）。"
+pass = "resolved= 增加约 139 MiB 的 KV（计算；BF16 KV 每 token 144 KiB 时约 1k token，按页组取整），runtime= 基本不变；启动日志有 sampling row pool 一行；greedy 对照逐字相同（serve_greedy_diff 的请求里有 bias 与 penalty，并发 32 ≥ K 时会排队）。贪心的行不读计数列，这里只核对 bias 列；计数列由 T67-sampled 核对。"
 reads_text = "K=1 的上游 logit_bias 测试与队首阻塞的两组（performance.md T67）：人工。"
 priority = 2
+
+[[experiment]]
+id = "T67-sampled"
+topic = "T67"
+title = "采样列池的计数列：带 penalty 的随机采样逐请求相同（K=4，并发 32）"
+source = "fork/docs/performance.md#采样表改为按需分配的列池t67"
+workload = "serve-sampled"
+model = "q8b-w8"
+class = "identical"
+# --batch-invariant：输出与同批的其他请求无关，并发 32 时两侧才可比；K=4 使列被反复回收，需要列的请求排队。
+args = ["--batch-invariant", "--no-thinking"]
+vars = { diff_conc = "32" }
+b = { env = { SUROGATE_FORK_SERVE_SAMPLING_ROW_POOL = "4" } }
+b_expect = ["sampling row pool"]
+primary = "output_tok_s"
+reads = ["output_tok_s", "requests_failed", "peak_mib"]
+refute = [{ metric = "requests_failed", verdict = "worse" }]
+pass = "serve_sampled_diff 的文本与 logprob 逐请求相同（12 种采样设置里 5 种带 penalty，读计数列），没有请求失败。"
+refute_text = "输出不同：计数列分错了行、交出时没有清零，或恢复时复制到了别的列。"
+reads_text = "速度只作参考：--batch-invariant 本身较慢，测速的请求不带 penalty。"
+priority = 2
+est_s = 600
 
 [[experiment]]
 id = "T67-s27b-nvfp4"

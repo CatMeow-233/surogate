@@ -1530,8 +1530,8 @@ struct KdBackwardArgs {
     float tau_sq = 1.0f;             ///< tau^2 (KD loss metric scale)
     float* kd_loss_accum = nullptr;  ///< [1] scalar accumulator for the KD loss metric
     int K = 0;                       ///< top-K entries per token
-    /// fork ledger T71: per-row r = Q_tail / P_tail of the tail-bucket KL (surogate_fork/kd_tail_bucket.h); null
-    /// runs upstream's renormalized top-K ("zero" policy) kernels unchanged.
+    /// fork ledger T71: [2 BT] r = Q_tail / P_tail and then c of each row of the tail-bucket KL
+    /// (surogate_fork/kd_tail_bucket.h); null runs upstream's renormalized top-K ("zero" policy) kernels unchanged.
     const float* tail_ratio = nullptr;
 };
 

@@ -6,8 +6,13 @@
 `run` sends a fixed set of chat completions at temperature 0, `--concurrency` at a time (default 32), and writes one
 JSON line per request with the generated text and token count. The set mixes requests without sampling tables,
 with a logit_bias map, with presence/frequency penalties, with a repetition penalty, and with both, so a pooled
-table (T67) is shared and refills, and a request that needs a column can queue. `diff` compares two runs request by
-request and exits 1 when any text differs. Standard library only.
+table (T67) is shared and refills, and a request that needs a column can queue. A greedy row is the argmax of its raw
+logits plus logit_bias: it never reads the penalties or the token counts, so of T67's two tables only logit_bias is
+compared here; serve_sampled_diff.py covers the counts.
+
+A model whose template thinks by default (Qwen) spends these short replies on reasoning, which the server returns as
+`reasoning_content`, apart from `content`. Both are written and `diff` compares both, request by request; it exits 1
+when any differs, and also when neither run generated any text, since nothing was compared then. Standard library only.
 """
 
 from __future__ import annotations
@@ -57,7 +62,9 @@ def post(url: str, model: str, max_tokens: int, key: str, prompt: str, extra: di
     with OPENER.open(request, timeout=600) as response:
         reply = json.load(response)
     choice = reply["choices"][0]
-    return {"key": key, "variant": extra, "text": choice["message"].get("content"),
+    message = choice["message"]
+    return {"key": key, "variant": extra, "text": message.get("content"),
+            "reasoning": message.get("reasoning_content") or message.get("reasoning"),
             "finish": choice.get("finish_reason"), "tokens": reply.get("usage", {}).get("completion_tokens")}
 
 
@@ -69,7 +76,15 @@ def run(args) -> int:
         for row in results:
             out.write(json.dumps(row, sort_keys=True) + "\n")
     print(f"{len(results)} requests written to {args.out}")
+    if not any(generated(row) for row in results):
+        print("no request returned any text: there is nothing to compare")
+        return 1
     return 0
+
+
+def generated(row: dict) -> str:
+    """Everything the request generated: the reasoning, then the answer."""
+    return (row.get("reasoning") or "") + (row.get("text") or "")
 
 
 def diff(args) -> int:
@@ -81,7 +96,10 @@ def diff(args) -> int:
     if a.keys() != b.keys():
         print("the two runs hold different requests")
         return 1
-    changed = [k for k in sorted(a) if a[k]["text"] != b[k]["text"]]
+    if not any(generated(row) for row in [*a.values(), *b.values()]):
+        print("neither run holds any generated text: nothing was compared")
+        return 1
+    changed = [k for k in sorted(a) if any((a[k].get(f) or "") != (b[k].get(f) or "") for f in ("reasoning", "text"))]
     for k in changed[:20]:
         print(f"differs: {k} {a[k]['variant']}")
     print(f"{len(a)} requests, {len(changed)} differ")

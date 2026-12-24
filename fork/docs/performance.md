@@ -1117,6 +1117,13 @@ SUROGATE_SERVE_CONVERSATION_CHECKPOINTS=1 SUROGATE_FORK_SERVE_SAMPLING_ROW_POOL=
 SUROGATE_FORK_SERVE_SAMPLING_ROW_POOL=1 SUROGATE_SAMPLING_TEST_ARTIFACT=<artifact> .venv/bin/python -m pytest -q tests/serve/test_sampling_constraints.py
 # 贪心对照同上（serve_greedy_diff.py 的请求里有 bias、penalty 与两者都有的变体，并发 32）：不设开关与 K=32 比较，
 # 应逐字相同；再跑一次 K=2，列满时排队，输出可能因批的组成不同而在低位不同，记录差异的条数。
+# 贪心的行取原始 logit 加 bias 的最大值，从不读 penalty 与计数列，所以这一组只核对 bias 列。
+# 计数列要用带 penalty 的随机采样核对：两侧都加 --batch-invariant（输出与同批的请求无关），不设开关与 K=4 比较：
+surogate serve <artifact> --batch-invariant --max-num-seqs 32
+python3 -I fork/patches/bench/serve_sampled_diff.py run --url http://127.0.0.1:8080 --model <name> --out off.jsonl --concurrency 32 --penalties-only
+SUROGATE_FORK_SERVE_SAMPLING_ROW_POOL=4 surogate serve <artifact> --batch-invariant --max-num-seqs 32
+python3 -I fork/patches/bench/serve_sampled_diff.py run --url http://127.0.0.1:8080 --model <name> --out on.jsonl --concurrency 32 --penalties-only
+python3 -I fork/patches/bench/serve_sampled_diff.py diff off.jsonl on.jsonl
 
 # T68：27B nvfp4-all，FP8 KV，128 lane（先确认默认设置是否以 "minimum Engine runtime reservation requires" 拒绝），
 # 再在 64 与 48 lane 上对照默认、SUROGATE_SERVE_CONVERSATION_CHECKPOINTS=1 与 T68：auto 下读 resolved=，
@@ -1140,7 +1147,7 @@ SUROGATE_FORK_SERVE_SAMPLING_ROW_POOL=2 surogate serve <artifact> --max-num-seqs
 
 - T66：开关打开时 `resolved=` 增加，增加的字节约为 1.5 × embedding 字节（8B 约 0.92 GiB、27B W8 词表约 1.89 GiB），nvfp4-all 不变（卡上目录把它作为对照 `T66-s27b-nvfp4`：两侧之差不超过 2048 token）；`serve_greedy_diff.py diff` 退出码为 0；`SUROGATE_SERVE_MEM_TRACE=1` 的 `mem-trace startup: … derived planes w8 X MiB, marlin Y MiB` 一行（图预热之后）中 X + Y 不超过开关打开时的投影（1.5 × 不含 embedding 的 W8 字节），跑满并发与长 prompt 时没有显存不足。任何一项不成立就推翻 T66。
 - T66（expert 放置）：记录开关关闭与打开时的 host MoE 层数与 expert 池大小；两者不同不推翻 T66，但要连同速度一起记下，再决定默认值。
-- T67：K=8 时 `resolved=` 增加约 227 MiB（27B）或 139 MiB（8B）换算的 KV token（`--kv-capacity auto` 下 `runtime=` 基本不变，见上；27B 两侧都设 `SUROGATE_SERVE_CONVERSATION_CHECKPOINTS=1`）；`test_sampling_constraints.py` 在 K=1 下全部通过；K=32 的贪心对照逐字相同，K=2 时没有请求失败（只有排队）。启动日志里有 `sampling row pool` 一行。`--presence-penalty 0.5` 且 K=2 时，运行请求数不超过 2，并且出现一次 `all 2 columns are held` 警告：这证实并发上限是 K，而不是“只有带 penalty 的请求排队”。K=1 的第二组里，10 条普通请求要等第一条请求结束才开始：这证实队首阻塞。若普通请求先开始，说明执行器的行为与这里的代码阅读不符，要回头查。
+- T67：K=8 时 `resolved=` 增加约 227 MiB（27B）或 139 MiB（8B）换算的 KV token（`--kv-capacity auto` 下 `runtime=` 基本不变，见上；27B 两侧都设 `SUROGATE_SERVE_CONVERSATION_CHECKPOINTS=1`）；`test_sampling_constraints.py` 在 K=1 下全部通过；K=32 的贪心对照逐字相同（bias 列），K=4 的 `serve_sampled_diff.py` 对照为 0 处不同（计数列；卡上目录的 `T67-sampled`），K=2 时没有请求失败（只有排队）。启动日志里有 `sampling row pool` 一行。`--presence-penalty 0.5` 且 K=2 时，运行请求数不超过 2，并且出现一次 `all 2 columns are held` 警告：这证实并发上限是 K，而不是“只有带 penalty 的请求排队”。K=1 的第二组里，10 条普通请求要等第一条请求结束才开始：这证实队首阻塞。若普通请求先开始，说明执行器的行为与这里的代码阅读不符，要回头查。
 - T68：128 lane 能启动（默认拒绝启动，没有可比的 `runtime=`）；64 与 48 lane 上同一个显式 `--kv-capacity` 下 `runtime=` 比默认少约 (N − 1) × 76 MiB（64 lane 4788 MiB、48 lane 3572 MiB，计算）；多轮 agent 基准中记录 checkpoint 命中、重算的轮数与 warm-turn TTFT p50，对照默认（在默认仍能启动的 lane 数上）与 `SUROGATE_SERVE_CONVERSATION_CHECKPOINTS=1`。T68 的重算轮数不应多于 `=1`；若 `--kv-capacity auto` 下与 `=1` 没有区别，记录这一点，再用一个较小的显式 KV 容量复测。`--enforce-eager` 的 W8 组：开关打开时 `derived planes w8 X MiB, marlin Y MiB` 的 X + Y 与开关关闭时相同（差别在一个平面的大小以内），prefill tok/s 不低于关闭时的 98%，开关关闭时的贪心输出与打开时在没有重新 prefill 的轮次上逐字相同；X + Y 变小或 prefill 变慢就推翻这一修正。
 
 ## GGUF 解码的融合启动
@@ -1545,17 +1552,17 @@ ledger T71，开关 `SUROGATE_FORK_KD_TAIL_BUCKET=1`，默认关闭（每个进�
 
 `KL_bucket = Σ_k Q_k log(Q_k / p_k) + Q_T log(Q_T / P_T)`，`Q_k = exp(lp_k)`，`P_T = 1 - Σ_k p_k`
 
-即把 teacher 与 student 都合并成 K+1 个结果（K 个保留的 token 加一个尾桶）之后的精确 KL。它是全词表 KL 的**下界**（数据处理不等式），只有 student 在尾部的分布与 teacher 成比例时才相等；不是完整的 KL。对 logit 的梯度：保留的 id 为 `p - Q`，其余为 `p (1 - r)`，`r = Q_T / max(P_T, min_mass)`；KD 部分对整个词表求和为 0。
+即把 teacher 与 student 都合并成 K+1 个结果（K 个保留的 token 加一个尾桶）之后的精确 KL。它是全词表 KL 的**下界**（数据处理不等式），只有 student 在尾部的分布与 teacher 成比例时才相等；不是完整的 KL。对 logit 的梯度：保留的 id 为 `p - Q`，其余为 `p (1 - r)`，`r = Q_T / P_T`；KD 部分对整个词表求和为 0。`P_T` 小于 `min_mass` 时的形式见下面的边界情况。
 
-**边界情况。** K 覆盖整个词表、teacher 尾部小于 `min_mass`（fp16 舍入使其为负时也一样）和被 mask 的行，按 zero 策略计算，与开关关闭时逐位相同（主机探针验证）。`min_mass` 默认 1e-3：sidecar 的 fp16 logprob 每个误差至多 `|lp| 2^-11`，使 `Q_T` 有约 4.9e-4 × 保留部分熵的误差，更小的尾部从 sidecar 中分辨不出。student 尾部小于 `min_mass` 时 `P_T` 取 `min_mass`：`r <= Q_T / min_mass`，梯度有界，报告的尾项偏小。teacher 词表大于 student 时，超出范围的 id 不保留，它们的质量算进尾桶。`expf(lp) = 0` 的条目也不保留：capture 把 student 词表之外的 teacher token 写成 id 0、logprob `-inf`（`surogate/distill/capture.py`），一行里可能有几个，也可能与真正保留的 id 0 并存；这些占位条目不计入 student 的保留质量，反向 kernel 也跳过它们，id 0 只按真正的条目（或作为尾部 id）计算。其余保留条目的 id 假定互不相同（top-K 就是这样写的）。要求 `temperature: 1`，否则在第一次反向时报错：升温后 teacher 的尾部质量不能由 top-K logprob 确定。`candidate_only` 不受影响。`kd_loss` 指标在尾桶行报告尾桶 KL，因此两种开关下的 `kd_loss` 不可直接比较；eval loss 只有 CE，可以比较。
+**边界情况。** K 覆盖整个词表、teacher 尾部小于 `min_mass`（fp16 舍入使其为负时也一样）和被 mask 的行，按 zero 策略计算，与开关关闭时逐位相同（主机探针验证）。`min_mass` 默认 1e-3：sidecar 的 fp16 logprob 每个误差至多 `|lp| 2^-11`，使 `Q_T` 有约 4.9e-4 × 保留部分熵的误差，更小的尾部从 sidecar 中分辨不出。student 尾部小于 `m = min_mass` 时，`-log P_T` 沿它在 `m` 处的切线延伸：尾项为 `Q_T (log(Q_T / m) + 1 - P_T / m)`，损失连续、梯度连续，切线在曲线下方，所以仍是下界。此时 `r = Q_T / m`，`c = 1 - Q_T + r P_T`，梯度在保留的 id 上为 `c p - Q`，其余为 `(c - r) p`：有界，求和为 0，并且继续把尾部往上推。2026-12-24 之前这些行的梯度是 `p - Q` 与 `p (1 - Q_T / m)`，和为 `Q_T (1 - P_T / m)` 而不是 0，不对应任何损失。teacher 词表大于 student 时，超出范围的 id 不保留，它们的质量算进尾桶。`expf(lp) = 0` 的条目也不保留：capture 把 student 词表之外的 teacher token 写成 id 0、logprob `-inf`（`surogate/distill/capture.py`），一行里可能有几个，也可能与真正保留的 id 0 并存；这些占位条目不计入 student 的保留质量，反向 kernel 也跳过它们，id 0 只按真正的条目（或作为尾部 id）计算。其余保留条目的 id 假定互不相同（top-K 就是这样写的）。要求 `temperature: 1`，否则在第一次反向时报错：升温后 teacher 的尾部质量不能由 top-K logprob 确定。`candidate_only` 不受影响。`kd_loss` 指标在尾桶行报告尾桶 KL，因此两种开关下的 `kd_loss` 不可直接比较；eval loss 只有 CE，可以比较。
 
-**实现。** `fork/native/src/kd_tail_bucket.cu` 在每个 LM-head 分块的 KD 反向之前每行跑一个 block：用 double 求和，写 `r`，把尾项加进 `kd_loss_accum`，尾桶行的 q 改写为 `exp(lp)`。`KdBackwardArgs::tail_ratio`（`kernels.h`）为空时走上游；两个 KD 反向 kernel 的 `kTail` 实例把稠密 KD 项乘以 `1 - r`，并整体改写尾桶行保留 id 的梯度（含 CE 部分，因为那里 `p (1 - r)` 可能远离 `p - q`，而稠密值已经按 floatX 舍入过）。
+**实现。** `fork/native/src/kd_tail_bucket.cu` 在每个 LM-head 分块的 KD 反向之前每行跑一个 block：用 double 求和，写 `r` 与 `c`，把尾项加进 `kd_loss_accum`，尾桶行的 q 改写为 `exp(lp)`。`KdBackwardArgs::tail_ratio`（`kernels.h`）为空时走上游；两个 KD 反向 kernel 的 `kTail` 实例把稠密 KD 项乘以 `c - r`（`P_T >= min_mass` 时 `c = 1`），并整体改写尾桶行保留 id 的梯度（含 CE 部分，因为那里 `p (c - r)` 可能远离 `c p - q`，而稠密值已经按 floatX 舍入过）。
 
-**本机证据（没有 GPU）。** `cuobjdump -sass` 对比改动前后的 `fused_classifier.cu`：上游的 37 个 kernel 指令相同；4 个 `kTail` 实例 36–40 个寄存器、无溢出。主机探针 `fork/patches/tests/native/test_kd_tail_bucket.py`（`fork/dev test patches`）把这些 kernel 按源码原样编译成主机 C++：梯度与 KD loss 和 float64 的 torch autograd 一致（FP32 logits 2e-5，BF16 4e-3，融合与分块两种 kernel，有无 softcap）；尾桶行的 KD 梯度求和为 0；无尾部的行逐位等于 zero 策略；capture 的 `-inf` 占位条目（含与真 id 0 并存）与 oracle 一致；行 pass 以 256 线程的 block 运行（OS 线程模拟 `__syncthreads` 与 warp shuffle，K = 96 与 300）时与单线程和 oracle 一致；200 个随机分布上尾桶 KL 不超过全词表 KL，尾部成比例时相等。
+**本机证据（没有 GPU）。** `cuobjdump -sass` 对比改动前后的 `fused_classifier.cu`：上游的 37 个 kernel 指令相同；4 个 `kTail` 实例 36–40 个寄存器、无溢出。主机探针 `fork/patches/tests/native/test_kd_tail_bucket.py`（`fork/dev test patches`）把这些 kernel 按源码原样编译成主机 C++：梯度与 KD loss 和 float64 的 torch autograd 一致（FP32 logits 2e-5，BF16 4e-3，融合与分块两种 kernel，有无 softcap）；尾桶行的 KD 梯度求和为 0；student 尾部从 `2e-3` 到 `1e-12`（跨过 `min_mass`）的行与切线形式的 oracle 一致（2e-3，`P_T` 带着 FP32 logsumexp 约 1e-6 的误差）；无尾部的行逐位等于 zero 策略；capture 的 `-inf` 占位条目（含与真 id 0 并存）与 oracle 一致；行 pass 以 256 线程的 block 运行（OS 线程模拟 `__syncthreads` 与 warp shuffle，K = 96 与 300）时与单线程和 oracle 一致；200 个随机分布上尾桶 KL 不超过全词表 KL，尾部成比例时相等。
 
 **5090 检查（未验证）。**
 
-1. 正确性：`csrc/build/integration-tests '[kd-tail-bucket]'`：V = 32000（融合 kernel）与 151936（分块 kernel）上的梯度与 float64 一致（2e-5），无尾部的行的 dlogits 逐位等于开关关闭的结果（`kd_loss` 由各行 block 用 atomicAdd 累加，顺序不定，只比到 1e-6 相对误差）；带 capture 占位条目的行同样与 float64 一致。
+1. 正确性：`csrc/build/integration-tests '[kd-tail-bucket]'`：V = 32000（融合 kernel）与 151936（分块 kernel）上的梯度与 float64 一致（2e-5），无尾部的行的 dlogits 逐位等于开关关闭的结果（`kd_loss` 由各行 block 用 atomicAdd 累加，顺序不定，只比到 1e-6 相对误差）；带 capture 占位条目的行同样与 float64 一致；student 尾部小于 `min_mass` 的行与切线形式一致（2e-3）。
 2. 速度：`examples/distillation/qwen3-kd.yaml`（Qwen3-1.7B → 0.6B，`top_k: 64`）开关 0/1 各 50 步，比较步时与 `nsys stats --report cuda_gpu_kern_sum` 中 `prepare_rows_kernel` 的时间。估计（未测）：每行读 K 个 logit，相对 LM-head 反向可忽略（< 0.5 % 步时）。
 3. 质量 A/B：同一配置，`top_k` 取 64 与 8（8 时尾部更大），开关 0/1，各 500 步，记录 eval loss（只有 CE，两组可比）。支持的结果：开关 1 的 eval loss 更低，`top_k: 8` 时差距更大；推翻的结果：没有差别或更差。效果未测过，不要事先假定有收益。
 
@@ -1782,7 +1789,7 @@ python3 -I fork/native/bench/lookup-draft/replay.py --tokenizer <tokenizer.json>
 # 1. 每种设置起一次服务：开关关/开 × 草稿数 1/2/3（GGUF 也要 1/2/3；nvfp4-all 至少 1 与 2）。
 for lk in 0 1; do for d in 1 2 3; do
   SUROGATE_FORK_SERVE_LOOKUP_DRAFT=$lk SUROGATE_FORK_SERVE_LOOKUP_DRAFT_TRACE=1 \
-    surogate serve <model> --spec mtp --draft-tokens $d --max-num-seqs 1 2> serve_${lk}_${d}.log &
+    surogate serve <model> --no-thinking --spec mtp --draft-tokens $d --max-num-seqs 1 2> serve_${lk}_${d}.log &
   # 等服务就绪后：
   python3 -I fork/patches/bench/serve_lookup_draft.py run --url http://127.0.0.1:8080 --model <name> \
     --out lk${lk}_d${d}.jsonl
@@ -1796,6 +1803,7 @@ for d in 1 2 3; do python3 -I fork/patches/bench/serve_greedy_diff.py diff lk0_d
 怎么读：
 
 - 第 2 步必须打印 `0 differ`。不同说明某处在替换草稿后不再精确（例如 head 或 GDN 状态），这是缺陷，不能放宽；先用 `--spec none` 的输出确认关闭时本来就与无草稿相同。
+- 两侧都用 `--no-thinking`：Qwen 的模板默认先思考，思考里几乎没有可复制的内容。没有关掉时，摘要会写明有多少条回答带思考；速度按思考加正文一起计时。
 - 第 1 步的 `serve_lookup_draft.py` 摘要按类给出首 token 之后的 decode tok/s；`serve_1_*.log` 最后一行 `lookup draft (ledger T78) final: ...` 给出各来源的轮数、草稿接受数与“不同处谁对”的计数。证实：rewrite 与 extract 类在同一草稿数下 tok/s 高于关闭时，`lookup right` 明显多于 `head right`；若某个草稿数（2 或 3）开着查找超过了关闭时最好的草稿数，说明查找让更宽的验证划算。证伪：rewrite/extract 的 tok/s 与关闭时相差在重复误差（BENCHMARKS.md：同一构建同一张卡约 0.6%）之内，或 `head right` 与 `lookup right` 相当（head 本来就会复制）。prose 类应与关闭时相差在误差之内；明显变慢说明 host 端的工作（索引、选择）进入了关键路径，用 `SUROGATE_SERVE_ROUND_TIMING=1` 对照轮时间。
 - 多个 lane（可选）：`--max-num-seqs 8 --spec-max-lanes 8`，8 个并发的长上下文 rewrite 请求，开关打开、`_TRACE=1`。读 `serve_1_*.log` 的 `index builds` 与 `no slot`：`index builds` 应约等于请求数（每个请求的 lane 建一次），不随轮数增长；`no slot` 约为（并发 lane 数 − `_LANES`）× 轮数。`index builds` 随轮数增长说明 lane 池在抖动，是缺陷。
 - 只有这些在卡上测得之后才能讨论默认值；目前默认关闭，因为结果虽在温度 0 时应逐位相同，速度可能变慢（不同处选错时），且没有测量。

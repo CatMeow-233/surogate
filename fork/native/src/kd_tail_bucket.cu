@@ -54,7 +54,10 @@ __global__ void __launch_bounds__(kThreads) prepare_rows_kernel(float* ratio,
     const int row = blockIdx.x;
     if (row >= rows) return;
     if (targets[row] == -100) {
-        if (threadIdx.x == 0) ratio[row] = 0.0f;
+        if (threadIdx.x == 0) {
+            ratio[row] = 0.0f;
+            ratio[rows + row] = 1.0f;
+        }
         return;
     }
     const int64_t base = static_cast<int64_t>(row) * K;
@@ -96,7 +99,8 @@ __global__ void __launch_bounds__(kThreads) prepare_rows_kernel(float* ratio,
             v += s_valid[w];
         }
         const RowDecision d = decide(t, s, v, V, min_mass);
-        ratio[row] = d.tail ? d.r : 0.0f;
+        ratio[row] = d.r;
+        ratio[rows + row] = d.c;
         s_tail = d.tail;
         if (d.tail && kd_loss_accum) atomicAdd(kd_loss_accum, tau_sq * static_cast<float>(d.kl_tail));
     }

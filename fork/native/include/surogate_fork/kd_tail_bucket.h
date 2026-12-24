@@ -23,8 +23,9 @@
 //   dKL/dz_i = p_i - Q_i                 for a kept id i
 //   dKL/dz_i = p_i (1 - r),  r = Q_T / P_T   for every other id
 //
-// so the kernels scale the dense softmax term by 1 - r per row and write the kept ids as p - Q (upstream writes
-// p - q_renormalized everywhere, with no row factor). The gradient sums to zero over the vocabulary:
+// so the kernels scale the dense softmax term by c - r per row and write the kept ids as c p - Q (upstream writes
+// p - q_renormalized everywhere, with no row factor); c is 1 except for the vanishing student tail described below.
+// The gradient sums to zero over the vocabulary:
 // sum_k (p_k - Q_k) + P_T (1 - r) = (1 - P_T) - (1 - Q_T) + P_T - Q_T = 0.
 //
 // Edge cases, decided per row by decide() below:
@@ -33,13 +34,18 @@
 //     the row runs the zero policy, bit for bit (upstream's normalized q, r = 0). The fp16 logprobs carry an error of
 //     up to |lp| 2^-11 each, which puts an error of about 4.9e-4 times the kept entropy on Q_T; a tail below
 //     min_mass (default 1e-3, SUROGATE_FORK_KD_TAIL_MIN_MASS) is not resolvable from the sidecars.
-//   - Vanishing student tail: P_T is floored at min_mass, so r <= 1 / min_mass and the reported tail term
-//     Q_T log(Q_T / max(P_T, min_mass)) understates the bucket KL there. P_T is 1 - sum_k p_k in double; its error
-//     is set by the FP32 logsumexp the kernels share (about 1e-6), far below the floor.
+//   - Vanishing student tail, P_T < m = min_mass: -log P_T is continued below m by its tangent at m, so the tail term
+//     is Q_T (log(Q_T / m) + 1 - P_T / m). The loss stays convex in P_T, continuous with a continuous gradient, and a
+//     lower bound (the tangent lies below -log). With r = Q_T / m <= 1 / m and
+//       c = 1 - Q_T + r P_T   (1 for P_T >= m, where r = Q_T / P_T)
+//     its gradient is c p_i - Q_i at a kept id and (c - r) p_i elsewhere: still bounded by 1, still summing to zero,
+//     and still raising a tail the student has all but given up. (Flooring P_T instead, Q_T log(Q_T / m), has no
+//     gradient towards the tail at all.) P_T is 1 - sum_k p_k in double; its error is set by the FP32 logsumexp the
+//     kernels share (about 1e-6), far below m, and a negative value counts as 0.
 //   - Ids outside [0, V) (teacher vocabulary larger than the student's) are not kept: their teacher mass is part of
 //     Q_T, as it is mass the student can only place in its tail.
 //   - Entries whose teacher probability expf(lp) is 0 are not kept: their id stays in the tail (it is not counted in
-//     the student's kept mass, and the backward kernels leave its dense value p (1 - r)). This is what capture writes
+//     the student's kept mass, and the backward kernels leave its dense value p (c - r)). This is what capture writes
 //     for a teacher-only token (surogate/distill/capture.py: id 0 with lp = -inf), possibly several times in a row and
 //     next to a real kept id 0; the real entry then gets p_0 - Q_0, the placeholders change nothing.
 //   - The kept entries of a row (id in [0, V), expf(lp) > 0) are distinct ids, as capture's top-K writes them; a
@@ -70,7 +76,7 @@ namespace surogate_fork::kd_tail {
 bool enabled();
 
 /// SUROGATE_FORK_KD_TAIL_MIN_MASS (default 1e-3, in (0, 0.5]): the smallest teacher tail treated as a bucket, and
-/// the floor of the student tail. Read once per process.
+/// the student tail below which the loss continues along its tangent. Read once per process.
 float min_mass();
 
 /// Throws std::invalid_argument unless tau == 1 (see the file comment).
@@ -78,9 +84,10 @@ void require_unit_temperature(float tau);
 
 /// The per-row decision from the row sums (double, over the kept entries: id in [0, V) and expf(lp) > 0).
 struct RowDecision {
-    bool tail = false;   ///< false: the row runs the zero policy (r = 0, upstream's q)
+    bool tail = false;   ///< false: the row runs the zero policy (r = 0, c = 1, upstream's q)
     float r = 0.0f;      ///< Q_T / max(P_T, min_mass)
-    double kl_tail = 0;  ///< Q_T log(Q_T / max(P_T, min_mass))
+    float c = 1.0f;      ///< factor of p in the KD gradient: 1, or 1 - Q_T + r P_T for P_T < min_mass
+    double kl_tail = 0;  ///< Q_T log(Q_T / P_T), or its tangent at min_mass for P_T < min_mass
 };
 
 SUROGATE_FORK_KD_HD RowDecision decide(double teacher_kept, double student_kept, int valid, int V, float min_mass) {
@@ -88,21 +95,29 @@ SUROGATE_FORK_KD_HD RowDecision decide(double teacher_kept, double student_kept,
     if (valid >= V) return d;  // every vocabulary id kept: no tail
     const double qt = 1.0 - teacher_kept;
     if (!(qt >= static_cast<double>(min_mass))) return d;  // vanishing (or fp16-negative) teacher tail
+    const double m = min_mass;
     double pt = 1.0 - student_kept;
-    if (pt < static_cast<double>(min_mass)) pt = min_mass;
     d.tail = true;
-    d.r = static_cast<float>(qt / pt);
-    d.kl_tail = qt * log(qt / pt);
+    if (pt >= m) {
+        d.r = static_cast<float>(qt / pt);
+        d.kl_tail = qt * log(qt / pt);
+        return d;
+    }
+    if (!(pt > 0.0)) pt = 0.0;
+    d.r = static_cast<float>(qt / m);
+    d.c = static_cast<float>(1.0 - qt * (1.0 - pt / m));
+    d.kl_tail = qt * (log(qt / m) + 1.0 - pt / m);
     return d;
 }
 
-/// The whole gradient at a kept id of a tail row: CE part, KD part p_tau - Q (Q unnormalized), dloss, softcap.
+/// The whole gradient at a kept id of a tail row: CE part, KD part c p_tau - Q (Q unnormalized), dloss, softcap.
 SUROGATE_FORK_KD_HD float kept_dlogit(float capped,
                                       float lse,
                                       float lse_tau,
                                       float inv_tau,
                                       bool is_target,
                                       float q,
+                                      float c,
                                       float ce_w,
                                       float kd_scale,
                                       float dloss,
@@ -111,7 +126,7 @@ SUROGATE_FORK_KD_HD float kept_dlogit(float capped,
     const float prob = expf(capped - lse);
     const float prob_tau = expf(capped * inv_tau - lse_tau);
     const float indicator = is_target ? 1.0f : 0.0f;
-    float d = (ce_w * (prob - indicator) + kd_scale * (prob_tau - q)) * dloss;
+    float d = (ce_w * (prob - indicator) + kd_scale * (c * prob_tau - q)) * dloss;
     if (has_softcap) {
         const float y = capped * inv_softcap;
         d *= 1.0f - y * y;
@@ -120,9 +135,9 @@ SUROGATE_FORK_KD_HD float kept_dlogit(float capped,
 }
 
 /// Before the KD backward of one LM-head chunk (fused_lm_head_loss.cpp): for each of `rows` rows, from the teacher
-/// logprobs and the student's (softcapped) logits at the kept ids, write ratio[row] (0 for a zero-policy row), and
-/// for a tail row overwrite q[row, :] with exp(lp) (0 at entries that are not kept) and add tau_sq * kl_tail to
-/// kd_loss_accum (may be null). Rows with targets[row] == -100 get r = 0. `logits` is [rows, P] BF16 or FP32, read
+/// logprobs and the student's (softcapped) logits at the kept ids, write r to ratio[row] (0 for a zero-policy row) and
+/// c to ratio[rows + row] (1 for a zero-policy row), and for a tail row overwrite q[row, :] with exp(lp) (0 at entries that are not kept) and add tau_sq * kl_tail to
+/// kd_loss_accum (may be null). Rows with targets[row] == -100 get r = 0, c = 1. `logits` is [rows, P] BF16 or FP32, read
 /// before the backward overwrites it; `lse_tau` is the logsumexp the backward kernel uses for p_tau.
 void prepare_rows(float* ratio,
                   float* q,

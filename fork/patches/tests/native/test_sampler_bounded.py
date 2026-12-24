@@ -271,6 +271,7 @@ def test_the_sampled_output_diff_captures_one_request_at_a_time():
     for experiment in catalog["experiment"]:
         if experiment.get("workload") == "serve-sampled":
             overridden = experiment.get("vars", {}).get(concurrency.strip("{}"))
-            assert batch_invariant or overridden in (None, "1"), experiment["id"]
+            invariant = batch_invariant or "--batch-invariant" in experiment.get("args", [])
+            assert invariant or overridden in (None, "1"), experiment["id"]
     tool = (REPO / "fork/patches/bench/serve_sampled_diff.py").read_text(encoding="utf-8")
     assert 'r.add_argument("--concurrency", type=int, default=1)' in tool

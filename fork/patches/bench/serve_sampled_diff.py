@@ -1,4 +1,4 @@
-"""Seeded sampled output capture and diff for the serve sampler switches (ledger topics T127, T128).
+"""Seeded sampled output capture and diff for the serve sampler switches (ledger topics T67, T127, T128).
 
     python3 -I fork/patches/bench/serve_sampled_diff.py run  --url http://127.0.0.1:8080 --model NAME --out A.jsonl
     python3 -I fork/patches/bench/serve_sampled_diff.py diff A.jsonl B.jsonl
@@ -22,11 +22,12 @@ The set covers the routes:
   - top_k 200 with top_p: a row the bounded route leaves on the sort (T127);
   - temperature 1 with top_k -1 and top_p 1, with and without min_p, with log-probabilities: the untruncated draw
     (T128; GRPO rollouts sample this way);
-  - penalties and a logit_bias on both kinds.
+  - penalties and a logit_bias on both kinds, and each penalty with Qwen's defaults (top_k 20): these rows read the
+    token counts, one column a request, which T67 pools. `--penalties-only` sends just the rows with a penalty.
 
 Every variant states top_k, top_p and min_p explicitly, so generation_config.json defaults do not change the route.
-`diff` compares two runs request by request (text, and the log-probabilities as written) and exits 1 when anything
-differs. Standard library only.
+`diff` compares two runs request by request (reasoning, text, and the log-probabilities as written) and exits 1 when
+anything differs, or when neither run generated any text. Standard library only.
 """
 
 from __future__ import annotations
@@ -60,13 +61,19 @@ VARIANTS = [
      "logit_bias": {"13": -2, "11": 1}},
     {"temperature": 1.0, "top_k": -1, "top_p": 1.0, "min_p": 0.0, "frequency_penalty": 0.3,
      "repetition_penalty": 1.1},
+    {"temperature": 0.7, "top_k": 20, "top_p": 0.8, "min_p": 0.0, "presence_penalty": 1.0},  # Qwen, not thinking
+    {"temperature": 0.7, "top_k": 20, "top_p": 0.8, "min_p": 0.0, "frequency_penalty": 0.5},
+    {"temperature": 0.7, "top_k": 20, "top_p": 0.8, "min_p": 0.0, "repetition_penalty": 1.1},
 ]
+PENALTIES = ("presence_penalty", "frequency_penalty", "repetition_penalty")
 
 
-def requests_for(repeat: int):
+def requests_for(repeat: int, penalties_only: bool = False):
     for r in range(repeat):
         for p, prompt in enumerate(PROMPTS):
             for v, extra in enumerate(VARIANTS):
+                if penalties_only and not any(name in extra for name in PENALTIES):
+                    continue
                 yield f"{r}-{p}-{v}", 1000 * r + 37 * p + v, prompt, extra
 
 
@@ -78,10 +85,12 @@ def post(url: str, model: str, max_tokens: int, key: str, seed: int, prompt: str
     with OPENER.open(request, timeout=600) as response:
         reply = json.load(response)
     choice = reply["choices"][0]
+    message = choice["message"]
     logprobs = None
     if choice.get("logprobs") and choice["logprobs"].get("content") is not None:
         logprobs = [entry.get("logprob") for entry in choice["logprobs"]["content"]]
-    return {"key": key, "variant": extra, "seed": seed, "text": choice["message"].get("content"),
+    return {"key": key, "variant": extra, "seed": seed, "text": message.get("content"),
+            "reasoning": message.get("reasoning_content") or message.get("reasoning"),
             "finish": choice.get("finish_reason"), "tokens": reply.get("usage", {}).get("completion_tokens"),
             "logprobs": logprobs}
 
@@ -90,14 +99,22 @@ def run(args) -> int:
     if args.concurrency != 1:
         print(f"concurrency {args.concurrency}: rounds batch requests by HTTP timing; without --batch-invariant on the "
               "server, low-bit logit differences are not the switch's (see the module docstring)", file=sys.stderr)
-    jobs = list(requests_for(args.repeat))
+    jobs = list(requests_for(args.repeat, args.penalties_only))
     with ThreadPoolExecutor(args.concurrency) as pool:
         results = list(pool.map(lambda job: post(args.url, args.model, args.max_tokens, *job), jobs))
     with open(args.out, "w", encoding="utf-8") as out:
         for row in results:
             out.write(json.dumps(row, sort_keys=True) + "\n")
     print(f"{len(results)} requests written to {args.out}")
+    if not any(generated(row) for row in results):
+        print("no request returned any text: there is nothing to compare")
+        return 1
     return 0
+
+
+def generated(row: dict) -> str:
+    """Everything the request generated: the reasoning, then the answer."""
+    return (row.get("reasoning") or "") + (row.get("text") or "")
 
 
 def diff(args) -> int:
@@ -109,7 +126,10 @@ def diff(args) -> int:
     if a.keys() != b.keys():
         print("the two runs hold different requests")
         return 1
-    changed = [k for k in sorted(a) if a[k]["text"] != b[k]["text"]]
+    if not any(generated(row) for row in [*a.values(), *b.values()]):
+        print("neither run holds any generated text: nothing was compared")
+        return 1
+    changed = [k for k in sorted(a) if any((a[k].get(f) or "") != (b[k].get(f) or "") for f in ("reasoning", "text"))]
     logprobs = [k for k in sorted(a) if k not in changed and a[k].get("logprobs") != b[k].get("logprobs")]
     for k in changed[:20]:
         print(f"text differs: {k} {a[k]['variant']}")
@@ -129,6 +149,7 @@ def main() -> int:
     r.add_argument("--concurrency", type=int, default=1)
     r.add_argument("--max-tokens", type=int, default=128)
     r.add_argument("--repeat", type=int, default=2)
+    r.add_argument("--penalties-only", action="store_true", help="only the variants with a penalty (T67)")
     d = sub.add_parser("diff")
     d.add_argument("a")
     d.add_argument("b")
