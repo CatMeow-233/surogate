@@ -7,8 +7,8 @@
 //   * the decline and launch notes (counted, printed once each to stderr);
 //   * the switch parser and the wave rule on the Qwen3-8B and Qwen3.5-9B shapes (fixtures printed as `rule ...`);
 //   * piece_of: the pieces of every CTA cover the unsplit range exactly, in order, none empty, each starting with a
-//     block all of whose keys every query of the chunk sees; a history that does not split leaves the last piece the
-//     whole range and idles the others;
+//     block all of whose keys every query of the chunk sees; a history that does not split leaves piece 0 (the first CTAs the
+//     hardware dispatches) the whole range and idles the others;
 //   * the split arithmetic in the kernel's order: per piece an FP32 online softmax over 32-key blocks against the
 //     running maximum (exp2 of scaled scores, the rescale, l and acc), then merge_weights and the combine's sum, against
 //     attention in float64 over the same keys, with the causal diagonal tile, padding rows and a chunk at the end of a
@@ -126,8 +126,10 @@ void check_notes() {
     expect(ks::declines[ks::kDeclineAlloc].load() == 2, "every decline is counted");
     expect(ks::declines[ks::kDeclineResidency].load() == 1, "a decline counts under its reason");
     expect(ks::declines[ks::kDeclineCapture].load() == 0, "other reasons stay at zero");
-    ks::note_launched(5, 256, 340);
-    ks::note_launched(3, 512, 340);
+    ks::note_launched(false, 5, 256, 340);
+    ks::note_launched(false, 3, 512, 340);
+    ks::note_launched(true, 7, 192, 340);
+    ks::note_launched(true, 2, 704, 340);
 }
 
 void check_rule() {
@@ -181,7 +183,7 @@ void check_pieces() {
                     const ks::Piece p = ks::piece_of<true>(args, z, base, width, kBc, 0, n_max);
                     if (!live) {
                         expect(p.lo == 0 && p.hi == n_max && !p.partial, "short history: whole range");
-                        expect(p.idle == (z != splits - 1), "short history: only the last piece works");
+                        expect(p.idle == (z != 0), "short history: only piece 0 works");
                         continue;
                     }
                     expect(p.partial && !p.idle, "live pieces store partials");

@@ -82,8 +82,14 @@ def test_declines_and_the_first_split_are_logged_once(probe):
     assert len(declined) == 2, err
     assert "workspace allocation failed" in declined[0] and "residency" not in declined[0]
     assert "CTAs a SM differ" in declined[1]
-    launched = [line for line in err if line.startswith("gqa prompt KV split (ledger T142): first split grid launched")]
-    assert launched == ["gqa prompt KV split (ledger T142): first split grid launched (5 pieces, 256 tiles on 340 slots)"]
+    launched = [line for line in err if line.startswith("gqa prompt KV split (ledger T142): first split grid ")]
+    # once eagerly and once under a capture, each saying that the device splits only a long enough history
+    tail = "; the device splits only a history of at least max(4096, 4 x width) keys)"
+    assert launched == [
+        "gqa prompt KV split (ledger T142): first split grid enqueued eagerly (5 pieces, 256 tiles on 340 slots" + tail,
+        "gqa prompt KV split (ledger T142): first split grid captured into a graph (7 pieces, 192 tiles on 340 slots"
+        + tail,
+    ]
 
 
 def test_the_wave_rule_fixtures(probe):
@@ -98,6 +104,17 @@ def test_the_wave_rule_fixtures(probe):
     assert rule["8b-warm-1024"][0] == 3
     for cold in ("8b-cold-2048", "8b-cold-4096", "9b-cold-4096"):
         assert rule[cold][0] == 1, cold
+
+
+def test_a_history_that_does_not_split_runs_on_piece_0():
+    """The rule splits every chunk up to about 1.7K tokens whatever its history, so a cold chunk runs on the split grid;
+    the piece that works is piece 0, whose CTAs the hardware hands out first, so the idle pieces only fill slots left
+    over (the host check holds piece_of to that; this pins the source)."""
+    header = collapse(HEADER.read_text(encoding="utf-8"))
+    assert "if (!live(base_pos, width, args.splits, block_keys)) { return {n_block_min, n_block_max, false, split != 0}; }" in header
+    assert "split != args.splits - 1}" not in header
+    check = collapse(CHECK.read_text(encoding="utf-8"))
+    assert 'expect(p.idle == (z != 0), "short history: only piece 0 works");' in check
 
 
 def test_the_kernel_hooks():
@@ -150,9 +167,9 @@ def test_the_combine_and_launch_follow_the_device_rule():
     assert "(void)cudaGetLastError(); note_decline(kDeclineAttribute); return false; }" in text
     for why in ("kDeclineCapture", "kDeclineStreams", "kDeclineAlloc"):
         assert f"why = {why};" in text, why
-    # the launched line follows the census, only after both kernels are launched
+    # the launched line follows the census, only after both kernels are enqueued, and says whether under a capture
     assert text.index("combine_kernel<HeadDim, Metadata> <<<") < text.index("split_launches.fetch_add(1") < text.index(
-        "note_launched(splits, tiles, slots); return true;"
+        "note_launched(detail::capturing(stream), splits, tiles, slots); return true;"
     )
     # the workspace is asked before the shape rule, so an eager chunk allocates it for later captures
     assert text.index("detail::stream_workspace(stream, why)") < text.index("choose_splits(")
@@ -182,6 +199,8 @@ def test_the_gpu_test_is_built_and_checks_the_census():
     assert "CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));" in gpu
     # upstream's bits only where the device or the host rule does not split, never because the split declined
     assert "if (!splits_here || expected == 0) { ok_bits = split == upstream; }" in gpu
+    # where the device should split, upstream's bits fail the case: the census shows only the host's choice
+    assert "ok_live = split != upstream; } failures += !ok_bits + !ok_bound + !ok_live;" in gpu
     assert "eager_launches == 0" not in gpu
     # one stream for all cases (the workspace serves at most kMaxStreams streams)
     assert gpu.count("cudaStreamCreate(") == 1
@@ -222,5 +241,14 @@ def test_docs_ledger_and_card():
     assert experiments
     for experiment in experiments:
         assert experiment.get("b_expect") and experiment.get("refute"), experiment["id"]
-        # the card counts a run only when a split grid was launched, not when the switch merely parsed on
-        assert any("first split grid launched" in pattern for pattern in experiment["b_expect"]), experiment["id"]
+        # the card counts a run only when a split grid was enqueued, not when the switch merely parsed on
+        assert any("first split grid" in pattern for pattern in experiment["b_expect"]), experiment["id"]
+        assert not any("first split grid launched" in pattern for pattern in experiment["b_expect"]), experiment["id"]
+    # the serve rows read cold TTFT too: the split grid also runs on cold chunks up to about 1.7K tokens
+    ids = {e["id"] for e in experiments}
+    assert any(i.startswith("T142-cold") for i in ids), ids
+    # no claim that cold prompts keep one piece
+    section = doc[doc.index("（ledger T142）") :]
+    section = section[: section.index("\n## ")] if "\n## " in section else section
+    assert "冷 prompt 不变" not in section
+    assert "nothing on cold prompts" not in topic.get("note", "") + topic["switch"]

@@ -23,9 +23,13 @@
 //     the split one (tiles x splits CTAs on sms x CTAs-a-SM slots), at most kMaxSplits pieces, the workspace within
 //     kWorkspaceBytes. Under a CUDA graph the host does not know the history, so this part is fixed per graph bucket.
 //   * on the device, per replay, from the history (live): base_pos >= max(kMinHistoryKeys, kHistoryPerWidth * width)
-//     and at least one block a piece. When it does not hold, the last piece's CTAs run the unsplit kernel's whole
-//     range and write the output themselves, the other pieces return at once and the combine returns at once: a cold
-//     or short-history chunk in a captured bucket pays two near-empty launches, not the partial traffic.
+//     and at least one block a piece. When it does not hold, piece 0's CTAs run the unsplit kernel's whole range and
+//     write the output themselves (upstream's bits), the other pieces return at once and the combine returns at once.
+//     Piece 0, not the last: the hardware hands out a grid's CTAs roughly in blockIdx order (x, then y, then z), so the
+//     working CTAs take the slots first and the idle ones fill what is left. That is not free: the host rule splits
+//     every chunk up to about 1.7K tokens (8B: 5 pieces at 128..512 wide, 3 at 768..1024, 2 to 1664; 9B up to 1920),
+//     whatever its history, so a cold or short-history chunk pays (pieces - 1) x tiles CTAs that read positions[0]
+//     and return, and a combine of width x heads CTAs that do the same, per attention layer (cost unmeasured).
 //
 // What is not split: QSA selections (Sparse), sliding windows, 512-wide heads (their z extent is the output split),
 // the int8 cache, the bf16 Q K^T path over an e4m3 cache and the bf16 cache (their kernels are not instantiated with
@@ -39,7 +43,11 @@
 // parses it.
 //
 // Log lines (stderr, each once per process): kLogFormat when the switch parses on; kLaunchedFormat at the first split
-// grid actually launched (the card's b_expect reads this one: a switch that is on but never splits proves nothing);
+// grid enqueued eagerly and again at the first one captured into a graph (the card's b_expect reads it: a switch that
+// is on but whose host rule never picks a split proves nothing). It shows only that the host enqueued a split grid,
+// not that the device split it: the device decides per launch or replay from the history (live), and the serve
+// engine enqueues split grids at start-up (its warm-up and the precapture of the prompt graphs, history 0). That the
+// device split a long history is shown by the GPU test (its outputs differ from upstream's there);
 // kDeclineFormat once per reason (Decline) when an eligible launch falls back to upstream's for a reason other than
 // the shape (no workspace, the attribute call, the residency check).
 
@@ -76,7 +84,8 @@ inline constexpr std::size_t kWorkspaceBytes = std::size_t{64} << 20;
 inline constexpr int kMaxStreams = 8;
 
 inline constexpr const char* kLaunchedFormat =
-    "gqa prompt KV split (ledger T142): first split grid launched (%d pieces, %lld tiles on %lld slots)\n";
+    "gqa prompt KV split (ledger T142): first split grid %s (%d pieces, %lld tiles on %lld slots; the device splits "
+    "only a history of at least max(4096, 4 x width) keys)\n";
 inline constexpr const char* kDeclineFormat =
     "gqa prompt KV split (ledger T142): an eligible launch runs unsplit: %s (printed once)\n";
 
@@ -116,11 +125,13 @@ inline void note_decline(int why) {
     }
 }
 
-/// Prints kLaunchedFormat at the first split grid launched in the process.
-inline void note_launched(int splits, long long tiles, long long slots) {
-    static std::atomic<bool> printed{false};
-    if (!printed.exchange(true, std::memory_order_relaxed)) {
-        std::fprintf(stderr, kLaunchedFormat, splits, tiles, slots);
+/// Prints kLaunchedFormat at the first split grid enqueued eagerly and at the first captured into a graph in the
+/// process (once each): the host picked a split, the device may still run it unsplit (live).
+inline void note_launched(bool captured, int splits, long long tiles, long long slots) {
+    static std::atomic<bool> printed[2] = {};
+    if (!printed[captured ? 1 : 0].exchange(true, std::memory_order_relaxed)) {
+        std::fprintf(stderr, kLaunchedFormat, captured ? "captured into a graph" : "enqueued eagerly", splits, tiles,
+                     slots);
     }
 }
 
@@ -241,7 +252,7 @@ SUROGATE_FORK_KV_SPLIT_HD bool live(int base_pos, int width, int splits, int blo
 }
 
 /// A CTA's key blocks [lo, hi). `partial`: store the piece for the combine; `idle`: return without work (a piece other
-/// than the last while the history does not split); neither: the unsplit kernel's whole range and output.
+/// than piece 0 while the history does not split); neither: the unsplit kernel's whole range and output.
 struct Piece {
     int lo;
     int hi;
@@ -256,7 +267,8 @@ SUROGATE_FORK_KV_SPLIT_HD Piece piece_of(const Args& args, int split, int base_p
         return {n_block_min, n_block_max, false, false};
     } else {
         if (!live(base_pos, width, args.splits, block_keys)) {
-            return {n_block_min, n_block_max, false, split != args.splits - 1};
+            // piece 0 works: its CTAs come first in the hardware's dispatch order (ledger T142 review)
+            return {n_block_min, n_block_max, false, split != 0};
         }
         const int history = base_pos / block_keys - n_block_min;
         const int lo = n_block_min + static_cast<int>(static_cast<long long>(history) * split / args.splits);

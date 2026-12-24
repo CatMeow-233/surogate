@@ -769,6 +769,7 @@ excluded = [
     "T127（有界 top-128 采样）与 T128（不截断的整词表一行拆给几个 CTA）：逐位相同，但只作用于温度 > 0 的宽采样行与不截断的行；这里的客户端是贪心的，开着只多几次 launch",
     "T144（GDN 融合 prefill 按 value 行分成两条）：逐位相同，但只作用于融合路线；5090 上默认走 staged 路线，SUROGATE_SERVE_GDN_PREFILL=fused 与 staged 结果不同，不放进 profile，所以开关在这一行没有作用；单独测在 T144-*",
     "T141（FP8 块缩放 GEMM 的 stream-K）：结果不同类（被切开的 tile 的 FP32 和分段相加，BF16 多数差一个 ulp，抵消的输出可差很多 ulp，在 FP32 重新结合的上界之内），不放进逐位相同的一行；只作用于 sm_12x 上块缩放 FP8 权重的 512 token 以上 prompt 轮；单独测在 T141-*",
+    "T142（短 prompt chunk 的长 KV 历史拆到多个 CTA）：结果不同类（拆开时 FP32 的和分段形成再合并，e4m3 P·V 按每段的最大值舍入），不放进逐位相同的一行；只作用于 e4m3 KV 缓存上 e4m3 Q·Kᵀ 路线的稠密 prompt 注意力；单独测在 T142-*",
     "T136（decode 图 executable 的 LRU）：只作用于没有草稿头的引擎，这一行是 MTP",
 ]
 priority = 1
@@ -806,6 +807,7 @@ excluded = [
     "T127（有界 top-128 采样）与 T128（不截断的整词表一行拆给几个 CTA）：逐位相同，但只作用于温度 > 0 的宽采样行与不截断的行；这里的客户端是贪心的，开着只多几次 launch",
     "T144（GDN 融合 prefill 按 value 行分成两条）：逐位相同，但只作用于融合路线；5090 上默认走 staged 路线，SUROGATE_SERVE_GDN_PREFILL=fused 与 staged 结果不同，不放进 profile，所以开关在这一行没有作用；单独测在 T144-*",
     "T141（FP8 块缩放 GEMM 的 stream-K）：结果不同类（被切开的 tile 的 FP32 和分段相加，BF16 多数差一个 ulp，抵消的输出可差很多 ulp，在 FP32 重新结合的上界之内），不放进逐位相同的一行；只作用于 sm_12x 上块缩放 FP8 权重的 512 token 以上 prompt 轮；单独测在 T141-*",
+    "T142（短 prompt chunk 的长 KV 历史拆到多个 CTA）：结果不同类（拆开时 FP32 的和分段形成再合并，e4m3 P·V 按每段的最大值舍入），不放进逐位相同的一行；只作用于 e4m3 KV 缓存上 e4m3 Q·Kᵀ 路线的稠密 prompt 注意力；单独测在 T142-*",
     "T136（decode 图 executable 的 LRU）：只作用于没有草稿头的引擎，这一行是 MTP",
 ]
 priority = 2
@@ -845,6 +847,7 @@ excluded = [
     "T127（有界 top-128 采样）与 T128（不截断的整词表一行拆给几个 CTA）：逐位相同，但只作用于温度 > 0 的宽采样行与不截断的行；这里的客户端是贪心的，开着只多几次 launch",
     "T144（GDN 融合 prefill 按 value 行分成两条）：逐位相同，但只作用于融合路线；5090 上默认走 staged 路线，SUROGATE_SERVE_GDN_PREFILL=fused 与 staged 结果不同，不放进 profile，所以开关在这一行没有作用；单独测在 T144-*",
     "T141（FP8 块缩放 GEMM 的 stream-K）：结果不同类（被切开的 tile 的 FP32 和分段相加，BF16 多数差一个 ulp，抵消的输出可差很多 ulp，在 FP32 重新结合的上界之内），不放进逐位相同的一行；只作用于 sm_12x 上块缩放 FP8 权重的 512 token 以上 prompt 轮；单独测在 T141-*",
+    "T142（短 prompt chunk 的长 KV 历史拆到多个 CTA）：结果不同类（拆开时 FP32 的和分段形成再合并，e4m3 P·V 按每段的最大值舍入），不放进逐位相同的一行；只作用于 e4m3 KV 缓存上 e4m3 Q·Kᵀ 路线的稠密 prompt 注意力；单独测在 T142-*",
     "T136（decode 图 executable 的 LRU）：只作用于没有草稿头的引擎，这一行是 MTP",
 ]
 priority = 3
@@ -881,6 +884,7 @@ excluded = [
     "T125、T126（容差类：同一轮结束的 prompt 一起采样、混合轮的 prompt 窗口）：32 个用户时会起作用（prompt 的切块、首个 token 的 head 计算），但不改变启动时的显存规划；不是逐位相同，不放进这一行",
     "T144（GDN 融合 prefill 按 value 行分成两条）：逐位相同，但只作用于融合路线；5090 上默认走 staged 路线，SUROGATE_SERVE_GDN_PREFILL=fused 与 staged 结果不同，不放进 profile，所以开关在这一行没有作用；单独测在 T144-*",
     "T141（FP8 块缩放 GEMM 的 stream-K）：结果不同类（被切开的 tile 的 FP32 和分段相加，BF16 多数差一个 ulp，抵消的输出可差很多 ulp，在 FP32 重新结合的上界之内），不放进逐位相同的一行；只作用于 sm_12x 上块缩放 FP8 权重的 512 token 以上 prompt 轮；单独测在 T141-*",
+    "T142（短 prompt chunk 的长 KV 历史拆到多个 CTA）：结果不同类（拆开时 FP32 的和分段形成再合并，e4m3 P·V 按每段的最大值舍入），不放进逐位相同的一行；只作用于 e4m3 KV 缓存上 e4m3 Q·Kᵀ 路线的稠密 prompt 注意力；单独测在 T142-*",
     "T136（decode 图 executable 的 LRU）：输出逐位相同，但未命中把实例化与上传放进轮里，时间代价没有量过，先单独测在 T136-k32-s27b 与 T136-misses-s27b",
 ]
 priority = 4
@@ -3637,6 +3641,7 @@ excluded = [
     "T127（有界 top-128 采样）与 T128（不截断的整词表一行拆给几个 CTA）：逐位相同，但只作用于温度 > 0 的宽采样行与不截断的行；这里的客户端是贪心的，开着只多几次 launch",
     "T144（GDN 融合 prefill 按 value 行分成两条）：逐位相同，但只作用于融合路线；5090 上默认走 staged 路线，SUROGATE_SERVE_GDN_PREFILL=fused 与 staged 结果不同，不放进 profile，所以开关在这一行没有作用；单独测在 T144-*",
     "T141（FP8 块缩放 GEMM 的 stream-K）：结果不同类（被切开的 tile 的 FP32 和分段相加，BF16 多数差一个 ulp，抵消的输出可差很多 ulp，在 FP32 重新结合的上界之内），不放进逐位相同的一行；只作用于 sm_12x 上块缩放 FP8 权重的 512 token 以上 prompt 轮；单独测在 T141-*",
+    "T142（短 prompt chunk 的长 KV 历史拆到多个 CTA）：结果不同类（拆开时 FP32 的和分段形成再合并，e4m3 P·V 按每段的最大值舍入），不放进逐位相同的一行；只作用于 e4m3 KV 缓存上 e4m3 Q·Kᵀ 路线的稠密 prompt 注意力；单独测在 T142-*",
     "T136（decode 图 executable 的 LRU）：1 个 lane 时批容量是 1，K 不小于它，开关不起作用",
 ]
 priority = 8
@@ -5735,14 +5740,14 @@ class = "different"
 needs = ["csrc/build-serve/serve_tests/sinfer_prompt_kv_split_test"]
 checks = [{ name = "ctest-t142", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_prompt_kv_split_test$", "--output-on-failure"], expect = '100% tests passed', reject = 'No tests were found|\*\*\*Skipped|The following tests did not run' }]
 b = { env = { SUROGATE_FORK_SERVE_GQA_PROMPT_KV_SPLIT = "1" } }
-b_expect = ['gqa prompt KV split \(ledger T142\): on \(wave rule\)', 'gqa prompt KV split \(ledger T142\): first split grid launched']
+b_expect = ['gqa prompt KV split \(ledger T142\): on \(wave rule\)', 'gqa prompt KV split \(ledger T142\): first split grid (enqueued eagerly|captured into a graph)']
 b_reject = ['gqa prompt KV split \(ledger T142\): an eligible launch runs unsplit']
 compare = false
 primary = "wall_s"
 reads = ["wall_s"]
 refute = [{ metric = "wall_s", verdict = "worse" }]
-pass = "ctest 通过（设备规则不拆的历史与上游逐位相同；拆开的历史对 float64 的最大误差不超过上游的 1.5 倍加 4e-3、RMS 不超过 1.1 倍加 1e-3；split_calls 与按本卡 SM 数和波数规则算出的 expected 相同（取的形状 eager 与捕获各拆一次、不取的为 0），declines 为 0；短历史捕获、长历史回放的图与 eager 逐位相同）；BENCH 行里 8B history=32768 width=512 的 on_us 比 off_us 至少少 10%，9B 同一行至少少 15%（估计，不是测量）；history=1000、history=2048 与 width=4096 的行不变慢超过 2%。"
-refute_text = "拆开的行 on_us 不少于 off_us（部分结果的读写或合并吃掉了收益，或一个 SM 上两个 CTA 并不比一个快），或不拆的行慢了 2% 以上（两个近乎空的启动比估计贵）：开关保持关闭。ctest 不通过（误差超界、split_calls 与 expected 不同或 declines 不为 0、回放与 eager 不同、短历史的位与上游不同）：实现有缺陷，不能用；stderr 的 `an eligible launch runs unsplit: …` 一行说明是哪一步拒绝了拆分。"
+pass = "ctest 通过（设备规则不拆的历史与上游逐位相同，只有第 0 段干活；应拆的历史与上游的位不同（设备真的拆了），对 float64 的最大误差不超过上游的 1.5 倍加 4e-3、RMS 不超过 1.1 倍加 1e-3；split_calls 与按本卡 SM 数和波数规则算出的 expected 相同（取的形状 eager 与捕获各拆一次、不取的为 0），declines 为 0；短历史捕获、长历史回放的图与 eager 逐位相同）；BENCH 行里 8B history=32768 width=512 的 on_us 比 off_us 至少少 10%，9B 同一行至少少 15%（估计，不是测量）；history=1000、history=2048 与 width=4096 的行不变慢超过 2%。"
+refute_text = "拆开的行 on_us 不少于 off_us（部分结果的读写或合并吃掉了收益，或一个 SM 上两个 CTA 并不比一个快），或不拆的行慢了 2% 以上（两个近乎空的启动比估计贵）：开关保持关闭。ctest 不通过（误差超界、应拆的历史与上游逐位相同、split_calls 与 expected 不同或 declines 不为 0、回放与 eager 不同、短历史的位与上游不同）：实现有缺陷，不能用；stderr 的 `an eligible launch runs unsplit: …` 一行说明是哪一步拒绝了拆分。"
 reads_text = "stdout 的 BENCH 行（每个例子一行 off_us 与 on_us，同一个进程、同一个开关值里用测试钩子切换）：人工比较；wall_s 只是整个测试的墙钟。"
 priority = 3
 est_s = 300
@@ -5759,16 +5764,40 @@ id_format = "T142-warm-{m}"
 model = "{m}"
 args = ["--kv-cache-dtype", "fp8"]
 b = { env = { SUROGATE_FORK_SERVE_GQA_PROMPT_KV_SPLIT = "1" } }
-b_expect = ['gqa prompt KV split \(ledger T142\): on \(wave rule\)', 'gqa prompt KV split \(ledger T142\): first split grid launched']
+b_expect = ['gqa prompt KV split \(ledger T142\): on \(wave rule\)', 'gqa prompt KV split \(ledger T142\): first split grid (enqueued eagerly|captured into a graph)']
 b_reject = ['gqa prompt KV split \(ledger T142\): an eligible launch runs unsplit']
 primary = "warm_ttft_p50_s"
 reads = ["warm_ttft_p50_s", "warm_cache_misses", "peak_mib"]
 expect = [{ metric = "warm_ttft_p50_s", verdict = "better" }]
 refute = [{ metric = "warm_ttft_p50_s", verdict = "worse" }, { metric = "warm_cache_misses", verdict = "worse" }]
 pass = "warm-turn TTFT p50 低于 A；重新 prefill 次数不变（开关不改缓存）；显存最多多 64 MiB（每个 stream 一块工作区）。估计（不是测量）：8B 32K 历史上 512 个新 token 少 4–8 ms，9B 少 1.5–3.5 ms；这个负载的历史在 8K–24K，收益按比例更小。"
-refute_text = "warm-turn TTFT 不变或变差：短 chunk 的注意力不是 warm turn 的瓶颈，或拆分的额外读写太贵，开关保持关闭。B 侧日志必须有 `first split grid launched` 一行（只有 `on (wave rule)` 不够：开关打开但从没拆过的运行证明不了什么），且没有 `an eligible launch runs unsplit` 一行（工作区、驻留数或属性调用让一部分启动退回上游），KV 是 e4m3（e4m3 Q·Kᵀ 路线），否则这次比较不算数。"
+refute_text = "warm-turn TTFT 不变或变差：短 chunk 的注意力不是 warm turn 的瓶颈，或拆分的额外读写太贵，开关保持关闭。B 侧日志必须有 `first split grid` 一行（只有 `on (wave rule)` 不够：主机从没选过拆分的运行证明不了什么；这一行也只说明主机发出或捕获了拆分网格，服务端启动时的 warm-up 与历史为 0 的预捕获就会打印它，warm 回放在设备上拆没拆看不到，设备会拆由 T142-attn 的 ctest 证明），且没有 `an eligible launch runs unsplit` 一行（工作区、驻留数或属性调用让一部分启动退回上游），KV 是 e4m3（e4m3 Q·Kᵀ 路线），否则这次比较不算数。"
 priority = 4
 est_s = 1500
+
+[[experiment]]
+id = "T142-cold-{m}"
+topic = "T142"
+title = "prompt 注意力的 KV 拆分：512 token 冷 prompt 的 TTFT 不变差（规则也拆冷 chunk，设备不拆，空闲 CTA 与合并启动的代价），e4m3 KV"
+source = "fork/docs/performance.md#短-prompt-chunk-的长-kv-历史拆到多个-ctaledger-t142"
+workload = "serve-board"
+model = "{m}"
+class = "different"
+matrix = { m = ["q8b-fp8", "q35-9b-nvfp4"] }
+id_format = "T142-cold-{m}"
+vars = { users = "1", lanes = "8", prompt = "512", output = "16" }
+args = ["--kv-cache-dtype", "fp8"]
+b = { env = { SUROGATE_FORK_SERVE_GQA_PROMPT_KV_SPLIT = "1" } }
+b_expect = ['gqa prompt KV split \(ledger T142\): on \(wave rule\)', 'gqa prompt KV split \(ledger T142\): first split grid (enqueued eagerly|captured into a graph)']
+b_reject = ['gqa prompt KV split \(ledger T142\): an eligible launch runs unsplit']
+primary = "ttft_p50_ms"
+reads = ["ttft_p50_ms", "ttft_p99_ms", "decode_tok_s", "peak_mib"]
+expect = [{ metric = "ttft_p50_ms", verdict = "undecided", min_ratio = 0.0 }]
+refute = [{ metric = "ttft_p50_ms", verdict = "worse" }]
+pass = "TTFT p50 与 A 在噪声之内相同：没有前缀复用（serve-board 用 --no-prefix-reuse），历史为 0，设备不拆，第 0 段走上游的整个范围、输出与上游逐位相同；多出的只是每个注意力层 4 个（8B，512 宽 5 段）只读 positions[0] 就返回的段与一次 width × 头数个 CTA 立即返回的合并启动。显存最多多 64 MiB。"
+refute_text = "TTFT p50 在噪声之外高于 A：空闲 CTA 与合并启动比估计贵，规则不该在设备多半不拆的短 chunk 上选拆分；开关保持关闭，或把规则改成只在图桶之外、或只在 warm 负载上打开。B 侧日志必须有 `first split grid` 一行（512 宽的桶被规则拆开），否则这次比较测的不是代价。"
+priority = 4
+est_s = 420
 
 # T134：可训练 LM 头的权重梯度也在前向里算（全参 SFT，examples/training/full-finetune.yaml，GA=4，整步捕获） ---
 

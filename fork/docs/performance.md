@@ -3673,7 +3673,7 @@ done
 
 ## 短 prompt chunk 的长 KV 历史拆到多个 CTA（ledger T142）
 
-ledger T142，开关 `SUROGATE_FORK_SERVE_GQA_PROMPT_KV_SPLIT`：不设、空或 `0` 是上游；`1` 按下面的波数规则决定拆几段；`2` 到 `8` 固定拆成这么多段（给卡上的 A/B 用）；其他值在服务引擎构造时（`engine.cpp`，加载权重之前）抛出 `std::invalid_argument`，消息里有变量名，不论 KV 缓存类型与走哪条 prompt 路线；引擎之外（op 测试）在第一次走 e4m3 Q·Kᵀ 路线的稠密 prompt 启动时抛出（每个进程读一次）。stderr 上每种各一行、每个进程最多一次：开关打开时 `gqa prompt KV split (ledger T142): on (...)`；第一次真的启动拆分网格时 `... first split grid launched (N pieces, T tiles on S slots)`；符合条件的启动因为形状以外的原因退回上游时（capture 时这个 stream 还没有工作区、stream 数已满、64 MiB 工作区分配失败、设属性失败、驻留数不同）`... an eligible launch runs unsplit: <原因>`。只有 `on` 一行不说明拆过。5090 极限研究的工作包 P16，想法 S3i-A1，按审查者的修正（段数比计划少）。
+ledger T142，开关 `SUROGATE_FORK_SERVE_GQA_PROMPT_KV_SPLIT`：不设、空或 `0` 是上游；`1` 按下面的波数规则决定拆几段；`2` 到 `8` 固定拆成这么多段（给卡上的 A/B 用）；其他值在服务引擎构造时（`engine.cpp`，加载权重之前）抛出 `std::invalid_argument`，消息里有变量名，不论 KV 缓存类型与走哪条 prompt 路线；引擎之外（op 测试）在第一次走 e4m3 Q·Kᵀ 路线的稠密 prompt 启动时抛出（每个进程读一次）。stderr 上每种各一行、每个进程最多一次：开关打开时 `gqa prompt KV split (ledger T142): on (...)`；第一次 eager 发出拆分网格时 `... first split grid enqueued eagerly (N pieces, T tiles on S slots; ...)`，第一次把拆分网格捕获进图时 `... first split grid captured into a graph (...)`（各一次）；符合条件的启动因为形状以外的原因退回上游时（capture 时这个 stream 还没有工作区、stream 数已满、64 MiB 工作区分配失败、设属性失败、驻留数不同）`... an eligible launch runs unsplit: <原因>`。只有 `on` 一行不说明拆过；`first split grid` 一行也只说明主机选了拆分网格，不说明设备真的拆了：设备按每次启动或回放的历史决定（见下），服务端在启动时（warm-up 与历史为 0 的 prefill 图预捕获）就会打印这一行。设备真的拆了，由 GPU 测试证明（应拆的历史上输出与上游的位不同）。5090 极限研究的工作包 P16，想法 S3i-A1，按审查者的修正（段数比计划少）。
 
 ### 做什么，为什么
 
@@ -3689,8 +3689,8 @@ ledger T142，开关 `SUROGATE_FORK_SERVE_GQA_PROMPT_KV_SPLIT`：不设、空或
 开关打开时，这样的启动改在 (tile, 头, 段) 的网格上跑：第 z 段走历史 key 块的第 z 份（最后一段还包括 chunk 自己的因果块），把未归一化的 FP32 输出行、行最大值与行和写进工作区；之后一个合并 kernel 用 log-sum-exp 的重缩放把各段合起来写 BF16 输出。
 
 - 切法：历史中所有 query 都能看到的块 [0, base / 32) 均分成若干段（差不超过一块），最后一段再加上到 tile 最后一个 key 为止的块。所以每一段都以 tile 里每一行都可见的块开头，行最大值在第一块之后就是有限值，与不拆时相同。
-- 主机端（每次启动，只看形状；CUDA graph 下主机不知道历史长度，所以这部分每个图桶固定）：比较不拆时的波数与拆成 s 段时的 ⌈tiles × s / slots⌉ / s，取最小的 s（2 到 8，相同时取小的），而且要不超过一段时间的 0.9 倍、工作区不超过 64 MiB。8B 512 token 得 5 段（模型 0.8，理想 0.753），1024 token 得 3 段；冷 prompt 的大 chunk（2048、4096）保持一段。
-- 设备端（每次启动或图回放，看 `positions[0]`）：历史至少 max(4096, 4 × width) 个 key、每段至少一块才真的拆。不满足时最后一段走上游的整个范围、自己写输出（与上游逐位相同），其他段与合并 kernel 立即返回：图桶里装进冷 chunk 或短历史时，只多两个几乎空的启动，没有部分结果的读写。
+- 主机端（每次启动，只看形状；CUDA graph 下主机不知道历史长度，所以这部分每个图桶固定）：比较不拆时的波数与拆成 s 段时的 ⌈tiles × s / slots⌉ / s，取最小的 s（2 到 8，相同时取小的），而且要不超过一段时间的 0.9 倍、工作区不超过 64 MiB。8B 512 token 得 5 段（模型 0.8，理想 0.753），1024 token 得 3 段。这条规则不看历史：8B 的 128–512 宽拆成 5–7 段，768–1024 宽 3–5 段，1408–1664 宽 2 段；9B 一直拆到 1920 宽。只有 2048 与 4096 宽的 chunk 因为 64 MiB 工作区保持一段。
+- 设备端（每次启动或图回放，看 `positions[0]`）：历史至少 max(4096, 4 × width) 个 key、每段至少一块才真的拆。不满足时第 0 段走上游的整个范围、自己写输出（与上游逐位相同），其他段与合并 kernel 立即返回。用第 0 段而不是最后一段：硬件大致按 blockIdx 的顺序（x、y、z）分发 CTA，干活的 CTA 先拿到位置，空闲的只填剩下的位置。这不是免费的：约 1.7K token 以内的冷 chunk 或短历史 chunk 每个注意力层多出 (段数 − 1) × tiles 个只读 `positions[0]` 就返回的 CTA（8B 384 宽：6 × 192 = 1152 个，每个占 49 KB 共享内存）和 width × 头数个同样立即返回的合并 CTA（8B 384 宽 12,288 个），没有部分结果的读写。
 
 不拆的情况：QSA 选择（Sparse）、滑动窗口、图像块、512 宽的头（它们的 z 维是输出列拆分）、int8 缓存、e4m3 缓存上的 bf16 Q·Kᵀ 路线与 bf16 缓存（这些 kernel 没有拆分的实例化；e4m3 缓存的服务端默认是 e4m3 Q·Kᵀ，`SUROGATE_SERVE_PROMPT_ATTENTION_FP8_QK`）。拆分实例化的每 SM 驻留 CTA 数与不拆的不同时也不拆（波数规则假设两者相同）。
 
@@ -3706,7 +3706,7 @@ graph capture：每个 stream 在 capture 之外第一次走到这个启动时�
 
 ### 时间（估计，未在 RTX 5090 上测量）
 
-波数模型加上部分结果的读写：8B warm 32K、512 个新 token，注意力约 9.8 TFLOP，现在 29–47 ms；5 段让它按模型少约 20%，扣掉每层约 85 MB 的部分结果读写与 36 次合并启动，约少 4–8 ms（warm TTFT 47–74 ms 中）。9B 少 1.5–3.5 ms（28–40 ms 中）；这取决于一个 SM 上两个 CTA 比一个快多少，没有测过。冷 prompt 不变（规则保持一段）。都是估计，待 RTX 5090 实测。
+波数模型加上部分结果的读写：8B warm 32K、512 个新 token，注意力约 9.8 TFLOP，现在 29–47 ms；5 段让它按模型少约 20%，扣掉每层约 85 MB 的部分结果读写与 36 次合并启动，约少 4–8 ms（warm TTFT 47–74 ms 中）。9B 少 1.5–3.5 ms（28–40 ms 中）；这取决于一个 SM 上两个 CTA 比一个快多少，没有测过。冷 prompt 不是不变：约 1.7K token 以内的 chunk 也用拆分网格（见上），每个注意力层多出空闲 CTA 与一次立即返回的合并启动；审查者的粗估是改成第 0 段干活之前每层约 10 µs，8B 300 token 的冷 prompt 36 层约 0.4 ms；改成第 0 段之后空闲 CTA 不再排在干活的前面，剩下的主要是合并启动，没有估过。卡上由 `T142-cold-*`（512 token 冷 prompt 的 TTFT）判断。都是估计，待 RTX 5090 实测。
 
 ### 没有做的部分
 
@@ -3720,7 +3720,7 @@ graph capture：每个 stream 在 capture 之外第一次走到这个启动时�
 
 ### 本机检查
 
-- `fork/patches/tests/native/test_prompt_kv_split.py`：主机编译 `fork/native/tests/host/prompt_kv_split_check.cpp`（开关与环境变量、退回与第一次拆分的日志行各只打印一次且按原因计数、波数规则对 8B 与 9B 形状的固定答案、切段的覆盖、按 kernel 顺序的 FP32 模拟对 float64，含因果对角 tile 与补齐行）；kernel、launcher 与引擎构造函数的挂接点；GPU 测试的构建条目与它的计数检查（与按本卡算出的 expected 比，不是只读计数）；ledger、本节与卡上条目。
+- `fork/patches/tests/native/test_prompt_kv_split.py`：主机编译 `fork/native/tests/host/prompt_kv_split_check.cpp`（开关与环境变量、退回与第一次拆分的日志行各只打印一次（拆分行分 eager 与捕获）且按原因计数、不拆的历史只有第 0 段干活、波数规则对 8B 与 9B 形状的固定答案、切段的覆盖、按 kernel 顺序的 FP32 模拟对 float64，含因果对角 tile 与补齐行）；kernel、launcher 与引擎构造函数的挂接点；GPU 测试的构建条目与它的计数检查（与按本卡算出的 expected 比，不是只读计数）；ledger、本节与卡上条目。
 - sm_120a 编译（nvcc 13.5，`gqa_attention_prefill.cu` 的真实编译命令，`cuobjdump`）：开关关闭时走的全部 1138 个函数（801 个 prompt kernel 实例化和这个文件里的其他 kernel）的 SASS 与改动前的构建逐条相同。第一版把 `n_block_min`/`n_block_max` 直接从 `fork_piece` 读出，63 个 QSA gather 实例化的 SASS 因此变了（指令数相同，选择不同）；改成 `KvSplit ? fork_piece.lo : n_block_min_all` 这样的三元式之后完全相同。新增 114 个拆分实例化：128 宽 182–194 个寄存器，256 宽 240–254 个，STACK 0，LOCAL 0（都在每 SM 2 个 CTA 的 256 个寄存器之内，与不拆的实例化相同的驻留数要在卡上由 `try_launch` 的检查确认）；合并 kernel 40–48 个寄存器，STACK 32（权重数组）。这些是编译结果，不是在卡上运行的结果。
 
 ### RTX 5090 上的检查
@@ -3734,10 +3734,10 @@ make serve-test-build
 cd csrc/build-serve && ctest -R '^sinfer_prompt_kv_split_test$' --output-on-failure && cd -
 # kernel 时间：每个例子 20 次 eager，关对开。
 csrc/build-serve/serve_tests/sinfer_prompt_kv_split_test --bench | grep '^BENCH'
-# 端到端：Qwen3-8B-FP8 与 Qwen3.5-9B，32K 共享前缀之后 512 个新 token 的 warm TTFT（card T142-*）。
+# 端到端：Qwen3-8B-FP8 与 Qwen3.5-9B，多轮 agent 负载的 warm TTFT（card T142-warm-*），与 512 token 冷 prompt 的 TTFT（card T142-cold-*）。
 ```
 
-确认：ctest 通过；`--bench` 里 8B `history=32768 width=512` 的 `on_us` 比 `off_us` 至少少 10%，9B 的同一行至少少 15%，`history=1000`、`history=2048` 与 `width=4096` 的行不变慢超过 2%；warm TTFT 下降。否定：拆开的行没有变快（部分结果的读写或合并吃掉了收益，或两个 CTA 共用一个 SM 并不比一个快），或不拆的行明显变慢（两个近乎空的启动比估计贵），开关保持关闭；ctest 不通过（误差超界、统计计数与 expected 不同或 declines 不为 0、回放与 eager 不同、短历史的位与上游不同）则实现有缺陷，不能用，stderr 的 `an eligible launch runs unsplit` 一行说明是哪一步拒绝了拆分。端到端的比较只在 B 侧日志有 `first split grid launched`、没有 `an eligible launch runs unsplit` 时才算数。卡上实验见 `fork/card/experiments.toml` 的 `T142-*`。
+确认：ctest 通过；`--bench` 里 8B `history=32768 width=512` 的 `on_us` 比 `off_us` 至少少 10%，9B 的同一行至少少 15%，`history=1000`、`history=2048` 与 `width=4096` 的行不变慢超过 2%；warm TTFT 下降。否定：拆开的行没有变快（部分结果的读写或合并吃掉了收益，或两个 CTA 共用一个 SM 并不比一个快），或不拆的行明显变慢（两个近乎空的启动比估计贵），开关保持关闭；冷 prompt 的 TTFT 变差（`T142-cold-*`：空闲 CTA 与合并启动比估计贵），开关也保持关闭；ctest 不通过（误差超界、应拆的历史与上游的位完全相同即设备没有拆、统计计数与 expected 不同或 declines 不为 0、回放与 eager 不同、短历史的位与上游不同）则实现有缺陷，不能用，stderr 的 `an eligible launch runs unsplit` 一行说明是哪一步拒绝了拆分。端到端的比较只在 B 侧日志有 `first split grid` 一行、没有 `an eligible launch runs unsplit` 时才算数；那一行只说明主机发出或捕获了拆分网格，不说明 warm 回放在设备上真的拆了（ctest 证明设备会拆，服务端的回放拆没拆看不到）。卡上实验见 `fork/card/experiments.toml` 的 `T142-*`。
 
 ## decode 图的 executable 只留 K 个批大小（ledger T136）
 

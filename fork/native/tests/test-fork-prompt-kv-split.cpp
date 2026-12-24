@@ -9,8 +9,10 @@
 //     on ceil(width / 64) x heads tiles and SM count x 2 slots: one eager and one captured split call where it splits,
 //     none where it does not), so a split that silently declined (workspace, residency, attributes: the declines
 //     census names the reason) fails instead of passing as upstream's bits;
-//   - a history the device rule does not split (below max(4096, 4 x width) keys) gives upstream's bits exactly: the
-//     last piece walks the whole range and writes the output, the other pieces and the combine return;
+//   - a history the device rule does not split (below max(4096, 4 x width) keys) gives upstream's bits exactly: piece
+//     0 walks the whole range and writes the output, the other pieces and the combine return;
+//   - a history it splits differs from upstream's bits somewhere (the device really split: the census only shows that
+//     the host enqueued a split grid);
 //   - a history it splits stays within the bound against attention in float64 over the cache's own keys and values
 //     (sampled rows, the causal diagonal tile and the chunk's last row included): its largest error at most 1.5 x
 //     upstream's plus 4e-3, its RMS error at most 1.1 x upstream's plus 1e-3 (the kernel's e4m3 queries and
@@ -223,13 +225,15 @@ int run_case(const Case& c, int sms, cudaStream_t stream, bool bench) {
             }
         }
     }
-    bool ok_bits = true, ok_bound = true;
+    bool ok_bits = true, ok_bound = true, ok_live = true;
     if (!splits_here || expected == 0) {
         ok_bits = split == upstream;
     } else {
         ok_bound = sp.max <= 1.5 * up.max + 4e-3 && sp.rms() <= 1.1 * up.rms() + 1e-3;
+        // The device split (the pieces summed apart): upstream's bits on every output would mean it ran unsplit.
+        ok_live = split != upstream;
     }
-    failures += !ok_bits + !ok_bound;
+    failures += !ok_bits + !ok_bound + !ok_live;
     std::printf("%s history=%d width=%d pieces=%d (tiles=%lld slots=%lld) split_calls expected=%llu eager=%llu "
                 "captured=%llu declines=%llu device_split=%d bits_equal=%d max_err off=%.3e on=%.3e rms off=%.3e "
                 "on=%.3e replay_equal=%d %s\n",

@@ -100,7 +100,7 @@ std::pair<int, int> residency(Kernel* kernel, int threads, int bytes) {
 }  // namespace detail
 
 /// Merges the pieces of a live split into the output rows below the chunk's valid tokens; returns at once when the
-/// replay's history does not split (the last piece wrote the output then). One CTA of HeadDim / 2 threads a
+/// replay's history does not split (piece 0 wrote the output then). One CTA of HeadDim / 2 threads a
 /// (token, head), two columns a thread.
 template <int HeadDim, typename Metadata>
 __global__ void __launch_bounds__(HeadDim / 2) combine_kernel(Args args, const std::int32_t* __restrict__ positions,
@@ -136,7 +136,8 @@ __global__ void __launch_bounds__(HeadDim / 2) combine_kernel(Args args, const s
 /// workspace, the split kernel's residency differs from `unsplit_kernel`'s (the
 /// wave rule assumes one), or the rule keeps one piece. The caller passes only dense (not QSA) launches. Each decline
 /// other than the switch, the eligibility and the rule is counted and printed once by reason (note_decline); the
-/// first split grid prints kLaunchedFormat.
+/// first split grid enqueued eagerly and the first captured each print kLaunchedFormat (note_launched: the host's
+/// choice, not the device's, which splits only a long enough history).
 template <int HeadDim, int BlockKeys, typename Metadata, typename SplitKernel, typename UnsplitKernel,
           typename... KernelArgs>
 bool try_launch(SplitKernel* split_kernel, UnsplitKernel* unsplit_kernel, dim3 grid, int threads, int bytes,
@@ -186,7 +187,7 @@ bool try_launch(SplitKernel* split_kernel, UnsplitKernel* unsplit_kernel, dim3 g
         <<<dim3(static_cast<unsigned>(width), grid.y), HeadDim / 2, 0, stream>>>(args, positions, metadata, width,
                                                                                  BlockKeys, out);
     split_launches.fetch_add(1, std::memory_order_relaxed);
-    note_launched(splits, tiles, slots);
+    note_launched(detail::capturing(stream), splits, tiles, slots);
     return true;
 }
 
