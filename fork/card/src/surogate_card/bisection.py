@@ -46,6 +46,7 @@ import json
 from dataclasses import replace
 
 from . import catalog as C
+from . import stats as S
 
 STATES = ("not_needed", "waiting", "baseline", "running", "done")
 
@@ -302,6 +303,7 @@ def bisect(sess, row: C.Experiment, run: bool) -> dict:
         reach = sess.exact_reach(row)
         k = len(row.profile_vars)
         level = sess.bisect_alpha(row, k - k // 2, "half", worse)  # the largest half has the loosest level of the tree
+        level = S.look_level(level, sess.plan(), sess.plan()[-1])  # the level of its last look
         if reach is not None and reach > level and not an["failed_runs"] and an["outcome"] != "refuted":
             out.update(
                 state="done",

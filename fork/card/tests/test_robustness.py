@@ -272,7 +272,15 @@ def test_a_noisier_b_side_without_a_mean_change_stays_within_the_stated_rate(tmp
     cat = C.load(path)
     r = SIM.simulate(cat, 10, True, 0.005, 0.0, 600, "normal", seed=11, sigma_b=0.03)
     assert r["sigma_b"] == 0.03
-    assert r["better"] + r["worse"] <= 0.08 / 10, r
+    # The exact chance of a false verdict at each deciding look (quadrature at this ratio of the spreads, 6) adds up
+    # to at most the Bonferroni share of a row; the simulated rate is within three standard errors of that sum.
+    a = r["alpha"]
+    plan = S.plan(2, 3)
+    exact = sum(
+        SIM.false_rate(S.look_level(a, plan, n) * S.k_factor(S.look_level(a, plan, n), n), n, 6.0) for n in (4, 6)
+    )
+    assert exact <= 0.08 / 10
+    assert r["better"] + r["worse"] <= exact + 3 * math.sqrt(exact / 6000), (r, exact)
     text = (ROOT / "fork/docs/card.md").read_text(encoding="utf-8")
     assert "--sigma-b" in text
 
@@ -1497,13 +1505,21 @@ def test_a_series_with_a_crashed_run_after_the_first_look_is_never_a_gain():
 
 
 def test_a_count_row_is_not_bisected_when_no_half_can_reach_its_level():
-    """The KV row: switch 0 lowers the count by exactly 5% on every run. The row is worse, but the exact test of a
-    half can never reach the half's level: before the fix the bisection spent 18 runs and named nothing."""
+    """The KV row: switch 0 lowers the count by exactly 5% on every run. In a session of 20 rows the row is worse,
+    but the exact test of a half can never reach the level of a half's last look: before the fix the bisection spent
+    18 runs and named nothing. In the quick session of 10 rows the last look of a half (most of the row's level,
+    stats.look_level) is reached at 6 runs a side, and the bisection names switch 0."""
 
     def draw(eid, b, env=None):
         return 1000.0 * (0.95 if b and any(n.endswith("_0") for n in (env or {})) else 1.0)
 
     s = _sim_session(10, 2, SIM._Runner(draw), min_noise=0.0)
+    e = s.selected[0]
+    s.correctness(e)
+    s.speed(e)
+    res = B.bisect(s, e, run=True)
+    assert res["culprits"] == [e.profile_vars[0].name] and not res.get("undecidable"), res
+    s = _sim_session(20, 2, SIM._Runner(draw), min_noise=0.0)
     e = s.selected[0]
     s.correctness(e)
     s.speed(e)
@@ -1815,7 +1831,7 @@ def test_a_hanging_run_times_out_after_a_few_normal_runs(tmp_path, monkeypatch):
     for i in range(3, 9):
         s.j.steps[f"speed:fast:{i}:A"] = {"ok": True, "experiment": "fast", "purpose": "speed", "wall_s": 600.0}
     assert s.run_timeout(e, "speed") == 1800.0
-    assert s.run_timeout(e, "capture") == 7200.0  # captures have their own
+    assert s.run_timeout(e, "capture") == 3600.0  # no capture finished: 6 x the other runs' median
     s.budget_s = 100.0
     assert s.run_timeout(e, "speed") <= 100.0 + SS.TIMEOUT_GRACE_S
 
@@ -1892,3 +1908,235 @@ def test_the_page_bounds_a_false_culprit_only_for_nodes_tested_at_the_share():
     assert "点错原因（误判一半更差）的概率不超过 1%" not in text, text
     assert "只用这份 α 检验的那一半误判为更差（点错原因）的概率不超过 1%" in text, text
     assert "共用这一行的那一份" in text and "不超过 5%" in text, text
+
+
+def test_the_last_deciding_look_gets_most_of_the_level_and_finds_more(tmp_path):
+    """The deciding looks of a row share its level unevenly (stats.LOOK_WEIGHTS): their sum is still looks * alpha,
+    and the last look gets the most. Through the real Session (ten quick rows, 1 % noise, a true +2 % gain): an even
+    split found about 31 % of such rows, the 0.2 / 0.8 split about 39 % (here 300 sessions, 3000 rows: the standard
+    error is under 1 point); without effect the false rates stay within their bounds."""
+    plan = S.plan(2, 3)
+    a = 0.004
+    levels = [S.look_level(a, plan, n) for n in (4, 6)]
+    assert abs(sum(levels) - 2 * a) < 1e-15 and levels[1] > 3 * levels[0]
+    assert S.look_level(a, plan, 2) == levels[0] and S.look_level(a, plan, 5) == levels[0]  # screen, between looks
+    for m in range(1, 7):
+        w = S.look_weights(m)
+        assert len(w) == m and abs(sum(w) - 1) < 1e-12 and list(w) == sorted(w)
+    full = S.plan(3, 4)  # 3, 5, 7, 9: three deciding looks
+    assert [round(S.look_level(1.0, full, n) / 3, 12) for n in (5, 7, 9)] == [0.1, 0.2, 0.7]
+    defaults = {"quick_repeats": 2, "looks": 3, "family_alpha": 0.10, "min_noise": 0.01}
+    path = tmp_path / "sim.toml"
+    path.write_text(SIM.catalog_text(10, defaults), encoding="utf-8")
+    cat = C.load(path)
+    r = SIM.simulate(cat, 10, True, 0.01, 0.02, 300, "normal", seed=7)
+    assert r["better"] >= 0.35, r
+    r = SIM.simulate(cat, 10, True, 0.01, 0.0, 300, "normal", seed=7)
+    assert r["better"] <= 0.004 and r["worse"] <= 0.004, r
+
+
+def test_a_hanging_default_costs_one_short_timeout_and_no_repeat(tmp_path, monkeypatch):
+    """The first run of a row has no finished run of its kind. Before, its timeout was the catalog's run_timeout_s
+    (7200 s) and a default (A) that timed out ran once more with the same timeout, then A2 and B ran as well: about
+    4 h for one hanging default step, 8 h for a training row. Now the first run's timeout is FIRST_FACTOR times the
+    other kind's finished runs, or times est_s; a timed-out default is not repeated (the card check follows at once),
+    and after a failed A capture neither A2 nor B runs."""
+    cat_path = catalog(tmp_path)
+    s = SS.Session(
+        C.load(cat_path),
+        X.Context(root=ROOT, out=tmp_path, gpu="", dry_run=False, fake_profile=None, inputs={}),
+        SIM._Journal(tmp_path / "j"),
+    )
+    s.cat.defaults["run_timeout_s"] = 7200
+    e = replace_est(s.cat.experiment("fast"), 200)
+    assert s.run_timeout(e, "capture") == 1200.0  # 6 x est_s, not 7200
+    s.j.steps["capture:fast:A"] = {"ok": True, "experiment": "fast", "purpose": "capture", "wall_s": 300.0}
+    assert s.run_timeout(e, "speed") == 1800.0  # 6 x the captures' median
+    assert s.run_timeout(e, "capture") == 900.0  # 3 x 300 s
+    # a timed-out default is not run again; A2 and B do not run after a failed A capture
+    calls = []
+
+    def run(key, e, side, env):
+        calls.append(key)
+        if key == "capture:ALL-r0:A":
+            return {"ok": False, "values": {}, "timed_out": True, "error": "退出码 -9（超时，20 分钟）"}
+        return {"ok": True, "values": {"m": 1000.0}}
+
+    s = _two_switch_session(tmp_path / "q", run)
+    row = s.selected[0]
+    s.correctness(row)
+    assert calls == ["capture:ALL-r0:A"], calls
+    c = s.correct(row)
+    assert c["status"] == "fail" and c["why"].startswith("A 侧运行失败"), c
+    assert B.trigger(s, row)[0] == "baseline"
+
+
+def replace_est(e, est):
+    from dataclasses import replace
+
+    return replace(e, est_s=est)
+
+
+def test_a_timed_out_default_speed_run_goes_straight_to_the_card_check(tmp_path):
+    calls = []
+
+    def run(key, e, side, env):
+        calls.append(key)
+        if key == "speed:ALL-r0:0:A":
+            return {"ok": False, "values": {}, "timed_out": True, "error": "退出码 -9（超时，15 分钟）"}
+        return {"ok": True, "values": {"m": 1000.0 * (1 + 0.003 * (len(calls) % 3))}}
+
+    s = _two_switch_session(tmp_path, run)
+    s.runner.card_uuid = lambda env: None
+    row = s.selected[0]
+    s.correctness(row)
+    s.speed(row)
+    assert calls.count("speed:ALL-r0:0:A") == 1, calls  # not repeated
+    assert [k for k in calls if k.startswith("health:")] == ["health:ALL-r0:0"], calls  # the card check instead
+    assert not s.j.steps["speed:ALL-r0:0:A"]["ok"]
+
+
+def test_a_full_other_file_system_never_reads_as_a_lost_card(tmp_path):
+    """Another file system fills up halfway through: every run fails with ENOSPC while --out has room. Each step stops
+    the session once (exit code 3, unrecorded); when the same step fails that way again it is recorded and the session
+    goes on. Before, the automatic repeat of the default and the card check failed on the same full disk, so every
+    resume ended "card lost" at the same step and the journal never moved on."""
+    full = {"now": False, "runs": 0}
+
+    def run(key, e, side, env):
+        full["runs"] += 1
+        if full["runs"] >= 3:  # from the first speed run of the default on
+            full["now"] = True
+        if full["now"]:
+            return {"ok": False, "values": {}, "error": "OSError: [Errno 28] No space left on device: '/tmp/x'"}
+        return {"ok": True, "values": {"m": 1000.0 * (1 + 0.004 * (full["runs"] % 3))}}
+
+    j = None
+    states = []
+    for _ in range(12):
+        s = _two_switch_session(tmp_path, run, journal=j)
+        s.machine = lambda: None
+        s.runner.card_uuid = lambda env: None
+        states.append(s.run())
+        j = s.j
+        assert not j.data.get("void"), j.data.get("void")
+        if states[-1] == "done":
+            break
+    assert "card_lost" not in states and states[-1] == "done", states
+    failed = [k for k, r in j.steps.items() if not r.get("ok", True)]
+    assert failed and all(j.steps[k].get("enospc") for k in failed), failed
+
+
+def test_a_run_cut_by_the_time_budget_is_a_budget_stop_and_not_a_failure(tmp_path, monkeypatch):
+    """Near the end of --budget a run's timeout is cut to the time left plus TIMEOUT_GRACE_S. A run stopped by that
+    cut is not the default's or the switch's failure: the step is not recorded, the session ends "budget" (exit 3)
+    and a resume runs it. Before, it was recorded as failed (the default then "failed", the row was not measured
+    again by a plain resume, and the session ended done)."""
+    monkeypatch.setattr(SS, "TIMEOUT_GRACE_S", 1.0)
+    holder = {}
+
+    def run(key, e, side, env):
+        s = holder["s"]
+        if key == "speed:ALL-r0:0:A":
+            t = s.run_timeout(e, "speed")
+            return {
+                "ok": False,
+                "values": {},
+                "timed_out": True,
+                "timeout_s": t,
+                "error": f"退出码 -9（超时，{t:.0f} 秒）",
+            }
+        return {"ok": True, "values": {"m": 1000.0}, "wall_s": 1.0}
+
+    s = _two_switch_session(tmp_path, run, budget_s=3.0)
+    holder["s"] = s
+    s.machine = lambda: None
+    s.runner.card_uuid = lambda env: None
+    s.cat.workloads["w"]["est_s"] = 0.01
+    assert s.run() == "budget"
+    assert "speed:ALL-r0:0:A" not in s.j.steps and s.skipped.get("speed:ALL-r0:0:A") == "超出时间预算"
+    assert not any(k.startswith("health:") for k in s.j.data.get("health", []))
+
+
+def test_no_card_check_starts_once_the_budget_is_spent(tmp_path):
+    """A B run fails with a CUDA error after the time budget ran out. The card check (a run of the default) would get
+    only TIMEOUT_GRACE_S and could read as a lost card: it does not start, the step stays unrecorded and the session
+    ends "budget"."""
+    calls = []
+    holder = {}
+
+    def run(key, e, side, env):
+        calls.append(key)
+        if key == "speed:ALL-r0:1:B":
+            holder["s"].t0 -= 10_000  # the run used up the budget
+            return {"ok": False, "values": {}, "error": "RuntimeError: CUDA error: out of memory"}
+        return {"ok": True, "values": {"m": 1000.0}}
+
+    s = _two_switch_session(tmp_path, run, budget_s=5000.0)
+    holder["s"] = s
+    s.machine = lambda: None
+    s.runner.card_uuid = lambda env: None
+    s.cat.workloads["w"]["est_s"] = 1
+    assert s.run() == "budget"
+    assert not [k for k in calls if k.startswith("health:")], calls
+    assert "speed:ALL-r0:1:B" not in s.j.steps
+    # some budget left, but the card check is cut to it and times out: a budget stop, not a lost card
+    calls.clear()
+
+    def run2(key, e, side, env):
+        calls.append(key)
+        if key == "speed:ALL-r0:1:B":
+            holder["s"].t0 -= 4990  # 10 s of budget left
+            return {"ok": False, "values": {}, "error": "RuntimeError: CUDA error: out of memory"}
+        if key.startswith("health:"):
+            t = holder["s"].run_timeout(e, "speed")
+            return {"ok": False, "values": {}, "timed_out": True, "timeout_s": t, "error": "退出码 -9（超时）"}
+        return {"ok": True, "values": {"m": 1000.0}, "wall_s": 600.0}
+
+    s = _two_switch_session(tmp_path / "2", run2, budget_s=5000.0)
+    holder["s"] = s
+    s.machine = lambda: None
+    s.runner.card_uuid = lambda env: None
+    s.cat.workloads["w"]["est_s"] = 1
+    assert s.run() == "budget"
+    assert [k for k in calls if k.startswith("health:")] == ["health:ALL-r0:0"], calls
+    assert "speed:ALL-r0:1:B" not in s.j.steps and not s.j.data.get("void")
+
+
+def test_bisections_of_bad_rows_run_before_those_of_rows_only_not_better(tmp_path):
+    """Three two-switch rows, 0.5 % noise: ALL-r1's first switch makes it 15 % slower, the others do nothing. The
+    bisection of the worse row runs first (it is the one that can find something); the undecided rows follow in
+    priority order. Before, bisections ran in catalog order, so undecided rows could use the budget first."""
+    import random
+
+    defaults = {"quick_repeats": 2, "looks": 3, "family_alpha": 0.10, "min_noise": 0.01, "bisect_share": 0.2}
+    path = tmp_path / "sim.toml"
+    path.write_text(SIM.catalog_text(3, defaults), encoding="utf-8")
+    cat = SIM.all_on_catalog(C.load(path), 2)
+    rnd = random.Random(2)
+    order = []
+
+    class Rn(SIM._Runner):
+        def run(self, key, e, side, side_name, purpose, extra_env=None, timeout=None, profile=None):
+            env = dict(side.env) if side is not None else {}
+            if e.id.startswith("bisect-"):
+                row = e.id.split("-")[2]
+                if row not in order:
+                    order.append(row)
+            slow = 0.85 if side_name == "B" and "SIM_r1_0" in env else 1.0
+            m = 1000 * slow * (1 + 0.005 * rnd.gauss(0, 1))
+            return {"ok": True, "side": side_name, "purpose": purpose, "dir": "", "values": {"m": m}}
+
+    ctx = X.Context(root=SIM.HERE, out=tmp_path, gpu="", dry_run=False, fake_profile=None, inputs={})
+    s = SS.Session(cat, ctx, SIM._Journal(tmp_path / "j"), quick=True)
+    s.runner = Rn(None)
+    s.machine = lambda: None
+    s.run()
+    assert order and order[0] == "r1", order
+    assert [e.id for e in s.bisect_order()][0] == "ALL-r1"
+
+
+def test_repeats_below_two_are_refused(tmp_path, capsys):
+    with pytest.raises(SystemExit) as ex:
+        cli.main(["--root", str(ROOT), "run", "--quick", "--dry-run", "--repeats", "1", "--out", str(tmp_path / "o")])
+    assert ex.value.code == 2 and "--repeats 至少是 2" in capsys.readouterr().err

@@ -607,6 +607,8 @@ def main(argv=None) -> int:
         return 2
     if args.cmd in ("run", "list", "report") and args.dry_run is False and getattr(args, "fake_profile", None):
         p.error("--fake-profile needs --dry-run")
+    if getattr(args, "repeats", None) is not None and args.repeats < 2:
+        p.error("--repeats 至少是 2：每侧 1 次时 t 检验没有自由度，计划的第一轮判不出任何一行")
     try:
         return {"run": cmd_run, "list": cmd_list, "report": cmd_report, "check": cmd_check}[args.cmd](args)
     except C.CatalogError as err:

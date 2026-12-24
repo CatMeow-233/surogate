@@ -841,6 +841,18 @@ def _alpha_text(res: dict | None) -> str:
     return f"{fam:g} / ({rows} 行 × {looks} 次判定) = {a:.2g}"
 
 
+def _shares_text(res: dict | None) -> str:
+    """How the deciding looks share a row's level (stats.look_level), in words."""
+    from .. import stats as S
+
+    looks = (res or {}).get("deciding_looks")
+    if not isinstance(looks, int) or looks < 2:
+        return ""
+    w = S.look_weights(looks)
+    parts = "、".join(f"{x:.0%}" for x in w)
+    return f"判定的 {looks} 轮不平分一行的 α（{looks} × α）：从前到后各占 {parts}，大部分留给最后一轮；"
+
+
 def _rate_text(res: dict | None) -> str:
     """The false-verdict rates the levels promise (stats.py), in words."""
     r = res or {}
@@ -874,6 +886,7 @@ def rules(res: dict | None = None) -> str:
         f"α = {esc(_alpha_text(res))}：{esc(_rate_text(res))}"
         "（fork/docs/card.md 的“怎么判定”有模拟的误判率）。未定而变化超出噪声底的行再加 A B B A 再判，最多三轮；"
         "每侧少于 4 次的那一轮（快速会话的 2 次、完整会话的 3 次）只决定是否加测，不判定，也不占 α；"
+        f"{esc(_shares_text(res))}"
         "没测完的一轮（会话在一轮中间停下）不计入，续跑时补齐再判。"
         "变化在噪声底以内的行不加测。少于规定次数的一串（中途失败或被中断）一律是“未定”。噪声内的、检验分不出的差异都不算收益。</p>"
         "<p>正确性先于速度：输出比较没有通过的开关不测速度。“逐位相同”的开关才可能进入 best.env；"
@@ -899,6 +912,7 @@ def quick_rules(res: dict) -> str:
         f"α = {esc(_alpha_text(res))}：{esc(_rate_text(res))}"
         "（fork/docs/card.md 的“怎么判定”有模拟的误判率）。未定而变化超出噪声底的行再加 A B B A 再判，最多三轮；"
         "每侧少于 4 次的那一轮（快速会话的 2 次、完整会话的 3 次）只决定是否加测，不判定，也不占 α；"
+        f"{esc(_shares_text(res))}"
         "没测完的一轮（会话在一轮中间停下）不计入，续跑时补齐再判。"
         "变化在噪声底以内的行不加测。少于规定次数的一串（中途失败或被中断）一律是“未定”。噪声内的、检验分不出的差异都不算收益。</p>"
         "<p>正确性先于速度：B 的输出与 A 不逐位相同的行不测速度。没有合并运行，best.env 不导出任何开关；"

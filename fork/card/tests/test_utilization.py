@@ -558,8 +558,9 @@ def test_quick_session_with_profile_and_resume(tmp_path):
     # the speed analysis did not take the profile runs
     exp = next(x for x in res["experiments"] if x["id"] == "ALL-kv-q8b-w8")
     # (its KV capacity is a count without spread, judged by the exact test, stats.separation_p: alone in its
-    # session the row's level is 0.08 / 2 deciding looks = 0.04, which four runs a side reach, p = 2/70)
-    assert abs(res["alpha"] - 0.04) < 1e-12 and exp["speed"]["runs"] == len(speed) == 8
+    # session the row's level is 0.08 / 2 deciding looks = 0.04 a look on average; the look at four runs a side gets
+    # 20 % of 0.08 = 0.016, which p = 2/70 does not reach, the last look 0.064, which six a side reach, p = 2/924)
+    assert abs(res["alpha"] - 0.04) < 1e-12 and exp["speed"]["runs"] == len(speed) == 12
 
 
 def test_counters_base_is_the_sampler_of_before(tmp_path):

@@ -20,7 +20,8 @@ Rules (also written in fork/docs/card.md):
   same way as d. Otherwise: undecided. The session sets alpha so that the chance of a false "better" (or
   "worse") in a session stays below its stated family rate: alpha = family_alpha / (rows * deciding looks)
   (Bonferroni over the rows of the session and over the looks of the sequential plan that decide, see plan() and
-  decision_looks(): a look of fewer than DECIDE_N = 4 runs a side only decides whether to add runs). Two sides
+  decision_looks(): a look of fewer than DECIDE_N = 4 runs a side only decides whether to add runs); the deciding
+  looks of a row share its level unevenly, most of it at the last look (look_level, LOOK_WEIGHTS). Two sides
   without any spread can be tested only for a metric declared deterministic (min_noise = 0 or deterministic = true: counts such as
   the KV capacity), and then by the exact permutation test of complete separation: p = 2 / C(nA + nB, nB), which holds whatever the noise
   (a count that follows free device memory and sometimes moves by a page included), so two runs a side
@@ -288,9 +289,46 @@ def decision_looks(plan_: list[int]) -> list[int]:
 
 
 def test_alpha(family_alpha: float, rows: int, looks: int) -> float:
-    """The two-sided level of one test: Bonferroni over the rows of a session and the deciding looks of the plan
-    (decision_looks)."""
+    """The two-sided level of one test averaged over the deciding looks of the plan (decision_looks): Bonferroni over
+    the rows of a session and those looks. look_level() gives the level of each look: the shares of LOOK_WEIGHTS, so
+    the looks of one row still add up to looks * test_alpha()."""
     return family_alpha / (max(1, rows) * max(1, looks))
+
+
+# The shares of a row's level (looks * test_alpha) that its deciding looks get, first to last (a weighted Bonferroni:
+# they add up to 1). An even split wastes level on the first deciding look: a change that it can decide is mostly a
+# large one that the last look decides as well, while a small change is decided, if at all, at the last look.
+# Simulated through the real code (simulate.py, quick session, 10 rows, plan 2, 4, 6, 1000 sessions a cell; even split
+# -> 0.2 / 0.8): 1 % noise and a true +2 % gain found in 30 % -> 38 % of rows, +3 % 74 % -> 82 %, 2 % noise and +5 %
+# 52 % -> 62 %; a row without effect gets 0.1 (2 % noise: 0.3) more runs, a row with a large gain, now mostly decided
+# at the last look, about 1.2 more. Every look's test keeps its own level (K_TABLE), so the false rate of a row stays
+# at most the sum, looks * test_alpha, however the shares are set. More than three deciding looks: the last gets 0.7,
+# the others share 0.3 in proportion to 1, 2, 3, ...
+LOOK_WEIGHTS: dict[int, tuple[float, ...]] = {1: (1.0,), 2: (0.2, 0.8), 3: (0.1, 0.2, 0.7)}
+
+
+def look_weights(m: int) -> tuple[float, ...]:
+    """The shares of the m deciding looks (LOOK_WEIGHTS), first to last; they add up to 1."""
+    m = max(1, int(m))
+    if m in LOOK_WEIGHTS:
+        return LOOK_WEIGHTS[m]
+    tot = m * (m - 1) / 2
+    return tuple(0.3 * (i + 1) / tot for i in range(m - 1)) + (0.7,)
+
+
+def look_level(alpha: float, plan_: list[int], n: int) -> float:
+    """The two-sided level of the test at n runs a side, for a row (or node) whose average level is alpha
+    (test_alpha, Session.bisect_alpha): alpha * m * the share of that deciding look (look_weights; m deciding looks),
+    so that the looks of the plan add up to m * alpha. n between two looks (a series that stopped at a failed run: it
+    is undecided anyway) gets the level of the last deciding look at or below n, n below the first deciding look
+    (a look that only screens) that of the first."""
+    looks = decision_looks(list(plan_))
+    w = look_weights(len(looks))
+    j = 0
+    for i, x in enumerate(looks):
+        if n >= x:
+            j = i
+    return alpha * len(looks) * w[j]
 
 
 def t_critical(alpha: float, df: float) -> float:
@@ -328,7 +366,7 @@ def wants_more(v: dict, n: int, n_max: int) -> bool:
     t = v.get("t")
     if not finite(t):
         return True
-    alpha = v.get("alpha", DEFAULT_ALPHA)
+    alpha = v.get("alpha_end", v.get("alpha", DEFAULT_ALPHA))  # the level of the last look (look_level)
     rule, level = test_level(alpha, n_max, n_max)
     df = conservative_df(n_max, n_max)
     if rule == "satterthwaite":
@@ -349,13 +387,16 @@ def verdict(
     pool_a: list[float] | None = None,
     failed: int = 0,
     n_max: int | None = None,
+    alpha_end: float | None = None,
 ) -> dict:
     """min_n: samples each side needs before better or worse can be said (the session passes its repeats).
 
     exact: the metric is deterministic (deterministic()): two sides without spread get the exact permutation
     test (welch()), with pool_a (A/A samples of the same baseline) as further A samples.
 
-    alpha: the two-sided level of the test (the session's test_alpha()); DEFAULT_ALPHA when None.
+    alpha: the two-sided level of the test at this look (the session's look_level()); DEFAULT_ALPHA when None.
+    alpha_end: the level of the last look of the plan (default alpha): wants_more() projects the series to it, and a
+    deterministic count is unreachable when the exact test cannot reach it.
     With one sample per side nothing can be said, so a series that stopped early (a failed run) must not
     decide anything.
 
@@ -366,8 +407,9 @@ def verdict(
     decide even there is marked unreachable (see the module text).
     """
     alpha = DEFAULT_ALPHA if alpha is None else alpha
+    alpha_end = alpha if alpha_end is None else alpha_end
     sa, sb = summary(a), summary(b)
-    out = {"a": sa, "b": sb, "floor": floor, "alpha": alpha}
+    out = {"a": sa, "b": sb, "floor": floor, "alpha": alpha, "alpha_end": alpha_end}
     if not sa or not sb:
         out.update(verdict="undecided", why="样本不足", short=True)
         return out
@@ -415,13 +457,13 @@ def verdict(
     out["p"] = w["p"]
     if w["df"] is None and n_max is not None and w["p"] > alpha:
         reach = separation_p(n_max + len(clean(pool_a or [])), n_max)
-        if reach > alpha:
+        if reach > alpha_end:
             out.update(
                 verdict="undecided",
                 unreachable=True,
                 why=(
                     f"{good:+.2%} 超出噪声底，但这个计数的精确检验即使测满计划的每侧 {n_max} 次，"
-                    f"p 最小也只有 {reach:.2g}，达不到 ≤ {alpha:.2g}：这一层的检验判不出，不再加测"
+                    f"p 最小也只有 {reach:.2g}，达不到 ≤ {alpha_end:.2g}：这一层的检验判不出，不再加测"
                 ),
             )
             return out

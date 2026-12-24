@@ -96,10 +96,19 @@ def group_key(cat: C.Catalog, e: C.Experiment) -> str:
 
 RUN_PURPOSES = ("capture", "noise", "warmup", "speed")
 
+
+def timed_out(rec: dict) -> bool:
+    """Whether a failed run was stopped by its timeout (a command, or a client of a service)."""
+    return bool(rec.get("timed_out")) or "超时" in str(rec.get("error", ""))
+
+
 # A run's timeout once the experiment has runs of the same kind that finished: TIMEOUT_FACTOR times their median wall
 # time, at least TIMEOUT_MIN_S, at most the catalog's run_timeout_s, and never more than TIMEOUT_GRACE_S past the time
-# budget (Session.run_timeout). A hang then costs about three normal runs instead of two hours.
+# budget (Session.run_timeout). A hang then costs about three normal runs instead of two hours. Before any run of the
+# same kind finished (the first capture, the first speed run of a row): FIRST_FACTOR times the median of the other
+# kind's finished runs, else times the catalog's est_s (an estimate, so a wider factor).
 TIMEOUT_FACTOR = 3.0
+FIRST_FACTOR = 6.0
 TIMEOUT_MIN_S = 900.0
 TIMEOUT_GRACE_S = 900.0
 
@@ -180,7 +189,8 @@ class Session:
         self.card: str | None = M.fingerprint(journal.data.get("machine"))  # UUID every new step records
         # The statistics (stats.py): looks of the sequential plan and the two-sided level of one test, Bonferroni
         # over the rows of every session of this output directory and over the deciding looks of the plan
-        # (stats.decision_looks: a look of two runs a side only decides whether to add runs). A quick session with
+        # (stats.decision_looks: a look of two runs a side only decides whether to add runs; stats.look_level shares a
+        # row's level over its deciding looks, most of it at the last). A quick session with
         # rows of two or more switches gives bisect_share of family_alpha to the tests of their bisections
         # (bisect_alpha), the rest to the rows, so that the family rate covers the bisection's verdicts as well.
         self.looks = max(1, int(cat.defaults.get("looks", 3)))
@@ -252,7 +262,8 @@ class Session:
         half of it goes to the halving tree and half to the final measurement of the remaining switches. A node
         of `size` of the row's k switches gets the tree's part times size / k (a weighted Bonferroni over the
         nodes; only bad halves are split further, so the true-null nodes whose parents were all rightly found
-        bad are disjoint and their weights add up to at most 1); every level is divided by the deciding looks.
+        bad are disjoint and their weights add up to at most 1); every level is divided by the deciding looks (the
+        average of one look: stats.look_level shares it over the looks as for a row, most of it at the last).
 
         row_worse: the row itself was judged worse. Its tree then also may use the row's own level times size / k
         (hierarchical testing, Meinshausen 2008: a node is tested only after its parent, the row first, was found
@@ -287,7 +298,12 @@ class Session:
         return S.separation_p(n_max + len(pool.get("samples") or []), n_max)
 
     def alpha_of(self, e: C.Experiment) -> float:
+        """The level of one test of e (a row, or a bisection node) averaged over the deciding looks."""
         return self.node_alpha.get(e.id, self.alpha)
+
+    def look_alpha(self, e: C.Experiment, n: int) -> float:
+        """The level of e's test at n runs a side: its share of the deciding looks (stats.look_level)."""
+        return S.look_level(self.alpha_of(e), self.plan(), n)
 
     def plan(self) -> list[int]:
         return S.plan(self.repeats, self.looks)
@@ -393,6 +409,8 @@ class Session:
         self.check_space(key)
         rec = fn()
         if not rec.get("ok", True):
+            if self.budget_cut(e, rec):
+                self.budget_stop(key)
             self.space_failure(key, rec)
             rec = self.health(key, rec, fn, e, spec)
         if e is not None:
@@ -417,29 +435,55 @@ class Session:
             raise DiskFull(f"写 state.json 失败（{err}）") from None
         return self.j.done(key)
 
-    def run_timeout(self, e: C.Experiment, purpose: str) -> float | None:
-        """The timeout of one run of e (Runner.run), None for the catalog's (run_timeout_s or the workload's timeout_s).
+    def run_timeout(self, e: C.Experiment, purpose: str, capped: bool = True) -> float | None:
+        """The timeout of one run of e (Runner.run), at most the catalog's (run_timeout_s or the workload's timeout_s).
 
         Once e, or the row of a bisection node, has runs of the same kind (captures, or the other runs) that
-        finished, TIMEOUT_FACTOR times their median wall time, at least TIMEOUT_MIN_S; never more than TIMEOUT_GRACE_S
-        past the time budget. A run that hangs then costs about three normal runs, also at every level of a
+        finished, TIMEOUT_FACTOR times their median wall time; before that FIRST_FACTOR times the median of the other
+        kind's finished runs, or times the catalog's est_s when none finished; at least TIMEOUT_MIN_S. capped: never
+        more than TIMEOUT_GRACE_S past the time budget (a run stopped by that cap is a budget stop, see step()). A run
+        that hangs then costs about three normal runs (six for the first run of a row), also at every level of a
         bisection, and a session never runs far past --budget."""
         w = self.cat.workloads.get(e.workload or "", {})
         full = float(w.get("timeout_s", self.cat.defaults.get("run_timeout_s", 3600)))
-        group = ("capture",) if purpose == "capture" else ("noise", "warmup", "speed", "health")
+        runs = ("noise", "warmup", "speed", "health")
+        group, other = (("capture",), runs) if purpose == "capture" else (runs, ("capture",))
         ids = {e.id, self.parent.get(e.id, e.id)}
-        walls = sorted(
-            float(r["wall_s"])
-            for r in self.j.steps.values()
-            if r.get("experiment") in ids and r.get("ok") and r.get("purpose") in group and r.get("wall_s")
-        )
-        t = full
-        if walls:
-            t = min(full, max(TIMEOUT_FACTOR * walls[len(walls) // 2], TIMEOUT_MIN_S))
+
+        def walls(kinds) -> list[float]:
+            return sorted(
+                float(r["wall_s"])
+                for r in self.j.steps.values()
+                if r.get("experiment") in ids and r.get("ok") and r.get("purpose") in kinds and r.get("wall_s")
+            )
+
+        same, rest = walls(group), walls(other)
+        if same:
+            want = TIMEOUT_FACTOR * same[len(same) // 2]
+        elif rest:
+            want = FIRST_FACTOR * rest[len(rest) // 2]
+        else:
+            est = e.est_s or w.get("est_s") or self.cat.defaults.get("est_s")
+            want = FIRST_FACTOR * float(est) if est else full
+        t = min(full, max(want, TIMEOUT_MIN_S))
         left = self.time_left()
-        if left != float("inf"):
+        if capped and left != float("inf"):
             t = min(t, max(left, 0.0) + TIMEOUT_GRACE_S)
         return t
+
+    def budget_cut(self, e: C.Experiment | None, rec: dict) -> bool:
+        """Whether a failed run was stopped only because its timeout was cut to the time budget (run_timeout): the
+        run says nothing about the switch, the default or the card."""
+        if e is None or rec.get("ok", True) or not timed_out(rec) or rec.get("purpose") not in RUN_PURPOSES:
+            return False
+        t = rec.get("timeout_s")
+        full = self.run_timeout(e, rec["purpose"], capped=False)
+        return isinstance(t, (int, float)) and full is not None and t < full - 1e-6
+
+    def budget_stop(self, key: str) -> None:
+        """Stop at the time budget: key is not recorded, so a resume runs it."""
+        self.skipped[key] = "超出时间预算"
+        raise BudgetExceeded(key)
 
     def card_answers(self) -> str | None:
         """None when nvidia-smi answers with this session's card (or there is no nvidia-smi to ask); else why not."""
@@ -476,23 +520,38 @@ class Session:
           - nvidia-smi is asked for the card's UUID: no answer, or another card, stops the session (CardLost);
           - a failed run of the default (A side) runs once more: a passing repeat replaces it (a transient failure
             of the default says nothing about the switches, and whether it is repeated does not depend on any
-            measured value);
-          - a default that failed twice, or a B run that timed out or whose log points at the card or the driver
-            (GPU_ERROR), is followed by one run of the latest default that worked on this card (last_default; not a
-            step): when that fails too, the session stops.
-        A failure without such signs is the switch's, recorded as it is."""
+            measured value); not one that timed out (a hang costs its full timeout again, the check below is
+            cheaper);
+          - a default that failed twice or timed out, or a B run that timed out or whose log points at the card or
+            the driver (GPU_ERROR), is followed by one run of the latest default that worked on this card
+            (last_default; not a step): when that fails too, the session stops.
+        A failure for lack of space (space_failure: another file system is full) is recorded without either run:
+        they would fail on the same full disk, and the card is not to blame. With the time budget spent, neither
+        run starts: the step stays unrecorded (BudgetExceeded) and a resume runs it. A failure without such signs is
+        the switch's, recorded as it is."""
         why = self.card_answers()
         if why:
             self.lose_card(key, why)
-        if e is None or rec.get("purpose") not in RUN_PURPOSES:
+        if e is None or rec.get("purpose") not in RUN_PURPOSES or rec.get("enospc"):
             return rec
         if rec.get("side") == "A":
-            again = fn()
-            again["retried"] = str(rec.get("error", ""))[:300]
-            if again.get("ok"):
-                print(f"fork/dev card: {key} 默认设置失败了一次（{rec.get('error', '')}），重跑通过。", file=sys.stderr)
-                return again
-            rec = again
+            if not timed_out(rec):
+                if self.time_left() <= 0:
+                    self.budget_stop(key)
+                again = fn()
+                again["retried"] = str(rec.get("error", ""))[:300]
+                if again.get("ok"):
+                    print(
+                        f"fork/dev card: {key} 默认设置失败了一次（{rec.get('error', '')}），重跑通过。",
+                        file=sys.stderr,
+                    )
+                    return again
+                if self.budget_cut(e, again):
+                    self.budget_stop(key)
+                self.space_failure(key, again)  # the repeat failed for lack of space: as the first run would
+                if again.get("enospc"):
+                    return again
+                rec = again
         else:
             text = str(rec.get("error", ""))
             if rec.get("dir"):
@@ -502,6 +561,8 @@ class Session:
         known = self.last_default()
         if known is None:
             return rec
+        if self.time_left() <= 0:
+            self.budget_stop(key)
         ce, purpose = known
         hk = f"health:{ce.id}:{len(self.j.data.get('health', []))}"
         h = self.runner.run(hk, ce, ce.a, "A", purpose)
@@ -510,6 +571,14 @@ class Session:
         )
         if h.get("ok"):
             self.unhealthy = []  # the card works: the failures so far are real
+            return rec
+        if self.budget_cut(ce, {**h, "purpose": purpose}):
+            self.budget_stop(key)  # the check was cut by the budget: it says nothing about the card
+        if self.out_of_space(h):
+            # the check failed for lack of space, not for the card: stop as a full disk the first time (unrecorded),
+            # record the failure when it happens again (space_failure), never "card lost"
+            self.space_failure(key, h)
+            rec["enospc"] = h.get("enospc")
             return rec
         self.lose_card(
             key, self.card_answers() or f"{key} 失败之后，之前跑通的默认设置（{ce.id}）也失败了（{h.get('error', '')}）"
@@ -755,10 +824,9 @@ class Session:
                             self.guard(self.profile_runs, e)
                 self.progress()
             if self.quick:
-                for e in self.selected:
-                    if e.all_on:
-                        self.guard(self.bisect_row, e)
-                        self.progress()
+                for e in self.bisect_order():
+                    self.guard(self.bisect_row, e)
+                    self.progress()
             else:
                 # The combined round covers the winners of every session of this directory, not only of this
                 # selection: a session with --ids must not drop a switch an earlier session confirmed.
@@ -781,6 +849,30 @@ class Session:
         if any(v == "超出时间预算" for v in self.skipped.values()):
             state = "budget" if state == "done" else state
         return state
+
+    def bisect_order(self) -> list[C.Experiment]:
+        """The all-on rows in the order their bisections run: first the rows that failed their correctness or were
+        measured worse (or a decided refute rule holds), then rows with a failed B speed run, then the rows that are
+        only not better (whose bisection seldom names anything), each group in priority order. The levels do not
+        depend on the order (bisect_alpha); the time budget then goes first to what a bisection can find."""
+
+        def group(e: C.Experiment) -> int:
+            try:
+                kind, _ = B.trigger(self, e)
+                if kind == "correctness":
+                    return 0
+                if kind != "speed":
+                    return 2
+                an = self.analyse(e)
+                pm = an["metrics"].get(e.primary) or {}
+                if pm.get("verdict") == "worse" or B.refuted_and_decided(an):
+                    return 0
+                return 1 if an["failed_b"] else 2
+            except Exception:  # noqa: BLE001 - the bisection itself reports what is wrong with the row
+                return 2
+
+        rows = [e for e in self.selected if e.all_on]
+        return sorted(rows, key=group)  # sorted() is stable: priority order within a group
 
     def bisect_row(self, e: C.Experiment) -> dict:
         return B.bisect(self, e, run=True)
@@ -905,7 +997,7 @@ class Session:
             sides.insert(1, ("A2", e.a, None))
         for name, side, extra in sides:
             key = f"capture:{e.id}:{name}"
-            self.step(
+            r = self.step(
                 key,
                 lambda key=key, side=side, name=name, extra=extra: self.runner.run(
                     key, e, side, name[0], "capture", extra
@@ -914,6 +1006,8 @@ class Session:
                 e,
                 self.spec(e, side, extra),
             )
+            if name == "A" and r is not None and not r.get("ok", True):
+                break  # the default failed (Session.health saw to it): nothing to compare with, A2 and B do not run
         if isinstance(cmp, dict) and cmp.get("kind") == "command":
             a, b = self.capture(e, "A"), self.capture(e, "B")
             if a and b and a.get("ok") and b.get("ok"):
@@ -985,6 +1079,8 @@ class Session:
         if e.mode == "record":
             return {"gate": True, "status": "pass", "why": "只记录，没有 A/B 对照"}
         a, b = self.capture(e, "A"), self.capture(e, "B")
+        if a is not None and not a.get("ok"):
+            return {"gate": False, "status": "fail", "why": f"A 侧运行失败：{a.get('error', '')}"}
         if a is None or b is None:
             return {"gate": False, "status": "pending", "why": "对照运行未完成"}
         for name, r in (("A", a), ("B", b)):
@@ -1266,11 +1362,12 @@ class Session:
                 spec.get("better", "none"),
                 floor,
                 min_n=max(2, self.repeats),
-                alpha=self.alpha_of(e),
+                alpha=self.look_alpha(e, min(len(a), len(b))),
                 exact=S.deterministic(spec, mn),
                 pool_a=noise[name].get("samples"),
                 failed=len(failed),
                 n_max=self.plan()[-1],
+                alpha_end=self.look_alpha(e, self.plan()[-1]),
             )
             v.update(
                 kind=spec.get("kind", "info"),
