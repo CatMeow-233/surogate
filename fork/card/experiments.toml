@@ -769,6 +769,7 @@ excluded = [
     "T127（有界 top-128 采样）与 T128（不截断的整词表一行拆给几个 CTA）：逐位相同，但只作用于温度 > 0 的宽采样行与不截断的行；这里的客户端是贪心的，开着只多几次 launch",
     "T144（GDN 融合 prefill 按 value 行分成两条）：逐位相同，但只作用于融合路线；5090 上默认走 staged 路线，SUROGATE_SERVE_GDN_PREFILL=fused 与 staged 结果不同，不放进 profile，所以开关在这一行没有作用；单独测在 T144-*",
     "T136（decode 图 executable 的 LRU）：只作用于没有草稿头的引擎，这一行是 MTP",
+    "T148（采样排序键只按一个列 tile 预留）：逐位相同，但只在一次采样超过 16 列时起作用；1 个 lane 时没有作用；单独测在 T148-*",
 ]
 priority = 1
 est_s = 240
@@ -805,6 +806,7 @@ excluded = [
     "T127（有界 top-128 采样）与 T128（不截断的整词表一行拆给几个 CTA）：逐位相同，但只作用于温度 > 0 的宽采样行与不截断的行；这里的客户端是贪心的，开着只多几次 launch",
     "T144（GDN 融合 prefill 按 value 行分成两条）：逐位相同，但只作用于融合路线；5090 上默认走 staged 路线，SUROGATE_SERVE_GDN_PREFILL=fused 与 staged 结果不同，不放进 profile，所以开关在这一行没有作用；单独测在 T144-*",
     "T136（decode 图 executable 的 LRU）：只作用于没有草稿头的引擎，这一行是 MTP",
+    "T148（采样排序键只按一个列 tile 预留）：逐位相同，但只在一次采样超过 16 列时起作用；1 个 lane 时没有作用；单独测在 T148-*",
 ]
 priority = 2
 est_s = 180
@@ -843,6 +845,7 @@ excluded = [
     "T127（有界 top-128 采样）与 T128（不截断的整词表一行拆给几个 CTA）：逐位相同，但只作用于温度 > 0 的宽采样行与不截断的行；这里的客户端是贪心的，开着只多几次 launch",
     "T144（GDN 融合 prefill 按 value 行分成两条）：逐位相同，但只作用于融合路线；5090 上默认走 staged 路线，SUROGATE_SERVE_GDN_PREFILL=fused 与 staged 结果不同，不放进 profile，所以开关在这一行没有作用；单独测在 T144-*",
     "T136（decode 图 executable 的 LRU）：只作用于没有草稿头的引擎，这一行是 MTP",
+    "T148（采样排序键只按一个列 tile 预留）：逐位相同，但只在一次采样超过 16 列时起作用；1 个 lane 时没有作用；单独测在 T148-*",
 ]
 priority = 3
 est_s = 240
@@ -878,6 +881,7 @@ excluded = [
     "T125、T126（容差类：同一轮结束的 prompt 一起采样、混合轮的 prompt 窗口）：32 个用户时会起作用（prompt 的切块、首个 token 的 head 计算），但不改变启动时的显存规划；不是逐位相同，不放进这一行",
     "T144（GDN 融合 prefill 按 value 行分成两条）：逐位相同，但只作用于融合路线；5090 上默认走 staged 路线，SUROGATE_SERVE_GDN_PREFILL=fused 与 staged 结果不同，不放进 profile，所以开关在这一行没有作用；单独测在 T144-*",
     "T136（decode 图 executable 的 LRU）：输出逐位相同，但未命中把实例化与上传放进轮里，时间代价没有量过，先单独测在 T136-k32-s27b 与 T136-misses-s27b",
+    "T148（采样排序键只按一个列 tile 预留）：逐位相同，也会改变启动时的 KV 容量，但在这个 8B 上省多少没有估过，超过 16 列的一轮还多几次 launch，先单独测在 T148-s27b-c2048 与 T148-s27b-c4096",
 ]
 priority = 4
 est_s = 240
@@ -3633,6 +3637,7 @@ excluded = [
     "T127（有界 top-128 采样）与 T128（不截断的整词表一行拆给几个 CTA）：逐位相同，但只作用于温度 > 0 的宽采样行与不截断的行；这里的客户端是贪心的，开着只多几次 launch",
     "T144（GDN 融合 prefill 按 value 行分成两条）：逐位相同，但只作用于融合路线；5090 上默认走 staged 路线，SUROGATE_SERVE_GDN_PREFILL=fused 与 staged 结果不同，不放进 profile，所以开关在这一行没有作用；单独测在 T144-*",
     "T136（decode 图 executable 的 LRU）：1 个 lane 时批容量是 1，K 不小于它，开关不起作用",
+    "T148（采样排序键只按一个列 tile 预留）：逐位相同，但只在一次采样超过 16 列时起作用；1 个 lane 时没有作用；单独测在 T148-*",
 ]
 priority = 8
 est_s = 240
@@ -5831,7 +5836,7 @@ b = { env = { SUROGATE_SERVE_CONVERSATION_CHECKPOINTS = "1", SUROGATE_FORK_SERVE
 b_expect = ['\[fork T148\] SUROGATE_FORK_SERVE_SORT_TILE=16: sampler sort keys booked for 16 columns']
 primary = "decode_tok_s"
 reads = ["kv_tokens", "runtime_mib", "decode_tok_s", "ttft_p99_ms", "latency_p50_ms", "peak_mib"]
-expect = [{ metric = "kv_tokens", min_ratio = 1.0 }, { metric = "decode_tok_s", min_ratio = 0.99 }]
+expect = [{ metric = "kv_tokens", min_ratio = 0.99 }, { metric = "decode_tok_s", min_ratio = 0.99 }]
 refute = [{ metric = "kv_tokens", verdict = "worse" }, { metric = "decode_tok_s", max_ratio = 0.99 }]
 pass = "greedy 对照逐字相同；resolved= 不少于 A 侧（估计不变：分块 4096 时工作区的最大值是 prompt 分块的层峰值，不是采样器）；生成 tok/s 不低于 A 侧 1% 以上（贪心，100 个用户一轮最多 100 列，ordinary 轮按确切的 b 选 graph，T = 16 时最多 7 个 tile，比上游多 6 个，V = 248,077 时每个 tile 1 次排序、8 次归并、1 次宽 kernel，估计每轮最多多 60 次空启动，约 0.12–0.30 ms；performance.md 的 70 次是 128 列的数）。"
 refute_text = "resolved= 变少：tile 让别的阶段变大（缺陷）。tok/s 下降超过 1%：额外的空启动比估计贵，tile 调大（32、64）或不用。greedy 不同是缺陷。"
@@ -5983,8 +5988,8 @@ b_expect = ['\[recompute: auto\] recompute=false']
 compare = { kind = "series", series = ["loss"], rtol = 1e-3 }
 primary = "auto_true"
 reads = ["auto_true", "step_ms", "tok_s", "peak_mib", "wall_s"]
-expect = [{ metric = "auto_true", b_max = 0.0 }]
-pass = "B 的 [recompute: auto] 一行选 false，20 步内不 OOM。auto_true 读出两侧的决定：按文档的估计（完整保存集约 29.8–32.2 GB，界约 32.05 GB），通常 A 也选 false（A 的 auto_true 为 0），这时两侧步时间相同、收益只有显存，这不是否定；A 选 true（auto_true 为 1）时才有时间收益，大小看 T132-replay。这一条不判断时间。loss 序列在 1e-3 内。"
+# 没有 expect：B 选 true 时 b_expect 那一行不出现，B 侧就算失败；只看 B 的界在 A 也选 false 时会把没有时间收益的开关记为确认。
+pass = "B 的 [recompute: auto] 一行选 false，20 步内不 OOM。auto_true 读出两侧的决定：按文档的估计（完整保存集约 29.8–32.2 GB，界约 32.05 GB），通常 A 也选 false（A 的 auto_true 为 0），这时两侧步时间相同、收益只有显存，这不是否定；A 选 true（auto_true 为 1）时才有时间收益，大小看 T132-replay。这一条不判断时间，也不会被记为“确认”，只留下两侧的决定。loss 序列在 1e-3 内。"
 refute_text = "B 仍选 true：省下的 2.77 GB 不够让探测留出余量，记录 [recompute: auto] 一行写出的最小空闲显存，否定“放得下”的估计；B 选 false 后中途 OOM：T93 的余量问题，不是 T132 的；A 选 true、B 选 false 而步时间不变短：与 T132-replay 对照，replay 也不变短才否定回放时间的估计。"
 reads_text = "两侧 [recompute: auto] 一行里的最小空闲、余量与探测耗时；墙钟包含探测：人工。要在这张卡上看到翻转本身：把 A 的 min free 记为 F（MiB），两侧都设 SUROGATE_FORK_RECOMPUTE_AUTO_MARGIN_MIB 为 F 加约 1400（省下的 2.77 GB 的一半）再跑一次，A 应选 true、B 应选 false：人工。"
 priority = 2

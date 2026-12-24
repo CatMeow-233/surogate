@@ -773,7 +773,8 @@ def test_card_t132_auto_expects_no_time_gain_and_replay_fixes_both_sides():
     auto = cat.experiment("T132-auto")
     assert _recompute_settings(cat, auto) == ("auto", "auto")
     assert not [r for r in auto.expect + auto.refute if r["metric"] in time_metrics]
-    assert "auto_true" in auto.reads and {"metric": "auto_true", "b_max": 0.0} in auto.expect
+    # b_expect enforces B's decision; a bound on B alone would call the row confirmed although A chose false as well.
+    assert "auto_true" in auto.reads and auto.expect == []
     assert any("recompute=false" in p for p in auto.b_expect)
     assert "SUROGATE_FORK_RECOMPUTE_AUTO_MARGIN_MIB" in auto.reads_text
     replay = cat.experiment("T132-replay")

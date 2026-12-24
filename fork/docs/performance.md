@@ -3848,7 +3848,7 @@ surogate sft config.yaml
 SUROGATE_FORK_MOE_LEAN_SAVES=1 surogate sft config.yaml
 ```
 
-确认：先跑 T132-compile（`test_moe_lean_saves_gpu.py` 两项通过、没有跳过）；第二次的日志有 `[fork T132] MoE lean saves: on, 22 of 22 routed-expert layers ...` 一行；20 步的 loss 与梯度范数逐位相同；显存峰值少 2 GB 以上（估计 2.77 GB）；步时间在 ±2% 内。时间收益用 T132-replay 量：A 写死 `recompute: true`、B 写死 `recompute: false` 并打开开关，这正是 auto 翻转时两边跑的东西，不靠探测的结果；每步应短 200 ms 以上（GA=4，估计每个 micro-step 少 75–105 ms）。T132-auto 两侧都用 `recompute: auto`，只检查 B 的 `[recompute: auto]` 一行选 false，并用 `auto_true` 记下 A 的决定，不判断时间：按上面的估计，通常 A 也选 false，这时收益只有显存，不是否定。要在卡上看到翻转本身，把 A 那一行的 min free 记为 F（MiB），两侧都设 `SUROGATE_FORK_RECOMPUTE_AUTO_MARGIN_MIB` 为 F 加约 1400（省下的 2.77 GB 的一半）再跑一次 T132-auto，A 应选 true、B 应选 false（手动，两步）。
+确认：先跑 T132-compile（`test_moe_lean_saves_gpu.py` 两项通过、没有跳过）；第二次的日志有 `[fork T132] MoE lean saves: on, 22 of 22 routed-expert layers ...` 一行；20 步的 loss 与梯度范数逐位相同；显存峰值少 2 GB 以上（估计 2.77 GB）；步时间在 ±2% 内。时间收益用 T132-replay 量：A 写死 `recompute: true`、B 写死 `recompute: false` 并打开开关，这正是 auto 翻转时两边跑的东西，不靠探测的结果；每步应短 200 ms 以上（GA=4，估计每个 micro-step 少 75–105 ms）。T132-auto 两侧都用 `recompute: auto`，只检查 B 的 `[recompute: auto]` 一行选 false，并用 `auto_true` 记下 A 的决定，不判断时间，也不会记为“确认”：按上面的估计，通常 A 也选 false，这时收益只有显存，不是否定。要在卡上看到翻转本身，把 A 那一行的 min free 记为 F（MiB），两侧都设 `SUROGATE_FORK_RECOMPUTE_AUTO_MARGIN_MIB` 为 F 加约 1400（省下的 2.77 GB 的一半）再跑一次 T132-auto，A 应选 true、B 应选 false（手动，两步）。
 
 否定：T132-compile 列出没有形状规则的输出（开关打开时编译会抛出）；loss 或梯度范数不逐位相同（重建没有写出前向的字节：gather 下标被覆盖、或这个配方的 SwiGLU 不走二维路径）；显存峰值不降（保存列表之外还有别处保留 X 和 A，例如 SaveForBwd 的区域没有跟着缩小）；步时间变长超过 2%（重建比省下的复制贵）；T132-replay 的步时间不变短（否定回放时间的估计）；auto 仍选 true（省下的 2.77 GB 不够，记录探测写出的空闲显存；开关关闭时 auto 已经选 false 不算否定，只是收益只有显存）；日志写 `0 of 22`（真实的反向图与测试里的模型不同，需要重新看反向规则）。
 

@@ -930,6 +930,13 @@ def _comparable(res: dict) -> dict:
     return {k: v for k, v in res.items() if k not in ("generated", "catalog")}
 
 
+def _env_lines(out) -> list[str]:
+    """best.env without its first line, which carries the second it was written."""
+    lines = (out / "best.env").read_text(encoding="utf-8").splitlines()
+    assert "生成于" in lines[0]
+    return lines[1:]
+
+
 def test_a_session_with_ids_keeps_the_switches_of_earlier_sessions_and_matches_report(tmp_path):
     """Two sessions with disjoint --ids in one directory: the switch confirmed by the first must not vanish from
     best.env and the page of the second, and report on the same journal writes the same files as run."""
@@ -939,13 +946,13 @@ def test_a_session_with_ids_keeps_the_switches_of_earlier_sessions_and_matches_r
     assert real(cat, out, "--inputs", inp, "--ids", "fast") == 0
     assert "export T_SPEED=1.08" in (out / "best.env").read_text(encoding="utf-8")
     assert real(cat, out, "--inputs", inp, "--ids", "same") == 0
-    env_run = (out / "best.env").read_text(encoding="utf-8")
+    env_run = _env_lines(out)
     res_run = results(out)
     assert "export T_SPEED=1.08" in env_run, env_run
     assert {x["id"] for x in res_run["experiments"]} == {"fast", "same"}
     assert "fast" in (out / "index.html").read_text(encoding="utf-8")
     assert cli.main(["--root", str(ROOT), "report", "--out", str(out)]) == 0
-    assert (out / "best.env").read_text(encoding="utf-8") == env_run
+    assert _env_lines(out) == env_run
     assert _comparable(results(out)) == _comparable(res_run)
 
 
