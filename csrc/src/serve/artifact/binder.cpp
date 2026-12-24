@@ -1,4 +1,5 @@
 #include "artifact/binder.h"
+#include "surogate_fork/offload_guard.h" // fork ledger T153
 
 #include <algorithm>
 #include <charconv>
@@ -46,6 +47,8 @@ void Binder::set_offload(std::optional<std::uint32_t> gpu_layers,
     offload_vision_ = vision;
     offload_embeddings_ = embeddings;
     offload_output_head_ = output_head;
+    surogate_fork::offload_guard::check_tied_head(embeddings, output_head, has("text/token_embedding"),
+                                                  has("text/output_head")); // fork ledger T153
     host_moe_layers_.clear();
     for (const auto& object : reader_.objects()) {
         const auto name = object_name(object);

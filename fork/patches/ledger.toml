@@ -4889,3 +4889,30 @@ fork_files = [
 ]
 tests = ["fork/patches/tests/native/test_prompt_kv_split.py"]
 conflict_history = []
+
+[[topic]]
+id = "T153"
+title = "serve: --offload-embeddings refused when the artifact's output head is its token embedding (a tied head) and --offload-output-head was not given"
+commits = []
+switch = "--offload-embeddings (upstream's flag; no new switch). Acts only when that flag is given: on an artifact with text/token_embedding and no text/output_head, without --offload-output-head, Binder::set_offload throws std::invalid_argument('[fork T153] --offload-embeddings refused: ...') before any object is bound; with --offload-output-head as well, without --offload-embeddings, or on an artifact with its own text/output_head (every qwen3 artifact, every untied checkpoint), upstream's placement unchanged"
+# Package P01 (card arms, idea S4i-2: the --offload-embeddings memory arm with a guard for tied heads). A converter
+# that resolves tie_word_embeddings stores the vocabulary table once (qwen3_5 convert: "tied objects dropped"), and
+# the qwen3_5, gemma3, gemma4, gemma4_e and gemma4_moe targets bind the output head to text/token_embedding when the
+# artifact has no text/output_head. Upstream's Binder::offloads banks text/token_embedding on the host whenever
+# --offload-embeddings is set, so on such an artifact every decode round reads the whole V x H head over PCIe instead
+# of the embedding's few rows a token: correct output, a much slower head, and a memory arm that measures the wrong
+# thing. offloads() already treats "no text/output_head" as a tied head for --offload-output-head; the guard uses the
+# same test. Hook: binder.cpp includes surogate_fork/offload_guard.h and calls check_tied_head once in set_offload,
+# after the three flags are stored (upstream's own set_offload calls in test_host_offload.cpp pass no embedding object
+# or no embedding flag, so they do not throw). Card rows ARM-T153-* check the refusal and the opt-out on Qwen3.5-0.8B
+# (its tied 248320 x 1024 head, fork/docs/performance.md; the converter drops the copy). GPU-unverified.
+files = [
+    "csrc/src/serve/artifact/binder.cpp",   # the include and the one check_tied_head call in set_offload
+]
+fork_files = [
+    "fork/native/include/surogate_fork/offload_guard.h",
+    "fork/native/cmake/fork_native.cmake",   # sinfer_artifact gets the fork include root
+    "fork/patches/tests/native/test_offload_guard.py",
+]
+tests = ["fork/patches/tests/native/test_offload_guard.py"]
+conflict_history = []

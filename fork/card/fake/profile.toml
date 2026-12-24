@@ -7,7 +7,7 @@ noise = 0.004
 base_mib = 600
 gpu_name = "Fake RTX 5090 (synthetic)"
 uuid = "GPU-00000000-fake-0000-0000-000000000000"
-exact = ["kv_tokens", "runtime_mib", "graphs_mib", "acceptance", "packed_rounds"]
+exact = ["kv_tokens", "runtime_mib", "free_weights_mib", "graphs_mib", "acceptance", "packed_rounds"]
 
 [base]
 tok_s = 12000.0
@@ -15,6 +15,7 @@ eval_ms = 5000.0
 peak_mib = 20000.0
 kv_tokens = 100000.0
 runtime_mib = 4000.0
+free_weights_mib = 24000.0
 graphs_mib = 40.0
 decode_tok_s = 150.0
 ttft_p50_ms = 80.0
@@ -36,6 +37,10 @@ host_peak_mib = 90000.0
 burst_max_ttft_ms = 220.0
 packed_rounds = 0.0
 wait_ckpt_s = 0.55
+idle_share = 0.18
+gap_median_us = 4.0
+kernels_per_ms = 40.0
+host_triad_gbs = 60.0
 
 # A switch that is identical and clearly faster: it should reach best.env.
 [[effect]]
@@ -289,3 +294,22 @@ message = "[fork frozen base] quantized_resident at the first compile, before th
 [[effect]]
 match = { SUROGATE_FORK_FROZEN_BASE_STORAGE = "quantized_resident" }
 message = "[fork frozen base] import_weights: images of 252 released weights built from one transient BF16 buffer at a time"
+
+# T153 (ARM-T153-*): the guard's refusal on B of the tied-head row, and the table the opt-out frees (free-after-weights;
+# the KV stays capped at 8 lanes x 4096 on both sides).
+[[effect]]
+experiment = "ARM-T153-refuses"
+match = { CARD_SIDE = "B" }
+fail = "start"
+message = "surogate serve: [fork T153] --offload-embeddings refused: this artifact has no text/output_head (synthetic)"
+
+[[effect]]
+experiment = "ARM-T153-opt-out"
+match = { CARD_SIDE = "B" }
+add = { free_weights_mib = 485.0 }
+
+# --offload-embeddings at 1 lane (ARM-offload-emb-u1-*): the table leaves the device; the KV stays capped at one lane.
+[[effect]]
+experiment = "ARM-offload-emb-u1-*"
+match = { CARD_SIDE = "B" }
+add = { free_weights_mib = 1200.0 }

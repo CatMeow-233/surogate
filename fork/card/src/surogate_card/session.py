@@ -1410,7 +1410,7 @@ class Session:
             if look == len(plan) - 1:
                 return
             pm = self.analyse(e)["metrics"].get(e.primary)
-            if not pm or not S.wants_more(pm, n, plan[-1]):
+            if not pm or not S.wants_more(pm, n, plan[-1], self.primary_judged(e)):
                 return
 
     def profile_runs(self, e: C.Experiment) -> None:
@@ -1617,7 +1617,18 @@ class Session:
         pm = an["metrics"].get(e.primary)
         if not pm or pm.get("verdict") in ("better", "worse"):
             return True
-        return not S.wants_more(pm, n, plan[-1])
+        return not S.wants_more(pm, n, plan[-1], self.primary_judged(e))
+
+    @staticmethod
+    def primary_judged(e: C.Experiment) -> bool:
+        """Whether anything reads the tested verdict of e's primary metric: a rule on it that is not a bound on B alone
+        (a verdict, a margin, a median bound that a worse verdict breaks), a row without expect rules (confirmed by
+        the primary's verdict alone), or an all-on row or bisection node (its trigger and its halves are judged by
+        the primary's verdict). A row whose rules on the primary are all b_only (T68-l128: A cannot start, only B is
+        judged) is not: more runs of an infinite change would only cost time (stats.wants_more)."""
+        if e.all_on or e.profile_vars or not e.expect:
+            return True
+        return any(r.get("metric") == e.primary and not S.b_only(r) for r in list(e.expect) + list(e.refute))
 
     def evidence(self, env: dict) -> tuple[list[dict], list[dict]]:
         """Selected A/B experiments that turn on nothing outside env, sorted into (against, unmeasured).
