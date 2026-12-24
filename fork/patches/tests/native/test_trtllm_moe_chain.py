@@ -284,6 +284,16 @@ def test_build_wiring():
     block = cmake[cmake.index("# T146: the fused-MoE chain's switch"):]
     assert "if(TARGET sinfer_trtllm_moe AND SINFER_TRTLLM_MOE_REAL)" in block
     assert 'target_sources(sinfer_trtllm_moe PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/serve/trtllm_moe_chain.cu")' in block
+    # The include root is a property of the three sources that need it: on the target it would change the command of
+    # every grouped-GEMM instantiation, and an upgrade would rebuild them all (6-8 GB of host memory each).
+    assert "target_include_directories(sinfer_trtllm_moe " not in cmake
+    includers = [REPO / "csrc/src/serve/ops/sparse_moe/trtllm/trtllm_moe.cu",
+                 REPO / "csrc/src/third_party/trtllm_moe/fused_moe/cutlass_backend/cutlass_fused_moe_instantiation.cu",
+                 REPO / "fork/native/serve/trtllm_moe_chain.cu"]
+    prop = block[block.index("set_property(SOURCE"):block.index("APPEND PROPERTY INCLUDE_DIRECTORIES")]
+    assert prop.count('.cu"') == len(includers) and all(f"/{p.name}" in prop and p.is_file() for p in includers)
+    vendored = REPO / "csrc/src/third_party/trtllm_moe"
+    assert [p for p in vendored.rglob("*.cu") if "cutlass_fused_moe_kernels.cuh" in _read(p)] == [includers[1]]
     assert "sinfer_fork_trtllm_moe_chain_test" in cmake
     assert "test-fork-trtllm-moe-chain.cpp" in cmake
     assert "trtllm_moe_chain_sass_check.py" in cmake

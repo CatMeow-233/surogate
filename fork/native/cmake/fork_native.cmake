@@ -205,10 +205,16 @@ function(_surogate_fork_attach_serve)
     endif()
     # T146: the fused-MoE chain's switch, fold hand-off and counters. trtllm_moe.cu and the vendored
     # cutlass_fused_moe_kernels.cuh (through surogate_fork/trtllm_moe_fold.cuh) include fork headers
-    # and call it; only the real (sm_12x) library has them, the stub build has neither.
+    # and call it; only the real (sm_12x) library has them, the stub build has neither. The include
+    # root goes to the three sources that use it, not to the target: on the target it would change the
+    # command of every grouped-GEMM instantiation and rebuild them all (6-8 GB of host memory each).
     if(TARGET sinfer_trtllm_moe AND SINFER_TRTLLM_MOE_REAL)
-        target_include_directories(sinfer_trtllm_moe PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/include")
         target_sources(sinfer_trtllm_moe PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/serve/trtllm_moe_chain.cu")
+        set_property(SOURCE
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/serve/ops/sparse_moe/trtllm/trtllm_moe.cu"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/trtllm_moe/fused_moe/cutlass_backend/cutlass_fused_moe_instantiation.cu"
+            "${SUROGATE_FORK_NATIVE_DIR}/serve/trtllm_moe_chain.cu"
+            APPEND PROPERTY INCLUDE_DIRECTORIES "${SUROGATE_FORK_NATIVE_DIR}/include")
     endif()
     # sinfer_engine compiles the serve files that include fork headers: registry.cpp, the family
     # runtime headers the variant TUs instantiate and decoder_state.cpp (T66-T68; program.h also
