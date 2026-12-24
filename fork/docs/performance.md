@@ -3011,7 +3011,7 @@ T38 的 8-bit 状态（10.25 B/参数）时：8B GA=4 基线 8.61 s，T121+T122+
 |---|---|---|---|
 | `SUROGATE_FORK_CPU_EMBED_SPLIT=1`（要与 `SUROGATE_FORK_CPU_STEP_PIPELINE=1` 一起） | T137 | embedding 的更新拆成两个任务：下一步前向读的行先做、只拷这些行；其余的行推迟，可以在下一步的反向中做 | 剩下那半与反向的梯度 D2H、T123 的范数争主机 DRAM；按行拷贝改由一个读映射主机内存的 kernel 做；都没有在卡上测过 |
 
-只读一次；空、`0` 关闭，`1` 打开，其他值抛出 `std::invalid_argument` 并写出变量名。T122 没打开时它什么也不做。第一次拆分时 stderr 打印一行 `[surogate fork T137] embedding update split: ...`；构建的基线 ISA 带 FMA（上游 AdamW 循环在那里可能按起点不同而收缩出不同的位）时打印一行说明忽略开关。
+只读一次；空、`0` 关闭，`1` 打开，其他值抛出 `std::invalid_argument` 并写出变量名。cpu_training 下 grad store 建流式缓冲时就读它（不论 T122 开没开），所以错值在第一步之前就被拒绝。第一次拆分时 stderr 打印一行 `[surogate fork T137] embedding update split: ...`。开着却什么也不做时也打印一行说明原因（每个原因一次）：T122 没打开（`... does nothing: it splits T122's pipelined update ...`，建缓冲时）；构建的基线 ISA 带 FMA（上游 AdamW 循环在那里可能按起点不同而收缩出不同的位，`... is ignored ...`）；T38 的 8-bit 状态（`... does nothing: the CPU AdamW state is 8-bit (T38) ...`）；第一步之前没有前向按行 gather 过未绑定的 embedding，例如 LM head 与 embedding 绑定的模型（Qwen3-4B）、`resident_nonblock`、分片的 master 或被捕获的前向（`... split nothing in the first step ...`）。
 
 ### 做了什么
 
@@ -3053,7 +3053,7 @@ T38 的 8-bit 状态（10.25 B/参数）时：8B GA=4 基线 8.61 s，T121+T122+
 
 1. 正确性：`csrc/build/integration-tests '[embed-split]'`（按行拷贝的行与整表 `convert_to_work` 逐位相同，其余行不动，只等行任务）。再跑 A、B 两侧各 20 步，每步 loss 与梯度范数应逐位相同；加 `save_steps: 10` 时第 10 步 checkpoint 中权重与矩分片的 sha256 应相同。有一位不同就否定 T137。
 2. 时间：每侧 3 次，第 6–20 步 `step_ms` 的中位数。估计 B 比 A 短约 0.2 s（约 2.5%）；在噪声之内不算否定，B 更慢就否定（看 nsys 中 embedding 的拷贝 kernel 的时间、余下任务落在反向中时反向各层是否变慢）。
-3. B 侧日志里应有 `[surogate fork T137] embedding update split`；没有就说明没拆（ISA 带 FMA、T38 的 8-bit 状态，或第一次 gather 没有登记），这一行不算数。
+3. B 侧日志里应有 `[surogate fork T137] embedding update split`；没有就说明没拆，这一行不算数，日志里另一行 `[surogate fork T137] ...` 会写出原因（T122 没开、ISA 带 FMA、T38 的 8-bit 状态，或第一步之前没有按行 gather）。
 4. 显存：B 与 A 的最小空闲应相同。
 
 ### 复现（本机）

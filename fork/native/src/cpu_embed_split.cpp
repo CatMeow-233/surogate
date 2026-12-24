@@ -94,6 +94,45 @@ bool declared(const void* master) {
     return r.declared.count(master) != 0;
 }
 
+bool any_declared() {
+    Registry& r = registry();
+    std::lock_guard<std::mutex> lk(r.mu);
+    return !r.declared.empty();
+}
+
+std::string setup_note(bool pipeline_on) {
+    if (!enabled() || pipeline_on) return {};
+    return std::string("[surogate fork T137] ") + kEnv + "=1 does nothing: it splits T122's pipelined update, and " +
+           cpu_step_pipeline::kEnv + " is not 1";
+}
+
+std::string no_split_note(bool eight_bit, bool loops, bool any_declared) {
+    if (!loops) return {};
+    const std::string head = std::string("[surogate fork T137] ") + kEnv + "=1 ";
+    if (eight_bit) return head + "does nothing: the CPU AdamW state is 8-bit (T38), and only FP32 moments are split";
+    if (!any_declared) {
+        return head +
+               "split nothing in the first step: no forward gathered an untied embedding row by row (a tied LM head, "
+               "resident_nonblock, a sharded master or a captured forward)";
+    }
+    return head + "split nothing in the first step: no slot is a declared embedding table of two rows or more";
+}
+
+void say_once(const std::string& line) {
+    if (line.empty()) return;
+    static std::mutex mu;
+    static std::unordered_set<std::string>* said = new std::unordered_set<std::string>();  // never destroyed
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        if (!said->insert(line).second) return;
+    }
+    std::fprintf(stderr, "%s\n", line.c_str());
+}
+
+void announce_setup(bool pipeline_on) {
+    say_once(setup_note(pipeline_on));
+}
+
 Split::Split(const void* master, std::size_t rows, std::size_t width, RangeStep step)
     : mMaster(master),
       mRows(rows),

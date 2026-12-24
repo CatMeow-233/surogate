@@ -1057,6 +1057,22 @@ int run_checks() {
         }
         return std::string();
     });
+    check("embed_split_says_why_it_does_nothing", [] {
+        // The switch is on in this process (run_checks sets it before anything reads it).
+        const std::string tag = "[surogate fork T137] ";
+        const std::string off = es::setup_note(false);
+        if (off.rfind(tag, 0) != 0 || off.find(pl::kEnv) == std::string::npos) return "T122 off: " + off;
+        if (!es::setup_note(true).empty()) return std::string("T122 on still noted");
+        if (!es::no_split_note(true, false, false).empty() || !es::no_split_note(false, false, true).empty())
+            return std::string("the FMA line is said twice");
+        const std::string eight = es::no_split_note(true, true, true);
+        if (eight.rfind(tag, 0) != 0 || eight.find("8-bit") == std::string::npos) return "8-bit: " + eight;
+        const std::string none = es::no_split_note(false, true, false);
+        if (none.rfind(tag, 0) != 0 || none.find("tied LM head") == std::string::npos) return "undeclared: " + none;
+        const std::string shape = es::no_split_note(false, true, true);
+        if (shape.rfind(tag, 0) != 0 || shape == none || shape == eight) return "declared: " + shape;
+        return std::string();
+    });
 
     check("an_on_demand_job_runs_only_when_waited_for", [] {
         int a = 0, b = 0;

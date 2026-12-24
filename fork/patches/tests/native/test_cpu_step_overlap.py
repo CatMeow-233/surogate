@@ -83,6 +83,7 @@ HOST_CHECK_NAMES = [
     "a_master_pending_in_two_pipelines_is_refused",
     # T137
     "embed_split_switch_parses_and_refuses_junk",
+    "embed_split_says_why_it_does_nothing",
     "an_on_demand_job_runs_only_when_waited_for",
     "drains_but_deferred_leave_the_deferred_job_running",
     "a_split_takes_ids_until_its_rows_run_then_only_covered_ones",
@@ -179,6 +180,10 @@ def _header_dirs() -> list[Path] | None:
     return None
 
 
+#: The host program's stderr lines (filled by host_checks).
+HOST_STDERR: list[str] = []
+
+
 @pytest.fixture(scope="module")
 def host_checks(tmp_path_factory) -> dict[str, str]:
     cuda = _cuda_home()
@@ -216,6 +221,7 @@ def host_checks(tmp_path_factory) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not k.startswith("SUROGATE_FORK_")}
     env["OMP_NUM_THREADS"] = "4"
     result = subprocess.run([str(binary)], capture_output=True, text=True, env=env, timeout=900)
+    HOST_STDERR[:] = result.stderr.splitlines()
     outcomes: dict[str, str] = {}
     for line in result.stdout.splitlines():
         if line.startswith("ok "):
@@ -237,6 +243,37 @@ def test_the_host_program_runs_exactly_the_listed_checks(host_checks):
 def test_host_check(host_checks, name):
     assert name in host_checks, f"the host program did not run {name}"
     assert host_checks[name] == "", host_checks[name]
+
+
+def test_the_embed_split_switch_is_never_on_and_silent(host_checks):
+    """T137 is on in the host program: its real start_step calls print each reason once, in the order they arise."""
+    t137 = [line for line in HOST_STDERR if line.startswith("[surogate fork T137] ")]
+    fma = [line for line in t137 if "is ignored" in line]
+    if fma:  # a build whose loops do not qualify: that line, once, and nothing else is split or noted
+        assert t137 == fma, t137
+        return
+    eight = [line for line in t137 if "8-bit (T38)" in line]
+    undeclared = [line for line in t137 if "no forward gathered an untied embedding" in line]
+    split = [line for line in t137 if "embedding update split" in line]
+    other = [line for line in t137 if "no slot is a declared embedding table" in line]
+    assert len(eight) == 1 and len(undeclared) == 1 and len(split) == 1 and len(other) == 1, t137
+    # the T122 checks (no master declared, then the 8-bit ones) run before the first split; the last check steps an
+    # undeclared embedding after others were declared
+    assert t137.index(undeclared[0]) < t137.index(eight[0]) < t137.index(split[0]) < t137.index(other[0]), t137
+    assert len(t137) == 4, t137
+
+
+def test_the_embed_split_switch_is_checked_at_the_streaming_set_up():
+    init = body(STORE_SRC, r"void DslGradStore::fork_init_streaming\(")
+    call = "surogate_fork::cpu_embed_split::announce_setup(surogate_fork::cpu_step_pipeline::enabled());"
+    # before the multi-GPU return, so every cpu_training run reads the value
+    assert init.index(call) < init.index("if (mConfig.num_shards != 1) return;")
+    step = body(SLOT_SRC, r"void start_step\(")
+    note = (
+        "if (first && splits == 0 && cpu_embed_split::enabled()) { cpu_embed_split::say_once(cpu_embed_split::"
+        "no_split_note( checkpoint.eight_bit(), cpu_embed_split::loops_qualify(), cpu_embed_split::any_declared())); }"
+    )
+    assert note in step
 
 
 # ---------------------------------------------------------------------------------------------------------------

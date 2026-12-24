@@ -3734,7 +3734,7 @@ conflict_history = []
 id = "T137"
 title = "cpu_training: opt-in split of the untied embedding's pipelined CPU update, the next forward's rows first, the rest deferred into the next backward"
 commits = ["94320ce6"]
-switch = "SUROGATE_FORK_CPU_EMBED_SPLIT=1 (default unset or 0: T122 unchanged); needs SUROGATE_FORK_CPU_STEP_PIPELINE=1 (inert without it); any other value throws std::invalid_argument naming the variable; read once per process; one stderr line at the first split. Only the primary untied embedding under cpu_training (not sharded, not capturing), FP32 moments (not T38's 8-bit state), and a build whose baseline ISA has no fused multiply-add (cpu_adamw_simd_supported(); otherwise one stderr line and no split). Results are bit-identical to the serial step (masters, moments, norm, checkpoints); off by default because the deferred remainder shares host DRAM with the next backward's gradient copies and T123's norm pass, and the row copy is a kernel reading mapped host memory; unmeasured"
+switch = "SUROGATE_FORK_CPU_EMBED_SPLIT=1 (default unset or 0: T122 unchanged); needs SUROGATE_FORK_CPU_STEP_PIPELINE=1 (inert without it); any other value throws std::invalid_argument naming the variable; read once per process, and checked when the grad store sets up its streaming buffers (cpu_training), before the first step, with T122 on or off; one stderr line at the first split, and one saying why when it is on and does nothing (T122 off, T38's 8-bit state, no untied embedding gathered row by row before the first step such as a tied LM head). Only the primary untied embedding under cpu_training (not sharded, not capturing), FP32 moments (not T38's 8-bit state), and a build whose baseline ISA has no fused multiply-add (cpu_adamw_simd_supported(); otherwise one stderr line and no split). Results are bit-identical to the serial step (masters, moments, norm, checkpoints); off by default because the deferred remainder shares host DRAM with the next backward's gradient copies and T123's norm pass, and the row copy is a kernel reading mapped host memory; unmeasured"
 # Package P09 of the 2026-12 hardware-limit study (idea N4i-4). T122 runs the embedding's update first and
 # DslGradStore::start_micro_step(0) waits for every job, so the whole 13.7 GB (Qwen3-8B, 22 B/param) stands in the
 # window although the next forward reads only its token ids' rows. Mechanism (surogate_fork/cpu_embed_split.h): the
@@ -3756,7 +3756,7 @@ switch = "SUROGATE_FORK_CPU_EMBED_SPLIT=1 (default unset or 0: T122 unchanged); 
 # Estimate (model.py, not measured): Qwen3-8B GA=1 16384 tokens FP32 moments -0.21 s a step (8.34 -> 8.13 s at 150 TF,
 # 7.47 -> 7.27 s at 180 TF; -0.18..-0.25 s for DRAM 75..55 GB/s; 2-11% of the rows read); the tied 4B and the 8-bit
 # state gain nothing. Memory: host one byte per embedding row; no second gradient buffer; no device memory. CPU proof:
-# test_cpu_step_overlap.py, 12 host checks against upstream's loop (BF16/FP32 masters, 1-4 threads, posts before and
+# test_cpu_step_overlap.py, 13 host checks (12 against upstream's loop, one of the lines that say why nothing was split; the host program's stderr is checked too) (BF16/FP32 masters, 1-4 threads, posts before and
 # after the rows ran, no forward, an error in a later slot, only declared masters) plus pins of the hooks. GPU test
 # test-fork-embed-split.cu ([embed-split]) compiled for sm_120a, not run. GPU-unverified. Not built from the same
 # package: T138 (GPU-resident optimizer state for the first blocks) and T139 (speculative unclipped update into a second
@@ -3774,6 +3774,7 @@ fork_files = [
     "fork/native/src/cpu_step_pipeline.cpp",                   # shared with T122
     "fork/native/include/surogate_fork/cpu_step_slot.h",       # prepare_fp32_range (shared with T122)
     "fork/native/src/cpu_step_slot.cpp",                       # shared with T122
+    "fork/native/src/cpu_grad_store_fork.cpp",                 # the switch is checked at the streaming set-up (shared with T121, T123)
     "fork/native/cmake/fork_native.cmake",
     "fork/native/tests/host/cpu_step_overlap_check.cpp",       # shared with T121-T123
     "fork/native/tests/test-fork-embed-split.cu",

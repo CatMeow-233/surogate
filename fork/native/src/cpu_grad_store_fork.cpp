@@ -15,6 +15,7 @@
 #include <cuda_runtime.h>
 
 #include "runtime/dsl/dsl_grad_store.h"
+#include "surogate_fork/cpu_embed_split.h"
 #include "surogate_fork/cpu_grad_resident.h"
 #include "surogate_fork/cpu_norm_partials.h"
 #include "surogate_fork/cpu_step_pipeline.h"
@@ -68,6 +69,8 @@ struct CudaOps {
 }  // namespace
 
 void DslGradStore::fork_init_streaming() {
+    // T137: a wrong value fails here, before the first step; on without T122 it says so once.
+    surogate_fork::cpu_embed_split::announce_setup(surogate_fork::cpu_step_pipeline::enabled());
     // Both need one GPU: the per-layer NCCL reduce (reduce_layer_grads) and ZeRO keep upstream's path.
     if (mConfig.num_shards != 1) return;
     if (surogate_fork::cpu_norm_partials::enabled() && !mForkNormPartials) {

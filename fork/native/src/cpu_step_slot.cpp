@@ -171,6 +171,11 @@ void start_step(UpdatePipeline& pipeline,
                      "thread (SUROGATE_FORK_CPU_STEP_PIPELINE=1)\n",
                      count);
     }
+    // Ledger T137: a switch that is on and split nothing in a pipeline's first step says why (once per reason).
+    if (first && splits == 0 && cpu_embed_split::enabled()) {
+        cpu_embed_split::say_once(cpu_embed_split::no_split_note(
+            checkpoint.eight_bit(), cpu_embed_split::loops_qualify(), cpu_embed_split::any_declared()));
+    }
     static bool split_logged = false;
     if (splits > 0 && !split_logged) {
         split_logged = true;

@@ -48,8 +48,10 @@
 //
 // SUROGATE_FORK_CPU_EMBED_SPLIT (read once per process): unset, empty or "0" off (T122 unchanged); "1" on, which does
 // nothing without SUROGATE_FORK_CPU_STEP_PIPELINE=1 and a declared master; anything else throws
-// std::invalid_argument naming the variable. One line on stderr when the first split is made, or when the switch is
-// on and the build's loops do not qualify.
+// std::invalid_argument naming the variable (checked when DslGradStore sets up its streaming buffers). One line on
+// stderr when the first split is made; when the switch is on and does nothing, one line saying why: T122 off (at that
+// set-up), the build's loops do not qualify, T38's 8-bit state, or no untied embedding was gathered row by row before
+// the first step (a tied LM head, resident_nonblock, a sharded master or a captured forward).
 //
 // This header and cpu_embed_split.cpp are plain C++ (no CUDA); fork/patches/tests/native/test_cpu_step_overlap.py
 // builds them into fork/native/tests/host/cpu_step_overlap_check.cpp. gather_rows and its kernel are in
@@ -85,6 +87,19 @@ bool loops_qualify();
 // The weight manager names the master it gathers row by row; start_step splits only declared masters.
 void declare(const void* master);
 [[nodiscard]] bool declared(const void* master);
+[[nodiscard]] bool any_declared();
+
+// The stderr line (with its "[surogate fork T137] " prefix, without the newline) for a switch that is on and does
+// nothing, or "" when there is nothing to say. setup_note reads enabled() and is given T122's switch; DslGradStore's
+// streaming set-up calls announce_setup, so a wrong value fails there, before the first step, whether or not T122 is
+// on. no_split_note is for the first step of a pipeline that split nothing, from what start_step knew (a build whose
+// loops do not qualify has its own line, from start_step, so the note is "" then).
+std::string setup_note(bool pipeline_on);
+std::string no_split_note(bool eight_bit, bool loops, bool any_declared);
+// Prints a non-empty line on stderr once per process and text.
+void say_once(const std::string& line);
+// say_once(setup_note(pipeline_on)).
+void announce_setup(bool pipeline_on);
 
 // One update call over the elements [first, first + count) of the slot (upstream's function for its dtypes).
 using RangeStep = std::function<void(std::size_t first, std::size_t count)>;
