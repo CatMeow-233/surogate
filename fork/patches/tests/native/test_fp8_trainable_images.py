@@ -14,9 +14,10 @@ quantize_with_abs_max, then transpose + scale copy for the dgrad), in real call 
 accumulation and recompute, evaluation before training and between steps, an LR-0 step, a checkpoint load between
 steps, a full-step graph (eager warmup, capture, replays with optimizer updates inside the graph and evaluations
 between replays), an executor forward graph captured at micro-step 0 and replayed for later micro-steps and for an
-evaluation, and a capture without warmup (no image may be allocated inside it). Two mutations of the header (no
+evaluation, and a capture without warmup (no image may be allocated inside it, the run is refused there, and a
+later evaluation allocates nothing; an evaluation before such a capture allocates them for it). Two mutations of the header (no
 rebuild at micro-step 0; evaluation forwards keep stale images) must make the probe fail, so the oracle sees the
-contract. Launch counts per step come from the probe's op log. The pins keep the upstream code the model follows
+contract; two more (a captured first forward not refused, the line printed by an evaluation) must fail too. Launch counts per step come from the probe's op log. The pins keep the upstream code the model follows
 visible. GPU behaviour is unverified here; fork/docs/performance.md (T135) gives the RTX 5090 check.
 """
 
@@ -156,6 +157,7 @@ struct Exec {
     std::vector<std::string> all;  // every block weight the dispatch reads
     bool recompute = true;
     long reads = 0, image_reads = 0;
+    long announced = 0, captured_refusals = 0;
     const char* where = "";
 
     void use(const std::string& n, bool transposed) {
@@ -178,11 +180,26 @@ struct Exec {
                   transposed ? "W^T" : "forward", n.c_str());
         });
     }
+    // fork_fp8_trainable_forward after the run checks (the memory check always passes here)
     void hook_forward(int ms, bool eval) {
+        if (st.refused) return;
         ft::ForwardFacts f; f.micro_step = ms; f.reduce_loss_on_completion = eval;
         const ft::Action a = st.contract.on_forward(f);
+        if (a == ft::Action::Keep) return;
+        std::size_t missing = 0;
+        for (const auto& w : st.weights) {
+            if (!d.fwd.count(w.name)) missing += ft::image_bytes(w.rows, w.cols);
+            if (!d.tp.count(w.name)) missing += ft::image_bytes(w.cols, w.rows);
+        }
+        const ft::Admission adm = ft::admission(missing, d.capturing());
+        if (adm == ft::Admission::RefuseCaptured) {
+            for (auto& [n, img] : d.fwd) img.init = false;
+            for (auto& [n, img] : d.tp) img.init = false;
+            st.refused = true; ++captured_refusals; return;
+        }
         Ops ops{d};
-        ft::rebuild(ops, st.weights, a, !d.capturing());
+        const std::size_t built = ft::rebuild(ops, st.weights, a, adm == ft::Admission::Allocate);
+        if (ft::announce(st, a, built)) ++announced;
     }
     void forward(int ms, bool eval = false) {
         hook_forward(ms, eval);
@@ -250,6 +267,7 @@ static void eager() {
     Exec e = make();
     CHECK(e.st.weights.size() == 4, "select kept %zu weights", e.st.weights.size());
     e.where = "eager: eval before training"; e.forward(0, true);
+    CHECK(e.announced == 0 && !e.d.fwd.empty(), "eager: an evaluation must not announce the images");
     for (int s = 0; s < 3; ++s) { e.where = "eager: step"; e.step(3, 0.01f, s); e.where = "eager: eval"; e.forward(0, true); e.forward(5, true); }
     e.where = "eager: LR-0 step"; e.step(3, 0.0f, 3);
     e.where = "eager: short window"; e.short_step(1, 3, 0.01f, 8); e.step(3, 0.01f, 9);
@@ -262,6 +280,7 @@ static void eager() {
     // a forward at micro-step 1 right after a window closed (never done by surogate) rebuilds instead of reading
     e.where = "eager: micro-step 1 first"; e.forward(1); e.backward(1, 2);
     CHECK(e.image_reads > 0 && e.image_reads == e.reads, "eager: %ld of %ld reads from images", e.image_reads, e.reads);
+    CHECK(e.announced == 1 && !e.st.refused, "eager: announced %ld times", e.announced);
     std::printf("ok eager reads=%ld\n", e.reads);
 }
 
@@ -329,7 +348,30 @@ static void capture_without_warmup() {
     CHECK(e.d.allocs_in_capture == 0 && e.d.fwd.empty(), "allocated inside the capture");
     for (int r = 0; r < 3; ++r) for (auto& f : graph) f();
     CHECK(e.image_reads == 0 && e.reads > 0, "no warmup: %ld image reads", e.image_reads);
-    std::printf("ok capture_without_warmup reads=%ld\n", e.reads);
+    CHECK(e.st.refused && e.captured_refusals == 1, "no warmup: the run must be refused at the captured forward");
+    // eager evaluations between the replays (the training step never reads an image again): no late images
+    for (int r = 0; r < 2; ++r) {
+        e.where = "no warmup: eval"; e.forward(0, true);
+        for (auto& f : graph) f();
+    }
+    CHECK(e.d.fwd.empty() && e.d.tp.empty(), "no warmup: late images allocated for evaluation only");
+    CHECK(e.announced == 0, "no warmup: announced images the training step never reads");
+    CHECK(e.image_reads == 0, "no warmup: %ld image reads", e.image_reads);
+    // an eager evaluation before the capture allocates the images: the captured training step then uses them
+    Exec g = make();
+    g.where = "eval, then capture without warmup"; g.forward(0, true);
+    CHECK(g.announced == 0, "eval first: an evaluation must not announce the images");
+    std::vector<std::function<void()>> graph2;
+    g.d.rec = &graph2;
+    for (int ms = 0; ms < ga; ++ms) { g.forward(ms); g.backward(ms, ga); }
+    g.optimizer(0.01f, 0);
+    g.d.rec = nullptr;
+    CHECK(g.d.allocs_in_capture == 0 && !g.st.refused && g.announced == 1, "eval first: refused=%d announced=%ld",
+          g.st.refused ? 1 : 0, g.announced);
+    for (int r = 0; r < 3; ++r) { for (auto& f : graph2) f(); g.forward(0, true); }
+    CHECK(g.image_reads > 0 && g.image_reads == g.reads, "eval first: %ld of %ld reads from images", g.image_reads,
+          g.reads);
+    std::printf("ok capture_without_warmup reads=%ld\n", e.reads + g.reads);
 }
 
 static void launches() {
@@ -374,6 +416,14 @@ static void pure() {
     CHECK(ft::margin_bytes(32 * g) == 32 * g / 10 && ft::margin_bytes(8 * g) == 2 * g, "margin");
     CHECK(ft::fits(10 * g, 1 * g, 32 * g) && !ft::fits(4 * g, 1 * g, 32 * g), "fits");
     CHECK(ft::image_bytes(4, 8) == 32 + ft::kStatsFloats * 4, "image bytes");
+    CHECK(ft::admission(0, false) == ft::Admission::Ready && ft::admission(0, true) == ft::Admission::Ready &&
+          ft::admission(1, false) == ft::Admission::Allocate && ft::admission(1, true) == ft::Admission::RefuseCaptured,
+          "admission");
+    {
+        ft::State s;
+        CHECK(!ft::announce(s, ft::Action::RefreshForward, 4) && !ft::announce(s, ft::Action::RefreshBoth, 0) &&
+              ft::announce(s, ft::Action::RefreshBoth, 4) && !ft::announce(s, ft::Action::RefreshBoth, 4), "announce");
+    }
     ft::Contract c;
     ft::ForwardFacts f;
     CHECK(c.on_forward(f) == ft::Action::RefreshBoth, "ms0");
@@ -461,6 +511,36 @@ MUTATIONS = {
     "eval_keeps": ("            ++mGeneration;\n            return Action::RefreshForward;",
                    "            return Action::Keep;"),
 }
+
+
+# mutation -> the word its failure message must carry
+ADMISSION_MUTATIONS = {
+    # a capture that needs the first images is not refused: a later eager evaluation allocates them
+    "captured_first_not_refused": ("return capturing ? Admission::RefuseCaptured : Admission::Allocate;",
+                                   "return capturing ? Admission::Ready : Admission::Allocate;", "late images"),
+    # the line is printed by a forward that is not training (an evaluation before the first step)
+    "announce_at_eval": ("if (st.logged || action != Action::RefreshBoth || built == 0) return false;",
+                         "(void)action; if (st.logged || built == 0) return false;", "must not announce"),
+}
+
+
+@pytest.mark.parametrize("name", sorted(ADMISSION_MUTATIONS))
+def test_the_probe_sees_a_broken_admission(tmp_path, name):
+    old, new, word = ADMISSION_MUTATIONS[name]
+    text = HEADER.read_text(encoding="utf-8")
+    assert text.count(old) == 1, name
+    code, out = _run(_build(tmp_path, text.replace(old, new), name))
+    assert code != 0 and word in out, out[-3000:]
+
+
+def test_the_executor_follows_the_admission():
+    cpp = flat(FORK_CPP)
+    assert "const ft::Admission admission = ft::admission(missing, capturing);" in cpp
+    assert "if (admission == ft::Admission::RefuseCaptured) { refuse();" in cpp
+    assert "if (admission == ft::Admission::Allocate) {" in cpp
+    assert "ft::rebuild(ops, st.weights, action, admission == ft::Admission::Allocate);" in cpp
+    assert "if (ft::announce(st, action, built)) {" in cpp
+    assert "st.logged" not in cpp
 
 
 @pytest.mark.parametrize("name", sorted(MUTATIONS))

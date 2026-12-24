@@ -33,8 +33,12 @@
 //
 // Refused at the first forward (one stderr line each, upstream's path stays): not fp8-hybrid, more than one GPU,
 // nothing to cache, the images do not fit in the free memory with upstream's Auto margin (max(2 GiB, 10% of the
-// card)). An image is never allocated while the main stream is capturing; such a weight stays on the per-call path
-// in that graph. Weights that are streamed (offload_master, ZeRO-3, cpu_training) are never cached (upstream rule).
+// card)). The check sees only what is allocated by then: optimizer state (plain AdamW 8 B per parameter, 8-bit
+// AdamW about 2 B) comes later, before the full-step capture or at the first update, and must fit in what is left.
+// An image is never allocated while the main stream is capturing. When the first forward that needs the images
+// runs inside a capture (the full-step graph captured without an eager warmup, SUROGATE_DSL_GRAPH_SKIP_WARMUP=1),
+// that graph keeps the per-call path for the whole run, so the run is refused there (Admission::RefuseCaptured)
+// instead of allocating the images later for forwards that are not training. Weights that are streamed (offload_master, ZeRO-3, cpu_training) are never cached (upstream rule).
 // The LM head (N1i-5, an FP8 trainable head) is not covered: only block weights are admitted, so
 // find_cached_lm_head never sees a trainable head.
 
@@ -169,11 +173,33 @@ inline std::vector<Candidate> select(const std::vector<Candidate>& seen) {
 /// One per GraphExecutor (GraphExecutor::mForkFp8Trainable), created at its first forward.
 struct State {
     bool on = false;       ///< the switch
-    bool refused = false;  ///< a run_refusal, nothing to cache, or the memory check failed: upstream's path
-    bool logged = false;   ///< the one line printed at the first build
+    bool refused = false;  ///< a run_refusal, nothing to cache, captured first, or the memory check failed
+    bool logged = false;   ///< the one line printed at the first training build
     Contract contract;
     std::vector<Candidate> weights;  ///< select() of the enumerated block weights
 };
+
+/// What a rebuild decision may do about images that do not exist yet (`missing` bytes of them).
+enum class Admission {
+    Ready,          ///< every image exists: rebuild in place (also inside a capture)
+    Allocate,       ///< eager: run the memory check, then allocate and build
+    RefuseCaptured  ///< the first images would be needed inside a capture: refuse the run
+};
+
+/// Images exist only after an eager forward allocated them all (ExecutorOps::allocate never declines), so
+/// `missing > 0` inside a capture means no eager forward has run yet: the captured graph keeps the per-call path
+/// for good, and images built later would serve only forwards that are not training.
+inline Admission admission(std::size_t missing, bool capturing) {
+    if (missing == 0) return Admission::Ready;
+    return capturing ? Admission::RefuseCaptured : Admission::Allocate;
+}
+
+/// True once per run: when a training forward has built both images (the line says the images are in use).
+inline bool announce(State& st, Action action, std::size_t built) {
+    if (st.logged || action != Action::RefreshBoth || built == 0) return false;
+    st.logged = true;
+    return true;
+}
 
 /// The device work of one rebuild, in the order the per-call path runs it, against an executor adaptor `Ops`:
 ///   bool has(name, transposed); bool allocate(name, transposed, rows, cols)  (false: not allocated);

@@ -2805,15 +2805,15 @@ fork/dev card run --ids T134-fft-06b,T134-fft-17b   # 50 步，每侧 3 次
 - 其他前向（评估、打分、只前向的请求）：重建前向图像。它可能紧跟在一次写权重之后、中间没有训练前向；而且训练时捕获的执行器前向 graph 可能被重放给它，图里记着图像的地址。
 - 不支持：在一个累加窗口中间（micro-step 0 的前向与最后一个反向之间）写权重；surogate 里没有这样的代码。
 
-主流正在捕获时不分配任何图像，这样的权重在那个图里保持上游的逐次量化（不预热直接捕获时就是如此，结果相同，只是没有收益）。流式的权重（`offload_master`、ZeRO-3、`cpu_training`）照上游规则不缓存。只缓存块的权重（`for_each_fp8_cacheable_weight` 枚举的、冻结时上游也会缓存的那些；不含 gate 的一半、跳过量化的层和 T113 释放的权重），所以 `find_cached_lm_head` 永远找不到可训练的 LM 头：分析里的第二项（N1i-5，可训练的 LM 头走 FP8）没有做，它改变数值，要先在卡上做 loss 曲线的 A/B，而且 LM 头的路径是 T107/T134 在改的。
+主流正在捕获时不分配任何图像。第一个需要图像的前向就在捕获中时（`SUROGATE_DSL_GRAPH_SKIP_WARMUP=1`，整步 graph 不做 eager 预热就捕获），这个图在整次运行里都保持上游的逐次量化，之后再分配图像只会给评估用，所以这时整次运行拒绝（打印一行 `not applied, the first forward that needs the images is being captured …`），不分配图像，之后的评估也不分配；结果与上游相同，没有收益。捕获之前有过一次 eager 的评估时，图像已经由它分配，捕获的训练步照常使用。流式的权重（`offload_master`、ZeRO-3、`cpu_training`）照上游规则不缓存。只缓存块的权重（`for_each_fp8_cacheable_weight` 枚举的、冻结时上游也会缓存的那些；不含 gate 的一半、跳过量化的层和 T113 释放的权重），所以 `find_cached_lm_head` 永远找不到可训练的 LM 头：分析里的第二项（N1i-5，可训练的 LM 头走 FP8）没有做，它改变数值，要先在卡上做 loss 曲线的 A/B，而且 LM 头的路径是 T107/T134 在改的。
 
-适用范围：fp8-hybrid，一张 GPU。下列情况在第一个前向打印一行 `[fork T135] SUROGATE_FORK_FP8_TRAINABLE_CACHE=1: not applied, …` 并保持上游：不是 fp8-hybrid、多于一张 GPU（跨卡的权重刷新与主流上重建的先后没有核查）、没有可缓存的可训练 BF16 块权重（例如 LoRA）、图像放不下（空闲显存小于图像大小加上游 Auto 的余量 max(2 GiB, 卡的 10%)）。
+适用范围：fp8-hybrid，一张 GPU。下列情况在第一个前向打印一行 `[fork T135] SUROGATE_FORK_FP8_TRAINABLE_CACHE=1: not applied, …` 并保持上游：不是 fp8-hybrid、多于一张 GPU（跨卡的权重刷新与主流上重建的先后没有核查）、没有可缓存的可训练 BF16 块权重（例如 LoRA）、第一个需要图像的前向在捕获中（见上）、图像放不下（空闲显存小于图像大小加上游 Auto 的余量 max(2 GiB, 卡的 10%)）。
 
 精确与否：按构造逐位相同。没有在 GPU 上确认。前提：cuBLASLt 对同一形状、同一对齐（缓存分配与栈临时张量都按 256 字节以上对齐）选同一个算法。
 
-内存：每个块参数多 2 字节常驻（前向图像与 W^T 各 1 字节）：Qwen3-0.6B（块参数 4.40 亿）约 0.88 GB，Qwen3-1.7B（14.1 亿）约 2.8 GB；逐次量化的栈临时张量不再需要，但那只是瞬时的。T93 的 `recompute: auto` 用这次运行的环境跑两个完整的探测步，会看到这些图像；放不下时它选重算开（而不是丢掉图像）。图像在第一个前向分配，那时 8-bit AdamW 的状态还没分配（第一次更新时才分配），余量不够时可能在第一次更新时显存不足：这是默认关闭的原因之一。
+内存：每个块参数多 2 字节常驻（前向图像与 W^T 各 1 字节）：Qwen3-0.6B（块参数 4.40 亿）约 0.88 GB，Qwen3-1.7B（14.1 亿）约 2.8 GB；逐次量化的栈临时张量不再需要，但那只是瞬时的。T93 的 `recompute: auto` 用这次运行的环境跑两个完整的探测步，会看到这些图像；放不下时它选重算开（而不是丢掉图像）。图像在第一个前向分配，显存检查只看得到那时已经分配的东西，看不到优化器状态：它在整步 graph 捕获之前（`prepare_optimizer_state_for_graph`，预热之后）或 eager 路径的第一次更新时才分配。普通 AdamW（`optimizer: adamw`，`examples/training/full-finetune.yaml` 的设置）是两个 FP32 状态，8 字节/参数：Qwen3-0.6B 约 4.8 GB，1.7B 约 13.8 GB，都比 32 GB 卡上 3.2 GB 的余量大；8-bit AdamW 约 2 字节/参数。所以检查通过之后仍可能在分配优化器状态时显存不足，而不是打印 `not applied`；这是这种情况下预期的失败方式，也是默认关闭的原因之一。按静态估计（未测量），1.7B 用普通 AdamW 时 A 已经常驻约 27.5 GB（BF16 work 3.4、FP32 master 6.9、BF16 梯度 3.4、AdamW 13.8），B 再加 2.8 GB 图像，加上激活多半放不下；所以卡上的 1.7B 一行用 8-bit AdamW（约 3.4 GB 状态）。
 
-开关：`SUROGATE_FORK_FP8_TRAINABLE_CACHE=1`；不设、空或 `0` 为上游；其他值在第一个前向请求时抛出 `std::invalid_argument` 并写出变量名。打开且第一次建好图像时打印一行 `[fork T135] SUROGATE_FORK_FP8_TRAINABLE_CACHE=1: FP8 images of N trainable block weights (forward and W^T, M MiB), rebuilt at every training micro-step 0`。默认关闭：多占显存，而且在前向多于优化器步的负载（GRPO 打分，每个非训练前向重建前向图像，约 5 字节/参数，与逐次量化相当）上可能不更快。
+开关：`SUROGATE_FORK_FP8_TRAINABLE_CACHE=1`；不设、空或 `0` 为上游；其他值在第一个前向请求时抛出 `std::invalid_argument` 并写出变量名。打开且第一次由训练前向建好两个图像时打印一行 `[fork T135] SUROGATE_FORK_FP8_TRAINABLE_CACHE=1: FP8 images of N trainable block weights (forward and W^T, M MiB), rebuilt at every training micro-step 0`（训练之前的评估也会建前向图像，但不打印这一行）。默认关闭：多占显存，而且在前向多于优化器步的负载（GRPO 打分，每个非训练前向重建前向图像，约 5 字节/参数，与逐次量化相当）上可能不更快。
 
 估计（按字节与 kernel 数，未测量；fp8-hybrid 全参，每 4096 token 的 micro-step）：
 
@@ -2824,18 +2824,19 @@ fork/dev card run --ids T134-fft-06b,T134-fft-17b   # 50 步，每侧 3 次
 
 （0.6B 与 1.7B 都是 28 层，每层 4 个参与 FP8 的块权重；字节按 12 字节/参数（逐次）与 7 字节/参数（每步）算。）单个块权重最多约 50 MB，能放进 96 MB 的 L2，第二次读和 GEMM 读的 FP8 图像多半命中 L2，所以实际的显存流量节省可能只有名义值的四分之一到一半，上表的范围已按这一点放宽。GA=1 时每步的重建不摊薄，节省约 5 字节/参数；重算开着（上游默认）时回放多一次前向量化，收益更大。
 
-本机检查（没有 GPU）：`fork/patches/tests/native/test_fp8_trainable_images.py` 把真实的 `fp8_trainable_images.h` 编译成主机程序，按 `GraphExecutor` 的调用方式驱动它（每个前向请求之前调用重建决定，每个反向请求之后关闭窗口）。设备是一个可以捕获的主机模型：捕获时记下设备工作（图像重建、优化器更新、GEMM 读操作数），图启动时按当时的权重值重放。每一次 GEMM 读到的操作数（前向、重算回放、dgrad）都与上游逐次量化在那一刻从当前权重算出的操作数逐字节比较（含 scale），调用顺序包括：带梯度累加与重算的 eager 步、训练前与步之间的评估、学习率为 0 的步、步之间载入 checkpoint、比实际 micro-step 多的窗口、只做了前向就放弃的步、整步 graph（eager 预热、捕获、图内带优化器更新的重放、重放之间的评估）、在 micro-step 0 捕获并被后续 micro-step 和评估重放的执行器前向 graph、不预热直接捕获（捕获中不分配图像）。对头文件做两种变异（micro-step 0 不重建、评估沿用旧图像），测试都失败。每步每个权重的 kernel 数从操作日志得出：上游 GA × (2 × (1 + 重算) + 4)，开关打开时 4。pin 检查上游逐次量化的调用、分派只读 initialized 的条目、上游缓存继续拒绝可训练权重、只枚举块权重，以及两处挂钩的位置。`fp8_trainable_images.cpp` 与 `graph_executor.cpp` 用训练库的编译命令编译通过；GPU 上没有运行过。
+本机检查（没有 GPU）：`fork/patches/tests/native/test_fp8_trainable_images.py` 把真实的 `fp8_trainable_images.h` 编译成主机程序，按 `GraphExecutor` 的调用方式驱动它（每个前向请求之前调用重建决定，每个反向请求之后关闭窗口）。设备是一个可以捕获的主机模型：捕获时记下设备工作（图像重建、优化器更新、GEMM 读操作数），图启动时按当时的权重值重放。每一次 GEMM 读到的操作数（前向、重算回放、dgrad）都与上游逐次量化在那一刻从当前权重算出的操作数逐字节比较（含 scale），调用顺序包括：带梯度累加与重算的 eager 步、训练前与步之间的评估、学习率为 0 的步、步之间载入 checkpoint、比实际 micro-step 多的窗口、只做了前向就放弃的步、整步 graph（eager 预热、捕获、图内带优化器更新的重放、重放之间的评估）、在 micro-step 0 捕获并被后续 micro-step 和评估重放的执行器前向 graph、不预热直接捕获（捕获中不分配图像，整次运行在那里拒绝，之后的 eager 评估也不分配、不打印那一行）、先有 eager 评估再不预热捕获（捕获的训练步读图像）。对头文件做四种变异（micro-step 0 不重建、评估沿用旧图像、捕获中的第一次需要不拒绝、评估打印那一行），测试都失败。每步每个权重的 kernel 数从操作日志得出：上游 GA × (2 × (1 + 重算) + 4)，开关打开时 4。pin 检查上游逐次量化的调用、分派只读 initialized 的条目、上游缓存继续拒绝可训练权重、只枚举块权重，以及两处挂钩的位置。`fp8_trainable_images.cpp` 与 `graph_executor.cpp` 用训练库的编译命令编译通过；GPU 上没有运行过。
 
 在 RTX 5090 上检查（未验证；目录表 `fork/card/experiments.toml` 的 T135-*）：
 
 ```bash
 # A：上游；B：再加 T135。fp8-hybrid 全参，gradient_dtype bf16（tied embedding 的梯度走确定性的 encoder_backward），GA=4。
+# 0.6B 用配置里的普通 AdamW；1.7B 用 adamw_8bit（普通 AdamW 的 13.8 GB 状态加图像多半放不下，见“内存”）。
 fork/dev card run --ids T135-fft-06b,T135-fft-17b   # 50 步，每侧 3 次
 # 手动：nsys profile -o t135 surogate sft <配置>，然后
 nsys stats --report cuda_gpu_kern_sum t135.nsys-rep | grep -E 'quantize_with_abs_max|abs_max|transpose'
 ```
 
-确认：先确认两次 A 自己逐位相同；然后 B 每步的 loss 与梯度范数与 A 逐位相同；B 的日志有上面那一行，没有 `not applied`；`quantize_with_abs_max_kernel` 每步少 28 × 4 × (2 × GA − 1) 次（重算开时 28 × 4 × (3 × GA − 1)；输入与梯度的量化次数不变），`reduce_abs_max_kernel` 少同样的次数，`transpose_kernel` 少 28 × 4 × (GA − 1) 次；第 6 步起的步时间中位数短于 A；显存峰值多出约 2 字节/块参数（0.6B 约 0.9 GB，1.7B 约 2.8 GB），没有更多。否定：在两次 A 逐位相同时 B 有一位不同（先设 `SUROGATE_DEBUG_MATMUL_HEURISTICS=1` 看 GEMM 的算法是否因图像地址而不同；不同就要固定算法，否则关掉开关），评估 loss 与 A 不同，B 显存不足而 A 不会，或步时间不变短。
+确认：先确认两次 A 自己逐位相同；然后 B 每步的 loss 与梯度范数与 A 逐位相同；B 的日志有上面那一行，没有 `not applied`；`quantize_with_abs_max_kernel` 每步少 28 × 4 × (2 × GA − 1) 次（重算开时 28 × 4 × (3 × GA − 1)；输入与梯度的量化次数不变），`reduce_abs_max_kernel` 少同样的次数，`transpose_kernel` 少 28 × 4 × (GA − 1) 次；第 6 步起的步时间中位数短于 A；显存峰值多出约 2 字节/块参数（0.6B 约 0.9 GB，1.7B 约 2.8 GB），没有更多；峰值里包括第一个前向之后才分配的优化器状态，必须仍低于卡的容量。否定：在两次 A 逐位相同时 B 有一位不同（先设 `SUROGATE_DEBUG_MATMUL_HEURISTICS=1` 看 GEMM 的算法是否因图像地址而不同；不同就要固定算法，否则关掉开关），评估 loss 与 A 不同，B 显存不足而 A 不会，或步时间不变短。
 
 ## 长行与打包行上的训练注意力（ledger T115、T116、T117）
 

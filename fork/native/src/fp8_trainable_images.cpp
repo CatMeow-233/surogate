@@ -145,20 +145,31 @@ void GraphExecutor::fork_fp8_trainable_forward(const ExecutionRequest& request, 
         if (!mFP8WeightCache.count(w.name)) missing += ft::image_bytes(w.rows, w.cols);
         if (!mFP8WeightCacheT.count(w.name)) missing += ft::image_bytes(w.cols, w.rows);
     }
-    bool may_allocate = !capturing;
-    if (missing > 0 && may_allocate) {
+    // Refused for the rest of the run; images built earlier are left uninitialized so nothing reads them.
+    auto refuse = [&] {
+        for (const auto& w : st.weights) {
+            if (auto it = mFP8WeightCache.find(w.name); it != mFP8WeightCache.end()) it->second.initialized = false;
+            if (auto it = mFP8WeightCacheT.find(w.name); it != mFP8WeightCacheT.end()) it->second.initialized = false;
+        }
+        st.refused = true;
+    };
+    const ft::Admission admission = ft::admission(missing, capturing);
+    if (admission == ft::Admission::RefuseCaptured) {
+        refuse();
+        std::fprintf(stderr,
+                     "[fork T135] %s=1: not applied, the first forward that needs the images is being captured (a "
+                     "full-step graph without an eager warmup); the per-call quantization stays\n",
+                     ft::kVar);
+        return;
+    }
+    if (admission == ft::Admission::Allocate) {
         std::size_t free_bytes = 0, total_bytes = 0;
         if (sinfer::device_mem_get_info(&free_bytes, &total_bytes) != cudaSuccess) {
             (void)cudaGetLastError();
             free_bytes = 0;
         }
         if (!ft::fits(free_bytes, missing, total_bytes)) {
-            // Refused for the rest of the run; images built earlier are left uninitialized so nothing reads them.
-            for (const auto& w : st.weights) {
-                if (auto it = mFP8WeightCache.find(w.name); it != mFP8WeightCache.end()) it->second.initialized = false;
-                if (auto it = mFP8WeightCacheT.find(w.name); it != mFP8WeightCacheT.end()) it->second.initialized = false;
-            }
-            st.refused = true;
+            refuse();
             std::fprintf(stderr,
                          "[fork T135] %s=1: not applied, the images need %zu MiB and %zu MiB are free (margin %zu "
                          "MiB); the per-call quantization stays\n",
@@ -167,9 +178,8 @@ void GraphExecutor::fork_fp8_trainable_forward(const ExecutionRequest& request, 
         }
     }
     ExecutorOps ops{mFP8WeightCache, mFP8WeightCacheT, mWeights, mRunState, mRunState.MainStream};
-    const std::size_t built = ft::rebuild(ops, st.weights, action, may_allocate);
-    if (!st.logged && built > 0) {
-        st.logged = true;
+    const std::size_t built = ft::rebuild(ops, st.weights, action, admission == ft::Admission::Allocate);
+    if (ft::announce(st, action, built)) {
         std::size_t bytes = 0;
         for (const auto& w : st.weights) bytes += ft::image_bytes(w.rows, w.cols) + ft::image_bytes(w.cols, w.rows);
         std::fprintf(stderr,
