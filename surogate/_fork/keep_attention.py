@@ -25,6 +25,10 @@ Nothing on the trainer side knows how many bytes the sleeping server or the trim
 turned off for the run, with one log line, before ``GRPOTrainer`` is built (the native side reads the variable once,
 at the first record or restore, which is a training forward later). Turning it off is process-wide; co-located GRPO
 owns the process. Not measured on a GPU.
+
+Ledger topic T133 (``SUROGATE_FORK_GDN_KEEP``, the gated delta rule's o, H and VNew kept from the training forward)
+sizes its slots by the same ``cudaMemGetInfo`` rule at the first training forward and never frees them either, so the
+same function turns it off on both paths, with its own log line.
 """
 
 from __future__ import annotations
@@ -32,6 +36,7 @@ from __future__ import annotations
 import os
 
 ENV = "SUROGATE_FORK_KEEP_ATTENTION"
+GDN_KEEP_ENV = "SUROGATE_FORK_GDN_KEEP"  # ledger T133 (fork/native/include/surogate_fork/gdn_keep.h)
 
 
 def min_row_len(value: str | None) -> int:
@@ -47,26 +52,35 @@ def min_row_len(value: str | None) -> int:
 
 
 _WHY = {
-    "serve": "its attention slots would be allocated in the KV memory the sleeping SharedServer released and must map "
+    "serve": "its {slots} would be allocated in the KV memory the sleeping SharedServer released and must map "
              "again at the next publication",
-    "training": "its attention slots would be allocated in the decode pages every training phase frees and the next "
+    "training": "its {slots} would be allocated in the decode pages every training phase frees and the next "
                 "rollout phase allocates again",
 }
 
 
 def disable_under_sleeping_server(execution: str, logger, env=None) -> bool:
-    """Called by grpo_native_colocate before the trainer is built; True when the switch was removed.
+    """Called by grpo_native_colocate before the trainer is built; True when a switch (T117 or T133) was removed.
 
     Both execution paths turn it off (see the module docstring); the name stays for the hook in native_colocate.py.
     """
     env = os.environ if env is None else env
+    why = _WHY.get(execution, _WHY["training"])
+    gdn = env.get(GDN_KEEP_ENV)
+    removed_gdn = gdn in ("1", "on")  # a wrong value is left for the native side to refuse
+    if removed_gdn:
+        del env[GDN_KEEP_ENV]
+        logger.warning(
+            f"[fork T133] {GDN_KEEP_ENV}={gdn} is turned off for native co-located GRPO on the {execution} path: "
+            f"{why.format(slots='GDN slots')}"
+        )
     value = env.get(ENV)
     if min_row_len(value) <= 0:
-        return False
+        return removed_gdn
     del env[ENV]
-    why = _WHY.get(execution, _WHY["training"])
     logger.warning(
-        f"[fork T117] {ENV}={value} is turned off for native co-located GRPO on the {execution} path: {why}, which "
-        "neither the slots' margin nor SUROGATE_FORK_COLOCATE_CONCURRENCY's reserve accounts for"
+        f"[fork T117] {ENV}={value} is turned off for native co-located GRPO on the {execution} path: "
+        f"{why.format(slots='attention slots')}, which neither the slots' margin nor "
+        "SUROGATE_FORK_COLOCATE_CONCURRENCY's reserve accounts for"
     )
     return True

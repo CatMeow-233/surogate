@@ -395,6 +395,18 @@ def test_kept_projections_keep_the_split(monkeypatch):
         assert any("KEEP_GEMM" in r for r in mba.blockers(cfg, {"SUROGATE_FORK_KEEP_GEMM": "1"})), override
 
 
+def test_kept_gdn_keeps_the_split(monkeypatch):
+    # T133 allocates its slots down to its margin (T100's default) at the first training forward, a probe's included.
+    table = {(b, True): (1.0 / b, 20 * GIB) for b in (2, 4, 8, 16)}
+    for value in ("1", "on"):
+        decision, fake, *_ = plan(config(), table, monkeypatch, SUROGATE_FORK_GDN_KEEP=value, SUROGATE_GDN_VARLEN="1")
+        assert decision.candidate.k == 1 and "SUROGATE_FORK_GDN_KEEP" in decision.reason and fake.built == []
+    # inert: off, T102 off (nothing is kept without its plan), a full fine-tune (T133 is off without LoRA)
+    for value, varlen, lora in (("0", "1", True), ("", "1", True), ("1", "0", True), ("1", "", True), ("1", "1", False)):
+        env = {"SUROGATE_FORK_GDN_KEEP": value, "SUROGATE_GDN_VARLEN": varlen}
+        assert not any("GDN_KEEP" in r for r in mba.blockers(config(lora=lora), env))
+
+
 @pytest.mark.parametrize("override, text", [
     (dict(gradient_accumulation_steps=1), "nothing to trade"),
     (dict(parallelism="dispatch_pp"), "dispatch_pp"),

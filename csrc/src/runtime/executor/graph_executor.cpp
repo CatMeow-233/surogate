@@ -26,6 +26,7 @@
 #include "surogate_fork/keep_attention.h"  // fork T117
 #include "surogate_fork/lmhead_passes.h"  // fork T134
 #include "surogate_fork/replay_live_mask.h"  // fork ledger T131
+#include "surogate_fork/gdn_keep.h"  // fork ledger T133
 
 #include <algorithm>
 #include <cctype>
@@ -699,6 +700,7 @@ void GraphExecutor::init(const GraphExecutorOptions& options) {
     // Check if module has explicit backward graph
     if (mModule.backward.has_value()) {
         mBackward = &mModule.backward.value();
+        fork_moe_lean_module_backward(mOptions, mConfig.ModelTypeName);  // fork ledger T132
     } else if (options.auto_backward) {
         // Derive backward graph automatically using autodiff
         DeriveBackwardOptions derive_opts;
@@ -708,6 +710,7 @@ void GraphExecutor::init(const GraphExecutorOptions& options) {
 
         try {
             mDerivedBackward = derive_backward_graph(*mForward, derive_opts);
+            fork_moe_lean_rewrite(*mForward, *mDerivedBackward, mOptions, mConfig.ModelTypeName);  // fork ledger T132
             mBackward = &mDerivedBackward.value();
 
             // Merge auto-computed saves with forward.save, but filter out graph outputs
@@ -956,6 +959,7 @@ const LayerForwardPlan* GraphExecutor::forward_plan(int layer_idx) const {
 
 void GraphExecutor::init_compiled_execution() {
     surogate_fork::replay_live_mask::validate_switches();  // fork ledger T131: a wrong value fails here, not at a replay
+    surogate_fork::gdn_keep::validate_switches();  // fork ledger T133: a wrong value fails here, not at the first GDN op
     mCompiler = std::make_unique<GraphCompiler>(mModule, mConfig, mOptions, mWeights, mGrads);
     mCompiledExecutor = std::make_unique<CompiledExecutor>(mRunState, mWeights, mGrads, mConfig, mOptions);
 
@@ -1769,7 +1773,10 @@ void GraphExecutor::execute_forward(long B,
         if (fp8_weight_cache_enabled()) {
             prime_fp8_weight_cache({});
             // fork T117: kept attention slots fill free memory down to their margin during this forward
-            if (surogate_fork::keep_attention::may_keep(T, recompute_active)) prime_fp8_weight_cache_transposed({});
+            // (fork ledger T133: so do the kept GDN slots)
+            if (surogate_fork::keep_attention::may_keep(T, recompute_active) ||
+                surogate_fork::gdn_keep::may_keep(save_forward, mLoRAConfig != nullptr))
+                prime_fp8_weight_cache_transposed({});
         }
         if (!mWeightCachesPrimed) {
             prime_fp4_weight_cache({});
@@ -1787,7 +1794,10 @@ void GraphExecutor::execute_forward(long B,
         if (fp8_weight_cache_enabled()) {
             prime_fp8_weight_cache({});
             // fork T117: kept attention slots fill free memory down to their margin during this forward
-            if (surogate_fork::keep_attention::may_keep(T, recompute_active)) prime_fp8_weight_cache_transposed({});
+            // (fork ledger T133: so do the kept GDN slots)
+            if (surogate_fork::keep_attention::may_keep(T, recompute_active) ||
+                surogate_fork::gdn_keep::may_keep(save_forward, mLoRAConfig != nullptr))
+                prime_fp8_weight_cache_transposed({});
         }
         prime_fp4_weight_cache({});
         mWeightCachesPrimed = true;

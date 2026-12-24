@@ -222,6 +222,22 @@ public:
         return &s;
     }
 
+    /// Fork ledger T133: the block of layer `layer` when slot_for_record would replace it (too small for these sizes,
+    /// not capturing, no capture used it, the layer neither poisoned nor refused), detached from the slot so that
+    /// the caller frees it before the new allocation; nullptr otherwise (the slot is unchanged). T117 does not call
+    /// it and keeps its replaced blocks in `retired`.
+    void* release_too_small(int layer, std::size_t att_bytes, std::size_t lse_bytes, bool capturing) {
+        if (layer < 0 || capturing || static_cast<std::size_t>(layer) >= slots_.size()) return nullptr;
+        Slot& s = slots_[static_cast<std::size_t>(layer)];
+        if (!s.att || (s.att_cap >= att_bytes && s.lse_cap >= lse_bytes) || s.captured || s.poisoned || s.refused)
+            return nullptr;
+        void* block = s.att;
+        s.att = s.lse = nullptr;
+        s.att_cap = s.lse_cap = 0;
+        s.valid = false;
+        return block;
+    }
+
     void mark_recorded(Slot& s, std::size_t att_bytes, std::size_t lse_bytes) {
         s.att_bytes = att_bytes;
         s.lse_bytes = lse_bytes;

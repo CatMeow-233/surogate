@@ -83,6 +83,9 @@ class Store;
 namespace surogate_fork::keep_gemm {  // fork ledger T130 (fork/native/include/surogate_fork/keep_gemm.h)
 class Store;
 }  // namespace surogate_fork::keep_gemm
+namespace surogate_fork::gdn_keep {  // fork ledger T133 (fork/native/include/surogate_fork/gdn_keep.h)
+class Store;
+}  // namespace surogate_fork::gdn_keep
 
 namespace dsl {
 
@@ -90,6 +93,10 @@ class DslRunState;
 class DslParamStore;
 class DslGradStore;
 class DslWeightManager;
+
+// fork ledger T132: rematerialize X and A of routed-expert layers in the derived backward (fork/native/src/moe_lean_saves_dispatch.cpp)
+int fork_moe_lean_rewrite(const Graph& forward, Graph& backward, const RuntimeOptions& options, const std::string& model_type);
+void fork_moe_lean_module_backward(const RuntimeOptions& options, const std::string& model_type);  // fork ledger T132
 
 // ============================================================================
 // Compiled Executor
@@ -224,6 +231,7 @@ public:
     // fork ledger T130: plan and slots before a forward, outside any capture (fork/native/src/keep_gemm_dispatch.cpp)
     void fork_keep_gemm_prepare(const CompiledGraph& graph, long T);
     bool fork_keep_gemm_recapture(const CompiledGraph& graph, long T, bool split, bool full_replays);
+    void fork_dispatch_moe_remat(const CompiledOp& op);  // fork ledger T132 (fork/native/src/moe_lean_saves_dispatch.cpp)
     void set_recompute_use_graphs(bool enabled) {
         mRecomputeUseGraphs = enabled;
     }
@@ -975,6 +983,15 @@ private:
     void fork_keep_gemm_record(const CompiledOp& op, const Tensor& out);
     bool fork_keep_gemm_restore(const CompiledOp& op);
     bool fork_keep_gemm_owns(const std::byte* ptr) const;
+    // fork ledger T133: GDN o, H and VNew kept from the training forward (fork/native/src/gdn_keep_dispatch.cpp)
+    std::shared_ptr<surogate_fork::gdn_keep::Store> mForkGdnKeep;
+    int mForkGdnKeepRecordLayer = -1, mForkGdnKeepBackLayer = -1;
+    bool fork_gdn_keep_restore(int layer_idx, bool initial_state, const Tensor& out, const Tensor& final_state);
+    void fork_gdn_keep_backward_layer(int layer_idx) { mForkGdnKeepBackLayer = layer_idx; }
+    std::byte* fork_gdn_keep_record_slot(const surogate_fork::gdn_varlen::Geometry& geo);
+    void fork_gdn_keep_record_done(std::byte* slot, const Tensor& out, const Tensor& final_state,
+                                   const surogate_fork::gdn_varlen::Geometry& geo);
+    const std::byte* fork_gdn_keep_backward_slot(const surogate_fork::gdn_varlen::Geometry& geo);
     std::unordered_map<std::string, MoEFP8WeightCacheEntry>* mMoEFP8Cache = nullptr;
     std::size_t mMoEFP8CacheBytes = 0;
     std::optional<std::size_t> mMoEFP8CacheBudgetBytes;

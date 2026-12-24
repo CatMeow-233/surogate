@@ -331,7 +331,17 @@ def run_plan(plan, x, cu, B, T, H, K, V, tiles, kernels, launches):
         "gdr_vl_bwd_wy": dict(H=H, K=K, V=V, BT=BT, BK=64, BV=64),
     }
     fn_of = {name: gvk.SOURCE_MANIFEST[name][0] if name in gvk.SOURCE_MANIFEST else name for name in consts}
-    for direction in ("forward", "backward"):
+    kept = {}
+    for direction in ("forward", "backward", "backward_kept"):
+        if direction == "backward_kept":
+            # Ledger T133: the backward that binds H and VNew to the training forward's bytes and skips gdr_vl_fwd_h.
+            # Every other buffer is poisoned again (the op's inputs and cu_seqlens excepted), so the kept backward can
+            # read nothing the recomputing backward left behind.
+            for name, (elems, nbytes) in plan["buffers"].items():
+                if name in ("Q", "K", "V", "GIn", "Beta", "DO", "Cu"):
+                    continue
+                bufs[name] = torch.full_like(bufs[name], -7 if name in INT_BUFS else float("nan"))
+            bufs["H"], bufs["VNew"] = kept["H"].clone(), kept["VNew"].clone()
         for step in plan[direction]:
             kind = step["kind"]
             if kind == "launch":
@@ -362,10 +372,16 @@ def run_plan(plan, x, cu, B, T, H, K, V, tiles, kernels, launches):
         if direction == "forward":
             fwd_status = int(bufs["Status"][0])
             fwd = {"O": bufs["O"].clone(), "Ht": bufs["Ht"].clone()}
-    out = dict(fwd)
-    for name in ("DQ", "DK", "DV", "DG", "DB"):
-        out[name] = bufs[name].clone()
-    return out, fwd_status, int(bufs["Status"][0]), bufs
+            kept = {"H": bufs["H"].clone(), "VNew": bufs["VNew"].clone()}
+        elif direction == "backward":
+            out = dict(fwd)
+            for name in ("DQ", "DK", "DV", "DG", "DB"):
+                out[name] = bufs[name].clone()
+            bwd_status = int(bufs["Status"][0])
+            meta = {"Offsets": bufs["Offsets"].clone(), "Indices": bufs["Indices"].clone()}
+    out_kept = {name: bufs[name].clone() for name in ("DQ", "DK", "DV", "DG", "DB")}
+    bufs.update(meta)
+    return out, fwd_status, bwd_status, bufs, out_kept
 
 
 # ---------------------------------------------------------------- FP64 reference
@@ -509,8 +525,8 @@ def main():
         x = make_inputs(B, T, H, K, V, case.get("seed", 0) + li)
         ref = per_document(x, cu, B, T, H, K, V, tiles, scale)
         launches = {}
-        got, st_f, st_b, bufs = run_plan(plan, x, cu, B, T, H, K, V, tiles, kernels, launches)
-        again, _, _, _ = run_plan(plan, x, cu, B, T, H, K, V, tiles, kernels, {})  # recompute replay
+        got, st_f, st_b, bufs, got_kept = run_plan(plan, x, cu, B, T, H, K, V, tiles, kernels, launches)
+        again, _, _, _, _ = run_plan(plan, x, cu, B, T, H, K, V, tiles, kernels, {})  # recompute replay
         docs = sum(1 for i in range(N) if cu[i + 1] > cu[i])
         row = {
             "documents": docs,
@@ -520,7 +536,10 @@ def main():
             "replay_equal": {},
             "nan": {},
             "rel_err_fp64": {},
+            "kept_equal": {},
         }
+        for name in ("DQ", "DK", "DV", "DG", "DB"):  # T133: the kept-H/VNew backward against the recomputing one
+            row["kept_equal"][name] = bool(torch.equal(bits(got_kept[name]), bits(got[name])))
         for name in ("O", "Ht", "DQ", "DK", "DV", "DG", "DB"):
             row["bit_equal"][name] = bool(torch.equal(bits(ref[name]), bits(got[name])))
             row["replay_equal"][name] = bool(torch.equal(bits(again[name]), bits(got[name])))

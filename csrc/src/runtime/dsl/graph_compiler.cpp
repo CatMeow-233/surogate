@@ -30,6 +30,7 @@
 #include "runtime/dsl/buffer_plan.h"
 #include "runtime/executor/compiled_ops.h"
 #include "runtime/lora/lora_types.h"
+#include "surogate_fork/moe_lean_saves.h"  // fork ledger T132
 
 namespace dsl {
 
@@ -163,6 +164,7 @@ inline bool is_capture_unsafe_op_type(CompiledOpType type) {
         case CompiledOpType::MoEGroupedGemmDownBackward:
         case CompiledOpType::MoEUnpermuteBackward:
         case CompiledOpType::MoEExpertBiasAddBackward:
+        case CompiledOpType::ForkMoERemat:  // fork ledger T132: eager, like the MoE ops around it
         // EP ops perform per-step host-side split/reorder bookkeeping.
         case CompiledOpType::EpDispatch:
         case CompiledOpType::EpCombine:
@@ -512,6 +514,7 @@ CompiledOpType op_type_from_string(const std::string& op_type) {
         {"mamba_ssm_scan_backward", CompiledOpType::MambaSsmScanBackward},
         {"mamba_gated_rmsnorm_backward", CompiledOpType::MambaGatedRMSNormBackward},
         {"mamba_out_proj_backward", CompiledOpType::MambaOutProjBackward},
+        {"fork_moe_remat", CompiledOpType::ForkMoERemat},  // fork ledger T132
     };
 
     auto it = type_map.find(op_type);
@@ -6968,6 +6971,13 @@ CompiledGraph GraphCompiler::compile(const Graph& graph, long B, long T, bool is
                         if (compiled.inputs.size() > src_idx) {
                             ref.shape = compiled.inputs[src_idx].shape;
                         }
+                    }
+                } else if (compiled.type == CompiledOpType::ForkMoERemat) {  // fork ledger T132
+                    // X' in x's dtype, A' in H's dtype, with the shapes the saved X and A carried.
+                    if (compiled.inputs.size() == 3 && i < 2) {
+                        ref.dtype = compiled.inputs[i == 0 ? 0 : 2].dtype;
+                        ref.shape = surogate_fork::moe_lean_saves::remat_output_shape(
+                            i, compiled.inputs[0].shape, compiled.inputs[1].shape, compiled.inputs[2].shape);
                     }
                 } else {
                     // Default for activation tensors — this is a best-effort guess

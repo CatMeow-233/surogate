@@ -331,6 +331,8 @@ eval_ms = { reader = "train_log", field = "eval_ms", better = "lower", kind = "s
 wall_s = { reader = "run", field = "wall_s", better = "lower", kind = "speed", unit = "s", label = "整个运行的墙钟" }
 peak_mib = { reader = "gpu", field = "peak_mib", better = "lower", kind = "memory", unit = "MiB", label = "显存峰值（nvidia-smi）", min_noise = 0.003 }
 saved_mib = { reader = "regex", source = "log", pattern = 'preallocate_exit.*?bytes=(\d+)', agg = "last", scale = 9.5367431640625e-07, better = "lower", kind = "memory", unit = "MiB", label = "saved-trace 持久缓冲", min_noise = 0.0 }
+auto_true = { reader = "regex", source = "log", pattern = '\[recompute: auto\] recompute=true:', agg = "count", better = "none", kind = "info", unit = "次", label = "recompute: auto 选 true 的次数（T93 的决定，0 或 1）", min_noise = 0.0 }
+gdn_kept = { reader = "regex", source = "log", pattern = '\[fork T133\] keep GDN: layer \d+ kept', agg = "count", better = "none", kind = "info", unit = "层", label = "T133 保留的 GDN 层数（每次运行的第一次训练前向）", min_noise = 0.0 }
 sm_mhz = { reader = "gpu", field = "sm_mhz_median", better = "none", kind = "info", unit = "MHz", label = "SM 时钟中位数" }
 # 训练质量的读数（T38、T70、T71）：训练器 JSON 日志中每步的 loss 取最后 200 步的中位数（500 步与 1000 步的运行各一个），
 # 以及最后一次评估的 loss。只给人看：质量类的实验都是 class = "different"，不进入 best.env。
@@ -5904,3 +5906,134 @@ refute_text = "输出不同：tile 的 logits、config、位置或输出没有�
 reads_text = "速度只作参考：--batch-invariant 本身较慢。"
 priority = 3
 est_s = 900
+
+[[experiment]]
+id = "T132-lfm2"
+topic = "T132"
+title = "不开重计算时 MoE 层在反向重建 X 与 A（LFM2-8B-A1B LoRA，recompute false）"
+source = "fork/docs/performance.md#不开重计算时-moe-层在反向重建-x-与-aledger-t132"
+workload = "sft"
+model = "lfm2-8b-a1b"
+class = "identical"
+vars = { base_yaml = "examples/sft/lfm2/lfm25-lora-bf16.yaml", steps = "20" }
+set = { sequence_len = "2048", per_device_train_batch_size = "2", gradient_accumulation_steps = "4", recompute = "false", debug_memory_breakdown = "true" }
+b = { env = { SUROGATE_FORK_MOE_LEAN_SAVES = "1" } }
+b_expect = ['\[fork T132\] MoE lean saves: on, ([1-9]\d*) of \1 routed-expert layers']
+primary = "peak_mib"
+reads = ["peak_mib", "step_ms", "tok_s"]
+expect = [{ metric = "peak_mib", max_delta = -2048.0 }, { metric = "step_ms", max_ratio = 1.02 }]
+refute = [{ metric = "peak_mib", verdict = "worse" }, { metric = "step_ms", verdict = "worse" }]
+pass = "B 打印 [fork T132] 一行，改写的层数等于 MoE 层数（22 of 22）；20 步 loss 与梯度范数逐位相同；显存峰值少 2 GB 以上（估计 2.77 GB，未测量）；步时间在 +2% 以内（重建的流量约等于省下的复制，估计）。A 若显存不足：记录下来，B 能跑完就是这个开关要解决的情况。"
+refute_text = "loss 或梯度范数不逐位相同：重建没有写出前向的字节（gather 下标被覆盖，或 SwiGLU 不走二维路径），开关保持关闭；显存峰值不降：X、A 在保存列表之外还被保留（例如 SaveForBwd 区域没有缩小），否定显存的估计；步时间变长超过 2%：重建比省下的 D2D 复制贵，否定时间的估计；日志写 0 of 22：真实反向图的形状与测试中的模型不同，结论无效而不是否定。"
+reads_text = "nsys 中每个 micro-step 少 44 次 Device-to-Device 复制（每层 X 与 A）、多 22 次 moe_permute_tokens_kernel 与 22 次 swiglu 前向 kernel：人工。"
+priority = 2
+est_s = 600
+
+[[experiment]]
+id = "T132-compile"
+topic = "T132"
+title = "开关打开、不开重计算时改写后的反向图能编译（LFM2-MoE 与 Qwen3-MoE 切片，GPU pytest）"
+source = "fork/docs/performance.md#不开重计算时-moe-层在反向重建-x-与-aledger-t132"
+mode = "record"
+workload = "checks-only"
+class = "identical"
+checks = [{ name = "moe-lean-saves-gpu", cmd = ["{tool.check_pytest}", "-q", "-s", "{root}/fork/patches/tests/native/test_moe_lean_saves_gpu.py"], expect = "2 passed", reject = '\d+ (skipped|failed|errors?)\b|no tests ran' }]
+reads = ["wall_s"]
+pass = "两个用例都通过（不能有跳过）：[fork T132] 一行写出每个路由专家层都被改写（3 of 3、4 of 4），两张图里没有被拒绝的 {B,T,C} 默认形状，fork_remat_ 输出都有形状。"
+refute_text = "列出 fork_remat_permuted_input 或 fork_remat_expert_act：编译器的 T132 形状规则没有生效（输入的保存张量没有形状），开关打开时编译会抛出；列出别的输出：改写让下游 op 的输入失去了形状，看 down 反向的 d_inp；日志写 0 of N：这个模型的前向不是 permute → gate_up → swiglu → down，结论无效。"
+priority = 2
+est_s = 120
+
+[[experiment]]
+id = "T132-replay"
+topic = "T132"
+title = "T132 在 auto 翻转时换来的时间：recompute true 对开关打开的 recompute false（LFM2-8B-A1B LoRA）"
+source = "fork/docs/performance.md#不开重计算时-moe-层在反向重建-x-与-aledger-t132"
+workload = "sft"
+model = "lfm2-8b-a1b"
+class = "tolerance"
+vars = { base_yaml = "examples/sft/lfm2/lfm25-lora-bf16.yaml", steps = "20" }
+set = { sequence_len = "2048", per_device_train_batch_size = "2", gradient_accumulation_steps = "4" }
+a = { set = { recompute = "true" } }
+b = { set = { recompute = "false" }, env = { SUROGATE_FORK_MOE_LEAN_SAVES = "1" } }
+b_expect = ['\[fork T132\] MoE lean saves: on, ([1-9]\d*) of \1 routed-expert layers']
+compare = { kind = "series", series = ["loss"], rtol = 1e-3 }
+primary = "step_ms"
+reads = ["step_ms", "tok_s", "peak_mib"]
+expect = [{ metric = "step_ms", max_delta = -200.0 }]
+refute = [{ metric = "step_ms", verdict = "worse" }]
+pass = "B 打印 [fork T132] 一行（22 of 22）并跑完 20 步、不 OOM；步时间每步至少 −200 ms（GA=4，每个 micro-step 约 −75 到 −105 ms 的估计，未测量）。这是 recompute: auto 在开关关闭时选 true、打开后选 false 那种情况下的时间收益：两侧都写死，不靠探测的结果。loss 序列在 1e-3 内（T93 的容差类：按上游 recompute 的约定应当相同，未验证；逐位相同的检查在 T132-lfm2）。B 的显存峰值高于 A 是预期的（不重算就要保存），只记录。"
+refute_text = "步时间不变短或变长：否定回放时间的估计（重计算的回放比估计便宜，或精简保存后的反向更贵），T132 在 auto 翻转时也没有时间收益；B 中途 OOM：精简后的保存集也放不下，否定“放得下”的估计（看 T132-lfm2 的显存峰值）；日志写 0 of 22：真实反向图与测试中的模型不同，结论无效而不是否定。"
+reads_text = "nsys 中 A 每个 micro-step 的重计算回放与 B 的 22 次 gather、22 次 swiglu 前向：人工。"
+priority = 2
+est_s = 900
+
+[[experiment]]
+id = "T132-auto"
+topic = "T132"
+title = "recompute: auto 加 T132：探测在两侧各选什么（LFM2-8B-A1B LoRA，只看决定与显存）"
+source = "fork/docs/performance.md#不开重计算时-moe-层在反向重建-x-与-aledger-t132"
+workload = "sft"
+model = "lfm2-8b-a1b"
+class = "tolerance"
+vars = { base_yaml = "examples/sft/lfm2/lfm25-lora-bf16.yaml", steps = "20" }
+set = { sequence_len = "2048", per_device_train_batch_size = "2", gradient_accumulation_steps = "4", recompute = "auto" }
+b = { env = { SUROGATE_FORK_MOE_LEAN_SAVES = "1" } }
+b_expect = ['\[recompute: auto\] recompute=false']
+compare = { kind = "series", series = ["loss"], rtol = 1e-3 }
+primary = "auto_true"
+reads = ["auto_true", "step_ms", "tok_s", "peak_mib", "wall_s"]
+expect = [{ metric = "auto_true", b_max = 0.0 }]
+pass = "B 的 [recompute: auto] 一行选 false，20 步内不 OOM。auto_true 读出两侧的决定：按文档的估计（完整保存集约 29.8–32.2 GB，界约 32.05 GB），通常 A 也选 false（A 的 auto_true 为 0），这时两侧步时间相同、收益只有显存，这不是否定；A 选 true（auto_true 为 1）时才有时间收益，大小看 T132-replay。这一条不判断时间。loss 序列在 1e-3 内。"
+refute_text = "B 仍选 true：省下的 2.77 GB 不够让探测留出余量，记录 [recompute: auto] 一行写出的最小空闲显存，否定“放得下”的估计；B 选 false 后中途 OOM：T93 的余量问题，不是 T132 的；A 选 true、B 选 false 而步时间不变短：与 T132-replay 对照，replay 也不变短才否定回放时间的估计。"
+reads_text = "两侧 [recompute: auto] 一行里的最小空闲、余量与探测耗时；墙钟包含探测：人工。要在这张卡上看到翻转本身：把 A 的 min free 记为 F（MiB），两侧都设 SUROGATE_FORK_RECOMPUTE_AUTO_MARGIN_MIB 为 F 加约 1400（省下的 2.77 GB 的一半）再跑一次，A 应选 true、B 应选 false：人工。"
+priority = 2
+est_s = 900
+
+[[experiment]]
+id = "T133-0.8b"
+topic = "T133"
+title = "GDN 训练保留前向的 o、H 与 VNew：打包的 Qwen3.5-0.8B LoRA（例子配置，2 × 4096 token，两侧都开 T102）"
+source = "fork/docs/performance.md#qwen35-gdn-训练保留前向的-oh-与-vnewledger-t133"
+workload = "sft"
+model = "qwen35-0_8b"
+class = "identical"
+vars = { base_yaml = "examples/sft/qwen35/qwen35-text-lora-bf16.yaml", steps = "30" }
+checks = [{ name = "gdn-keep-bits", cmd = ["{tool.check_pytest}", "-q", "{root}/fork/patches/tests/native/test_gdn_varlen.py", "{root}/fork/patches/tests/native/test_gdn_keep.py"], expect = "passed", reject = '\d+ (skipped|failed|errors?)\b|no tests ran' }]
+a = { env = { SUROGATE_GDN_VARLEN = "1" } }
+b = { env = { SUROGATE_GDN_VARLEN = "1", SUROGATE_FORK_GDN_KEEP = "1" } }
+b_expect = ['\[fork T133\] keep GDN: layer \d+ kept', '\[gdn varlen\] SUROGATE_GDN_VARLEN=1']
+b_reject = ['\[fork T133\] keep GDN: layer \d+ ran inside a CUDA graph capture', '\[fork T133\] keep GDN: layer \d+ not kept', '\[fork T133\] keep GDN: off in this run', "run upstream's per-document loops"]
+primary = "step_ms"
+reads = ["step_ms", "tok_s", "peak_mib", "gdn_kept", "wall_s"]
+expect = [{ metric = "step_ms", verdict = "better" }]
+refute = [{ metric = "step_ms", verdict = "worse" }]
+pass = "检查全部通过（含 GPU 上 test_gpu_bits_qwen35_shapes 的 kept 一项，不能有跳过）；30 步 loss 与梯度范数逐位相同；gdn_kept = 18（GDN 层数）；步时间在噪声之外短于只开 T102（估计：打包的 32k 一行 −0.07 到 −0.13 s，这个配置每个 micro-step 只有 8192 token，约为其四分之一，未测量）；显存峰值多约 2.84 GiB（每层 161.5 MiB，按代码计算）而不 OOM。"
+refute_text = "loss 或梯度范数不逐位相同：回放没有重现 GDN 的输入，或卡上前向与反向的 fwd_h 不逐位相同（先看检查里 GPU 的 kept 一项），T133 在这个配方上不是逐位相同类；步时间不变短或变长：o 的两次复制与多出的显存抵掉了省下的 kernel，否定这里的估计；日志有 ran inside a CUDA graph capture 一行：第一次训练前向就被捕获了（没有即时预热），结论无效而不是否定；not kept 一行：余量不够，降低 SUROGATE_FORK_GDN_KEEP_MARGIN_MIB 再测。"
+reads_text = "nsys 中每个 micro-step 的 gdr_vl_fwd_h（每层 3 次应变 1 次）与 gdr_vl_fwd_o（2 次变 1 次）：人工。"
+priority = 3
+est_s = 600
+
+[[experiment]]
+id = "T133-0.8b-32k"
+topic = "T133"
+title = "GDN 训练保留前向的 o、H 与 VNew：Qwen3.5-0.8B LoRA，一行 32k（两侧都开 T102，文档上限 256）"
+source = "fork/docs/performance.md#qwen35-gdn-训练保留前向的-oh-与-vnewledger-t133"
+workload = "sft"
+model = "qwen35-0_8b"
+class = "identical"
+vars = { base_yaml = "examples/sft/qwen35/qwen35-text-lora-bf16.yaml", steps = "30" }
+set = { sequence_len = "32768", per_device_train_batch_size = "1", gradient_accumulation_steps = "4" }
+a = { env = { SUROGATE_GDN_VARLEN = "1", SUROGATE_OUTER_CAPTURE_MAX_DOCS = "256" } }
+b = { env = { SUROGATE_GDN_VARLEN = "1", SUROGATE_OUTER_CAPTURE_MAX_DOCS = "256", SUROGATE_FORK_GDN_KEEP = "1" } }
+b_expect = ['\[fork T133\] keep GDN: layer \d+ kept']
+b_reject = ['\[fork T133\] keep GDN: layer \d+ ran inside a CUDA graph capture', '\[fork T133\] keep GDN: off in this run', "run upstream's per-document loops"]
+primary = "step_ms"
+reads = ["step_ms", "tok_s", "peak_mib", "gdn_kept", "wall_s"]
+expect = [{ metric = "step_ms", max_delta = -200.0 }]
+refute = [{ metric = "step_ms", verdict = "worse" }]
+pass = "30 步 loss 与梯度范数逐位相同；gdn_kept = 18；步时间每步至少 −200 ms（GA = 4；GSM8K 的行是打包的短文档，fwd_h 的每个块只沿自己文档约 5 个 chunk 串行，串行项几乎没有，估计每行 −0.07 到 −0.13 s、每步 −0.27 到 −0.50 s，取下端的约 3/4，未测量）；显存峰值多出约 11.26 GiB（文档上限 256 时每层 H 为 767 个 chunk 槽 383.5 MiB，每层共 640.5 MiB，按代码计算）而不 OOM。GSM8K 的文档短，一行 32k 约 100 多个文档，所以两侧都把文档上限设为 256，T102 的栈预留也按它算。"
+refute_text = "loss 或梯度范数不逐位相同：同 T133-0.8b；步时间不变短或变长：否定打包情况 3–7% 的估计；变短但不到 −200 ms：低于估计的下端，记下 nsys 里回放的 GDN kernel 与反向 fwd_h 的实际时间再判断，不单独算否定（只有一个长文档的行才有串行项，这一行测不到）；日志有 not kept 的行：一部分层放不下（gdn_kept 少于 18），按保留的层数折算再比较，或降低余量再测；A 或 B 日志有 run upstream's per-document loops：文档数超过了 256 或栈不够，结论无效。"
+reads_text = "日志的 [fork T133] keep GDN: layer N kept 行里每层的 MiB 与 chunk 槽数；nsys 的 gdr_vl_fwd_h 次数与时间：人工。"
+priority = 3
+est_s = 1500
