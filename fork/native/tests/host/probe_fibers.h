@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // The 256 device threads of one CUDA block as cooperative fibers on one host thread, for the host checks that run
-// device code as it stands in the sources (ledger T38, T42, T127, T128). A fiber runs until it waits at a barrier, then the
-// next one runs, so a check needs one CPU however many device threads it models: with one host thread each, nearly all
-// the time went into waking 256 of them at every __syncthreads.
+// device code as it stands in the sources (ledger T38, T42, T127, T128, T148). A fiber runs until it waits at a barrier,
+// then the next one runs, so a check needs one CPU however many device threads it models: with one host thread each,
+// nearly all the time went into waking 256 of them at every __syncthreads.
 //
 // The order is fixed, so a result repeats. It turns round at every barrier (0..255, then 255..0) and the first pass
 // starts the other way in every second block: code that reads what another thread writes without a __syncthreads in

@@ -2,11 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // CUDA stand-ins and a 256-thread block runner for the host checks that run sampler device code as it stands in the
-// sources (ledger T127, sampler_bounded_device_check.cpp; T128, sampler_split_row_device_check.cpp). A block is 256
-// fibers on one host thread (probe_fibers.h), __syncthreads their barrier, the atomics std::atomic_ref, and the warp
-// primitives the fork headers call (warp_max_key, warp_append) are defined over shared state by the check that includes
-// this file. Upstream's sampling_block_max_key (warp shuffles) is a block maximum through shared memory, as in T42's
-// sampler_fp32_device_check.cpp. Compile with -ffp-contract=off so that the host rounds every operation once.
+// sources (ledger T127, sampler_bounded_device_check.cpp; T128, sampler_split_row_device_check.cpp; T148,
+// sampler_sort_tile_device_check.cpp). A block is 256 fibers on one host thread (probe_fibers.h), __syncthreads their
+// barrier, the atomics std::atomic_ref, and the warp primitives the fork headers call (warp_max_key, warp_append) are
+// defined over shared state by the check that includes this file. Upstream's sampling_block_max_key (warp shuffles) is a
+// block maximum through shared memory, as in T42's sampler_fp32_device_check.cpp. Compile with -ffp-contract=off so that the host rounds every operation once.
 //
 // Include order in a check: this file, then the extracted upstream definitions (the test writes them), then the fork
 // header with its *_HOST_PROBE macro defined.
@@ -105,8 +105,22 @@ inline float probe_bf16(float x) {
 }
 
 namespace sinfer::ops {
-struct SamplingTileSort {  // cub::BlockRadixSort; only its storage type is named by SortedSamplingScratch
+inline unsigned long long g_tile_sort_keys[1024];
+struct SamplingTileSort {  // cub::BlockRadixSort<unsigned long long, 256, 4>
     struct TempStorage {};
+    SamplingTileSort() = default;
+    explicit SamplingTileSort(TempStorage&) {}
+    // T148's check runs upstream's sort kernels: the block's 1024 keys in descending order, thread t ending with
+    // positions t, t + 256, t + 512, t + 768 (striped). The keys of a row are distinct except the zeros of non-finite
+    // tokens, so the order cub's radix sort gives them is the only one.
+    void SortDescendingBlockedToStriped(unsigned long long (&items)[4]) {
+        for (int i = 0; i < 4; ++i) g_tile_sort_keys[threadIdx.x * 4 + i] = items[i];
+        __syncthreads();
+        if (threadIdx.x == 0) std::sort(g_tile_sort_keys, g_tile_sort_keys + 1024, std::greater<unsigned long long>());
+        __syncthreads();
+        for (int i = 0; i < 4; ++i) items[i] = g_tile_sort_keys[threadIdx.x + i * 256];
+        __syncthreads();
+    }
 };
 inline unsigned long long g_block_keys[256];
 // Upstream's sampling_block_max_key reduces with warp shuffles; thread 0 ends with the block maximum, as here.

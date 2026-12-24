@@ -96,7 +96,8 @@ struct SamplingWorkspaceLayout {
 };
 
 inline SamplingWorkspaceLayout make_sampling_workspace_layout(std::int32_t token_domain,
-                                                              std::int32_t columns) {
+                                                              std::int32_t columns,
+                                                              std::int32_t sort_columns = 0) { // fork ledger T148
     SamplingWorkspaceLayout out;
     if (token_domain <= 0 || columns <= 0) { return out; }
 
@@ -108,8 +109,9 @@ inline SamplingWorkspaceLayout make_sampling_workspace_layout(std::int32_t token
 
     LayoutBuilder layout;
     if (token_domain > kSamplerSortTile) {
-        out.sort_keys_a = layout.add_tensor(DType::I64, {token_domain, columns}, 256, "sampling sort keys A");
-        out.sort_keys_b = layout.add_tensor(DType::I64, {token_domain, columns}, 256, "sampling sort keys B");
+        const std::int32_t sorted = sort_columns > 0 && sort_columns < columns ? sort_columns : columns; // fork ledger T148
+        out.sort_keys_a = layout.add_tensor(DType::I64, {token_domain, sorted}, 256, "sampling sort keys A");
+        out.sort_keys_b = layout.add_tensor(DType::I64, {token_domain, sorted}, 256, "sampling sort keys B");
     }
     if (out.multiblock) {
         out.partial_keys =

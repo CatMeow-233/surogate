@@ -246,8 +246,12 @@ function(_surogate_fork_attach_serve)
         add_test(NAME sinfer_sampler_bounded_test COMMAND sinfer_sampler_bounded_test)
         add_test(NAME sinfer_sampler_bounded_fp32_test COMMAND sinfer_sampler_bounded_test)
         add_test(NAME sinfer_sampler_bounded_on_test COMMAND sinfer_sampler_bounded_test)
+        # T148: the same binary with SUROGATE_FORK_SERVE_SORT_TILE=16, so ops::sample() (its reference) sorts the 32
+        # columns in two tiles of 16 while the direct route sorts all 32 at once in upstream's layout.
+        add_test(NAME sinfer_sampler_sort_tile_test COMMAND sinfer_sampler_bounded_test)
         set_tests_properties(sinfer_sampler_bounded_test sinfer_sampler_bounded_fp32_test
-            sinfer_sampler_bounded_on_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+            sinfer_sampler_bounded_on_test sinfer_sampler_sort_tile_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+        set_tests_properties(sinfer_sampler_sort_tile_test PROPERTIES ENVIRONMENT "SUROGATE_FORK_SERVE_SORT_TILE=16")
         set_tests_properties(sinfer_sampler_bounded_fp32_test PROPERTIES ENVIRONMENT "SUROGATE_SERVE_SAMPLER_FP32=1")
         set_tests_properties(sinfer_sampler_bounded_on_test PROPERTIES
             ENVIRONMENT "SUROGATE_SERVE_SAMPLER_BOUNDED=1;SUROGATE_SERVE_SAMPLER_SPLIT_ROW=1")

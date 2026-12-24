@@ -193,8 +193,10 @@ def test_the_launcher_hooks():
     positions = [text.find(piece) for piece in order]
     assert all(p >= 0 for p in positions), list(zip(order, positions))
     assert positions == sorted(positions)
-    # every other launch keeps the caller's configs
-    assert text.count("wide_configs") == 3
+    # every other launch keeps the caller's configs; T148's tile loop (in place of the sort and the wide kernel when
+    # it is on) takes the same wide_configs
+    assert text.count("wide_configs") == 4
+    assert "surogate_fork::sort_tile::launch(logits, static_cast<int32_t*>(out.data), token_domain, wide_configs," in text
 
 
 def test_the_switch_is_read_once_and_only_1_enables_it():

@@ -14,6 +14,12 @@
 //    SUROGATE_SERVE_SAMPLER_SPLIT_ROW=1): ops::sample() runs the fork's routes through the launcher hooks; the reference
 //    is upstream's sort and sampling_wide_kernel launched directly for the wide rows, and the direct split draw (case
 //    1's) for the untruncated rows. This checks the hooks and the workspace sizing.
+// 3. SUROGATE_FORK_SERVE_SORT_TILE=16 alone (ctest sinfer_sampler_sort_tile_test, ledger T148): case 1, where
+//    ops::sample() now books sort keys for 16 columns and sorts the 32 columns in two tiles (sampler_sort_tile.cuh),
+//    while the direct route below sorts the rows the bounded route leaves all at once in upstream's layout of 32
+//    columns; and ops::sample() against upstream's sort and sampling_wide_kernel launched directly over all 32
+//    columns for every wide row (the bounded route not involved). Equal outputs and token_counts mean the tiled sort
+//    draws upstream's tokens on the card.
 //
 // It also prints how many wide rows the bounded route served. fork/native/cmake/fork_native.cmake builds it as
 // sinfer_sampler_bounded_test beside sinfer_speculative_round_test. Exit 77 without a CUDA device.
@@ -23,6 +29,7 @@
 #include "ops/op_tester.h"
 #include "surogate_fork/sampler_bounded.cuh"
 #include "surogate_fork/sampler_split_row.cuh"
+#include "surogate_fork/sampler_sort_tile.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -245,6 +252,13 @@ int main() {
             const Result reference = public_sample(dw);
             failures += compare(("T127 " + std::to_string(domain) + " bounded route against sample()").c_str(),
                                 wide_route(dw, true, fp32, &served), reference);
+            if (surogate_fork::sort_tile::tile() > 0) {  // ledger T148
+                long unused = 0;
+                failures += compare(("T148 " + std::to_string(domain) + " sample() in tiles of " +
+                                     std::to_string(surogate_fork::sort_tile::tile()) + " against the untiled sort")
+                                        .c_str(),
+                                    reference, wide_route(dw, false, fp32, &unused));
+            }
         } else {
             const Result reference = wide_route(dw, false, fp32, &served);
             failures += compare(("T127 " + std::to_string(domain) + " sample() through the hook against the sort").c_str(),
