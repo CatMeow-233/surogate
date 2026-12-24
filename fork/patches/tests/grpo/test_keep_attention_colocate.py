@@ -79,13 +79,14 @@ def test_the_hook_runs_before_the_trainer_is_built():
 
 
 def test_without_env_it_edits_the_process_environment(monkeypatch, caplog):
-    """grpo_native_colocate passes no env: the switch is removed from os.environ itself."""
+    """grpo_native_colocate passes no env: the switch is removed from os.environ itself, on both paths."""
     import os
 
-    monkeypatch.setenv(kc.ENV, "auto")
-    with caplog.at_level(logging.WARNING, logger="t117-colocate"):
-        assert kc.disable_under_sleeping_server("serve", LOG)
-    assert kc.ENV not in os.environ
-    monkeypatch.setenv(kc.ENV, "auto")
+    for execution in ("serve", "training"):
+        monkeypatch.setenv(kc.ENV, "auto")
+        with caplog.at_level(logging.WARNING, logger="t117-colocate"):
+            assert kc.disable_under_sleeping_server(execution, LOG)
+        assert kc.ENV not in os.environ
+    monkeypatch.setenv(kc.ENV, "0")
     assert not kc.disable_under_sleeping_server("training", LOG)
-    assert os.environ[kc.ENV] == "auto"
+    assert os.environ[kc.ENV] == "0"
