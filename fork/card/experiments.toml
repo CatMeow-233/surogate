@@ -3358,7 +3358,7 @@ primary = "decode_tok_s"
 reads = ["decode_tok_s", "latency_p50_ms", "peak_mib", "sm_mhz"]
 expect = [{ metric = "decode_tok_s", verdict = "better" }]
 refute = [{ metric = "decode_tok_s", verdict = "worse" }, { metric = "peak_mib", verdict = "worse" }]
-pass = "ctest 两项通过（GPU 测试：开关 0–3 的 routed_sum 逐位相同、计数对；SASS 检查：折叠的 4 个实例、每个 FP4 架构 88 个 GEMM，0 failures）；贪心输出完全相同；生成 tok/s 在噪声之外上升（估计，未测量：每层 6 个内部边界 × 40 层 × 0.5–1 us，加上 40 个 widen 节点 × 2–3 us 与它的流量；v = 3 时 32 lane 约 0.19–0.33 ms/轮，约 +1.3–2.6%，128 lane 约 +0.6–1.2%，接近噪声；v = 1、2 各占一部分）。日志那一行写明 v 对应的两部分：v = 1、3 为 dependent launch on，v = 2、3 为 finalize stores the FP32 routed sum。"
+pass = "ctest 两项通过（GPU 测试：开关 0–3 的 routed_sum 逐位相同、计数对；SASS 检查：折叠的 4 个实例、每个 FP4 架构 88 个 GEMM，0 failures）；贪心输出完全相同；生成 tok/s 在噪声之外上升（估计，未测量：每层 6 个内部边界 × 40 层 × 0.5–1 us = 0.12–0.24 ms，加上 40 个 widen 节点 × 2–3 us = 0.08–0.12 ms 与净省的流量（每元素 4 B，32 lane 约 0.007 ms，128 lane 约 0.03 ms）；v = 3 时 32 lane 约 0.21–0.37 ms/轮，约 +1.4–2.9%，128 lane 约 0.23–0.39 ms，约 +0.6–1.3%，接近噪声；v = 1、2 各占一部分）。日志那一行写明 v 对应的两部分：v = 1、3 为 dependent launch on，v = 2、3 为 finalize stores the FP32 routed sum。"
 refute_text = "输出有任何不同（缺陷，停用并报告；先看是 v = 1 还是 v = 2 那一行不同）；tok/s 变慢（等待中的 block 占住 SM，或链内本来没有间隙可藏）；显存峰值变大（不应该：没有新分配，BF16 暂存块仍保留）。"
 reads_text = "nsys --cuda-graph-trace=node 的节点间隙（performance.md 第 3 步）：expandInputRows → … → finalizeMoeRouting 之间的间隙应缩小或为负，v = 2、3 时 trace 里不应再有 widen_kernel，人工看。"
 priority = 3

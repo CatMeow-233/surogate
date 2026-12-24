@@ -4479,9 +4479,11 @@ switch = "SUROGATE_FORK_SERVE_TRTLLM_MOE_CHAIN=1|2|3 (default off: unset, empty 
 # on the runner's objects: 224 strict, 1 strides, 190 activation, 88 GEMM kernels), with two upstream exceptions argued
 # in surogate_fork/trtllm_moe_chain.h: computeStrides' surplus threads exit before the wait (they touch nothing);
 # doActivation reads expert_first_token_offset[num_experts] before its wait, ordered transitively because the fc1
-# GEMM triggers only after its own wait. Estimate, unmeasured: 6 internal boundaries x 40 layers x 0.5-1 us plus the
-# widen node (40 x 2-3 us) and its traffic, about 0.19-0.33 ms per 35B-A3B decode round at 32 lanes (1.3-2.6% of
-# 12.5-15 ms), about 0.6-1.2% at 128 lanes. Not a defect fix. GPU-unverified; the RTX 5090 measurement is in
+# GEMM triggers only after its own wait. Estimate, unmeasured: 6 internal boundaries x 40 layers x 0.5-1 us
+# (0.12-0.24 ms) plus the widen node (40 x 2-3 us = 0.08-0.12 ms) and its net traffic (4 B per element, since the
+# fold writes 4 B instead of 2 B: about 0.007 ms at 32 lanes, 0.03 ms at 128), about 0.21-0.37 ms per 35B-A3B
+# decode round at 32 lanes (1.4-2.9% of 12.5-15 ms), about 0.23-0.39 ms (0.6-1.3% of 30-35 ms) at 128 lanes.
+# Not a defect fix. GPU-unverified; the RTX 5090 measurement is in
 # fork/docs/performance.md ("TensorRT-LLM 融合 MoE 的依赖启动与 widen 折叠").
 files = [
     "csrc/src/serve/ops/sparse_moe/trtllm/trtllm_moe.cu",

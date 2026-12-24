@@ -325,6 +325,54 @@ def test_ledger_docs_and_card():
         assert e.get("b_expect") and e.get("refute")
 
 
+
+def _t146_ledger_comment() -> str:
+    """The comment block above T146's files = [...] in ledger.toml."""
+    text = _read(LEDGER)
+    start = text.index('id = "T146"')
+    end = text.index("\nfiles = [", start)
+    return text[start:end]
+
+
+def test_gain_estimate_adds_up_from_its_parts():
+    # Inputs, each tied to the code: the widen kernel reads BF16 and writes FP32 (6 B per element); the fold makes
+    # the finalize write 4 B instead of 2 B, so the net traffic saved is 4 B per element.
+    widen = code(_read(WRAPPER))
+    assert "widen_kernel(const __nv_bfloat16* __restrict__ source, float* __restrict__ target" in widen
+    layers, hidden, boundaries = 40, 2048, 6
+    net_bytes = (2 + 4) - (4 - 2)
+    bandwidth = 63e6 / 0.04e-3  # the section's own rate: 63 MB in about 0.04 ms
+    pdl = [boundaries * layers * us * 1e-3 for us in (0.5, 1.0)]  # ms
+    node = [layers * us * 1e-3 for us in (2.0, 3.0)]  # ms
+    traffic = {lanes: lanes * hidden * net_bytes * layers / bandwidth * 1e3 for lanes in (32, 128)}  # ms
+    total = {lanes: (pdl[0] + node[0] + traffic[lanes], pdl[1] + node[1] + traffic[lanes]) for lanes in traffic}
+    pct32 = (100 * total[32][0] / 15.0, 100 * total[32][1] / 12.5)
+    pct128 = (100 * total[128][0] / 35.0, 100 * total[128][1] / 30.0)
+    expect = {
+        "pdl": f"{pdl[0]:.2f}–{pdl[1]:.2f}",
+        "t32": f"{total[32][0]:.2f}–{total[32][1]:.2f}",
+        "t128": f"{total[128][0]:.2f}–{total[128][1]:.2f}",
+        "p32": f"{pct32[0]:.1f}–{pct32[1]:.1f}%",
+        "p128": f"{pct128[0]:.1f}–{pct128[1]:.1f}%",
+    }
+    assert expect == {"pdl": "0.12–0.24", "t32": "0.21–0.37", "t128": "0.23–0.39", "p32": "1.4–2.9%",
+                      "p128": "0.6–1.3%"}
+    perf = _read(PERFORMANCE)
+    section = perf[perf.index("## TensorRT-LLM 融合 MoE 的依赖启动与 widen 折叠"):]
+    section = section[: section.index("\n## ", 10)]
+    card = tomllib.loads(_read(EXPERIMENTS))
+    passes = " ".join(e.get("pass", "") for e in card.get("experiment", []) if "T146" in e.get("topic", ""))
+    ledger = _t146_ledger_comment()
+    for where, text, dash in (("performance.md", section, "–"), ("card", passes, "–"), ("ledger", ledger, "-")):
+        for key, value in expect.items():
+            if key == "pdl" and where == "card":
+                continue
+            assert value.replace("–", dash) in text, (where, key, value)
+        for stale in ("0.19–0.33", "0.22–0.36", "1.3–2.6", "0.6–1.2", "0.1–0.2 ms"):
+            assert stale.replace("–", dash) not in text, (where, stale)
+    assert "0.12–0.24" in passes and "净省" in passes and "净省 4 B" in section
+
+
 # ============================================================================================== SASS checker
 def _checker():
     spec = importlib.util.spec_from_file_location("trtllm_moe_chain_sass_check", CHECKER)
