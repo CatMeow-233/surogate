@@ -5939,7 +5939,8 @@ compare = false
 warmup_runs = 0
 est_s = 300
 [workload.fp8bs-streamk-bench.metrics]
-wall_s = { reader = "run", field = "wall_s", better = "none", kind = "info", unit = "s", label = "墙钟（kernel 时间见 stdout 的 BENCH 行）" }
+split_us = { reader = "regex", source = "stdout", pattern = '^BENCH 8b-(?:o|down)-2048 T=\d+ .* eager_us=([\d.]+)$', agg = "sum", better = "lower", kind = "speed", unit = "us", label = "o 与 down 在 2048 token 的 eager 时间之和（BENCH 行）" }
+wall_s = { reader = "run", field = "wall_s", better = "none", kind = "info", unit = "s", label = "墙钟（各形状的时间见 stdout 的 BENCH 行）" }
 
 [[experiment]]
 id = "T141-gemm-{m}"
@@ -5956,12 +5957,12 @@ a = { env = { SUROGATE_FORK_SERVE_FP8BS_STREAMK = "0" } }
 b = { env = { SUROGATE_FORK_SERVE_FP8BS_STREAMK = "{m}" } }
 b_expect = ['fp8 block stream-K \(ledger T141\): on \((heuristic|force)\)']
 compare = false
-primary = "wall_s"
-reads = ["wall_s"]
-refute = [{ metric = "wall_s", verdict = "worse" }]
+primary = "split_us"
+reads = ["split_us", "wall_s"]
+refute = [{ metric = "split_us", verdict = "worse" }]
 pass = "三个 ctest 条目通过（每行的 twin ran 计数与 want 相同：被切的形状 eager 4 次、同一 stream 的 graph 2 次、参考 stream 0 次，其他形状全是 0；两次 eager 与同一 stream 上的 graph 逐位相同；对上游的 kernel，不切的形状逐位相同，被切的形状差在 FP32 重新结合的上界之内（多数差一个 BF16 ulp，抵消的输出可差很多 ulp），对 float64 的误差不变）；B 侧 split=1 的形状 eager_us 至少少 4%，o 与 down 在 2048 token 估计少 20% 以上（k-block 模型 1.28–1.32 倍，不是测量）；split=0 的形状不变。"
 refute_text = "split=1 的形状 eager_us 没有变少或变多（fixup 与 memset 吃掉了收益），开关保持关闭；ctest 不通过（超出重新结合的上界、不确定、graph 与 eager 不同、被切的形状 twin ran 为 0 即孪生没有运行）：孪生有缺陷或没有接上，不能用。超过两个 ulp 但在上界之内的差别不算否定。"
-reads_text = "stdout 的 BENCH 行（每个形状一行 eager_us）：人工比较两侧；wall_s 只是整个测试的墙钟。"
+reads_text = "split_us 是两个被切的形状（o 与 down，2048 token）的 eager_us 之和；其余形状看 stdout 的 BENCH 行，人工比较两侧；wall_s 只是整个测试的墙钟。"
 priority = 3
 est_s = 300
 

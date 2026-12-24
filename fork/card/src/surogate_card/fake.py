@@ -632,6 +632,9 @@ def bench(args: list[str]) -> int:
             f"running,pre_normalized,public.chunked.qk_pre_normalized,BF16,128,16,32,{t},1,32,0,0,0,0,0,9,"
             f"cold_l2,cuda_graph,5,20,{value('kernel_us'):.3f},1.0,2.0,1.0,1.0,,"
         )
+    if "--bench" in args:  # sinfer_fp8bs_streamk_test --bench: one line a shape
+        for case, k in (("8b-o-2048", 4096), ("8b-down-2048", 12288)):
+            print(f"BENCH {case} T=2048 n=4096 k={k} mode=fake split=1 eager_us={value('split_us') / 2:.1f}")
     print(f"BENCH op=linear_add n=4096 k=4096 route=fake us={value('kernel_us'):.2f} gbps=1000.0 workspace=0 copies=1")
     print(f"synthetic value {value('decode_tok_s'):.2f}")
     return 0
@@ -756,7 +759,7 @@ def main(argv: list[str]) -> int:
         return TOOLS[tool](args)
     if args[:1] == ["bench"]:
         return bench(args)
-    if tool.endswith("_test") or tool.startswith("check_"):
+    if (tool.endswith("_test") and "--bench" not in args) or tool.startswith("check_"):
         return check_tool(args)
     return bench(args)
 
