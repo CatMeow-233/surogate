@@ -1,7 +1,7 @@
 // Copyright (c) 2026, Invergent SA
 // SPDX-License-Identifier: Apache-2.0
 
-// Host state of the LM-head pass planning (fork ledger T107, T108, T109): environment switches, the per-buffer
+// Host state of the LM-head pass planning (fork ledger T107, T108, T109, T134): environment switches, the per-buffer
 // record of what a training forward left behind, the inverse-temperature upload record and the graph row plans.
 // The decisions themselves are inline in surogate_fork/lmhead_passes.h.
 
@@ -65,6 +65,12 @@ struct Registry {
     };
     std::unordered_map<const void*, Plan> plans;
     std::unordered_map<const void*, bool> padded;
+
+    struct EarlyStart {  // T134
+        unsigned long long capture = 0;
+        bool pending_backward = false;
+    };
+    std::unordered_map<const void*, EarlyStart> early;
 };
 
 Registry& registry() {
@@ -97,12 +103,30 @@ const char* grad_mode_name(GradMode m) {
     return "?";
 }
 
-void forget(const void* logits) {
+void forget(const void* logits, cudaStream_t stream) {
     if (!logits) return;
     auto& r = registry();
     std::lock_guard<std::mutex> lock(r.mu);
     auto it = r.buffers.find(logits);
-    if (it != r.buffers.end()) it->second.resident = Resident{};
+    if (it == r.buffers.end()) return;
+    const Resident& held = it->second.resident;
+    if (held.weight_grad) {
+        // T134: a forward that added the head's dW pairs with exactly one backward of its capture; dropping it
+        // there would let the next backward recompute and add dW a second time.
+        cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+        unsigned long long id = 0;
+        cuda_check(cudaStreamGetCaptureInfo(stream, &status, &id), "cudaStreamGetCaptureInfo");
+        const unsigned long long current = status == cudaStreamCaptureStatusActive ? id : 0;
+        if (!stale_head_dw(held, current))
+            throw std::logic_error("SUROGATE_FORK_LMHEAD_HEAD_DW=1: another LM-head forward ran before the backward "
+                                   "of the forward that added the head's weight gradient");
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true))
+            std::fprintf(stderr,
+                         "[fork lmhead] SUROGATE_FORK_LMHEAD_HEAD_DW=1: dropped the record of a captured forward "
+                         "whose capture ended before its backward (nothing it recorded ran)\n");
+    }
+    it->second.resident = Resident{};
 }
 
 void hold(const Resident& res) {
@@ -119,6 +143,9 @@ Resident take(const Shape& s) {
     if (it == r.buffers.end()) return Resident{};
     Resident out = it->second.resident;
     it->second.resident = Resident{};
+    if (out.weight_grad && !same_shape(out.shape, s))  // T134: the dW is in the gradient already
+        throw std::logic_error("SUROGATE_FORK_LMHEAD_HEAD_DW=1: the LM-head backward has another shape than the "
+                               "forward that added the head's weight gradient");
     if (out.held == Held::Nothing || !same_shape(out.shape, s)) return Resident{};
     return out;
 }
@@ -192,6 +219,59 @@ void note_backward(const BackwardPlan& plan, const Resident& held) {
                      grad_mode_name(m),
                      plan.reason);
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------- T134
+
+bool parse_head_dw(const char* value, GradMode mode, const char* fullstep_graph_mode) {
+    if (!value || !*value || std::strcmp(value, "0") == 0) return false;
+    if (std::strcmp(value, "1") != 0) bad_value("SUROGATE_FORK_LMHEAD_HEAD_DW", value, "0 or 1");
+    if (mode != GradMode::ForwardGrad)
+        throw std::invalid_argument(std::string("SUROGATE_FORK_LMHEAD_HEAD_DW=1 needs SUROGATE_FORK_LMHEAD_GRAD=") +
+                                    "forward_grad (it is " + grad_mode_name(mode) + ")");
+    if (fullstep_graph_mode && std::strcmp(fullstep_graph_mode, "fwd") == 0)
+        throw std::invalid_argument("SUROGATE_FORK_LMHEAD_HEAD_DW=1: SUROGATE_FULLSTEP_GRAPH_MODE=fwd captures no "
+                                    "backward to pair with the forward's weight gradient");
+    return true;
+}
+
+bool head_dw_in_forward() {
+    static const bool on = parse_head_dw(std::getenv("SUROGATE_FORK_LMHEAD_HEAD_DW"), grad_mode(),
+                                         std::getenv("SUROGATE_FULLSTEP_GRAPH_MODE"));
+    return on;
+}
+
+void note_early_start(const void* grads, unsigned long long capture) {
+    if (!grads || capture == 0) return;
+    auto& r = registry();
+    std::lock_guard<std::mutex> lock(r.mu);
+    r.early[grads] = {capture, true};
+}
+
+bool early_started(const void* grads, unsigned long long capture) {
+    if (!grads || capture == 0) return false;
+    auto& r = registry();
+    std::lock_guard<std::mutex> lock(r.mu);
+    auto it = r.early.find(grads);
+    return it != r.early.end() && it->second.capture == capture;
+}
+
+bool take_early_start(const void* grads, unsigned long long capture) {
+    if (!grads || capture == 0) return false;
+    auto& r = registry();
+    std::lock_guard<std::mutex> lock(r.mu);
+    auto it = r.early.find(grads);
+    if (it == r.early.end() || it->second.capture != capture || !it->second.pending_backward) return false;
+    it->second.pending_backward = false;
+    return true;
+}
+
+void note_head_dw() {
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true))
+        std::fprintf(stderr,
+                     "[fork lmhead] SUROGATE_FORK_LMHEAD_HEAD_DW=1: the forward adds the trainable head's weight "
+                     "gradient (micro-step 0 starts at the forward's entry)\n");
 }
 
 // ---------------------------------------------------------------------------------------------------------- T108

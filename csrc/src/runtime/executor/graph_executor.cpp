@@ -23,6 +23,7 @@
 #include "surogate_fork/fp8_frozen_weights.h"  // fork T35
 #include "surogate_fork/frozen_base_storage.h"  // fork T113
 #include "surogate_fork/keep_attention.h"  // fork T117
+#include "surogate_fork/lmhead_passes.h"  // fork T134
 
 #include <algorithm>
 #include <cctype>
@@ -1981,6 +1982,14 @@ ExecutionResult GraphExecutor::execute_forward(const ExecutionRequest& request, 
     if (request.micro_step == 0) {
         begin_step();
     }
+    // fork ledger T134: SUROGATE_FORK_LMHEAD_HEAD_DW=1 starts micro-step 0 (zero_all) here, before the LM head's
+    // forward adds the head's weight gradient; execute_backward then does not start it again.
+    if (surogate_fork::lmhead::start_micro_step_early(&mGrads, request.micro_step,
+                                                      !request.reduce_loss_on_completion && !request.decoding(),
+                                                      mGrads.is_streaming_grads(), mGrads.is_offloading(),
+                                                      comm.world_size(), rs.is_lora_only_mode(), rs.MainStream)) {
+        mGrads.start_micro_step(rs.MainStream, request.micro_step, request.grad_accum_steps);
+    }
 
     if (request.initialize_loss_buffers) {
         fill_zero(rs.Losses, rs.MainStream);
@@ -2167,7 +2176,11 @@ ExecutionResult GraphExecutor::execute_backward(const ExecutionRequest& request,
         record_event_if_not_capturing(rs.TransferDone, copy_stream);
     }
 
-    if (request.micro_step == 0) {
+    if (surogate_fork::lmhead::micro_step_started_early(&grads, request.micro_step, rs.MainStream)) {
+        // fork ledger T134: its forward started this micro-step (in this capture, before the LM head) without the
+        // step count, which only this request carries
+        grads.fork_set_last_micro_step(request.micro_step == request.grad_accum_steps - 1);
+    } else if (request.micro_step == 0) {
         const cudaStream_t grad_stream = in_capture ? rs.MainStream : rs.side_stream();
         grads.start_micro_step(grad_stream, request.micro_step, request.grad_accum_steps);
         record_event_if_not_capturing(rs.side_stream_event(), grad_stream);

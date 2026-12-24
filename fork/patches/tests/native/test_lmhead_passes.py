@@ -492,7 +492,7 @@ static void forward_plain(Run& m, bool training, const FwdBake* replay = nullptr
     if (replay) {
         p = *replay;
     } else {
-        lh::forget(m.out.data());
+        lh::forget(m.out.data(), nullptr);
         scope.emplace(m.inv_member, m.cfg.R, m.cfg.softcap);
         res.shape = {m.out.data(), m.targets.data(), BT, -1, nano, V, C, m.cfg.softcap, m.inv_member};
         lh::ForwardFacts f;
@@ -586,7 +586,7 @@ static void pad(Run& m, int rows) {
 }
 
 static void forward_compact(Run& m, bool training) {
-    lh::forget(m.out.data());
+    lh::forget(m.out.data(), nullptr);
     lh::InvTemperatureScope scope(m.inv_member, m.cfg.R, m.cfg.softcap);
     const long BT = m.cfg.R;
     const int V = m.cfg.V, C = m.cfg.C;
@@ -898,9 +898,9 @@ static void unit_checks() {
     CHECK(lh::take(sa).held == lh::Held::Nothing);      // ... and the entry is gone
     CHECK(lh::take(sb).held == lh::Held::LastLogits);   // the other buffer is untouched
     CHECK(lh::take(sb).held == lh::Held::Nothing);      // a second backward recomputes
-    lh::hold(ra); lh::forget(&buf_a);
+    lh::hold(ra); lh::forget(&buf_a, nullptr);
     CHECK(lh::take(sa).held == lh::Held::Nothing);
-    lh::learn_dx_dtype(&buf_a, 5); lh::hold(ra); (void)lh::take(sa); lh::forget(&buf_a);
+    lh::learn_dx_dtype(&buf_a, 5); lh::hold(ra); (void)lh::take(sa); lh::forget(&buf_a, nullptr);
     CHECK(lh::learned_dx_dtype(&buf_a) == 5);
     CHECK(lh::learned_dx_dtype(&tg) == -1);
     for (const auto field : {0, 1, 2, 3, 4, 5, 6, 7}) {  // every shape field takes part
@@ -1542,7 +1542,7 @@ def flat(text: str) -> str:
 # The fork calls in fused_lm_head_loss.cpp as the model above makes them: the same arguments, so the model's bits
 # stand for the hook's. Each call is pinned whole (a changed argument fails here), with how often it occurs.
 HOOK_CALLS = [
-    ("surogate_fork::lmhead::forget(mRunState.non_block_activations().output.Data);", 1),
+    ("surogate_fork::lmhead::forget(mRunState.non_block_activations().output.Data, mRunState.MainStream);", 1),
     ("surogate_fork::lmhead::InvTemperatureScope fork_unit_temperature(mInvTemperatureGpu, BT, op.attrs.softcap);", 1),
     ("surogate_fork::lmhead::InvTemperatureScope fork_unit_temperature(mInvTemperatureGpu, xF_flat.Sizes[0], "
      "op.attrs.softcap);", 1),
@@ -1552,7 +1552,10 @@ HOOK_CALLS = [
     ("fork_res.shape = {mRunState.non_block_activations().output.Data, targets.Data, BT, n_valid, max_nano, V, C, "
      "op.attrs.softcap, mInvTemperatureGpu};", 1),
     ("fork_grad = surogate_fork::lmhead::forward_gradient_buffer(f, fork_res, BT, C, mCapturing, "
-     "mRunState.MainStream);", 2),
+     "mRunState.MainStream);", 1),
+    # T134 (uncompacted only): the head's gradient, the store and the micro-step for the head's dW in the forward
+    ("fork_grad = surogate_fork::lmhead::forward_gradient_buffer(f, fork_res, BT, C, mCapturing, "
+     "mRunState.MainStream, fork_head_grad, &mGrads, mExecutionRequest ? mExecutionRequest->micro_step : -1);", 1),
     # forward_grad: the chunk's backward with the softcap the chunk's cross-entropy forward was given
     ("surogate_fork::lmhead::forward_grad_chunk(logits, logsumexp, tgt_slice, nano_batch_size, V, "
      "fuse_softcap_forward ? op.attrs.softcap : 0.0f, weight, fork_grad, token_offset, C, mRunState.CublasLtHandle, "
@@ -1564,7 +1567,7 @@ HOOK_CALLS = [
     ("surogate_fork::lmhead::backward_plan_for({mRunState.non_block_activations().output.Data, targets.Data, BT, -1, "
      "BT / static_cast<long>(std::max(1, mOptions.LMHeadChunks)), V, C, op.attrs.softcap, mInvTemperatureGpu}, "
      "kd_active() || mKdCandidateOnly, d_weight_ptr != nullptr, d_loss_seeded && !mCustomDLossGpu, d_xF_ptr, "
-     "mRunState.MainStream);", 1),
+     "mRunState.MainStream, nullptr, d_weight_ptr ? d_weight_ptr->Data : nullptr, d_weight_accumulate);", 1),
     ("if (fork_plan.copy_gradient) return;", 1),
     ("surogate_fork::lmhead::backward_plan_for({mRunState.non_block_activations().output.Data, targets.Data, BT, "
      "n_valid, fork_max_nano, V, C, op.attrs.softcap, mInvTemperatureGpu}, kd_active(), d_weight_ptr != nullptr, "
