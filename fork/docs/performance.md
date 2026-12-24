@@ -3312,15 +3312,17 @@ ledger T144，开关 `SUROGATE_FORK_SERVE_GDN_FUSED_STRIPS=2`，默认不设（�
 
 上游的一 kernel prefill（`csrc/src/serve/ops/linear_attention/gated_delta_net/chunked/fused.cuh`）一个 CTA 走完一个 value 头的整个 prompt：8 个 warp，warp w 拥有 128 × 128 状态的 value 行 [16w, 16w + 16)，S Qᵀ、S Kᵀ、T X、A delta 与状态更新都只用自己的行；与状态无关的部分（K Kᵀ、Q Kᵀ、T 的三角求解）由 warp 0–3（T）与 warp 4–7（Q Kᵀ）分担。核实成立：`static_assert(kWarps * 16 == kStateDim)`，共享内存 88,576 B，sm_120a 构建里 255 个寄存器（`cuobjdump --dump-resource-usage`，B 构建的 `chunked/fused.cu.o`），所以一个 SM 一个 CTA。9B 有 32 个 value 头：融合路线在 170 个 SM 上只用 32 个，每个 sub-partition 两个 warp。
 
-每个 chunk（64 个 token）、每个头的运算量（按 fused.cuh 的形状数，`test_gdn_fused_strips.py` 里同样算一遍）：共享部分 2.27 M FLOP（K Kᵀ 与 Q Kᵀ 各 1.05 M，求解约 0.17 M），依赖 S 行的部分 8.4 M FLOP。上游每个 sub-partition 承担 2.66 M FLOP。
+每个 chunk（64 个 token）、每个头实际执行的运算量（按 fused.cuh 的循环数，`test_gdn_fused_strips.py` 里同样算一遍）：`block_gram<RB>` 只算 j ≤ RB 的块，K Kᵀ 与 Q Kᵀ 各算 16 个 16 × 16 块中的 10 个；T X 与 A delta 只算 j ≤ n，64 个 m16n8 tile 中的 36 个。共享部分约 1.48 M FLOP（K Kᵀ 与 Q Kᵀ 各 0.66 M，求解约 0.17 M，其中 tensor 部分 0.13 M），依赖 S 行的部分约 7.5 M FLOP。
 
-做法：每个 value 头两个 CTA，CTA 2h + s 拥有头 h 的 value 行 [64s, 64s + 64)，4 个 warp。每个 warp 仍是自己的 16 行，依赖 S 的工作量和寄存器占用与上游的一个 warp 相同；共享部分每个 CTA 重算一遍。每个 sub-partition 一个 warp，承担 1.62 M FLOP，是上游的 0.61。
+做法：每个 value 头两个 CTA，CTA 2h + s 拥有头 h 的 value 行 [64s, 64s + 64)，4 个 warp。每个 warp 仍是自己的 16 行，依赖 S 的工作量和寄存器占用与上游的一个 warp 相同；共享部分每个 CTA 重算一遍。
 
-- 如果融合 kernel 受每个 SM 的 tensor 吞吐限制（研究的判断，来自 Spark 上的 169 ns/token/层），chunk 时间最好降到 0.61 倍，考虑到一个 warp 藏延迟更差，估计 0.65–0.85 倍。
-- 如果每个 warp 受自己依赖链的延迟限制，就没有收益：每个 warp 的工作从约 1.3 M 增加到 1.6 M FLOP，可能还更慢。所以默认关闭。
+按 MMA 指令数比较（bf16 m16n8k16 算一个；tf32 m16n8k8 速率减半、FLOP 也减半，也算一个）。假设通常的 warp 到 sub-partition 的映射（warp % 4），上游的 sub-partition s 上是 warp s 与 s + 4；每个阶段都以 CTA 屏障结束，所以每个阶段由最忙的 sub-partition 决定。上游最忙的是 sub-partition 3（warp 3 的 T 第 3 块连同求解、warp 7 的 Q Kᵀ 第 3 块，加上两份 S Qᵀ/S Kᵀ）：第一阶段 420，第二、三阶段 144 + 128，合计 692。孪生 kernel 每个 sub-partition 一个 warp，最忙的 warp 3：第一阶段 244，后面 72 + 64，合计 380。吞吐受限时最好是上游的 0.55（不计求解里的 tf32 MMA 是 344 对 656，0.52）。
+
+- 如果融合 kernel 受每个 SM 的 tensor 吞吐限制（研究的判断，来自 Spark 上的 169 ns/token/层），chunk 时间最好降到 0.55 倍。一个 warp 一个 sub-partition 藏延迟更差，能保住多少数不出来；下面的估计取 0.55–0.88 倍（0.88 是猜的，不是数出来的）。
+- 如果每个 warp 受自己依赖链的延迟限制，就没有收益：第一阶段最长的 warp 链从上游 warp 3 的 228 个 MMA 增加到孪生 warp 3 的 244 个（+7%；不计求解是 192 对 208，+8%），可能还更慢。所以默认关闭。
 - 4 条 × 2 个 warp 的版本没有做：一个 CTA 只用到 4 个 sub-partition 中的 2 个，上限约 1.2 倍（审查者的修正）。
 
-估计（不是测量，待 RTX 5090 实测）：9B 走融合路线时每 token 少 0.5–1.6 µs（24 个 GDN 层），8K 冷 prompt 少 4–13 ms，32K 少 17–52 ms，1K 与续写不到 1 ms。注意 5090 上默认走 staged 路线（上游规则 2 × H_v ≥ SM 数，64 < 170），这个开关只作用于融合路线：先跑 R19 的融合对 staged（`R19-gdn-prefill`），融合更快时这一项才有意义。
+估计（不是测量，待 RTX 5090 实测）：9B 走融合路线时每 token 少 0.5–1.8 µs（24 个 GDN 层 × 169 ns 的 0.12–0.45），8K 冷 prompt 少 4–15 ms，32K 少 16–60 ms，1K 与续写不到 2 ms。注意 5090 上默认走 staged 路线（上游规则 2 × H_v ≥ SM 数，64 < 170），这个开关只作用于融合路线：先跑 R19 的融合对 staged（`R19-gdn-prefill`），融合更快时这一项才有意义。
 
 ### 做法
 
@@ -3331,9 +3333,9 @@ ledger T144，开关 `SUROGATE_FORK_SERVE_GDN_FUSED_STRIPS=2`，默认不设（�
 - Q、K tile 按 128 个线程的步长加载；V tile 只加载本条的 64 列，放在上游整行加载时的位置（另一半不读；下一个 chunk 那块 tile 换成 K 时整块重载）；
 - 第一阶段：每个 warp 先算 Q Kᵀ 的第 3 − w 块（上游 warp 4 + (3 − w) 的工作），再算 S Qᵀ 与 S Kᵀ，再算 T 的第 w 块（上游 warp w 的工作，命名屏障与 scratch 按 warp 号，和上游一样）。这样每个 warp 在求解的第一道屏障之前都做 5 个 16 行的 Gram 块。
 
-其余的设备函数（`tile_off`、`load_gates`、`scan_gates`、`block_gram`、`inverse_role`、`qk_role`、`tf32_a_from_acc`、共享内存布局）都直接 include 上游的 fused.cuh。上游的 `fused_kernel`、这些函数与 `launch_fused` 按摘要 pin 住，上游改动时测试失败，要重新复制。
+其余的设备函数（`tile_off`、`load_gates`、`scan_gates`、`block_gram`、`inverse_role`、`qk_role`、`tf32_a_from_acc`、共享内存布局）是从上游 fused.cuh 逐字复制到 namespace `fz` 里的，不是 include：include fused.cuh 会把 `fused_kernel` 的主机端 stub 定义两次。`test_gdn_fused_strips.py` 把这份副本与上游的原文逐字比较，上游的 `fused_kernel`、这些函数与 `launch_fused` 还按摘要 pin 住：上游改了它们，测试就失败，要手工重新复制，改动不会自动带进来。
 
-挂接（`chunked/launch.cu`）：一行 include；`launch_chunked` 开头 `check_switch()`（解析开关，拒绝错误的值）；融合分支的启动改成 `selected(H_v) ? 孪生 : 上游的 launch_fused`。`selected` 在开关为 2 且 2 × H_v ≤ SM 数（两条在一个 wave 内）时为真；否则（例如 Spark 的 48 个 SM 上 32 个头）仍是上游的 kernel。开关为 2 时每个进程打印一行 `gdn fused strips (ledger T144): on, 2 CTAs of 4 warps a value head (...)`，或者说明 CTA 数超过 SM 数、仍用上游 kernel。staged 路线不看这个开关，也不打印。
+挂接（`chunked/launch.cu`）：一行 include；`launch_chunked` 开头 `check_switch()`（解析开关，拒绝错误的值）；融合分支的启动改成 `selected(H_v) ? 孪生 : 上游的 launch_fused`。`selected` 在开关为 2 且 2 × H_v ≤ SM 数（两条在一个 wave 内）时为真；否则（例如 Spark 的 48 个 SM 上 32 个头）仍是上游的 kernel。开关为 2 时，第一次 chunked prefill 由 `check_switch()` 打印一行 `gdn fused strips (ledger T144): SUROGATE_FORK_SERVE_GDN_FUSED_STRIPS=2 acts only on the fused GDN prefill route (...)`（不管走哪条路线，每个进程一次），这样在 5090 默认的 staged 路线上开关不起作用时也看得出来；走融合路线时再打印一行决定：`gdn fused strips (ledger T144): on, 2 CTAs of 4 warps a value head (...)`，或者说明 CTA 数超过 SM 数、仍用上游 kernel。staged 路线不看这个开关，只有第一行。
 
 结果：逐位相同。value 行在任何乘积里都不混合；T 与 Q Kᵀ 由上游的同一组设备函数按同样的顺序算出，每条算出的是同样的位；每个 warp 的 S 相关指令序列与上游 warp 的相同。主机上的 float64 模型（固定顺序，含 chunk 边界上状态的 bf16 舍入与 delta 的 bf16 舍入）分两条与不分得到逐位相同的输出与终态；卡上由 `sinfer_gdn_fused_strips_test` 逐字比较。
 

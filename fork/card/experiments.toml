@@ -5511,7 +5511,7 @@ compare = false
 primary = "wall_s"
 reads = ["wall_s"]
 refute = [{ metric = "wall_s", verdict = "worse" }]
-pass = "两个 ctest 条目通过（孪生 kernel 与上游融合 kernel 的 out 与终态逐字相同；上游的 GDN 用例在融合路线加开关下通过）；stdout 的 CSV 中 4096 个 token 的时间 B 至少比 A 快 15%（估计：吞吐受限时最多 0.61 倍，延迟受限时不变）。h16 与 h48 也要不变慢。R19-gdn-prefill（融合对 staged）要先测。"
+pass = "两个 ctest 条目通过（孪生 kernel 与上游融合 kernel 的 out 与终态逐字相同；上游的 GDN 用例在融合路线加开关下通过）；stdout 的 CSV 中 4096 个 token 的时间 B 至少比 A 快 15%（估计：吞吐受限时最好 0.55 倍，延迟受限时不变）。h16 与 h48 也要不变慢。R19-gdn-prefill（融合对 staged）要先测。"
 refute_text = "B 快不到 5%，或任何一个 h 变慢超出噪声：每个 sub-partition 一个 warp 藏不住延迟，开关保持关闭。ctest 不通过（位不同）：孪生 kernel 有缺陷，不能用。"
 reads_text = "stdout 的 CSV（每行一个 T 的 kernel 时间）：人工比较两侧；wall_s 只是整个 bench 的墙钟。"
 priority = 3

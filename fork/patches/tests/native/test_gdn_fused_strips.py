@@ -169,6 +169,11 @@ int main() {
     failures += !gs::describe(1, 32, 170).empty();
     failures += gs::describe(2, 32, 170).find("ledger T144): on, 2 CTAs") == std::string::npos;
     failures += gs::describe(2, 32, 48).find("upstream's fused kernel runs") == std::string::npos;
+    failures += !gs::scope_note(1).empty();  // the switch off prints nothing
+    failures += gs::scope_note(2).find("ledger T144): SUROGATE_FORK_SERVE_GDN_FUSED_STRIPS=2 acts only on the fused") ==
+                std::string::npos;
+    failures += gs::scope_note(2).find("SUROGATE_SERVE_GDN_PREFILL=fused") == std::string::npos;
+    failures += gs::scope_note(2).find("the staged route ignores it") == std::string::npos;
     std::printf("failures %d\n", failures);
     return failures != 0;
 }
@@ -304,6 +309,17 @@ def test_the_twin_launch_keeps_upstreams_checks():
 
 
 # ---------------------------------------------------------------------------------------------------- 3. wiring
+
+def test_the_switch_is_not_silent_on_the_staged_route():
+    # check_switch() runs before upstream picks the route, so at 2 it prints the scope line once per process; the
+    # decision line of selected() follows only on the fused route.
+    tw = collapse(TWIN_CU.read_text(encoding="utf-8"))
+    assert ("void check_switch() { if (switch_value() != kStrips) return; static std::once_flag noted; "
+            'std::call_once(noted, [] { std::fprintf(stderr, "%s\\n", scope_note(kStrips).c_str()); }); }') in tw
+    assert "check_switch()" in LAUNCH_H.read_text(encoding="utf-8") and "scope_note()" in LAUNCH_H.read_text(
+        encoding="utf-8")
+    assert "chunked/launch.cu, launch_chunked" in LAUNCH_H.read_text(encoding="utf-8")
+
 
 def test_the_hook_in_launch_cu():
     text = LAUNCH_CU.read_text(encoding="utf-8")
@@ -457,18 +473,59 @@ def test_the_model_is_the_gated_delta_rule():
     assert np.max(np.abs(out - ref_out)) < 0.05 * np.max(np.abs(ref_out))
 
 
+# MMA issue slots of one chunk (64 tokens) of one head, counted from fused.cuh's loops: a bf16 m16n8k16 (4,096 FLOP)
+# and a tf32 m16n8k8 (2,048 FLOP, half the rate) take one slot each. block_gram<RB> runs j <= RB, so only the 10 causal
+# 16x16 blocks of the 16 in K K^T and Q K^T are computed; T X and A delta run j <= n, 36 of the 64 m16n8 tiles.
+BF16_FLOP, TF32_FLOP = 2 * 16 * 8 * 16, 2 * 16 * 8 * 8
+STATE = (128 // 16) * (64 // 16) * 4      # S Q^T and S K^T of a warp's 16 rows: state_products
+UPDATE = (64 // 16) * (128 // 16) * 2     # phase 3, S += (decayed delta)^T K
+TX = sum(n + 1 for n in range(64 // 8))   # delta = T X, and again out += A delta (tf32)
+
+
+def gram(rb):                             # block_gram<RB>: k over 128 / 16, j <= RB, two mma each
+    return (128 // 16) * (rb + 1) * 2
+
+
+def solve(rb):                            # inverse_role<RB>'s compute_off_diag<RB, J>: (RB - J) + 1 mma16 of 4 tf32
+    return sum(((rb - j) + 1) * 4 for j in range(rb))
+
+
 def test_flop_split_quoted_in_the_docs():
-    d, c = 128, 64
-    gram = 2 * c * c * d                      # K K^T and Q K^T, each (whole tiles, as block_gram takes them)
-    solve = 0.17e6                            # the triangular solve, about (fused.cuh's three waves), FP32
-    shared = 2 * gram + solve
-    state_rows = 2 * c * d * d * 2 + 2 * c * c * d * 2 + 2 * c * d * d  # S Q^T, S K^T; T X, A delta; S update
-    assert round(shared / 1e6, 2) == 2.27 and round(state_rows / 1e6, 1) == 8.4
-    upstream_per_subpartition = (shared + state_rows) / 4   # 8 warps, two on each of 4 sub-partitions
-    twin_per_subpartition = shared / 4 + state_rows / 8     # 4 warps: each its rows and a quarter of the shared part
-    assert round(upstream_per_subpartition / 1e6, 2) == 2.66
-    assert round(twin_per_subpartition / 1e6, 2) == 1.62
+    cuh = collapse(FUSED_CUH.read_text(encoding="utf-8"))
+    prep = collapse((CHUNKED / "prepare_wy_wu.cuh").read_text(encoding="utf-8"))
+    assert cuh.count("for (int j = 0; j <= RB; ++j)") == 3       # block_gram and the two masking loops
+    assert cuh.count("for (int j = 0; j <= n; ++j)") == 2        # T X and A delta: the lower triangle only
+    assert "for (int k = MY_J; k < MY_W; ++k)" in prep
+    # per chunk and head, in FLOP
+    kkt = sum(gram(rb) for rb in range(4)) * BF16_FLOP           # K K^T; Q K^T the same
+    shared = 2 * kkt + 0.17e6                                    # plus the solve, about (tensor part 0.13 M)
+    rows = 8 * (STATE * BF16_FLOP + 2 * TX * TF32_FLOP + UPDATE * BF16_FLOP)
+    assert round(kkt / 1e6, 2) == 0.66 and round(shared / 1e6, 2) == 1.48 and round(rows / 1e6, 1) == 7.5
+    assert round(sum(solve(rb) for rb in range(4)) * TF32_FLOP / 1e6, 2) == 0.13
+    # The busiest sub-partition, warps s and s + 4 on sub-partition s (the usual warp % 4 mapping); each phase
+    # ends at a CTA barrier, so the phase's busiest sub-partition sets its time.
+    def upstream(with_solve):
+        p1 = max(STATE + gram(s) + with_solve * solve(s) + gram(s) + STATE for s in range(4))
+        return p1 + 2 * 2 * TX + 2 * UPDATE
+    def twin(with_solve):   # warp w: Q K^T block 3 - w, the state products, T block w
+        p1 = max(gram(3 - s) + STATE + gram(s) + with_solve * solve(s) for s in range(4))
+        return p1 + 2 * TX + UPDATE
+    assert (upstream(1), twin(1), upstream(0), twin(0)) == (692, 380, 656, 344)
+    assert round(twin(1) / upstream(1), 2) == 0.55 and round(twin(0) / upstream(0), 2) == 0.52
+    # A warp's own phase-1 chain: upstream's longest is warp 3 (state, T block 3 with its solve), the twin's warp 3
+    up_chain = max(max(STATE + gram(w) + solve(w), gram(w) + STATE) for w in range(4))
+    tw_chain = max(gram(3 - w) + STATE + gram(w) + solve(w) for w in range(4))
+    assert (up_chain, tw_chain) == (228, 244) and round(tw_chain / up_chain - 1, 2) == 0.07
     perf = PERFORMANCE.read_text(encoding="utf-8")
-    for quoted in ("2.27 M", "8.4 M", "2.66 M", "1.62 M", "0.61"):
-        assert quoted in perf, quoted
-    assert round(twin_per_subpartition / upstream_per_subpartition, 2) == 0.61
+    section = perf[perf.index("## GDN 融合 prefill 按 value 行分成两条"):]
+    section = section.split("\n## ", 1)[0]     # up to the next section, if any
+    for quoted in ("0.66 M", "1.48 M", "7.5 M", "692", "380", "0.55", "0.52", "228", "244", "+7%"):
+        assert quoted in section, quoted
+    for stale in ("2.27 M", "8.4 M", "2.66 M", "1.62 M", "0.61", "1.05 M", "1.3 M"):
+        assert stale not in section, stale
+    ledger = LEDGER.read_text(encoding="utf-8")
+    topic = ledger[ledger.index('id = "T144"'):]
+    topic = topic[:topic.index("[[topic]]")] if "[[topic]]" in topic else topic
+    for stale in ("2.27 MFLOP", "2.66 MFLOP", "0.61", "included from fused.cuh"):
+        assert stale not in topic, stale
+    assert "0.55" in topic and "copied verbatim from fused.cuh" in topic

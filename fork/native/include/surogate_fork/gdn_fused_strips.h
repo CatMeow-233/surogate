@@ -21,7 +21,9 @@
 // Switch: SUROGATE_FORK_SERVE_GDN_FUSED_STRIPS. Unset, empty or "1": upstream's kernel. "2": the twin, wherever the
 // fused route runs (SUROGATE_SERVE_GDN_PREFILL=fused, or upstream's auto rule 2 H_v >= SMs) and 2 H_v <= SMs (the
 // two strips must fit one wave; otherwise upstream's kernel runs). Any other value throws std::invalid_argument at
-// the first chunked prefill. Read once per process; set_strips() overrides it for tests. The staged route ignores it.
+// the first chunked prefill. Read once per process; set_strips() overrides it for tests. The staged route ignores it;
+// with the switch at 2, the first chunked prefill prints scope_note() once, so a switch that the route makes inert
+// is not silent.
 //
 // This header is CUDA-free on the host side (the policy) and holds the index map the kernel and the host probe
 // (fork/patches/tests/native/test_gdn_fused_strips.py) both compile.
@@ -97,6 +99,15 @@ inline int parse_strips(const char* value) {
 /// fit one wave (one CTA a SM: 88,576 B of shared memory and 255 registers a thread).
 inline bool runs_strips(int strips, int value_heads, int sms) {
     return strips == kStrips && value_heads > 0 && kStrips * value_heads <= sms;
+}
+
+/// The scope line, printed once per process by check_switch() when the switch is 2: on the staged route (an RTX
+/// 5090's default for 2 H_v < SMs) it is the only sign that the switch was read and does nothing there.
+inline std::string scope_note(int strips) {
+    if (strips != kStrips) return {};
+    return std::string("gdn fused strips (ledger T144): ") + kSwitch +
+           "=2 acts only on the fused GDN prefill route (SUROGATE_SERVE_GDN_PREFILL=fused, or upstream's auto rule "
+           "2 H_v >= SMs); the staged route ignores it";
 }
 
 /// The log line for a decision (printed once per process when the switch is on).

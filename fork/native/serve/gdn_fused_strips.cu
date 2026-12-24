@@ -597,7 +597,11 @@ int switch_value() {
 
 }  // namespace
 
-void check_switch() { (void)switch_value(); }
+void check_switch() {
+    if (switch_value() != kStrips) return;
+    static std::once_flag noted;
+    std::call_once(noted, [] { std::fprintf(stderr, "%s\n", scope_note(kStrips).c_str()); });
+}
 
 bool selected(int value_heads) {
     const int strips = switch_value();
