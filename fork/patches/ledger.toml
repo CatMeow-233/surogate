@@ -4240,7 +4240,7 @@ conflict_history = []
 [[topic]]
 id = "T147"
 title = "train: the weight-gradient GEMM of each BF16/FP8-hybrid matmul backward on a second stream beside dgrad"
-commits = []
+commits = ["7c44ba21"]
 switch = "SUROGATE_FORK_BWD_WGRAD_STREAM=1 (default unset, empty or 0: upstream, dgrad then wgrad on the caller's stream; any other value throws std::invalid_argument naming the variable when the first IRunState is constructed; read once per process; one stderr line per process when on). Each IRunState then owns a lane keyed by its MainStream: a non-blocking stream, a fork and a join event, and a cuBLASLt workspace of CuBlasWorkspace's size (128 MiB on sm_120) from the run state's allocator. Recipe::backward_matmul, FP8HybridRecipe::backward_matmul and its BF16 fallback run the wgrad half (in fp8-hybrid also the activation quantize-and-transpose, the E5M2 transpose and scale copy, and the bias reduction) on the lane from a fork after dY (after the E5M2 quantization of dY), with the lane's workspace, and join before returning; the dgrad half's stack temporaries are held to the join. Bit-identical by construction (same kernels, inputs, algorithm and beta; one writer per dW per call in upstream's order); not confirmed on a GPU; off until measured, because two co-resident GEMMs contend for L2 and DRAM and cuBLASLt may already fill the waves with split-K"
 # Package P17 of the 5090 limit study (idea N1i-1; the reviewers' corrections applied: the gain is the pair level,
 # not the whole-layer decoupling, and needs a second workspace and stream-aware temporaries). Built: pair-level
