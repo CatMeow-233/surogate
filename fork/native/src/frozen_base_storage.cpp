@@ -12,6 +12,9 @@
 // would be read; the Reloader reads a released weight back from the file it was imported from.
 
 #include "surogate_fork/frozen_base_storage.h"
+#include "surogate_fork/moe_fp8_bs_gemm.h"         // T151: T112's switch and kernel check
+#include "surogate_fork/moe_fp8_dgrad.h"           // T151: the stacked experts' branch
+#include "surogate_fork/moe_fp8_dgrad_dispatch.h"  // T151: the expert images
 
 #include <algorithm>
 #include <cstdio>
@@ -27,6 +30,7 @@
 
 #include "config/pretrained_config.h"
 #include "kernels/kernels.h"
+#include "recipes/capability_predicates.h"
 #include "recipes/recipe.h"
 #include "runtime/core/matmul_context.h"
 #include "runtime/dsl/dsl_model_internal.h"
@@ -88,6 +92,23 @@ bool fill_pending(const dsl::DslParamStore& store) {
     std::lock_guard<std::mutex> lock(sources_mutex());
     auto it = unfilled().find(&store);
     return it != unfilled().end() && it->second;
+}
+
+/// Fork ledger T151: the expert release's run-wide facts that need no executor (expert parallelism, rollout parity
+/// and the device's kernel image are added at the conversion).
+surogate_fork::moe_fp8_dgrad::ReleaseRun expert_release_run() {
+    namespace md = surogate_fork::moe_fp8_dgrad;
+    md::ReleaseRun r;
+    r.mode = md::mode();
+    r.frozen_base_on = mode() != Mode::Bf16;
+    r.expert_gemm_fp8 = surogate_fork::moe_fp8::selected() == surogate_fork::moe_fp8::ExpertGemm::Fp8Bs;
+    const char* cache = std::getenv("SUROGATE_FP8_MOE_WEIGHT_CACHE");
+    r.moe_cache_env = cache != nullptr && std::string(cache) != "0";
+    return r;
+}
+
+bool expert_gate_up_or_down(const std::string& name) {
+    return dsl::tensor_role_is_expert_gate_up_name(name) || dsl::tensor_role_is_expert_down_name(name);
 }
 
 std::string released_message(const std::string& name, const char* reader) {
@@ -206,16 +227,24 @@ bool defer_storage(const dsl::DslParamStore& store,
     if (mode() == Mode::Bf16 || !frozen_base) return false;
     int layer = -1;
     const auto op_kind = dsl::matmul_op_from_weight(name, layer);
-    if (!deferred_at_construction(mode(),
-                                  frozen_base,
-                                  /*local=*/true,
-                                  dtype == ETensorDType::BF16,
-                                  static_cast<int>(shape.size()),
-                                  op_kind.has_value() && layer >= 0,
-                                  dsl::is_mlp_gate_weight(name),
-                                  dsl::tensor_role_is_shared_expert_name(name))) {
-        return false;
-    }
+    const bool dense = deferred_at_construction(mode(),
+                                                frozen_base,
+                                                /*local=*/true,
+                                                dtype == ETensorDType::BF16,
+                                                static_cast<int>(shape.size()),
+                                                op_kind.has_value() && layer >= 0,
+                                                dsl::is_mlp_gate_weight(name),
+                                                dsl::tensor_role_is_shared_expert_name(name));
+    // T151: a frozen stacked gate_up/down expert weight under SUROGATE_FORK_MOE_FP8_DGRAD=release
+    const bool expert = !dense && surogate_fork::moe_fp8_dgrad::deferred_at_construction(
+                                      expert_release_run(),
+                                      frozen_base,
+                                      /*local=*/true,
+                                      dtype == ETensorDType::BF16,
+                                      static_cast<int>(shape.size()),
+                                      expert_gate_up_or_down(name),
+                                      dsl::tensor_role_is_shared_expert_name(name));
+    if (!dense && !expert) return false;
     {
         // a new store at this address: what a destroyed one recorded is not where these weights come from
         std::lock_guard<std::mutex> lock(sources_mutex());
@@ -380,17 +409,26 @@ Tensor Reloader::reload_if_released(const dsl::DslParamStore& store,
     Tensor out =
         allocator.allocate(tmpl.DType, ("fork_frozen_base_reload_" + name).c_str(), EAllocationType::ON_DEVICE, shape);
     try {
-        // import_weights' steps for one parameter: load, merge the stacked adapter, nothing else (a released weight
-        // is a dense block matmul weight: no TiedTo, no stacked experts, no gate-first halves).
+        // import_weights' steps for one parameter: load (a stacked expert weight with the adapter merged expert by
+        // expert, T151), merge the adapter, and the gate-first experts' halves into the runtime's order (export swaps
+        // them back, as it does for a resident weight). A dense released weight has no TiedTo and no gate-first halves.
         int layer = -1;
         const dsl::MappingSpec* spec = dsl::internal::find_mapping_spec(import_mapping, name, layer);
-        if (spec && (spec->kind == dsl::MappingSpec::Kind::TiedTo || spec->gate_first)) {
+        const bool stacked = tmpl.Rank == 3;
+        if (spec && (spec->kind == dsl::MappingSpec::Kind::TiedTo || (spec->gate_first && !stacked))) {
             throw std::runtime_error("unexpected mapping kind for a released weight");
         }
-        if (!mImpl->loader->load_param(name, out, mImpl->source.allow_cast, false, &tmpl, stream)) {
+        dsl::DslWeightLoader::ExpertLoadedCallback on_expert_loaded;
+        if (mImpl->merger && stacked) {
+            on_expert_loaded = [&](int expert_idx, Tensor& expert) {
+                mImpl->merger->apply_expert(name, expert_idx, expert, stream);
+            };
+        }
+        if (!mImpl->loader->load_param(name, out, mImpl->source.allow_cast, false, &tmpl, stream, on_expert_loaded)) {
             throw std::runtime_error("the tensor is missing from " + mImpl->source.file);
         }
         if (mImpl->merger) mImpl->merger->apply(name, out, stream);
+        if (spec && spec->gate_first) dsl::swap_expert_gate_up_halves(out, stream);
         CUDA_CHECK(cudaStreamSynchronize(stream));
     } catch (const std::exception& e) {
         allocator.free(out);
@@ -446,6 +484,64 @@ bool GraphExecutor::fork_frozen_base_converted() const {
 }
 
 bool GraphExecutor::fork_frozen_base_fill(const std::string& name, Tensor& bf16, std::size_t* new_image_bytes) {
+    if (bf16.Rank == 3) {
+        // T151: a stacked expert weight's forward image (T112 reads it) and W^T image (the FP8 dgrad), in the MoE
+        // FP8 cache the ops attach; built again into the same buffers by a second fill.
+        namespace md = surogate_fork::moe_fp8_dgrad;
+        const int e = static_cast<int>(bf16.Sizes[0]), n = static_cast<int>(bf16.Sizes[1]),
+                  k = static_cast<int>(bf16.Sizes[2]);
+        std::size_t new_bytes = 0;
+        auto entry = [&](const std::string& key, int rows, int cols) -> MoEFP8WeightCacheEntry& {
+            auto it = mMoEFP8WeightCache.find(key);
+            if (it == mMoEFP8WeightCache.end()) {
+                MoEFP8WeightCacheEntry x{};
+                x.weights_e4m3 = mRunState.Allocator->allocate(ETensorDType::FP8_E4M3,
+                                                               ("fp8_moe_cache_" + key).c_str(),
+                                                               EAllocationType::ON_DEVICE,
+                                                               {e, rows, cols});
+                x.weight_amax = mRunState.Allocator->allocate(ETensorDType::FP32,
+                                                              ("fp8_moe_cache_" + key + "_amax").c_str(),
+                                                              EAllocationType::ON_DEVICE,
+                                                              {e});
+                x.weight_scales = mRunState.Allocator->allocate(ETensorDType::FP32,
+                                                                ("fp8_moe_cache_" + key + "_scales").c_str(),
+                                                                EAllocationType::ON_DEVICE,
+                                                                {e});
+                it = mMoEFP8WeightCache.emplace(key, std::move(x)).first;
+                new_bytes += md::image_bytes(e, rows, cols);
+            }
+            it->second.initialized = false;
+            return it->second;
+        };
+        MoEFP8WeightCacheEntry& fwd = entry(name, n, k);
+        MoEFP8WeightCacheEntry& wt = entry(md::transposed_key(name), k, n);
+        const cudaStream_t stream = mRunState.MainStream;
+        md::fill_forward_image(bf16.get<nv_bfloat16>(),
+                               e,
+                               n,
+                               k,
+                               fwd.weights_e4m3.Data,
+                               fwd.weight_amax.get<float>(),
+                               fwd.weight_scales.get<float>(),
+                               mRunState.DeviceProp,
+                               stream);
+        md::build_transposed_image(fwd.weights_e4m3.Data,
+                                   fwd.weight_amax.get<float>(),
+                                   fwd.weight_scales.get<float>(),
+                                   e,
+                                   n,
+                                   k,
+                                   wt.weights_e4m3.Data,
+                                   wt.weight_amax.get<float>(),
+                                   wt.weight_scales.get<float>(),
+                                   stream);
+        // the caller frees `bf16` only once both images exist
+        CUDA_CHECK(cudaStreamSynchronize(mRunState.MainStream));
+        fwd.initialized = true;
+        wt.initialized = true;
+        if (new_image_bytes) *new_image_bytes += new_bytes;
+        return true;
+    }
     const fb::Recipe recipe = run_recipe(mOptions.TrainingRecipe.get(),
                                          mRunState.has_fp8_forward(),
                                          mRunState.has_fp8_hybrid_backward(),
@@ -503,6 +599,17 @@ void GraphExecutor::fork_frozen_base_convert(bool in_capture) {
     }
     const fb::Mode m = fb::mode();
     if (m == fb::Mode::Bf16) {
+        // T151: without the frozen base storage the release cannot act; its line, since the one below is not reached
+        if (surogate_fork::moe_fp8_dgrad::mode() == surogate_fork::moe_fp8_dgrad::Mode::Release) {
+            surogate_fork::moe_fp8_dgrad::ReleaseRun expert_run = fb::expert_release_run();
+            expert_run.expert_parallel = mOptions.EPSize > 1;
+            expert_run.rollout_parity = mOptions.rollout_parity();
+            const char* why = surogate_fork::moe_fp8_dgrad::release_refusal(expert_run);
+            std::fprintf(stderr,
+                         "[fork T151] release cannot act: %s; the BF16 experts stay (the FP8 dgrad still runs where "
+                         "it can)\n",
+                         why ? why : "the frozen base storage is bf16");
+        }
         mForkFrozenBaseDone = true;
         return;
     }
@@ -534,8 +641,11 @@ void GraphExecutor::fork_frozen_base_convert(bool in_capture) {
         throw std::logic_error("SUROGATE_FORK_FROZEN_BASE_STORAGE: the forward and backward graphs are not compiled");
     }
 
-    // ---- every compiled op that names a parameter (the classification is frozen_base_policy.h's)
+    // ---- every compiled op that names a parameter (the classification is frozen_base_policy.h's; T151's for the
+    // stacked experts is moe_fp8_dgrad.h's)
+    namespace md = surogate_fork::moe_fp8_dgrad;
     std::unordered_map<std::string, fb::ConsumerTally> consumers;
+    std::unordered_map<std::string, fb::ConsumerTally> expert_consumers;
     auto scan = [&](const CompiledGraph& g, bool backward) {
         std::vector<std::pair<std::size_t, std::size_t>> ranges;
         for (const auto& grp : g.mlp_tile_groups)
@@ -553,14 +663,26 @@ void GraphExecutor::fork_frozen_base_convert(bool in_capture) {
             f.allow_quant = op.attrs.allow_quant;
             f.matmul_op = op.attrs.matmul_op.has_value();
             f.in_tile_group = in_tile[i] != 0;
+            const md::OpKind kind = op.type == CompiledOpType::MoEGroupedGemmGateUp           ? md::OpKind::GateUpForward
+                                    : op.type == CompiledOpType::MoEGroupedGemmDown           ? md::OpKind::DownForward
+                                    : op.type == CompiledOpType::MoEGroupedGemmGateUpBackward ? md::OpKind::GateUpBackward
+                                    : op.type == CompiledOpType::MoEGroupedGemmDownBackward   ? md::OpKind::DownBackward
+                                                                                              : md::OpKind::Other;
+            const bool fp8_grouped = recipes::descriptor_allows_moe_fp8_grouped(op.moe_caps);
             for (std::size_t k = 0; k < op.inputs.size(); ++k) {
                 const std::string& n = op.inputs[k].name;
                 if (n.empty() || !mWeights.has(n)) continue;
                 fb::tally(consumers[n], fb::consumer_of_input(f, k));
+                fb::ConsumerTally& et = expert_consumers[n];
+                ++et.count;
+                et.ok = et.ok && md::consumer_ok(kind, k, fp8_grouped);
             }
             for (const auto& ref : op.outputs) {
                 if (ref.name.empty() || !mWeights.has(ref.name)) continue;
                 fb::tally(consumers[ref.name], fb::consumer_of_output(f));
+                fb::ConsumerTally& et = expert_consumers[ref.name];
+                ++et.count;
+                et.ok = false;  // an op writes it
             }
         }
     };
@@ -575,6 +697,18 @@ void GraphExecutor::fork_frozen_base_convert(bool in_capture) {
 
     std::size_t free_before = 0, total = 0, free_after = 0;
     if (sinfer::device_mem_get_info(&free_before, &total) != cudaSuccess) (void)cudaGetLastError();
+
+    // T151: the experts' run-wide facts (release_refusal), asked once
+    md::ReleaseRun expert_run = fb::expert_release_run();
+    expert_run.expert_parallel = mOptions.EPSize > 1;
+    expert_run.rollout_parity = mOptions.rollout_parity();
+    const char* expert_refusal = md::release_refusal(expert_run);
+    if (expert_refusal == nullptr && mConfig.NumLocalExperts > 0) {
+        expert_run.kernels = surogate_fork::moe_fp8::grouped_scratch_bytes(mConfig.NumLocalExperts) > 0;
+        expert_refusal = md::release_refusal(expert_run);
+    }
+    std::size_t n_experts_released = 0, experts_released_bytes = 0, experts_image_bytes = 0;
+    std::map<std::string, int> experts_kept;
 
     std::size_t n_released = 0, released_bytes = 0, image_bytes = 0, n_kept = 0, n_failed = 0;
     std::size_t n_unwritten = 0, n_allocated = 0, allocated_bytes = 0;
@@ -609,6 +743,28 @@ void GraphExecutor::fork_frozen_base_convert(bool in_capture) {
         // storage deferred at construction is the store's own (no arena takes the parameters under the switch)
         w.own_allocation = !has_storage || !(arena_lo && p >= arena_lo && p < arena_hi);
         const char* why = fb::ineligible_reason(w, run.recipe);
+        const bool stacked = t.Rank == 3;
+        if (stacked) {
+            // T151: a stacked expert weight takes moe_fp8_dgrad.h's rules instead
+            md::ExpertWeight x;
+            x.bf16 = w.bf16;
+            x.rank = t.Rank;
+            x.experts = static_cast<long>(t.Sizes[0]);
+            x.n = static_cast<long>(t.Sizes[1]);
+            x.k = static_cast<long>(t.Sizes[2]);
+            x.model_experts = mConfig.NumLocalExperts;
+            x.gate_up_or_down = fb::expert_gate_up_or_down(name);
+            x.shared_expert = w.shared_expert;
+            if (auto it = expert_consumers.find(name); it != expert_consumers.end()) {
+                x.consumers = it->second.count;
+                x.consumers_ok = it->second.ok;
+            }
+            x.own_allocation = w.own_allocation;
+            why = x.gate_up_or_down ? (expert_refusal ? expert_refusal : md::expert_ineligible_reason(x))
+                                    : "not a routed gate_up/down expert weight";
+            if (why != nullptr && x.gate_up_or_down) ++experts_kept[why];
+        }
+        const std::size_t image_bytes_before = image_bytes;
         switch (fb::compile_action(why == nullptr, has_storage, written)) {
             case fb::CompileAction::Keep:
             case fb::CompileAction::Allocate: {
@@ -659,6 +815,11 @@ void GraphExecutor::fork_frozen_base_convert(bool in_capture) {
             throw std::logic_error("SUROGATE_FORK_FROZEN_BASE_STORAGE: the allocator did not release '" + name + "'");
         }
         ++n_released;
+        if (stacked) {
+            ++n_experts_released;
+            experts_released_bytes += t.bytes();
+            experts_image_bytes += image_bytes - image_bytes_before;
+        }
     }
     if (sinfer::device_mem_get_info(&free_after, &total) != cudaSuccess) (void)cudaGetLastError();
 
@@ -690,6 +851,34 @@ void GraphExecutor::fork_frozen_base_convert(bool in_capture) {
                  n_failed,
                  free_before >> 20,
                  free_after >> 20);
+    if (md::mode() == md::Mode::Release) {
+        // T151: one line when the release acts, one when it cannot
+        std::string kept_experts;
+        std::size_t n_experts_kept = 0;
+        for (const auto& [why, n] : experts_kept) {
+            kept_experts += (kept_experts.empty() ? "" : "; ") + std::to_string(n) + " " + why;
+            n_experts_kept += static_cast<std::size_t>(n);
+        }
+        if (n_experts_released > 0) {
+            std::fprintf(stderr,
+                         "[fork T151] release: %zu stacked expert weights without BF16 (%zu MiB), FP8 forward and W^T "
+                         "images %zu MiB%s; kept BF16: %zu%s%s%s\n",
+                         n_experts_released,
+                         experts_released_bytes >> 20,
+                         experts_image_bytes >> 20,
+                         n_unwritten > 0 ? " (or built when the weights are written)" : "",
+                         n_experts_kept,
+                         kept_experts.empty() ? "" : " (",
+                         kept_experts.c_str(),
+                         kept_experts.empty() ? "" : ")");
+        } else {
+            std::fprintf(stderr,
+                         "[fork T151] release cannot act: %s; the BF16 experts stay (the FP8 dgrad still runs where "
+                         "it can)\n",
+                         expert_refusal ? expert_refusal
+                                        : (kept_experts.empty() ? "no stacked expert weight" : kept_experts.c_str()));
+        }
+    }
     // a forward before the fill throws; also replaces what a destroyed store at the same address left
     fb::set_unfilled(mWeights, n_unwritten > 0);
     mForkFrozenBaseDone = true;

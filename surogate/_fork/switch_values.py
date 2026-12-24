@@ -1,5 +1,5 @@
 """Start-up check of fork switch values that the native code reads late (ledger T34-T37, T70, T92, T117, T122, T138,
-T152).
+T151, T152).
 
 The native readers of these variables run at the first forward, the first backward or the first optimizer step,
 after the model is loaded (for cpu_training after the whole host load; for T70's seed inside the full-step capture).
@@ -79,6 +79,8 @@ SWITCHES = {
     # T138 (cpu_resident_state.cpp parse_mode and parse_margin_bytes; the margin at most 2^40 MiB, as T117's)
     "SUROGATE_FORK_CPU_RESIDENT_STATE": (_blocks, "0, auto or a positive block count (unset or empty is 0)"),
     "SUROGATE_FORK_CPU_RESIDENT_STATE_MARGIN_MIB": (_count(1 << 40), MIB),
+    # T151 (moe_fp8_dgrad.h parse_mode)
+    "SUROGATE_FORK_MOE_FP8_DGRAD": (_choice("0", "1", "release"), "0, 1 or release (unset or empty is 0)"),
 }
 
 

@@ -993,6 +993,9 @@ private:
     void fork_gdn_keep_record_done(std::byte* slot, const Tensor& out, const Tensor& final_state,
                                    const surogate_fork::gdn_varlen::Geometry& geo);
     const std::byte* fork_gdn_keep_backward_slot(const surogate_fork::gdn_varlen::Geometry& geo);
+    // fork ledger T151: frozen expert input gradients on FP8 (fork/native/src/moe_fp8_dgrad_dispatch.cpp)
+    bool fork_moe_fp8_dgrad(const CompiledOp& op, const Tensor& d_output, Tensor& d_input, const Tensor& weights,
+                            const int* expert_offsets, int num_experts, int n, int k, bool compact, bool llep);
     std::unordered_map<std::string, MoEFP8WeightCacheEntry>* mMoEFP8Cache = nullptr;
     std::size_t mMoEFP8CacheBytes = 0;
     std::optional<std::size_t> mMoEFP8CacheBudgetBytes;

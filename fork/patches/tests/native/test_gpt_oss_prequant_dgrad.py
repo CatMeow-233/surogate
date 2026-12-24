@@ -190,9 +190,12 @@ def test_the_flag_only_selects_the_zero_fill_branch(site):
     body = " ".join(function_body(path, signature).split())
     assert body.count("skip_base_backward") == 2, f"{path.name}: skip_base_backward used outside the branch"
     gemm = "moe_grouped_gemm_gate_up_backward(" if site == "gate_up" else "moe_grouped_gemm_down_backward("
+    # T151's FP8 dgrad branch may sit between the two: the skip still comes first and guards both dgrads.
     branch = re.search(
         r"if \(skip_base_backward \|\| \(weight_is_compact && compact\.active_experts\.empty\(\)\)\) "
-        r"\{ zero_d_input\(\); \} else if \([^)]*DType == ETensorDType::BF16\) \{ " + re.escape(gemm),
+        r"\{ zero_d_input\(\); \} "
+        r"(?:else if \(fork_moe_fp8_dgrad\([^{]*\{ \} )?"  # function_body drops the comment
+        r"else if \([^)]*DType == ETensorDType::BF16\) \{ " + re.escape(gemm),
         body,
     )
     assert branch, f"{path.name}: the skip no longer guards zero_d_input() against the base dgrad"

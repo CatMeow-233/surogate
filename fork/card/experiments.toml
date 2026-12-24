@@ -6425,3 +6425,62 @@ refute_text = "两次 A 逐位相同而 B 有一位不同；B 栈不够而 A 不
 reads_text = "nsys profile --cuda-graph-trace=node：第二条流上的量化转置与 wgrad GEMM 与 dgrad 重叠多少；dgrad 或 wgrad 结束（取较晚的）到主流上下一个 kernel 开始的间隔比 A 多多少（跨流依赖的延迟）：人工。"
 priority = 3
 est_s = 1500
+
+# -- T151：冻结专家的输入梯度走 FP8，release 时不留 BF16 专家（LFM2-8B-A1B LoRA，fp8-hybrid + T112 + T113）------------
+# 两行的 A 都是 T112 加 T113 的低精度组合（专家前向 FP8、dgrad BF16）；B 再加 SUROGATE_FORK_MOE_FP8_DGRAD=release。
+# 预期出自 performance.md 的“冻结专家的输入梯度走 FP8（T151）”，是估计，不是测量。
+
+[[experiment]]
+id = "T151-lfm2-release"
+topic = "T151"
+title = "冻结专家的 dgrad 走 FP8、释放 BF16 专家：显存与步时间（LFM2-8B-A1B LoRA，fp8-hybrid，T112 与 T113 两侧都开）"
+source = "fork/docs/performance.md#冻结专家的输入梯度走-fp8t151"
+workload = "sft"
+model = "lfm2-8b-a1b"
+class = "different"
+vars = { base_yaml = "examples/sft/lfm2/lfm25-lora-fp8.yaml", steps = "50" }
+set = { per_device_train_batch_size = "2", gradient_accumulation_steps = "4" }
+a = { env = { SUROGATE_FORK_MOE_EXPERT_GEMM = "fp8_bs", SUROGATE_FP8_MOE_WEIGHT_CACHE = "1", SUROGATE_FP8_MOE_CACHE_BUDGET_MB = "16384", SUROGATE_FORK_FROZEN_BASE_STORAGE = "quantized_resident" } }
+checks = [{ name = "integration-moe-fp8-dgrad", cmd = ["{tool.integration_tests}", "[t151]"], expect = "All tests passed", reject = "No test cases matched" }]
+b = { env = { SUROGATE_FORK_MOE_EXPERT_GEMM = "fp8_bs", SUROGATE_FP8_MOE_WEIGHT_CACHE = "1", SUROGATE_FP8_MOE_CACHE_BUDGET_MB = "16384", SUROGATE_FORK_FROZEN_BASE_STORAGE = "quantized_resident", SUROGATE_FORK_MOE_FP8_DGRAD = "release" } }
+b_expect = ['\[fork T151\] fp8 dgrad ran: experts=\d+ n=\d+ k=\d+', '\[fork T151\] release: [1-9]\d* stacked expert weights without BF16']
+b_reject = ['\[fork T151\] release cannot act', '\[fork T151\] BF16 dgrad kept']
+compare = false
+primary = "peak_mib"
+reads = ["peak_mib", "step_ms", "tok_s"]
+# 显存的界只有专家真的被释放才能满足（不起作用的开关两侧峰值相同）；步时间要判为更好。
+expect = [{ metric = "peak_mib", max_delta = -6000.0 }, { metric = "step_ms", verdict = "better" }]
+refute = [{ metric = "peak_mib", verdict = "worse" }, { metric = "step_ms", verdict = "worse" }]
+pass = "integration-tests '[t151]' 通过（gate_up 与 down 的 FP8 dgrad 与上游的 BF16 dgrad 相差 0.5–8%，每个专家都在 8% 内，按 fork_moe_fp8_dgrad 的设备顺序跑同样的函数）；B 的日志有 release 一行（22 个 MoE 层 × 2 = 44 个专家权重）与 gate_up、down 各一行 fp8 dgrad ran，没有 release cannot act 与 BF16 dgrad kept；显存峰值比 A 低约 7 GiB（7.75 GB 的 BF16 专家，按代码计算）；步时间更短（分析的估计每个 micro-step −18 到 −41 ms，前提是分组 FP8 kernel 达到 380–410 TF；未测量）。loss 只记录（结果不同类，质量看 T151-lfm2-quality）。"
+refute_text = "integration-tests '[t151]' 失败：超过 8% 是 W^T 图像的 scale、码或专家对应错了（错的 scale 约差 448 倍），低于 0.5% 是 FP8 路径没有跑，先修再测 A/B，结论无效；被跳过：设备映像里没有 sm_120 的分组 kernel。峰值不降：专家没有被释放，看第一次编译时 [fork T151] 那一行的原因；步时间不变或更长：看 T111-probe 的 moe 行（分组 FP8 kernel 本身是否比 BF16 快）与 nsys 里每层反向的 GemmGrouped 是否换成了 FP8，dH 的量化（每个 micro-step 约 10 GB 的流量）是否吃掉了收益；A 侧 OOM：T112 的 23 GB 专家放不下，只看 B 能否跑。"
+reads_text = "日志里 [fork T151] 的行、[fork frozen base] 的两行 device free；nsys 里反向的 GemmGrouped：人工。"
+priority = 4
+est_s = 1800
+
+[[experiment]]
+id = "T151-lfm2-quality"
+topic = "T151"
+title = "冻结专家的 dgrad 走 FP8：500 步 loss 与 BF16 dgrad 对齐（LFM2-8B-A1B LoRA，fp8-hybrid，T112 与 T113 两侧都开）"
+source = "fork/docs/performance.md#冻结专家的输入梯度走-fp8t151"
+workload = "sft"
+model = "lfm2-8b-a1b"
+class = "different"
+vars = { base_yaml = "examples/sft/lfm2/lfm25-lora-fp8.yaml", steps = "500" }
+set = { per_device_train_batch_size = "2", gradient_accumulation_steps = "4" }
+a = { env = { SUROGATE_FORK_MOE_EXPERT_GEMM = "fp8_bs", SUROGATE_FP8_MOE_WEIGHT_CACHE = "1", SUROGATE_FP8_MOE_CACHE_BUDGET_MB = "16384", SUROGATE_FORK_FROZEN_BASE_STORAGE = "quantized_resident" } }
+checks = [{ name = "integration-moe-fp8-dgrad", cmd = ["{tool.integration_tests}", "[t151]"], expect = "All tests passed", reject = "No test cases matched" }]
+b = { env = { SUROGATE_FORK_MOE_EXPERT_GEMM = "fp8_bs", SUROGATE_FP8_MOE_WEIGHT_CACHE = "1", SUROGATE_FP8_MOE_CACHE_BUDGET_MB = "16384", SUROGATE_FORK_FROZEN_BASE_STORAGE = "quantized_resident", SUROGATE_FORK_MOE_FP8_DGRAD = "release" } }
+repeats = 2
+b_expect = ['\[fork T151\] fp8 dgrad ran: experts=\d+ n=\d+ k=\d+', '\[fork T151\] release: [1-9]\d* stacked expert weights without BF16']
+b_reject = ['\[fork T151\] release cannot act', '\[fork T151\] BF16 dgrad kept']
+compare = false
+primary = "loss_last200_of500"
+reads = ["loss_last200_of500", "eval_loss_last", "peak_mib", "step_ms"]
+# 证实的规则要专家真的被释放（显存的界）；loss 是否对齐由所有者看曲线，loss 高 2% 以上判为否定。
+expect = [{ metric = "peak_mib", max_delta = -6000.0 }]
+refute = [{ metric = "loss_last200_of500", min_ratio = 1.02 }, { metric = "eval_loss_last", min_ratio = 1.02 }]
+pass = "integration-tests '[t151]' 先通过（同 T151-lfm2-release）；B 的 loss 曲线在 A 两次运行的波动之内（第 301–500 步的中位数与最后一次 eval loss 都不高于 A 的 1.02 倍），由所有者看 runs/ 下的 train-log.json 判断；B 的显存峰值低约 7 GiB（释放真的发生）。主机上的 float64 oracle 给出 d_input 约 3.7% 的相对误差（BF16 路径 0.17%），不是卡上的结果。"
+refute_text = "loss 明显高于 A 或发散：per-tensor 的 dH scale 不够（dH 的 token 行范数跨度超出约 1e4，主机 oracle 的阈值），需要按块或按行的 scale，T151 不能用于这个模型；B 不比 A 低：两侧的波动太大时多跑两次再看。"
+reads_text = "两侧每步 loss 与 eval loss 的曲线（runs/ 下各运行的 train-log.json）：人工。"
+priority = 5
+est_s = 9000
