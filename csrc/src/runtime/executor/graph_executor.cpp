@@ -2177,7 +2177,9 @@ ExecutionResult GraphExecutor::execute_backward(const ExecutionRequest& request,
     }
 
     if (surogate_fork::lmhead::micro_step_started_early(&grads, request.micro_step, rs.MainStream)) {
-        // fork ledger T134: its forward started this micro-step (in this capture, before the LM head)
+        // fork ledger T134: its forward started this micro-step (in this capture, before the LM head) without the
+        // step count, which only this request carries
+        grads.fork_set_last_micro_step(request.micro_step == request.grad_accum_steps - 1);
     } else if (request.micro_step == 0) {
         const cudaStream_t grad_stream = in_capture ? rs.MainStream : rs.side_stream();
         grads.start_micro_step(grad_stream, request.micro_step, request.grad_accum_steps);

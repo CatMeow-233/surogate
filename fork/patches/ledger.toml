@@ -3734,7 +3734,7 @@ conflict_history = []
 id = "T134"
 title = "LM head: a trainable head's weight gradient in the forward chunk loop too (extends T107 forward_grad)"
 commits = ["ade425d4"]
-switch = "SUROGATE_FORK_LMHEAD_HEAD_DW=1 (default unset or 0: a trainable head keeps upstream's recomputing backward); needs SUROGATE_FORK_LMHEAD_GRAD=forward_grad and throws std::invalid_argument without it, with SUROGATE_FULLSTEP_GRAPH_MODE=fwd or with any value but 0 and 1; read once per process, at the first forward request. Applies where T107 forward_grad applies (train_step_graphed's full-step capture, SFT's constant d_loss, no per-token temperatures, no FP8 LM head, one eager backward before) and in addition only on one GPU with gradients neither streamed nor offloaded (no cpu_training) and not LoRA-only. Bit-identical by construction (the same dW calls in the same order on the same buffer), on the GEMM-reproducibility premise of T107; not confirmed on a GPU; off by default until the owner has measured it, because it moves upstream's micro-step-0 zeroing"
+switch = "SUROGATE_FORK_LMHEAD_HEAD_DW=1 (default unset or 0: a trainable head keeps upstream's recomputing backward); needs SUROGATE_FORK_LMHEAD_GRAD=forward_grad and throws std::invalid_argument without it, with SUROGATE_FULLSTEP_GRAPH_MODE=fwd or with any value but 0 and 1; read once per process, at the first forward request. Applies where T107 forward_grad applies (train_step_graphed's full-step capture, SFT's constant d_loss, no per-token temperatures, no FP8 LM head: never under fp8-hybrid unless SUROGATE_DISABLE_FP8_LMHEAD=1, one eager backward before) and in addition only on one GPU with gradients neither streamed nor offloaded (no cpu_training) and not LoRA-only. Bit-identical by construction (the same dW calls in the same order on the same buffer), on the GEMM-reproducibility premise of T107; not confirmed on a GPU; off by default until the owner has measured it, because it moves upstream's micro-step-0 zeroing"
 # Roadmap gap item (full fine-tuning, T10's tied head): T107 refused forward_grad and reuse for a trainable head, so
 # its backward recomputed every chunk's logits GEMM (2 V C T flops). Under the switch the forward also issues each
 # chunk's dW GEMM after forward_grad_chunk (dlogits in place), in the forward's order 0..n-1, with
@@ -3752,12 +3752,17 @@ switch = "SUROGATE_FORK_LMHEAD_HEAD_DW=1 (default unset or 0: a trainable head k
 # request's micro_step instead (micro_step > 0 is mAccumulate for a gradient that is neither streamed nor a block
 # gradient). Once the forward has added dW nothing can undo it: backward_plan returns `fatal` (thrown as
 # std::logic_error) for another head-gradient buffer, accumulate flag, capture or d_xF dtype, KD or a custom d_loss,
-# take() throws on another shape and forget() when another LM-head forward comes first, instead of a recompute that
-# would add dW twice. One stderr line the first time a forward adds dW. Hooks: fused_lm_head_loss.cpp (the T107 block
+# take() throws on another shape and forget() when another LM-head forward of the same capture comes first, instead
+# of a recompute that would add dW twice; a record whose capture ended before its backward (abandoned by a throw,
+# nothing of it ran) is dropped by the next forward of another capture or an eager one, with one stderr note. The
+# forward request carries no step count (grad_accum_steps = 1), so execute_backward, when it skips the start, sets
+# the store's is-last flag from its own request (DslGradStore::fork_set_last_micro_step) to upstream's value. One stderr line the first time a forward adds dW. Hooks: fused_lm_head_loss.cpp (the T107 block
 # keeps the head gradient in fork_head_grad and passes it, &mGrads and the request's micro_step to
 # forward_gradient_buffer; forward_weight_grad_chunk after forward_grad_chunk; backward_plan_for gets d_weight and
 # d_weight_accumulate), graph_executor.cpp (include; the early start after begin_step; the skip before the micro-step
-# start of execute_backward). Not done: the cpu_training eager gate of the analysis (streamed gradients keep upstream).
+# start of execute_backward, which sets the is-last flag), dsl_grad_store.h (the one-line setter), and the T107
+# forget() call passes the main stream. Under fp8-hybrid nothing changes: T107's gate refuses the FP8 LM head by
+# recipe. Not done: the cpu_training eager gate of the analysis (streamed gradients keep upstream).
 # Estimate, unmeasured: one of four BF16 head passes, -7.2 ms (0.6B) and -14.5 ms (1.7B) per 4096 tokens at 176
 # TF/s, about 5% of the step; memory: T107's B*T x C buffer only. CPU proof: test_lmhead_head_dw.py compiles the real
 # lmhead_passes.cpp and lmhead_dispatch.cpp and compares an upstream-order model against the switch for 1-4 chunks,
@@ -3767,6 +3772,7 @@ switch = "SUROGATE_FORK_LMHEAD_HEAD_DW=1 (default unset or 0: a trainable head k
 files = [
     "csrc/src/runtime/ops/fused_lm_head_loss.cpp",        # shared with T71, T107, T108, T109
     "csrc/src/runtime/executor/graph_executor.cpp",       # shared with T17, T18, T35, T113, T117 and others
+    "csrc/src/runtime/dsl/dsl_grad_store.h",              # shared with T13, T14 and others
 ]
 fork_files = [
     "fork/native/include/surogate_fork/lmhead_passes.h",    # shared with T107, T108, T109

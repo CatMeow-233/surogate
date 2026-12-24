@@ -5403,13 +5403,13 @@ b_expect = [
     "\\[fork lmhead\\] SUROGATE_FORK_LMHEAD_HEAD_DW=1: the forward adds the trainable head's weight gradient",
     "\\[fork lmhead\\] SUROGATE_FORK_LMHEAD_GRAD=forward_grad: the backward copies the input gradient the forward computed",
 ]
-b_reject = ["SUROGATE_FORK_LMHEAD_HEAD_DW=1: (the backward|another LM-head forward|the LM-head backward)"]
+b_reject = ["SUROGATE_FORK_LMHEAD_HEAD_DW=1: (the backward|another LM-head forward|the LM-head backward|dropped the record)"]
 primary = "step_ms"
 reads = ["step_ms", "tok_s", "peak_mib"]
 expect = [{ metric = "step_ms", verdict = "better" }]
 refute = [{ metric = "step_ms", verdict = "worse" }]
-pass = "每步 loss 与梯度范数逐位相同（tied embedding 的梯度在 GA=4 下与重算模式相同）；预热步（eager）照常打印一次 the backward recomputes (the head is trainable ...)，之后捕获的步才拷贝；步时间短于 A（估计 约 5%，每 4096 token 约 7.2 ms，未测量）；显存峰值不变（只有 T107 已有的 B·T×C×2 字节缓冲）。"
-refute_text = "loss 或范数有一位不同（设 SUROGATE_DEBUG_MATMUL_HEURISTICS=1 看前向与反向的 dW GEMM 是否选了不同的算法；不同就固定算法，否则关掉开关），出现 std::logic_error，或步时间不变短。"
+pass = "loss 与梯度范数不超出 A 与 A2 之间的差异（这份配置（gradient_dtype fp32，d_embeddings BF16）的 tied embedding scatter 走 encoder_backward_atomic，float atomicAdd 的顺序每次运行可能不同，A 自己两次也可能差几位，所以这里只能是“在 A 与 A2 的差异之内”；逐位相同要在 gradient_dtype bf16 的配置副本上另查（见 performance.md））；预热步（eager）照常打印一次 the backward recomputes (the head is trainable ...)，之后捕获的步才拷贝；步时间短于 A（估计 约 5%，每 4096 token 约 7.2 ms，未测量）；显存峰值不变（只有 T107 已有的 B·T×C×2 字节缓冲）。"
+refute_text = "loss 或范数超出 A 与 A2 之间的差异，或在两次 A 逐位相同的 gradient_dtype bf16 副本上有一位不同（设 SUROGATE_DEBUG_MATMUL_HEURISTICS=1 看前向与反向的 dW GEMM 是否选了不同的算法；不同就固定算法，否则关掉开关），出现 std::logic_error，或步时间不变短。"
 reads_text = "nsys stats --report cuda_gpu_kern_sum：反向中 LM 头的 GEMM 数为 0，前向每块多一次 dW GEMM：人工。"
 priority = 4
 est_s = 1200
@@ -5429,13 +5429,13 @@ b_expect = [
     "\\[fork lmhead\\] SUROGATE_FORK_LMHEAD_HEAD_DW=1: the forward adds the trainable head's weight gradient",
     "\\[fork lmhead\\] SUROGATE_FORK_LMHEAD_GRAD=forward_grad: the backward copies the input gradient the forward computed",
 ]
-b_reject = ["SUROGATE_FORK_LMHEAD_HEAD_DW=1: (the backward|another LM-head forward|the LM-head backward)"]
+b_reject = ["SUROGATE_FORK_LMHEAD_HEAD_DW=1: (the backward|another LM-head forward|the LM-head backward|dropped the record)"]
 primary = "step_ms"
 reads = ["step_ms", "tok_s", "peak_mib"]
 expect = [{ metric = "step_ms", verdict = "better" }]
 refute = [{ metric = "step_ms", verdict = "worse" }]
-pass = "每步 loss 与梯度范数逐位相同；步时间短于 A（估计 约 4.6%，每 4096 token 约 14.5 ms，未测量）；显存峰值不变（只有 T107 已有的 B·T×C×2 字节缓冲）。"
-refute_text = "loss 或范数有一位不同（设 SUROGATE_DEBUG_MATMUL_HEURISTICS=1 看前向与反向的 dW GEMM 是否选了不同的算法），出现 std::logic_error，或步时间不变短。"
+pass = "loss 与梯度范数不超出 A 与 A2 之间的差异（这份配置（gradient_dtype fp32，d_embeddings BF16）的 tied embedding scatter 走 encoder_backward_atomic，float atomicAdd 的顺序每次运行可能不同，A 自己两次也可能差几位，所以这里只能是“在 A 与 A2 的差异之内”；逐位相同要在 gradient_dtype bf16 的配置副本上另查（见 performance.md））；预热步（eager）照常打印一次 the backward recomputes，之后捕获的步才拷贝；步时间短于 A（估计 约 4.6%，每 4096 token 约 14.5 ms，未测量）；显存峰值不变（只有 T107 已有的 B·T×C×2 字节缓冲）。"
+refute_text = "loss 或范数超出 A 与 A2 之间的差异，或在两次 A 逐位相同的 gradient_dtype bf16 副本上有一位不同（设 SUROGATE_DEBUG_MATMUL_HEURISTICS=1 看前向与反向的 dW GEMM 是否选了不同的算法），出现 std::logic_error，或步时间不变短。"
 reads_text = "nsys stats --report cuda_gpu_kern_sum：反向中 LM 头的 GEMM 数为 0，前向每块多一次 dW GEMM：人工。"
 priority = 4
 est_s = 1500

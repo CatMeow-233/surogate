@@ -140,7 +140,15 @@ struct Resident {
 };
 
 /// Process-wide record of what each logits buffer holds (one entry per buffer: one per trainer context).
-void forget(const void* logits);
+/// forget(): an LM-head forward on `stream` is about to write the buffer (T134: see stale_head_dw).
+void forget(const void* logits, CUstream_st* stream);
+/// T134: what forget() does with a record whose forward added the head's dW. Inside the capture that recorded it
+/// (`current_capture`, the capture the new forward records into) its backward is still owed, so a second forward
+/// throws (a recompute would add dW twice). Once that capture is over (abandoned before its backward by a throw,
+/// or a trainer rebuilt at the same address) nothing it recorded ever ran: the record is dropped (true here).
+inline bool stale_head_dw(const Resident& r, unsigned long long current_capture) {
+    return r.weight_grad && (r.capture_id == 0 || r.capture_id != current_capture);
+}
 void hold(const Resident& r);
 /// Returns what the buffer holds for this backward and forgets it; held = Nothing unless the shapes agree.
 Resident take(const Shape& backward_shape);

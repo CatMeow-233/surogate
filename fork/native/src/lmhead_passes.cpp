@@ -103,17 +103,29 @@ const char* grad_mode_name(GradMode m) {
     return "?";
 }
 
-void forget(const void* logits) {
+void forget(const void* logits, cudaStream_t stream) {
     if (!logits) return;
     auto& r = registry();
     std::lock_guard<std::mutex> lock(r.mu);
     auto it = r.buffers.find(logits);
     if (it == r.buffers.end()) return;
-    // T134: a forward that added the head's dW pairs with exactly one backward; dropping it would let the next
-    // backward recompute and add dW a second time.
-    if (it->second.resident.weight_grad)
-        throw std::logic_error("SUROGATE_FORK_LMHEAD_HEAD_DW=1: another LM-head forward ran before the backward of the "
-                               "forward that added the head's weight gradient");
+    const Resident& held = it->second.resident;
+    if (held.weight_grad) {
+        // T134: a forward that added the head's dW pairs with exactly one backward of its capture; dropping it
+        // there would let the next backward recompute and add dW a second time.
+        cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+        unsigned long long id = 0;
+        cuda_check(cudaStreamGetCaptureInfo(stream, &status, &id), "cudaStreamGetCaptureInfo");
+        const unsigned long long current = status == cudaStreamCaptureStatusActive ? id : 0;
+        if (!stale_head_dw(held, current))
+            throw std::logic_error("SUROGATE_FORK_LMHEAD_HEAD_DW=1: another LM-head forward ran before the backward "
+                                   "of the forward that added the head's weight gradient");
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true))
+            std::fprintf(stderr,
+                         "[fork lmhead] SUROGATE_FORK_LMHEAD_HEAD_DW=1: dropped the record of a captured forward "
+                         "whose capture ended before its backward (nothing it recorded ran)\n");
+    }
     it->second.resident = Resident{};
 }
 

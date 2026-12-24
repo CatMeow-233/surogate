@@ -44,6 +44,7 @@ LM_HEAD = REPO / "csrc/src/runtime/ops/fused_lm_head_loss.cpp"
 GRAPH_EXEC = REPO / "csrc/src/runtime/executor/graph_executor.cpp"
 GRAD_STORE = REPO / "csrc/src/runtime/dsl/dsl_grad_store.cpp"
 BWD_BIND = REPO / "csrc/src/runtime/executor/compiled_ops_execute_backward.cpp"
+PROFILE = REPO / "csrc/src/runtime/executor/causal_lm_execution_profile.cpp"
 FORK_H = REPO / "fork/native/include/surogate_fork/lmhead_passes.h"
 FORK_CPP = REPO / "fork/native/src/lmhead_passes.cpp"
 FORK_DISPATCH = REPO / "fork/native/src/lmhead_dispatch.cpp"
@@ -251,7 +252,7 @@ static void upstream_backward(Setup& s, int m) {
 static void forward(Setup& s, int m, bool with_t134, unsigned long long capture) {
     const int rows = s.R / s.chunks;
     if (with_t134 && lh::start_micro_step_early(&s.grads_key, m, true, false, false, 1, false, nullptr)) zero_all(s);
-    lh::forget(s.logits.data());
+    lh::forget(s.logits.data(), nullptr);
     lh::Resident res;
     res.shape = shape_of(s, m);
     Tensor dW = tensor(s.dW, {s.V, s.C});
@@ -423,6 +424,47 @@ static void fatal_cases() {
     set_capture(0);
 }
 
+// A captured forward that added dW whose capture ended before its backward (a throw abandoned it): the record is
+// dropped at the next LM-head forward of another capture or an eager one, and that step pairs as usual; inside the
+// same capture a second forward still throws.
+static void stale_cases() {
+    auto start = [](Setup& s) {
+        set_capture(0);
+        forward(s, 0, true, 0); backward(s, 0, true);
+    };
+    {  // abandoned, then the retried capture
+        Setup s = make(2, 1, 40); start(s);
+        set_capture(++g_capture);
+        forward(s, 0, true, 0);
+        set_capture(++g_capture);  // the retry's capture
+        const char* f = throws([&] { forward(s, 0, true, 0); });
+        int copy = -1;
+        const char* b = throws([&] { copy = backward(s, 0, true).copy_gradient ? 1 : 0; });
+        std::printf("stale retry_capture forward=%s backward=%s copy=%d\n", f, b, copy);
+        lh::release(s.logits.data());
+    }
+    {  // abandoned, then an eager step (and a trainer rebuilt at the same address starts eager too)
+        Setup s = make(2, 1, 40); start(s);
+        set_capture(++g_capture);
+        forward(s, 0, true, 0);
+        set_capture(0);
+        const char* f = throws([&] { forward(s, 0, true, 0); });
+        int copy = -1;
+        const char* b = throws([&] { copy = backward(s, 0, true).copy_gradient ? 1 : 0; });
+        const char* f2 = throws([&] { forward(s, 0, true, 0); });
+        std::printf("stale eager forward=%s backward=%s copy=%d forward_again=%s\n", f, b, copy, f2);
+        lh::release(s.logits.data());
+    }
+    {  // the same capture: still refused
+        Setup s = make(2, 1, 40); start(s);
+        set_capture(++g_capture);
+        forward(s, 0, true, 0);
+        std::printf("stale same_capture forward=%s\n", throws([&] { forward(s, 0, true, 0); }));
+        lh::release(s.logits.data());
+    }
+    set_capture(0);
+}
+
 static void gates() {
     // the early start, one fact changed at a time (micro-step 0, training, one GPU, nothing streamed, a capture)
     auto early = [](int ms, bool training, bool streaming, bool offloading, int world, bool lora, bool capture) {
@@ -474,6 +516,7 @@ int main(int argc, char** argv) {
         if (what == "compare") { const int bad = compare(); std::printf(bad ? "FAIL\n" : "ok\n"); return bad ? 1 : 0; }
         if (what == "fatal") { fatal_cases(); return 0; }
         if (what == "gates") { gates(); return 0; }
+        if (what == "stale") { stale_cases(); return 0; }
         if (what == "off") { off_mode(); return 0; }
     } catch (const std::invalid_argument& e) {
         std::printf("invalid_argument: %s\n", e.what());
@@ -566,6 +609,19 @@ def test_a_backward_that_cannot_pair_throws(probe):
     assert "another LM-head forward" in got["second_forward"]
     assert "another shape" in got["shape"]
     assert "plain SFT backward" in got["kd"] and "plain SFT backward" in got["custom_dloss"]
+
+
+def test_an_abandoned_capture_does_not_poison_the_buffer(probe):
+    """A capture abandoned between the forward that added dW and its backward (any throw inside the captured
+    backward; surogate/_fork/micro_batch_auto.py then builds another trainer in the same process) leaves a record
+    that nothing replayed: the next LM-head forward of another capture or an eager one drops it with one note."""
+    out = run(probe, "stale", **ON)
+    assert out.returncode == 0, out.stdout + out.stderr
+    got = {l.split()[1]: fields(l) for l in out.stdout.splitlines() if l.startswith("stale ")}
+    assert got["retry_capture"] == {"forward": "none", "backward": "none", "copy": "1"}, got
+    assert got["eager"] == {"forward": "none", "backward": "none", "copy": "0", "forward_again": "none"}, got
+    assert "another LM-head forward" in out.stdout.split("stale same_capture forward=", 1)[1].splitlines()[0]
+    assert out.stderr.count("dropped the record of a captured forward whose capture ended before its backward") == 1
 
 
 def test_gates(probe):
@@ -682,5 +738,16 @@ def test_hooks_in_the_upstream_files():
     assert be.count(skip) == 1
     assert be.index(skip) < be.index(flat("} else if (request.micro_step == 0) {")) < be.index(
         flat("grads.start_micro_step(grad_stream, request.micro_step, request.grad_accum_steps);"))
+    # the early branch gives the store the is-last flag start_micro_step would have set from the backward's count
+    # (the forward request carries grad_accum_steps = 1)
+    assert be.count(flat("grads.fork_set_last_micro_step(request.micro_step == request.grad_accum_steps - 1); } "
+                         "else if (request.micro_step == 0) {")) == 1
+    assert be.index(skip) < be.index(flat("grads.fork_set_last_micro_step("))
+    assert flat("mIsLastMicroStep = (micro_step == total_steps - 1);") in store
+    gsh = flat(GRAD_STORE.with_suffix(".h").read_text(encoding="utf-8"))
+    assert flat("void fork_set_last_micro_step(bool last) { mIsLastMicroStep = last; }") in gsh
+    assert flat("ExecutionRequest request; request.batch = inputs.Sizes[0];") in flat(
+        PROFILE.read_text(encoding="utf-8")) and "request.grad_accum_steps" not in definition(
+        PROFILE, r"ExecutionRequest CausalLMExecutionProfile::make_forward_request\(")
     # nothing else in the two files starts a micro-step of the base gradients
     assert len(re.findall(r"\bgrads\.start_micro_step\(|mGrads\.start_micro_step\(", ge)) == 3

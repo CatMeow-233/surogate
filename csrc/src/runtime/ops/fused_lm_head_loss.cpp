@@ -242,7 +242,8 @@ bool CompiledExecutor::lm_head_dx_matmul(Tensor& d_xF_slice,
 }
 
 void CompiledExecutor::dispatch_fused_lm_head_loss(const CompiledOp& op) {
-    surogate_fork::lmhead::forget(mRunState.non_block_activations().output.Data);  // fork T107: about to write it
+    surogate_fork::lmhead::forget(mRunState.non_block_activations().output.Data,
+                                  mRunState.MainStream);  // fork T107, T134: about to write it
     if (sequence_chunk_kv_sweep()) {
         // KV sweep of the chunked schedule: the loss belongs to the phase-B
         // re-forward/backward pair; computing it here would double-count

@@ -2755,9 +2755,11 @@ accuracy 的 argmax 单独算在每个负载里都低于 1%（SFT 0.55% 是上�
 - 上游在反向开头才开始 micro-step（`DslGradStore::start_micro_step`，micro-step 0 时 `zero_all`），那是在前向之后，会把前向写的 dW 清掉。开关打开时，整步捕获里 micro-step 0 的开始挪到前向的入口（`GraphExecutor::execute_forward`），反向不再重复。两点之间没有任何东西读写 base 梯度（前向的 op 只解析梯度张量；`mAccumulate`、`mMicroStep` 和块状态都只在反向里读），所以清零提前不改变任何一位，工作量也一样。
 - 反向的累加标志来自 `mAccumulateTensors`，那是前向之后才按 `mAccumulate` 填的；前向改用请求的 `micro_step`（梯度既不流式、也不是块梯度时，`micro_step > 0` 正是 `mAccumulate`）。
 
-前向一旦把 dW 加进去就无法撤回，所以之后任何配不上的情况都抛出 `std::logic_error`，而不是退回重算（那会把 dW 加两次）：反向写的是另一块梯度缓冲、累加标志不同、不在同一次捕获、d_xF 的 dtype 不同、蒸馏或自定义 d_loss、形状不同，或者反向之前又来了一次 LM 头前向。
+前向一旦把 dW 加进去就无法撤回，所以之后任何配不上的情况都抛出 `std::logic_error`，而不是退回重算（那会把 dW 加两次）：反向写的是另一块梯度缓冲、累加标志不同、不在同一次捕获、d_xF 的 dtype 不同、蒸馏或自定义 d_loss、形状不同，或者同一次捕获里反向之前又来了一次 LM 头前向。捕获在前向与反向之间被放弃（捕获中的反向抛出了异常；`surogate/_fork/micro_batch_auto.py` 之后会在同一进程里重建训练器）时，那次捕获记下的东西一样也没有运行，所以下一次在别的捕获或 eager 里的 LM 头前向把这条记录丢掉并打印一次 `[fork lmhead] SUROGATE_FORK_LMHEAD_HEAD_DW=1: dropped the record of a captured forward whose capture ended before its backward (nothing it recorded ran)`，而不是让之后每次前向都抛出。
 
-适用范围：T107 forward_grad 的全部条件（`train_step_graphed` 的整步捕获、SFT 的常数 d_loss、没有逐 token 温度、没有 FP8 LM 头、之前跑过一次 eager 反向），另加：一张 GPU、梯度不流式也不 offload（`cpu_training` 不适用，保持上游）、不是只训 LoRA、不是 `SUROGATE_FULLSTEP_GRAPH_MODE=fwd`。分析里提到的 cpu_training 的 eager 门控没有做。
+提前开始时前向的请求不带步数（`grad_accum_steps` 是默认的 1），`start_micro_step` 于是把 `mIsLastMicroStep` 设成真；反向在跳过自己的 `start_micro_step` 时用反向请求的步数把它改回上游会设的值（`DslGradStore::fork_set_last_micro_step`），所以从反向开始它与上游相同。前向期间它是真，上游这时是上一步最后一个 micro-step 留下的值，也是真（只有进程里第一步不同）；前向里没有任何代码读它。
+
+适用范围：T107 forward_grad 的全部条件（`train_step_graphed` 的整步捕获、SFT 的常数 d_loss、没有逐 token 温度、没有 FP8 LM 头（fp8-hybrid 下除非设 `SUROGATE_DISABLE_FP8_LMHEAD=1`，见下）、之前跑过一次 eager 反向），另加：一张 GPU、梯度不流式也不 offload（`cpu_training` 不适用，保持上游）、不是只训 LoRA、不是 `SUROGATE_FULLSTEP_GRAPH_MODE=fwd`。分析里提到的 cpu_training 的 eager 门控没有做。
 
 精确与否：按构造逐位相同，前提与 T107 相同（同一形状的 GEMM 结果可复现；dW 的输出缓冲是同一块，A 是同一 xF 的行，可能是持久化的副本，地址不同但对齐相同）。没有在 GPU 上确认。
 
@@ -2772,7 +2774,7 @@ accuracy 的 argmax 单独算在每个负载里都低于 1%（SFT 0.55% 是上�
 | Qwen3-0.6B 全参 bf16（V·C = 155.6M） | 1.27e12 | 约 7.2 ms | 约 5.4%（133 ms） |
 | Qwen3-1.7B 全参 bf16（V·C = 311.2M） | 2.55e12 | 约 14.5 ms | 约 4.6%（315 ms） |
 
-8192 token 的行是两倍。fp8 的 recipe 下可训练的 head 仍是 BF16，省下的一样。
+8192 token 的行是两倍。fp8-hybrid recipe 下什么也省不下：`fp8_lm_head_enabled()` 只看 recipe（不看 FP8 权重缓存里有没有 head 的图像），对 fp8-hybrid 总是真，T107 的 forward_grad 因此不适用，T134 也就不适用，反向照常重算；除非同时设 `SUROGATE_DISABLE_FP8_LMHEAD=1`（那会让 head 的 GEMM 全用 BF16，本身就改变结果与速度，不在这里的估计之内）。
 
 本机检查（没有 GPU）：`fork/patches/tests/native/test_lmhead_head_dw.py` 把真实的 `src/lmhead_passes.cpp` 与 `src/lmhead_dispatch.cpp` 和 T107 测试的桩编译成主机程序（GEMM 用固定求和顺序并记录每次调用），按上游顺序（反向开头清零、反向逐块重算 logits、dW、dX）和开关打开的顺序（前向入口清零、前向逐块 dW、反向拷贝）各跑一遍整步捕获：1–4 块 × GA 1–3 × 融合与分块交叉熵，tied head 的梯度（含每个反向之后的 embedding scatter）和 d_xF 逐位相同，dW 的调用序列（输出缓冲、该块的行、dlogits、M N K、模式、累加标志）相同，每块少一次 logits GEMM，反向没有 GEMM；上一步留下的梯度只能被 micro-step 0 的清零去掉。上面列的每种配不上的情况都抛出；提前开始只在 micro-step 0、训练前向、捕获中、一张卡、梯度不流式不 offload、非 LoRA 时发生；开关的非法值都抛出。numpy 的 BF16 模型说明顺序为什么要紧（同一顺序同样的位，T107 reuse 的“最后一块先算”顺序 20 次里至少 15 次不同）。pin 检查上游反向的块顺序、累加规则与 `matmul` 调用，以及两处挂钩的位置。本机变异检查：把前向的累加标志恒为真、去掉前向入口的清零，测试都失败。`fused_lm_head_loss.cpp`、`graph_executor.cpp`、`src/lmhead_passes.cpp`、`src/lmhead_dispatch.cpp` 用训练库的编译命令编译通过；GPU 上没有运行过。
 
@@ -2785,7 +2787,9 @@ SUROGATE_FORK_LMHEAD_GRAD=forward_grad SUROGATE_FORK_LMHEAD_HEAD_DW=1 surogate s
 fork/dev card run --ids T134-fft-06b,T134-fft-17b   # 50 步，每侧 3 次
 ```
 
-确认：每步 loss 与梯度范数逐位相同（tied embedding 的梯度在 GA=4 下与重算模式相同）；B 的日志有上面那一行和 `the backward copies the input gradient the forward computed`，没有 `the backward recomputes`；第 6 步起的步时间中位数短于 A，约为上表的量；`nsys stats --report cuda_gpu_kern_sum` 中反向不再有 LM 头的 GEMM，前向每块多一次 dW GEMM；显存峰值不变（在噪声之内）。否定：有一位不同（先设 `SUROGATE_DEBUG_MATMUL_HEURISTICS=1` 看前向与反向的 dW GEMM 是否选了不同的算法；不同就要固定算法，否则关掉开关），出现 `std::logic_error`，或步时间不变短。
+这份配置本身不能逐位复现：`gradient_dtype: fp32` 让参数梯度是 FP32，而 `d_embeddings` 是 BF16，`dispatch_embedding_backward` 于是走 `encoder_backward_atomic`，按 token 用 float `atomicAdd` 把行加进 tied head 的梯度；4096 行里有重复的 token，相加的顺序每次运行都可能不同，所以开关关着时两次 A 的范数和之后的 loss 也可能差几位（按代码判断，没有在 GPU 上看到）。目录表的比较因此是“在 A 与 A2 自身的差异之内”，它不能证明逐位相同。要查逐位相同，用把 `gradient_dtype` 改成 `bf16` 的配置副本（按代码看走确定性的 `encoder_backward`，固定种子）各跑一次 A 与 B 比较 loss 与范数；或者在 head 的反向之后、embedding scatter 之前比较 head 的 dW。
+
+确认：在 `gradient_dtype: bf16` 的副本上每步 loss 与梯度范数逐位相同（先确认两次 A 自己逐位相同，否则这一条不能用），原配置上 B 与 A 的差别不超出两次 A 之间的差别；B 的日志有上面那一行和 `the backward copies the input gradient the forward computed`；预热步（eager，没有捕获）照常打印一次 `the backward recomputes (the head is trainable …)`，之后捕获的步才拷贝；没有 `dropped the record`；第 6 步起的步时间中位数短于 A，约为上表的量；`nsys stats --report cuda_gpu_kern_sum` 中反向不再有 LM 头的 GEMM，前向每块多一次 dW GEMM；显存峰值不变（在噪声之内）。否定：在两次 A 逐位相同的 `bf16` 副本上 B 有一位不同（先设 `SUROGATE_DEBUG_MATMUL_HEURISTICS=1` 看前向与反向的 dW GEMM 是否选了不同的算法；不同就要固定算法，否则关掉开关），出现 `std::logic_error`，或步时间不变短。
 
 ## 长行与打包行上的训练注意力（ledger T115、T116、T117）
 

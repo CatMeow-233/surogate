@@ -118,6 +118,10 @@ public:
     [[nodiscard]] bool is_last_micro_step() const {
         return mIsLastMicroStep;
     }
+    /// fork ledger T134: start_micro_step's is-last flag, for a micro-step 0 the forward started without the count.
+    void fork_set_last_micro_step(bool last) {
+        mIsLastMicroStep = last;
+    }
 
     const std::vector<std::string>& param_names() const {
         return mParamOrder;
