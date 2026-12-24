@@ -120,7 +120,7 @@ inline constexpr int kReserveDevices = 64;
 struct DerivedReserve {
     std::atomic<std::size_t> projected{0};
     std::atomic<AllocatedPlaneBytes> allocated{nullptr};
-    std::atomic<std::uint32_t> notes{0};  // engines sized on the device so far (for the one-engine warning)
+    std::atomic<std::uint32_t> notes{0};  // sizings on the device so far, rebuilds included (for the warning)
 };
 inline std::array<DerivedReserve, kReserveDevices>& derived_reserves() noexcept {
     static std::array<DerivedReserve, kReserveDevices> reserves;
@@ -137,16 +137,20 @@ inline std::array<DerivedReserve, kReserveDevices>& derived_reserves() noexcept 
 /// models, replicas) an engine's gate subtracts its own planes from the last engine's projection
 /// and never counts the other engines' outstanding planes: its reserve can fall short (with a
 /// projection of 0 from an NVFP4/FP8 engine sized last it is 0), and a checkpoint can take memory a
-/// lazily derived plane needed, whose weight then keeps the W8 kernels under --enforce-eager. A
-/// second engine sized on a device prints one warning saying so; nothing else changes.
+/// lazily derived plane needed, whose weight then keeps the W8 kernels under --enforce-eager. The
+/// second sizing on a device prints one warning; nothing else changes. The count is never
+/// decremented (there is no teardown hook), so the same engine rebuilt in the process, or a
+/// construction retried past this call, warns too although one engine holds the reserve: the
+/// warning says the device was sized again, not that two engines are live.
 inline void note_derived_projection(int device, std::size_t projected, AllocatedPlaneBytes allocated) noexcept {
     if (!enabled() || device < 0 || device >= detail::kReserveDevices) { return; }
     auto& reserve = detail::derived_reserves()[static_cast<std::size_t>(device)];
     if (reserve.notes.fetch_add(1, std::memory_order_relaxed) == 1) {
         std::fprintf(stderr,
-                     "SUROGATE_FORK_SERVE_ELASTIC_CHECKPOINTS (ledger T68): another engine was sized on device %d; "
-                     "the derived-plane reserve covers one engine a device (the last one sized), so checkpoints "
-                     "of the others may take memory their W8 planes need\n",
+                     "SUROGATE_FORK_SERVE_ELASTIC_CHECKPOINTS (ledger T68): device %d was sized again (a second "
+                     "engine, or a rebuild of one); the derived-plane reserve covers the last engine sized on a "
+                     "device, so if several engines are live there, checkpoints of the others may take memory "
+                     "their W8 planes need\n",
                      device);
     }
     reserve.allocated.store(allocated, std::memory_order_relaxed);

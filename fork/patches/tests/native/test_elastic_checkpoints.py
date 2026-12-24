@@ -297,7 +297,7 @@ int main() {
         // Planes past the projection saturate at zero; a projection of zero is no reserve at all.
         planes = projected + 64 * MiB;
         CHECK(ec::derived_outstanding(0) == 0);
-        ec::note_derived_projection(0, 0, nullptr);  // a second engine on device 0: the one-engine warning
+        ec::note_derived_projection(0, 0, nullptr);  // device 0 sized again (second engine or rebuild): the warning
         CHECK(ec::derived_outstanding(0) == 0 && ec::projections_noted(0) == 2);
         // Spare memory beyond the projection is still granted with the reserve in place.
         planes = 0;
@@ -327,7 +327,7 @@ def test_gate_matches_try_entitle_and_the_27b_scenario(tmp_path_factory):
     print(run.stdout)
     assert run.returncode == 0 and run.stdout.strip().endswith("OK"), run.stdout[-3000:] + run.stderr[-2000:]
     # A second engine sized on one device warns once that the reserve covers one engine a device.
-    assert run.stderr.count("another engine was sized on device 0") == 1, run.stderr[-2000:]
+    assert run.stderr.count("device 0 was sized again") == 1, run.stderr[-2000:]
 
 
 def test_slot_size_of_the_27b():

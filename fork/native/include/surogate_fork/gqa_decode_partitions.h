@@ -38,8 +38,9 @@
 // Not for e4m3 caches (their resident kernel already loads one tile ahead in registers), QSA
 // selections, packed prompt lanes, or widths past two columns (decode and a one-draft verify; at
 // three and four columns the 256-wide append kernels spilled 8 bytes a thread with the ring, ptxas
-// sm_120a). Two columns can spill too: Gqa256_24q2's two-column append ring keeps 8 bytes on the
-// stack (one STL, two LDL), all outside the key loop; the rule kept is no spill inside the loop.
+// sm_120a; where in the SASS was not recorded, and those instances are no longer built). Two columns
+// can spill too: Gqa256_24q2's two-column append ring keeps 8 bytes on the stack (one STL, two LDL),
+// all outside the key loop. That is an observation, not a rule; the two-column limit stays.
 
 #include <cstdint>
 #include <cstdio>

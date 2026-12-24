@@ -1120,7 +1120,7 @@ done
 
 执行器不需要改动：默认的 elastic（非 overcommit）KV 池的整段 cap 都算作已承诺，所以 checkpoint 拿不到 KV 页需要的显存。`--elastic-kv-overcommit` 配合默认的 `--kv-admission ondemand` 时，增长过程中的 `release_idle`（`release_idle_kv`）在抢占之前先驱逐保留的 lane，连同它们的 checkpoint；`--kv-admission reserve` 下它不运行，它也从不释放活跃 lane 持有的 checkpoint（上游整个进程都占着每个 slot，所以不会比上游多占）。
 
-派生平面的预留每张卡只有一份：每个设备只记最后一个确定 KV 容量的引擎的投影，而“已分配”读的是调用线程当前引擎自己的平面。所以一个进程在同一张卡上跑几个引擎（`--model` 的额外模型、副本）时，一个引擎的网关用别的引擎的投影减自己的平面，也不算其他引擎还没分配的平面，预留可能不够（最后确定的是投影为 0 的 NVFP4/FP8 引擎时就是 0），checkpoint 可能占掉按需派生的平面需要的显存，`--enforce-eager` 下那些权重就一直走 W8 kernel。同一张卡上第二个引擎确定容量时启动日志有一行 `another engine was sized on device N`。要保证 W8 路径不受影响，开关打开时一张卡只放一个引擎。
+派生平面的预留每张卡只有一份：每个设备只记最后一个确定 KV 容量的引擎的投影，而“已分配”读的是调用线程当前引擎自己的平面。所以一个进程在同一张卡上跑几个引擎（`--model` 的额外模型、副本）时，一个引擎的网关用别的引擎的投影减自己的平面，也不算其他引擎还没分配的平面，预留可能不够（最后确定的是投影为 0 的 NVFP4/FP8 引擎时就是 0），checkpoint 可能占掉按需派生的平面需要的显存，`--enforce-eager` 下那些权重就一直走 W8 kernel。同一张卡第二次确定容量时启动日志有一行 `device N was sized again`；计数从不减少，所以同一个引擎在进程里重建一次（或构造在这一步之后失败又重试）也会打印，那时只有一个引擎持有预留，预留没有问题。要保证 W8 路径不受影响，开关打开时一张卡只放一个引擎。
 
 只适用于单 stage 引擎：流水线并行时每个 stage 按自己设备的空闲显存判断，一个 stage 捕获、另一个延后时，下一轮各 stage 的计划不一致，`PipelineInstance::plan_request_for_lane` 会驱逐所有 stage 的归档前缀与这个 lane 的保留状态。单张 5090 不受影响。
 
@@ -2217,7 +2217,7 @@ ptxas sm_120a（nvcc 13.5，本机）：
 | 128 宽（Gqa128_16q8，2 warp） | 254 / 0 / 19,712 B | 255 / 0 / 36,096 B | 4 → 2（寄存器 64K ÷ 16K，共享内存 100 KB ÷ 37 KB） |
 | 512 宽 resident | — | 放不下（82 KB + 64 KB） | — |
 
-环的 SASS（Gqa256_8q1 W=1）：两个 `LDGDEPBAR`、`DEPBAR.LE SB0, 0x1` 与 `0x0`、96 条 HMMA（与普通 kernel 相同）、没有 local memory。3–4 列的 append 环溢出 8 字节，所以环只给 1–2 列。1–2 列的环也不是都不溢出：Gqa256_24q2 的 2 列 append 环（MultiBatch、resident）是 255 个寄存器、8 字节栈（不带环的同一 kernel 是 248 个、没有栈），SASS 里一条 STL 和两条 LDL，都在 key 循环（0x6170–0xa4f0）之外，循环里没有 local memory；sm_120a 构建的 `cuobjdump --dump-resource-usage` 与 `-sass`，没有在卡上测过它的代价。其余 decode 单元的 resident 环与不带环的对应 kernel 一样没有栈。所以准确的规则是“key 循环里不溢出”。
+环的 SASS（Gqa256_8q1 W=1）：两个 `LDGDEPBAR`、`DEPBAR.LE SB0, 0x1` 与 `0x0`、96 条 HMMA（与普通 kernel 相同）、没有 local memory。3–4 列的 append 环溢出 8 字节（溢出在 SASS 里的位置当时没有记下，这些实例现在也不再构建），所以环只给 1–2 列。1–2 列的环也不是都不溢出：Gqa256_24q2 的 2 列 append 环（MultiBatch、resident）是 255 个寄存器、8 字节栈（不带环的同一 kernel 是 248 个、没有栈），SASS 里一条 STL 和两条 LDL，都在 key 循环（0x6170–0xa4f0）之外，循环里没有 local memory；sm_120a 构建的 `cuobjdump --dump-resource-usage` 与 `-sass`，没有在卡上测过它的代价。其余 decode 单元的 resident 环与不带环的对应 kernel 一样没有栈。这只是观察，不是规则：2 列环的溢出在 key 循环之外，3–4 列环的溢出在哪里不知道，所以不能用“key 循环里不溢出”来解释 2 列的上限；上限照旧是 2 列。
 
 启用条件是“整个网格同时驻留”：256 宽每 SM 1 个、170 个 CTA 以内；128 宽每 SM 2 个、340 个以内（估计，卡上以 `cudaOccupancyMaxActiveBlocksPerMultiprocessor` 为准）。本机 host check 的 `ring` 用例按 bench 的精确 envelope（split 数 = 该上下文的容量）打印每种几何启用环的列（`ring grids` 行），B=1：
 

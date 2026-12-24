@@ -1529,7 +1529,7 @@ conflict_history = [
 id = "T68"
 title = "serve: conversation checkpoints charged by use, a one-slot floor and the rest through the overcommit gate"
 commits = ["d2774ed4"]
-switch = "SUROGATE_FORK_SERVE_ELASTIC_CHECKPOINTS=1 (default off: upstream's one committed slot per lane; on, the checkpoint region commits one slot and device_reservation_bytes charges one, slots past it are mapped only when the elastic gate admits them, a refusal is the existing no-checkpoint path; the gate also keeps the derived-plane reserve the KV sizing left for W8-derived planes that are not allocated yet, so checkpoints never take it (under --enforce-eager no warmup derives the planes and a refused plane stays refused); that reserve is one projection a device, the last engine sized there, against the calling engine's own planes, so it holds for one engine a device only: with several engines on one device it can fall short, and a second engine sized on a device prints one warning; read once per process; results differ only for a turn that upstream would have resumed from a checkpoint and that now prefills again, which on NVFP4/FP8 can change tokens at near-ties; single-stage engines only: pipeline stages gate each on their own device and can disagree)"
+switch = "SUROGATE_FORK_SERVE_ELASTIC_CHECKPOINTS=1 (default off: upstream's one committed slot per lane; on, the checkpoint region commits one slot and device_reservation_bytes charges one, slots past it are mapped only when the elastic gate admits them, a refusal is the existing no-checkpoint path; the gate also keeps the derived-plane reserve the KV sizing left for W8-derived planes that are not allocated yet, so checkpoints never take it (under --enforce-eager no warmup derives the planes and a refused plane stays refused); that reserve is one projection a device, the last engine sized there, against the calling engine's own planes, so it holds for one engine a device only: with several engines on one device it can fall short, and the second sizing on a device prints one warning (it also fires when one engine is rebuilt in the process, since the count is never decremented); read once per process; results differ only for a turn that upstream would have resumed from a checkpoint and that now prefills again, which on NVFP4/FP8 can change tokens at near-ties; single-stage engines only: pipeline stages gate each on their own device and can disagree)"
 # The code form of SUROGATE_SERVE_CONVERSATION_CHECKPOINTS=1. #115 sized the store at one checkpoint per lane and charges it in full:
 # layouts_impl.h sets checkpoints.capacity = max_concurrency and adds reservation_bytes() (slot x capacity) to
 # device_reservation_bytes; decoder_state.cpp commits the same bytes as the region's cap in the elastic ledger
@@ -2496,10 +2496,10 @@ switch = "SUROGATE_SERVE_GQA_DECODE_RING=1 (default unset or 0: off); any other 
 # wait. gqa_attention_decode_launch.cuh: launch_ring() raises the ring kernel's shared-memory limit, asks the co-resident
 # CTA count and launches it when the grid fits; the resident and dense branches try it first when ring_capable().
 # SASS (ptxas sm_120a, nvcc 13.5): Gqa256_8q1 resident width 1-2 rings 255 registers, no stack, against 238-249 plain;
-# two LDGDEPBAR, DEPBAR.LE SB0 0x1 then 0x0, the same 96 HMMA; at 3-4 columns the append rings spilled 8 bytes, hence
-# the two-column limit. Gqa256_24q2's two-column append ring (MultiBatch, resident) spills 8 bytes too (255 registers
-# against 248 plain; one STL and two LDL, all outside the key loop): the rule is no spill inside the key loop (a review
-# finding, cuobjdump on the sm_120a build). Gqa128_16q8 rings 254-255 registers, no stack. Shared memory: 41,216 -> 73,984 bytes (256-wide
+# two LDGDEPBAR, DEPBAR.LE SB0 0x1 then 0x0, the same 96 HMMA; at 3-4 columns the append rings spilled 8 bytes (where in
+# the SASS was not recorded; those instances are no longer built), hence the two-column limit. Gqa256_24q2's two-column append ring (MultiBatch, resident) spills 8 bytes too (255 registers
+# against 248 plain; one STL and two LDL, all outside the key loop; a review finding,
+# cuobjdump on the sm_120a build). An observation, not a rule: where the 3-4-column rings spilled is unknown. Gqa128_16q8 rings 254-255 registers, no stack. Shared memory: 41,216 -> 73,984 bytes (256-wide
 # resident, 2 -> 1 CTA an SM), 19,712 -> 36,096 (128-wide, 4 -> 2 CTAs an SM by registers and shared memory). The
 # 512-wide resident tile (82 KB) has no room for a second 64 KB slot. Build: the Gqa256_8q1 decode unit took 5 min 14 s
 # against 4 min 44 s. With T95: independent (the ring changes when loads are issued, T95 which keys a CTA owns).
