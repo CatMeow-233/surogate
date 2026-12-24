@@ -94,8 +94,10 @@ struct Call {
     bool weight_shape_ok = false;  ///< the weight is (num_experts, n, k)
 };
 
-/// Why the FP8 dgrad declines (the BF16 dgrad runs), or nullptr.
-inline const char* eligibility(const Call& c) {
+/// Why the FP8 dgrad declines on the facts of the call alone (everything but the forward image), or nullptr. The hook
+/// asks this before it attaches the forward image's cache entry, which allocates a missing one: a call declined here
+/// (LLEP, expert parallelism, FP32 weights, ...) never takes cache memory.
+inline const char* call_rules(const Call& c) {
     if (!c.expert_gemm_fp8) return "T112 is off (SUROGATE_FORK_MOE_EXPERT_GEMM is not fp8_bs)";
     if (c.num_experts <= 0 || c.n <= 0 || c.k <= 0) return "empty expert set";
     if (c.total_tokens <= 0) return "no rows";
@@ -104,12 +106,18 @@ inline const char* eligibility(const Call& c) {
     if (c.llep || c.expert_parallel) return "expert parallelism or LLEP (the weight is not the local E x N x K block)";
     if (c.qlora) return "a QLoRA base (its refresh rewrites the forward image; the W^T image would be stale)";
     if (!c.weight_shape_ok) return "the weight is not (experts, N, K)";
+    // The forward needs K % 16 (rows of 16 E4M3 bytes) and N % 8; the dgrad contracts over N and writes K wide.
+    if (c.n % 16 != 0 || c.k % 16 != 0) return "N or K is not a multiple of 16 (TMA rows of 16 E4M3 bytes)";
+    return nullptr;
+}
+
+/// Why the FP8 dgrad declines (the BF16 dgrad runs), or nullptr: call_rules, then the forward image.
+inline const char* eligibility(const Call& c) {
+    if (const char* why = call_rules(c)) return why;
     if (!c.forward_image) {
         return "no FP8 expert image (SUROGATE_FP8_MOE_WEIGHT_CACHE unset, trainable weight, or over "
                "SUROGATE_FP8_MOE_CACHE_BUDGET_MB)";
     }
-    // The forward needs K % 16 (rows of 16 E4M3 bytes) and N % 8; the dgrad contracts over N and writes K wide.
-    if (c.n % 16 != 0 || c.k % 16 != 0) return "N or K is not a multiple of 16 (TMA rows of 16 E4M3 bytes)";
     return nullptr;
 }
 

@@ -4007,14 +4007,18 @@ switch = "SUROGATE_FORK_CPU_RESIDENT_STATE=auto|<N> (default unset, empty or 0: 
 # with cudaDeviceSynchronize, which waits for T138's stream, so they run alone between the optimizer and the first
 # forward kernel (modelled) and share no SMs with the forward; the gain is the shorter host queue of blocks k.. Memory: device 8 B/param of the resident blocks (1.55 GB a Qwen3-8B block), host
 # unchanged. Combinations: needs T122; T123, T137, T92, T13 unchanged (different tensors, or the drains wait for T138's
-# stream); T121 plans first (micro-step 1 of the first GA>1 step) and T138 takes what is left; T117, T130, T133 keep
+# stream); T121 plans first (micro-step 1 of the first GA>1 step) and T138 takes what is left: the margins do not add,
+# T121 stops when less than its margin plus one of its layers is free (386 MB BF16 gradients a Qwen3-8B layer), below
+# T138's margin plus one block's moments (1.55 GB), so with both on auto at GA>1 nothing is resident; cap T121 with
+# <N> or raise SUROGATE_FORK_CPU_GRAD_RESIDENT_MARGIN_MIB to combine them; T117, T130, T133 keep
 # slots only with LoRA and T135 skips streamed weights, so none of them meets a cpu_training full fine-tune; T93's and
 # T100's probes would measure T138's margin, so both refuse to probe when it is set (recompute_auto.blockers,
 # micro_batch_auto.blockers); co-located GRPO requires LoRA and refuses cpu_training (native_colocate.py), so T138 never
-# runs there. CPU proof: test_cpu_resident_state.py, 14 host checks against upstream's serial loop with an emulated
+# runs there. CPU proof: test_cpu_resident_state.py, 15 host checks against upstream's serial loop with an emulated
 # device whose work runs only when waited for, 10 planted mutants that must fail, the PTX check, the switch values against
 # the Python rules and pins of the hooks. GPU test test-fork-resident-state.cu ([resident-state]) compiled for sm_120a,
-# not run. GPU-unverified.
+# not run; it requires vector_path() (the CUDA Device's choice) to take the vector path for its aligned case and the
+# element path for the case off by one element. GPU-unverified.
 files = [
     "csrc/src/runtime/optimizers/adamw_8bit_optimizer.cpp",   # the Impl member and the call in T122's branch (shared with T21, T122, T123 and others)
     "csrc/src/runtime/dsl/dsl_weight_manager.cpp",            # gather_block's T122 line (shared with T92, T122, T137 and others)
@@ -4700,7 +4704,7 @@ conflict_history = []
 [[topic]]
 id = "T152"
 title = "recompute replay under fp8-hybrid: T130's kept qkv, attention-output and gate/up outputs for frozen-base LoRA"
-commits = ["92233ca1"]
+commits = ["92233ca1", "2838020e"]
 switch = "SUROGATE_FORK_KEEP_GEMM_FP8=1|on (default unset, empty, 0 or off: T130 stays off under FP8 recipes, upstream's replay; needs SUROGATE_FORK_KEEP_GEMM=1; read once per process; any other value throws std::invalid_argument naming the variable at the first forward, in fork_keep_gemm_prepare, also with T130 off, and surogate/_fork/switch_values.py refuses it when the configuration is built). One stderr line when it acts (with T130's plan), one when it is on but cannot act (T130 off, NVFP4, not fp8-hybrid, recompute off). Expected bit-identical (loss, gradients, amax histories, scales) where the replay reproduces the forward's FP8 GEMM outputs, the recompute contract T117, T130 and T131 rely on; costs T130's slots (Qwen3-8B, 4096 tokens per micro-step: 272 MiB per layer, 9.56 GiB for 36) and one device copy each per micro-step, so it stays off until measured. GPU-unverified"
 # Package P04, idea N2i-1 (the part T130 left open: the 8B fp8-hybrid LoRA workload). Instead of a fourth consumer of
 # the free memory (a per-layer lean save set in the buffer plan), T130's planner, slots, margin and graph rules are

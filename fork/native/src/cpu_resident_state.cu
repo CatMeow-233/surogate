@@ -99,13 +99,9 @@ __global__ void resident_adamw_kernel(void* p, const void* g, float* m, float* v
         step_one(K, p, g, m, v, i, s);
 }
 
-bool aligned16(const void* ptr) {
-    return (reinterpret_cast<std::uintptr_t>(ptr) & 15u) == 0;
-}
-
 template <Kind K>
 void launch_kind(void* p, const void* g, float* m, float* v, std::size_t n, const Scalars& s, cudaStream_t stream) {
-    const bool vec = aligned16(p) && aligned16(g) && aligned16(m) && aligned16(v);
+    const bool vec = vector_path(p, g, m, v);
     const std::size_t work = vec ? std::max<std::size_t>(n / kGroup, 1) : n;
     const int blocks = static_cast<int>(std::min<std::size_t>((work + kThreads - 1) / kThreads, kMaxBlocks));
     if (vec) {

@@ -4,8 +4,9 @@
 // loops) is fork/patches/tests/native/test_cpu_resident_state.py. Here the CUDA Device runs the real kernel over a
 // gradient and a master in mapped pinned host memory and moments in device memory, and the test requires:
 //   - the master (BF16 or FP32) and both moments equal, bit for bit, upstream's cpu_adamw.cpp loop on the host over
-//     the same inputs (FP32 NaN results may differ in payload only), for the vector path (aligned pointers, a length
-//     that is not a multiple of 8) and the element path (pointers off by one element), over three steps;
+//     the same inputs (FP32 NaN results may differ in payload only), for the vector path (every pointer 16-byte
+//     aligned, a length that is not a multiple of 8: groups of eight, then the tail) and the element path (pointers
+//     off by one element), over three steps; the test requires vector_path() to pick the path each case is for;
 //   - a copy on another stream that waits with wait_layer_on sees the updated master;
 //   - download returns the device moments.
 // Where the build's baseline ISA has a fused multiply-add upstream's loop fuses and T138 does nothing; the comparison
@@ -55,12 +56,14 @@ void run_case(rs::Kind kind, std::size_t offset) {
     void* host_g = nullptr;
     require_cuda(cudaHostAlloc(&host_p, (kN + 8) * pe, cudaHostAllocMapped));
     require_cuda(cudaHostAlloc(&host_g, (kN + 8) * ge, cudaHostAllocMapped));
+    // The second moment starts a whole number of 16-byte groups after the first (kN + 8 is not a multiple of 4).
+    constexpr std::size_t kStride = (kN + 8 + 3) / 4 * 4;
     float* dev = nullptr;
-    require_cuda(cudaMalloc(&dev, 2 * (kN + 8) * sizeof(float)));
+    require_cuda(cudaMalloc(&dev, 2 * kStride * sizeof(float)));
     std::byte* p = static_cast<std::byte*>(host_p) + offset * pe;
     std::byte* g = static_cast<std::byte*>(host_g) + offset * ge;
     float* dm = dev + offset;
-    float* dv = dev + (kN + 8) + offset;
+    float* dv = dev + kStride + offset;
 
     std::mt19937 rng(11);
     std::normal_distribution<float> nd(0.0f, 1.0f);
@@ -81,6 +84,9 @@ void run_case(rs::Kind kind, std::size_t offset) {
 
     auto device = rs::make_cuda_device();
     REQUIRE(device->mapped(host_p) != nullptr);
+    // offset 0 runs the vector path (as production does: 256-byte moment offsets, page-aligned mapped tensors),
+    // offset 1 the element path.
+    REQUIRE(rs::vector_path(device->mapped(p), device->mapped(g), dm, dv) == (offset == 0));
     device->upload(dm, zeros.data(), n);
     device->upload(dv, zeros.data(), n);
     cudaStream_t other = nullptr;
