@@ -47,12 +47,13 @@ def field(res: dict, hv: dict) -> str:
     if ao["rows"]:
         n = {
             k: sum(1 for r in ao["rows"] if r["state"] == k)
-            for k in ("better", "undecided", "worse", "fail", "baseline")
+            for k in ("better", "undecided", "worse", "fail", "baseline", "crashed")
         }
         done = n["better"] + n["undecided"] + n["worse"]
         tally.append(
             f"全部开关一起：{len(ao['rows'])} 行，{done} 行测完（{n['better']} 更好 · {n['undecided']} 未定 · {n['worse']} 更差）"
             + (f"，{n['fail']} 行正确性未通过" if n["fail"] else "")
+            + (f"，{n['crashed']} 行速度运行失败" if n["crashed"] else "")
             + (f"，{n['baseline']} 行默认设置失败" if n["baseline"] else "")
         )
     if c["ab"]:
@@ -162,6 +163,7 @@ def all_on(res: dict) -> str:
             "missing": "没有测量",
             "worse": "更差",
             "undecided": "未定",
+            "crashed": "速度运行失败",
         }
         out.append('<ul class="ao-other">')
         for r in others:
@@ -214,6 +216,7 @@ def _all_on_switches(r: dict) -> str:
         "baseline": "默认设置失败",
         "pending": "还没有测完",
         "missing": "没有测量",
+        "crashed": "速度运行失败",
     }.get(r["state"], r["state"])
     out = [
         f'<details class="block"><summary><h3>{esc(r["id"])}</h3><span>{len(r["switches"])} 个开关 · {esc(state)}</span></summary>',
@@ -612,7 +615,11 @@ def _exp_body(x: dict, baseline_failed: bool = False) -> str:
         out.append('<ul class="rules">')
         ms = sp.get("metrics") or {}
         for r in sp["rules"]:
-            holds = {True: "成立", False: "不成立"}.get(r.get("holds"), "缺数据")
+            holds = (
+                "中位数越过否定的界（未经检验，不算否定）"
+                if r.get("untested")
+                else {True: "成立", False: "不成立"}.get(r.get("holds"), "缺数据")
+            )
             kind = "证实规则" if r.get("kind") == "expect" else "否定规则"
             m = ms.get(r.get("metric")) or {}
             out.append(
@@ -650,7 +657,7 @@ def rule_text(r: dict, m: dict) -> str:
 
 
 def raw_rule(r: dict) -> str:
-    return " ".join(f"{k}={v}" for k, v in r.items() if k not in ("kind", "holds", "text"))
+    return " ".join(f"{k}={v}" for k, v in r.items() if k not in ("kind", "holds", "text", "decided", "untested"))
 
 
 def _join_text(*parts: str) -> str:
@@ -857,7 +864,7 @@ def rules(res: dict | None = None) -> str:
         "<p>噪声底来自同一基线测两遍（A/A）：基线按 A B B A 的顺序再测几次，分成两个假的一侧，看它们自己差多少。"
         "噪声底取最小噪声（通常 1%，确定性的计数如 KV 容量为 0）、两半中位数的相对差、两半各自相对范围的一半中最大的一个。</p>"
         "<p>B 相对 A 的变化不超过噪声底时是“未定”。</p>"
-        "<p>超过时还要过检验：两侧取对数的 Welch t 检验，双侧 p ≤ α（页面的每个指标写出 p 与 α）才是“更好”（“更差”），否则仍是“未定”。"
+        "<p>超过时还要过检验：两侧取对数的 Welch t 统计量，按自由度 min(A 次数, B 次数) − 1 查 t 分布（两侧离散不同时也不放宽），双侧 p ≤ α（页面的每个指标写出 p 与 α）才是“更好”（“更差”），否则仍是“未定”。"
         f"α = {esc(_alpha_text(res))}：{esc(_rate_text(res))}"
         "（fork/docs/card.md 的“怎么判定”有模拟的误判率）。未定而变化超出噪声底的行再加 A B B A 再判，最多三次；"
         "变化在噪声底以内的行不加测。少于规定次数的一串（中途失败或被中断）一律是“未定”。噪声内的、检验分不出的差异都不算收益。</p>"
@@ -878,7 +885,7 @@ def quick_rules(res: dict) -> str:
         "<p>快速会话不做 A/A：噪声底取 A 侧自身的离散，即最小噪声（通常 1%，确定性的计数如 KV 容量为 0）"
         "与 A 侧相对范围的一半中较大的一个。次数少，所以噪声底比完整会话粗。</p>"
         "<p>B 相对 A 的变化不超过噪声底时是“未定”。</p>"
-        "<p>超过时还要过检验：两侧取对数的 Welch t 检验，双侧 p ≤ α（页面的每个指标写出 p 与 α）才是“更好”（“更差”），否则仍是“未定”。"
+        "<p>超过时还要过检验：两侧取对数的 Welch t 统计量，按自由度 min(A 次数, B 次数) − 1 查 t 分布（两侧离散不同时也不放宽），双侧 p ≤ α（页面的每个指标写出 p 与 α）才是“更好”（“更差”），否则仍是“未定”。"
         f"α = {esc(_alpha_text(res))}：{esc(_rate_text(res))}"
         "（fork/docs/card.md 的“怎么判定”有模拟的误判率）。未定而变化超出噪声底的行再加 A B B A 再判，最多三次；"
         "变化在噪声底以内的行不加测。少于规定次数的一串（中途失败或被中断）一律是“未定”。噪声内的、检验分不出的差异都不算收益。</p>"

@@ -11,8 +11,10 @@ Rules (also written in fork/docs/card.md):
   experiment's own A samples.
 - d = (median(B) - median(A)) / |median(A)|, signed so that d > 0 is better (for "lower is better"
   metrics the sign is flipped). |d| <= floor: undecided ("in the noise").
-- Beyond the floor, better (or worse) needs a significance test as well: Welch's t-test on the logarithms
-  of the samples (relative effects; the raw values when one is not positive), two-sided p <= alpha, with
+- Beyond the floor, better (or worse) needs a significance test as well: Welch's t statistic on the logarithms
+  of the samples (relative effects; the raw values when one is not positive) against Student t with the
+  conservative df = min(nA, nB) - 1 (it keeps the level when a switch changes the spread but not the mean;
+  the Welch-Satterthwaite df does not at these alphas), two-sided p <= alpha, with
   the mean difference pointing the same way as d. Otherwise: undecided. The session sets alpha so that
   the chance of a false "better" (or "worse") in a session without real effects stays below its stated
   family rate: alpha = family_alpha / (rows * looks) (Bonferroni over the rows of the session and over the
@@ -128,8 +130,19 @@ def separation_p(na: int, nb: int) -> float:
     return min(1.0, 2.0 / math.comb(na + nb, nb))
 
 
+def conservative_df(na: int, nb: int) -> float:
+    """Degrees of freedom of the Welch statistic: min(nA, nB) - 1 (Hsu; Banerjee), not Welch-Satterthwaite.
+
+    The Satterthwaite df is liberal at the session's small alphas when the sides have different spreads (a switch
+    that adds jitter but does not move the mean): with sigma 0.5 % on A and 3 % on B, 4 runs a side and alpha =
+    0.0027 it rejects about twice as often as alpha. min(nA, nB) - 1 keeps the level for any ratio of the spreads
+    (normal noise), at the cost of power when the spreads are equal."""
+    return float(max(1, min(na, nb) - 1))
+
+
 def welch(a: list[float], b: list[float], exact: bool = False, pool_a: list[float] | None = None) -> dict | None:
-    """Welch's t-test of mean(B) - mean(A), on logarithms when every value is positive.
+    """Welch's t statistic for mean(B) - mean(A), on logarithms when every value is positive, judged against
+    Student t with the conservative df (conservative_df()).
 
     Returns {"t", "df", "p", "diff", "scale"} or None with fewer than two samples on a side. Two sides
     without spread: with exact (a deterministic count) p is the exact permutation p of complete separation
@@ -148,6 +161,7 @@ def welch(a: list[float], b: list[float], exact: bool = False, pool_a: list[floa
     diff = mb - ma
     se2 = va / len(xa) + vb / len(xb)
     scale = "log" if log else "raw"
+    df = conservative_df(len(xa), len(xb))
     if se2 <= 0.0:
         # The A/A samples join A (a fixed choice: always, never only when they help); when one of them is not
         # beyond B's value on A's side, A and B are not separated and the test says nothing (p = 1).
@@ -162,8 +176,6 @@ def welch(a: list[float], b: list[float], exact: bool = False, pool_a: list[floa
             "scale": scale,
         }
     t = diff / math.sqrt(se2)
-    den = (va / len(xa)) ** 2 / (len(xa) - 1) + (vb / len(xb)) ** 2 / (len(xb) - 1)
-    df = se2 * se2 / den if den > 0 else float(len(xa) + len(xb) - 2)
     return {"t": t, "df": df, "p": t_two_sided(t, df), "diff": diff, "scale": scale}
 
 
@@ -211,7 +223,7 @@ def wants_more(v: dict, n: int, n_max: int) -> bool:
     t = v.get("t")
     if not finite(t):
         return True
-    need = FUTILITY * t_critical(v.get("alpha", DEFAULT_ALPHA), 2 * n_max - 2)
+    need = FUTILITY * t_critical(v.get("alpha", DEFAULT_ALPHA), conservative_df(n_max, n_max))
     return abs(t) * math.sqrt(n_max / n) >= need
 
 
@@ -368,6 +380,33 @@ def not_worse_bound(rule: dict, better: str | None) -> bool:
     """A median bound that says "not worse than" (min_ratio = 0.99 for a speed and the like): it holds only when the
     metric is not judged worse, and it can never confirm an experiment by itself."""
     return any(k in rule for k in RELATIVE_KEYS) and not claims_gain(rule, better)
+
+
+def claimed_change(rule: dict) -> str | None:
+    """The direction of the change a ratio or delta bound asserts: "up" (min_ratio > 1, min_delta > 0), "down"
+    (max_ratio < 1, max_delta < 0), None when the bound also holds for no change at all (or asserts both ways)."""
+    up = ("min_ratio" in rule and rule["min_ratio"] > 1.0) or ("min_delta" in rule and rule["min_delta"] > 0)
+    down = ("max_ratio" in rule and rule["max_ratio"] < 1.0) or ("max_delta" in rule and rule["max_delta"] < 0)
+    return "up" if up and not down else "down" if down and not up else None
+
+
+def refute_tested(rule: dict, v: dict | None) -> bool:
+    """Whether a refute rule that holds on the medians is backed by a test, so that it may refute the experiment.
+
+    A rule on the verdict (verdict = "worse") is the test itself, and a bound on B alone (b_only) has no A/B test
+    to wait for. A ratio or delta bound holds only when the metric's verdict is decided in the direction the bound
+    asserts (B slower by more than x: the verdict must be worse); a bound that no change at all also satisfies
+    ("B not more than 5 % faster") is never tested. Noise in the medians alone refutes nothing."""
+    if "verdict" in rule or b_only(rule):
+        return True
+    if not any(k in rule for k in RELATIVE_KEYS) or not v:
+        return False
+    better = v.get("better")
+    way = claimed_change(rule)
+    if better not in ("higher", "lower") or way is None:
+        return False
+    need = "better" if (way == "up") == (better == "higher") else "worse"
+    return v.get("verdict") == need
 
 
 def apply_rule(rule: dict, a: dict | None, b: dict | None, v: dict | None, better: str | None = None) -> bool | None:

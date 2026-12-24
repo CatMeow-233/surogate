@@ -43,6 +43,7 @@ OUTCOME_ZH = {
     "refuted": "否定",
     "undecided": "未定",
     "within_bound": "中位数在预期的界内（未经检验，不算证实）",
+    "refute_untested": "中位数越过否定的界（未经检验，不算否定）",
 }
 CLASS_ZH = {"identical": "逐位相同", "tolerance": "容差内", "different": "结果不同"}
 STATE_ZH = {
@@ -1111,8 +1112,9 @@ def all_on(res: dict) -> dict:
         crashed = count((x.get("speed") or {}).get("failed_runs")) if is_ab(x) else 0
         drawable = bool(m) and comparable(m) and _drawable(m) and not unstarted(x) and not crashed
         if crashed and st != "fail":
-            # a series that stopped at a failed run is never a result, whatever its finished runs say
-            state, note = "worse", f"速度运行失败 {crashed} 次"
+            # a series that stopped at a failed run is never a result, whatever its finished runs say; it is not
+            # "worse" either (no slowdown was measured), so it has its own state
+            state, note = "crashed", f"速度运行失败 {crashed} 次"
         elif drawable:
             state, note = verdict(m), ""
         elif st == "fail":
@@ -1123,7 +1125,7 @@ def all_on(res: dict) -> dict:
             state, note = "missing", reasons.get(x["id"]) or STATUS_ZH.get(st, st)
         elif is_ab(x) and count(x["speed"].get("runs")) - count(x["speed"].get("failed_runs")) < 2 * repeats:
             state, note = (
-                ("worse" if count(x["speed"].get("failed_runs")) else "pending"),
+                ("crashed" if count(x["speed"].get("failed_runs")) else "pending"),
                 (
                     f"速度运行失败 {count(x['speed']['failed_runs'])} 次"
                     if count(x["speed"].get("failed_runs"))
@@ -1177,7 +1179,7 @@ def all_on_headline(res: dict, ao: dict) -> str:
     lead = f"全部开关一起打开（{len(rows)} 个负载、共 {ao['switches']} 个开关，对默认设置）"
     done = [r for r in rows if r["drawable"]]
     better = sorted((r for r in done if r["state"] == "better"), key=lambda r: -(r["bar"]["gain"] or 0))
-    bad = [r for r in rows if r["state"] in ("fail", "worse", "undecided")]
+    bad = [r for r in rows if r["state"] in ("fail", "worse", "undecided", "crashed")]
     base = [r for r in rows if r["state"] == "baseline"]
     if not done and not bad and not base:
         return lead + "：还没有一行测完。"
@@ -1280,9 +1282,16 @@ def bisect_view(row: dict) -> dict | None:
     if b.get("state") != "done":
         lines.append("二分还没有做完（时间预算用完、被中断或还在进行）；用同样的命令续跑会接着做。")
     row_bad = b.get("row_bad", True)
+    # bad only because a B speed run of the row failed: no slowdown was measured, nothing about speed is known
+    crashed = kind == "speed" and bool(b.get("row_crashed") or row.get("state") == "crashed")
+    if crashed:
+        n = b.get("failed_runs")
+        lines.append(f"这一行 B 侧的速度运行失败了{f' {n} 次' if n else ''}（不是判为更差：失败的一串不判定速度）。")
     if culprits:
         if kind == "correctness":
             lines.append(f"一起打开时不通过的是 {_switch_names(row, culprits)}。")
+        elif crashed:
+            lines.append(f"单独打开时也失败或测出变差的是 {_switch_names(row, culprits)}。")
         elif row_bad:
             lines.append(f"让这一行变差的是 {_switch_names(row, culprits)}。")
         else:
@@ -1305,6 +1314,12 @@ def bisect_view(row: dict) -> dict | None:
                 f"{_switch_names(row, s)} 两半各自都通过、只有一起打开才不通过，而且找到的那一对单独打开时通过："
                 f"相互作用涉及两个以上的开关（{_switch_names(row, inv)} 一起打开时不通过）。"
                 "下一步：把这些开关两两、三三组合，对照默认设置查原因；单项的条目各自只开一个，查不出来。"
+            )
+        elif crashed:
+            lines.append(
+                f"{_switch_names(row, s)} 的两半单独都没有失败，也没有判为更差：失败没有重现，"
+                "这一行的速度还不知道（不能说哪个开关拖慢了它）。下一步：续跑或重跑这一行，看失败是否再出现；"
+                "runs/ 下有失败那次运行的日志。"
             )
         elif row_bad:
             lines.append(

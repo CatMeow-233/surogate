@@ -2,7 +2,7 @@
 
     PYTHONPATH=fork/card/src python3 -m surogate_card.simulate [--trials 2000] [--rows 10] [--quick|--full]
                                                               [--sigma 0.005,0.01,0.02,0.03] [--effect 0,0.02,0.05]
-                                                              [--noise normal|t3]
+                                                              [--noise normal|t3] [--sigma-b 0.03]
 
 Each trial is one session of `rows` A/B rows on a catalog of the same defaults as fork/card/experiments.toml
 (repeats, quick_repeats, noise_repeats, min_noise, looks, family_alpha). The real Session runs every row's
@@ -12,7 +12,8 @@ A = 1000 * (1 + sigma * z), B = 1000 * (1 + effect) * (1 + sigma * z), z standar
 degrees of freedom scaled to unit variance (heavier tails: an occasional bad run). Two discrete cases: --noise
 levels (a sampled peak: the value is 1000, or 1000 * (1 + sigma) with probability --spike, as when the 500 ms
 nvidia-smi sampler catches or misses a short plateau) and --noise grid (normal noise rounded to a grid of
---grid, a coarse readout). Nothing is written to disk.
+--grid, a coarse readout). --sigma-b gives B its own noise (a switch that adds jitter but does not move
+the mean): A draws with --sigma, B with --sigma-b. Nothing is written to disk.
 
 Printed per noise level and effect: the share of rows called better and worse, the share of sessions with at
 least one false "better" (effect 0), and the mean runs per row against the runs of the plan's first look.
@@ -101,14 +102,23 @@ def catalog_text(rows: int, defaults: dict, min_noise: float | None = None) -> s
     return "\n".join(lines) + "\n"
 
 
-def draw_fn(sigma: float, effect: float, noise: str, rnd: random.Random, spike: float = 0.2, grid: float = 0.01):
+def draw_fn(
+    sigma: float,
+    effect: float,
+    noise: str,
+    rnd: random.Random,
+    spike: float = 0.2,
+    grid: float = 0.01,
+    sigma_b: float | None = None,
+):
+    sb = sigma if sigma_b is None else sigma_b
     if noise == "levels":
         return lambda eid, b, env=None: (
             1000.0 * (1 + effect if b else 1.0) * (1 + (sigma if rnd.random() < spike else 0))
         )
     if noise == "grid":
         return lambda eid, b, env=None: (
-            1000.0 * grid * round((1 + effect if b else 1.0) * (1 + sigma * rnd.gauss(0, 1)) / grid)
+            1000.0 * grid * round((1 + effect if b else 1.0) * (1 + (sb if b else sigma) * rnd.gauss(0, 1)) / grid)
         )
 
     def z() -> float:
@@ -118,7 +128,7 @@ def draw_fn(sigma: float, effect: float, noise: str, rnd: random.Random, spike: 
         return rnd.gauss(0, 1)
 
     def draw(eid: str, b: bool, env: dict | None = None) -> float:
-        return 1000.0 * (1 + effect if b else 1.0) * (1 + sigma * z())
+        return 1000.0 * (1 + effect if b else 1.0) * (1 + (sb if b else sigma) * z())
 
     return draw
 
@@ -134,6 +144,7 @@ def simulate(
     seed: int,
     spike: float = 0.2,
     grid: float = 0.01,
+    sigma_b: float | None = None,
 ) -> dict:
     rnd = random.Random(seed)
     better = worse = sessions_with_false_better = runs = 0
@@ -147,7 +158,7 @@ def simulate(
         ctx = X.Context(root=HERE, out=tmp, gpu="", dry_run=False, fake_profile=None, inputs={})
         j = _Journal(tmp / "never-written")
         sess = SS.Session(cat, ctx, j, ids=ids, quick=quick)
-        sess.runner = _Runner(draw_fn(sigma, effect, noise, rnd, spike, grid))
+        sess.runner = _Runner(draw_fn(sigma, effect, noise, rnd, spike, grid, sigma_b))
         any_better = False
         for e in sess.selected:
             sess.speed(e)
@@ -160,6 +171,7 @@ def simulate(
     first = 2 * sess.repeats
     return {
         "sigma": sigma,
+        "sigma_b": sigma if sigma_b is None else sigma_b,
         "effect": effect,
         "better": better / (trials * rows),
         "worse": worse / (trials * rows),
@@ -238,6 +250,7 @@ def main(argv=None) -> int:
     g.add_argument("--full", action="store_true")
     p.add_argument("--sigma", default="0.005,0.01,0.02,0.03")
     p.add_argument("--effect", default="0,0.02,0.05")
+    p.add_argument("--sigma-b", default=None, help="B's own noise levels, e.g. 0.03 (default: the same as A's)")
     p.add_argument("--noise", choices=("normal", "t3", "levels", "grid"), default="normal")
     p.add_argument("--spike", type=float, default=0.2, help="--noise levels: the chance of the higher level")
     p.add_argument("--grid", type=float, default=0.01, help="--noise grid: the relative step of the readout")
@@ -276,16 +289,21 @@ def main(argv=None) -> int:
         a.noise, a.noise
     )
     print(f"{mode}，{a.rows} 行，每格 {a.trials} 次会话，噪声 {what}")
-    print("| 噪声 σ | 真实效果 | 判为更好 | 判为更差 | 至少一行误判更好的会话 | 每行运行次数（第一轮） |")
-    print("|---|---|---|---|---|---|")
+    head = "| 噪声 σ |" if a.sigma_b is None else "| A 的噪声 σ | B 的噪声 σ |"
+    print(head + " 真实效果 | 判为更好 | 判为更差 | 至少一行误判更好的会话 | 每行运行次数（第一轮） |")
+    print("|---|" + ("" if a.sigma_b is None else "---|") + "---|---|---|---|---|")
+    sigmas_b = [None] if a.sigma_b is None else [float(x) for x in a.sigma_b.split(",")]
     for sigma in [float(x) for x in a.sigma.split(",")]:
-        for effect in [float(x) for x in a.effect.split(",")]:
-            r = simulate(cat, a.rows, quick, sigma, effect, a.trials, a.noise, a.seed, a.spike, a.grid)
-            fw = f"{r['fwer_better']:.2%}" if r["fwer_better"] is not None else "—"
-            print(
-                f"| {sigma:.1%} | {effect:+.0%} | {r['better']:.2%} | {r['worse']:.2%} | {fw} | "
-                f"{r['runs_per_row']:.1f}（{r['first_look_runs']}） |"
-            )
+        for sigma_b in sigmas_b:
+            for effect in [float(x) for x in a.effect.split(",")]:
+                r = simulate(cat, a.rows, quick, sigma, effect, a.trials, a.noise, a.seed, a.spike, a.grid, sigma_b)
+                fw = f"{r['fwer_better']:.2%}" if r["fwer_better"] is not None else "—"
+                sides = f"| {sigma:.1%} |" + ("" if sigma_b is None else f" {sigma_b:.1%} |")
+                print(
+                    f"{sides} {effect:+.0%} | {r['better']:.2%} | {r['worse']:.2%} | {fw} | "
+                    f"{r['runs_per_row']:.1f}（{r['first_look_runs']}） |",
+                    flush=True,
+                )
     print(f"单次检验的双侧水平 α = {r['alpha']:.4g}")
     return 0
 

@@ -269,6 +269,7 @@ def bisect(sess, row: C.Experiment, run: bool) -> dict:
         "best": None,
         "switches": len(row.profile_vars),
         "row_bad": False,  # the row itself was measured bad (row_is_bad), not only not better
+        "row_crashed": False,  # row_bad only because a B speed run failed: no slowdown was measured
         "alpha_half": None,  # the level of a test of one half of the row (Session.bisect_alpha)
     }
     if kind not in ("correctness", "speed"):
@@ -299,6 +300,13 @@ def bisect(sess, row: C.Experiment, run: bool) -> dict:
         complete = True
         row_bad = row_is_bad(sess, row, kind)
         out["row_bad"] = row_bad
+        if speed and row_bad:
+            # bad only because a B speed run failed (no verdict worse, no decided refute rule): the page must not
+            # describe it as a measured slowdown
+            an = sess.analyse(row)
+            pm = an["metrics"].get(row.primary) or {}
+            out["row_crashed"] = pm.get("verdict") != "worse" and not refuted_and_decided(an)
+            out["failed_runs"] = an["failed_runs"]
         out["alpha_half"] = sess.bisect_alpha(row, len(row.profile_vars) // 2 or 1, "half")
         while frontier:
             s = frontier.pop(0)

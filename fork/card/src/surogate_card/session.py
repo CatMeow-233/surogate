@@ -17,6 +17,7 @@ skipped; nothing is fatal.
 
 from __future__ import annotations
 
+import errno
 import fnmatch
 import hashlib
 import json
@@ -24,6 +25,7 @@ import re
 import shutil
 import sys
 import time
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
@@ -177,6 +179,22 @@ class Session:
         for sx in self.j.data.get("sessions", []):
             ids.update(sx.get("ids", []))
         return ids
+
+    def family(self) -> list[C.Experiment]:
+        """The experiments of every session of this output directory, the current selection included, in catalog
+        order: what the page, results.json, best.env and the combined round judge (report judges the same)."""
+        ids = self.family_ids()
+        return [e for e in self.cat.experiments if e.id in ids]
+
+    @contextmanager
+    def family_view(self):
+        """Judge (or combine) the whole family for a while; the phases of this session keep its own selection."""
+        keep = self.selected
+        self.selected = self.family()
+        try:
+            yield self
+        finally:
+            self.selected = keep
 
     def family_rows(self) -> int:
         """The A/B rows judged in this output directory: the ones selected now and in every earlier session."""
@@ -582,7 +600,10 @@ class Session:
                         self.guard(self.bisect_row, e)
                         self.progress()
             else:
-                self.guard(self.combined, None)
+                # The combined round covers the winners of every session of this directory, not only of this
+                # selection: a session with --ids must not drop a switch an earlier session confirmed.
+                with self.family_view():
+                    self.guard(self.combined, None)
         except Interrupted:
             state = "interrupted"
         except DiskFull as err:
@@ -609,8 +630,23 @@ class Session:
             print(f"fork/dev card: 写 state.json 失败：{err}", file=sys.stderr)
 
     def progress(self) -> None:
-        if self.on_progress is not None:
+        """The page of a session in progress (quick sessions). A write that fails for lack of space stops the session
+        as a full disk (exit code 3, resumable); any other error of the page is recorded and the session goes on:
+        the final write tries again."""
+        if self.on_progress is None:
+            return
+        try:
             self.on_progress(self)
+        except (Interrupted, DiskFull, KeyboardInterrupt, BudgetExceeded):
+            raise
+        except OSError as err:
+            if err.errno in (errno.ENOSPC, errno.EDQUOT):
+                raise DiskFull(f"写进度页面失败（{err}）") from None
+            self.errors["page"] = f"写进度页面失败：{err}"
+            print(f"fork/dev card: {self.errors['page']}；会话继续", file=sys.stderr)
+        except Exception as err:  # noqa: BLE001 - the page must not end an unattended session
+            self.errors["page"] = f"进度页面出错：{type(err).__name__}: {err}"
+            print(f"fork/dev card: {self.errors['page']}；会话继续", file=sys.stderr)
 
     def guard(self, fn, e):
         """Run one phase of one experiment. A budget stop ends it; any other error is recorded for this
@@ -1059,7 +1095,11 @@ class Session:
                     rule, m and m.get("a"), m and m.get("b"), m, (m or {}).get("better") if kind == "expect" else None
                 )
                 decided = bool(m) and m.get("verdict") in ("better", "worse")
-                rules.append({"kind": kind, **rule, "holds": res, "decided": decided})
+                untested = False
+                if kind == "refute" and res is True and not S.refute_tested(rule, m):
+                    # only the medians crossed the bound: like an expect bound, not a refutation without a test
+                    res, untested = False, True
+                rules.append({"kind": kind, **rule, "holds": res, "decided": decided, "untested": untested})
         exp_ok = [r["holds"] for r in rules if r["kind"] == "expect"]
         ref = [r["holds"] for r in rules if r["kind"] == "refute"]
         # Confirmed needs an expect rule that a test decided (or a bound on B alone, for rows whose A cannot run):
@@ -1075,10 +1115,12 @@ class Session:
             outcome = "refuted"
         elif exp_ok and all(x is True for x in exp_ok) and decisive:
             outcome = "confirmed"
-        elif exp_ok and all(x is True for x in exp_ok):
-            outcome = "within_bound"  # only median bounds held: not a tested result
         elif not exp_ok and e.primary and metrics.get(e.primary, {}).get("verdict") == "better":
             outcome = "confirmed"
+        elif any(r["untested"] for r in rules):
+            outcome = "refute_untested"  # a refute bound crossed by the medians alone: not a refutation
+        elif exp_ok and all(x is True for x in exp_ok):
+            outcome = "within_bound"  # only median bounds held: not a tested result
         else:
             outcome = "undecided"
         return {

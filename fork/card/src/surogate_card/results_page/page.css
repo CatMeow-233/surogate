@@ -357,7 +357,7 @@ table.mt { width: 100%; border-collapse: collapse; font-size: 15px; }
 /* -- all-on rows (fork/dev card run --quick) and their bisection -- */
 .ao-other { margin: 0 0 18px; padding: 0; list-style: none; }
 .ao-other li { margin: 6px 0; border-left: 4px solid var(--base); padding: 2px 0 2px 14px; }
-.ao-other li.st-fail, .ao-other li.st-worse, .ao-other li.st-baseline { border-left-color: var(--warn); }
+.ao-other li.st-fail, .ao-other li.st-worse, .ao-other li.st-crashed, .ao-other li.st-baseline { border-left-color: var(--warn); }
 .ao-other li small { display: block; color: var(--ink2); }
 .ao-next { border-left: 4px solid var(--accent); padding: 2px 0 2px 16px; margin: 14px 0 22px; }
 .ao-next.bad { border-left-color: var(--warn); }

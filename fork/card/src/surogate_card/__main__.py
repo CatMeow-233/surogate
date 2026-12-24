@@ -307,7 +307,7 @@ def _run_locked(args, cat, ctx, journal, fake) -> int:
         retry_failed=args.retry_failed,
         fake_profile_data=fake,
         quick=args.quick,
-        on_progress=(lambda sx: R.write(ctx.out, R.build(sx, "running"))) if args.quick else None,
+        on_progress=(lambda sx: _write_family(sx, ctx.out, "running")) if args.quick else None,
         profile=args.profile,
     )
     if args.quick and journal.data.get("sessions") and not journal.data["sessions"][-1].get("quick"):
@@ -380,8 +380,7 @@ def _run_locked(args, cat, ctx, journal, fake) -> int:
         X.kill_all()
         try:
             sess.finish(state)
-            res = R.build(sess, state)
-            R.write(ctx.out, res)
+            _write_family(sess, ctx.out, state)
             print(
                 f"fork/dev card: {ctx.out / 'index.html'}  {ctx.out / 'results.json'}  {ctx.out / 'best.env'}",
                 file=sys.stderr,
@@ -395,6 +394,12 @@ def _run_locked(args, cat, ctx, journal, fake) -> int:
         for sig, h in old.items():
             signal.signal(sig, h)
     return code
+
+
+def _write_family(sess, out: Path, state: str) -> None:
+    """The page, results.json and best.env of every session of the directory (as report writes them)."""
+    with sess.family_view():
+        R.write(out, R.build(sess, state))
 
 
 def cmd_list(args) -> int:
@@ -474,8 +479,10 @@ def cmd_report(args) -> int:
         )
         return 4
     if journal.data.get("dry_run") and not args.dry_run:
+        # The journal read from `out` is a dry run: judge it there (the default directory of a dry run is another
+        # one, which may have no session at all).
+        args.out = str(out)
         args.dry_run = True
-        out = out_dir(args) if args.out is None else out
         recorded = next((sx.get("fake_profile") for sx in reversed(sessions) if sx.get("fake_profile")), None)
         if args.fake_profile is None and recorded and Path(recorded).exists():
             args.fake_profile = recorded

@@ -165,6 +165,135 @@ def test_the_simulated_false_positive_rate_is_small_and_stated(tmp_path):
     assert "python3 -m surogate_card.simulate" in text and "误判" in text
 
 
+
+def test_the_t_test_keeps_its_level_when_only_the_spread_changes():
+    """A switch that adds jitter but does not move the mean (sigma 0.5 % on A, 3 % on B). With the
+    Welch-Satterthwaite df the test rejected in about 0.5 % of draws at 4 runs a side against alpha = 0.27 %;
+    with df = min(nA, nB) - 1 it stays below alpha."""
+    import random
+
+    alpha = 0.08 / 30
+    rnd = random.Random(5)
+    for n in (4, 6):
+        hits = 0
+        draws = 20000
+        for _ in range(draws):
+            a = [1000 * (1 + 0.005 * rnd.gauss(0, 1)) for _ in range(n)]
+            b = [1000 * (1 + 0.03 * rnd.gauss(0, 1)) for _ in range(n)]
+            hits += S.welch(a, b)["p"] <= alpha
+        assert hits / draws <= alpha, (n, hits / draws)
+    assert S.welch([1.0, 1.1, 1.2], [1.0, 1.3, 1.5, 1.7])["df"] == 2.0
+
+
+def test_a_noisier_b_side_without_a_mean_change_stays_within_the_stated_rate(tmp_path):
+    """Through the real quick Session, sigma 0.5 % on A and 3 % on B, no effect: the share of rows judged better
+    stays at or below the Bonferroni share of the rows (4 % over 10 rows). The reviewer measured 0.73 % with the
+    Satterthwaite df."""
+    defaults = {"quick_repeats": 2, "looks": 3, "family_alpha": 0.10, "min_noise": 0.01, "bisect_share": 0.2}
+    path = tmp_path / "sim.toml"
+    path.write_text(SIM.catalog_text(10, defaults), encoding="utf-8")
+    cat = C.load(path)
+    r = SIM.simulate(cat, 10, True, 0.005, 0.0, 200, "normal", seed=11, sigma_b=0.03)
+    assert r["sigma_b"] == 0.03
+    assert r["better"] <= 0.04 / 10 and r["worse"] <= 0.04 / 10, r
+    text = (ROOT / "fork/docs/card.md").read_text(encoding="utf-8")
+    assert "--sigma-b" in text
+
+
+def test_a_row_bad_only_by_one_crashed_b_run_is_not_called_worse_or_slower(tmp_path):
+    """A quick all-on row of two switches, no effect, 1 % noise; one B speed run of the row crashes, its halves
+    never do. The row is undecided (a crashed series), so neither the bisection text nor the all-on tally may
+    say it was judged worse or that a slowdown needs both halves."""
+    import random
+
+    from surogate_card.results_page import sections as SE
+    from surogate_card.results_page import view as V
+
+    defaults = {"quick_repeats": 2, "looks": 3, "family_alpha": 0.10, "min_noise": 0.01, "bisect_share": 0.2}
+    path = tmp_path / "sim.toml"
+    path.write_text(SIM.catalog_text(10, defaults), encoding="utf-8")
+    cat = SIM.all_on_catalog(C.load(path), 2)
+    rnd = random.Random(3)
+
+    class Rn(SIM._Runner):
+        def run(self, key, e, side, side_name, purpose, extra_env=None, timeout=None, profile=None):
+            if key == "speed:ALL-r0:1:B":
+                return {"ok": False, "side": side_name, "purpose": purpose, "error": "crash", "values": {}, "dir": ""}
+            v = 1000 * (1 + 0.01 * rnd.gauss(0, 1))
+            return {"ok": True, "side": side_name, "purpose": purpose, "values": {"m": v}, "dir": ""}
+
+    ctx = X.Context(root=SIM.HERE, out=tmp_path, gpu="", dry_run=False, fake_profile=None, inputs={})
+    s = SS.Session(cat, ctx, SIM._Journal(tmp_path / "j"), quick=True)
+    s.runner = Rn(None)
+    e = s.selected[0]
+    s.correctness(e)
+    s.speed(e)
+    an = s.analyse(e)
+    assert an["failed_runs"] == 1 and an["metrics"]["m"]["verdict"] == "undecided"
+    b = B.bisect(s, e, run=True)
+    assert b["row_bad"] and b["row_crashed"] and b["unexplained"], b
+    row = {"id": e.id, "switches": [{"name": v.name, "topic": v.topic, "value": v.value} for v in e.profile_vars],
+           "bisect": b, "state": "crashed"}
+    text = V.bisect_view(row)["next"]
+    assert "判为更差，但" not in text and "变慢" not in text and "失败" in text, text
+    # the all-on tally of the same row: its own state, not counted as worse
+    x = {"id": e.id, "mode": "ab", "class": "identical", "primary": "m", "all_on": True, "model": "m0",
+         "speed": {"metrics": {"m": an["metrics"]["m"]}, "runs": an["runs"], "failed_runs": 1, "errors": ["crash"]},
+         "correctness": {"status": "pass", "gate": True, "identical": True}, "switches": row["switches"]}
+    res = {"experiments": [x], "repeats": 2, "quick": True, "bisections": [b]}
+    ao = V.all_on(res)
+    assert ao["rows"][0]["state"] == "crashed"
+    assert "更差" not in V.all_on_headline(res, ao)
+    html = SE.all_on(res) + SE.field(res, V.hero(res))
+    assert "速度运行失败" in html and "判为更差，但" not in html and "变慢要" not in html
+    assert "0 更差" in html and "1 行速度运行失败" in html, html
+
+
+def test_a_refute_bound_crossed_by_the_medians_alone_does_not_refute(tmp_path):
+    """refute = max_ratio 0.97 on a higher-is-better metric ("B slower by more than 3 %"): B's medians are 4 %
+    lower but the test cannot tell it from noise, so the outcome is not "refuted" and the page says the bound was
+    crossed without a test. A slowdown that the test decides still refutes."""
+    from surogate_card.results_page import sections as SE
+
+    defaults = {"quick_repeats": 2, "looks": 3, "family_alpha": 0.10, "min_noise": 0.01}
+    txt = SIM.catalog_text(1, defaults).replace(
+        'primary = "m"', 'primary = "m"\nrefute = [{ metric = "m", max_ratio = 0.97 }]'
+    )
+    path = tmp_path / "sim.toml"
+    path.write_text(txt, encoding="utf-8")
+    cat = C.load(path)
+
+    def session(a_vals, b_vals):
+        it = {"A": iter(a_vals * 10), "B": iter(b_vals * 10)}
+        ctx = X.Context(root=SIM.HERE, out=tmp_path, gpu="", dry_run=False, fake_profile=None, inputs={})
+        sx = SS.Session(cat, ctx, SIM._Journal(tmp_path / "j"), quick=True, ids=["r0"])
+        sx.runner = SIM._Runner(lambda eid, b, env=None: next(it["B" if b else "A"]))
+        e = sx.selected[0]
+        sx.speed(e)
+        return sx.analyse(e)
+
+    an = session([1000.0, 1080.0], [950.0, 1030.0])
+    m = an["metrics"]["m"]
+    assert m["verdict"] == "undecided" and m["ratio"] <= 0.97, m
+    assert an["outcome"] != "refuted" and an["outcome"] == "refute_untested", an["outcome"]
+    rule = [r for r in an["rules"] if r["kind"] == "refute"][0]
+    assert rule["holds"] is False and rule["untested"] is True
+    x = {"id": "r0", "mode": "ab", "primary": "m", "speed": {**an, "metrics": an["metrics"]}}
+    body = SE._exp_body(x)
+    assert "未经检验" in body and "规则结论</dt><dd>否定<" not in body, body
+    an = session([1000.0, 1001.0], [900.0, 901.0])
+    assert an["metrics"]["m"]["verdict"] == "worse" and an["outcome"] == "refuted"
+    # an untested refute bound does not override a primary metric that the test judged better
+    txt2 = txt.replace("max_ratio = 0.97", "min_ratio = 1.0")
+    path.write_text(txt2, encoding="utf-8")
+    cat = C.load(path)
+    an = session([1000.0, 1001.0], [1100.0, 1101.0])
+    assert an["metrics"]["m"]["verdict"] == "better" and an["outcome"] == "confirmed", an["outcome"]
+    # a bound that no change at all satisfies ("not more than 5 % faster") is never a tested refutation
+    assert not S.refute_tested({"metric": "m", "max_ratio": 1.05}, {"better": "higher", "verdict": "undecided"})
+    assert not S.refute_tested({"metric": "m", "max_ratio": 1.05}, {"better": "higher", "verdict": "worse"})
+    assert S.refute_tested({"metric": "t", "min_ratio": 1.03}, {"better": "lower", "verdict": "worse"})
+
 # -- the bisection of a one-switch row (X5-3) ----------------------------------------------------------------
 def test_a_lone_switch_that_is_only_not_better_is_not_named_the_cause(tmp_path):
     out = tmp_path / "q"
@@ -792,6 +921,91 @@ def test_report_of_a_directory_without_a_session_writes_nothing(tmp_path, capsys
     assert "没有任何会话的结果" in err and str(quick) in err
     assert not (root / "build" / "card" / "run").exists()
 
+
+
+# -- review CARD-r4 ------------------------------------------------------------------------------------------------
+def _comparable(res: dict) -> dict:
+    """results.json without what differs between two writes of the same journal: the time it was written and the
+    catalog path (report reads the copy the session left in <out>/catalog/)."""
+    return {k: v for k, v in res.items() if k not in ("generated", "catalog")}
+
+
+def test_a_session_with_ids_keeps_the_switches_of_earlier_sessions_and_matches_report(tmp_path):
+    """Two sessions with disjoint --ids in one directory: the switch confirmed by the first must not vanish from
+    best.env and the page of the second, and report on the same journal writes the same files as run."""
+    cat = catalog(tmp_path)
+    out = tmp_path / "o"
+    inp = str(inputs(tmp_path))
+    assert real(cat, out, "--inputs", inp, "--ids", "fast") == 0
+    assert "export T_SPEED=1.08" in (out / "best.env").read_text(encoding="utf-8")
+    assert real(cat, out, "--inputs", inp, "--ids", "same") == 0
+    env_run = (out / "best.env").read_text(encoding="utf-8")
+    res_run = results(out)
+    assert "export T_SPEED=1.08" in env_run, env_run
+    assert {x["id"] for x in res_run["experiments"]} == {"fast", "same"}
+    assert "fast" in (out / "index.html").read_text(encoding="utf-8")
+    assert cli.main(["--root", str(ROOT), "report", "--out", str(out)]) == 0
+    assert (out / "best.env").read_text(encoding="utf-8") == env_run
+    assert _comparable(results(out)) == _comparable(res_run)
+
+
+def test_a_full_disk_while_writing_the_progress_page_stops_the_quick_session_resumably(tmp_path, monkeypatch, capsys):
+    """The page of a quick session is written after every tier: ENOSPC there is a full disk (exit 3, state
+    disk_full, no traceback), and any other error of the page does not stop the remaining rows."""
+    import errno
+
+    from surogate_card import journal as J
+    from surogate_card import report as R
+
+    orig = J.write_text
+    seen = {"n": 0}
+
+    def full(path, text, backup=False):
+        if Path(path).name == "index.html":
+            seen["n"] += 1
+            if seen["n"] == 1:
+                raise OSError(errno.ENOSPC, "No space left on device", str(path))
+        return orig(path, text, backup)
+
+    monkeypatch.setattr(J, "write_text", full)
+    out = tmp_path / "q"
+    args = ["--root", str(ROOT), "run", "--quick", "--dry-run", "--ids", "ALL-ring-06b,ALL-lora-bf16-06b"]
+    assert cli.main([*args, "--out", str(out), "--gpu", ""]) == 3
+    err = capsys.readouterr().err
+    assert "磁盘空间不够" in err and "Traceback" not in err
+    st = json.loads((out / "state.json").read_text(encoding="utf-8"))
+    assert st["sessions"][-1]["state"] == "disk_full"
+    monkeypatch.setattr(J, "write_text", orig)
+    # a bug in the page of a session in progress: recorded, the session goes on and finishes both rows
+    real_build = R.build
+
+    def broken(sess, state):
+        if state == "running":
+            raise ValueError("page bug")
+        return real_build(sess, state)
+
+    monkeypatch.setattr(R, "build", broken)
+    out2 = tmp_path / "q2"
+    assert cli.main([*args, "--out", str(out2), "--gpu", ""]) == 0
+    res = results(out2)
+    assert "page bug" in res["errors"].get("page", "")
+    st = json.loads((out2 / "state.json").read_text(encoding="utf-8"))
+    assert {k.split(":")[1] for k in st["steps"] if k.startswith("speed:")} >= {"ALL-ring-06b", "ALL-lora-bf16-06b"}
+
+
+def test_report_without_options_rewrites_the_dry_run_it_judged(tmp_path, capsys):
+    """A dry-run session written to the default run directory: report without options rebuilds that directory and
+    does not create build/card/dry-run."""
+    root = tmp_path / "root"
+    run = root / "build" / "card" / "run"
+    code = cli.main(["--root", str(root), "--catalog", str(ROOT / "fork/card/experiments.toml"), "run", "--dry-run",
+                     "--ids", "T31-0.6b-bf16", "--out", str(run), "--gpu", ""])
+    assert code == 0
+    (run / "index.html").unlink()
+    capsys.readouterr()
+    assert cli.main(["--root", str(root), "--catalog", str(ROOT / "fork/card/experiments.toml"), "report"]) == 0
+    assert (run / "index.html").exists()
+    assert not (root / "build" / "card" / "dry-run").exists()
 
 # -- review CARD-r2 ------------------------------------------------------------------------------------------------
 def test_a_count_that_sometimes_moves_by_a_page_is_rarely_called_better(tmp_path):
