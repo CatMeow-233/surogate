@@ -251,8 +251,8 @@ int nvfp4_cutlass_tile_for(std::int32_t rows, std::int32_t k, std::int32_t token
     const int setting = cutlass_tile_setting();
     if (setting != kCutlassPolicy && setting != kRowsPolicy) { return setting; }
     if (setting == kCutlassPolicy && device_is_gb10()) { return gb10_tile(rows, k, tokens); }
-    // fork T98: SUROGATE_SERVE_NVFP4_SM120_RULE=table answers 2-63 tokens on SM 12.0 (default:
-    // the rows rule).
+    // fork T98: SUROGATE_SERVE_NVFP4_SM120_RULE=table answers 2-63 tokens on SM 12.0, table255
+    // 2-255 (default: the rows rule).
     if (setting == kCutlassPolicy) {
         if (const int tile = surogate_fork::nvfp4_sm120::rule_tile(rows, k, tokens);
             tile != surogate_fork::nvfp4_sm120::kNoChoice) {

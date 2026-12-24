@@ -2551,9 +2551,9 @@ conflict_history = []
 
 [[topic]]
 id = "T98"
-title = "serve: SM 12.0 tile table for generic NVFP4 weights at 2-63 tokens (SUROGATE_SERVE_NVFP4_SM120_RULE)"
+title = "serve: SM 12.0 tile table for generic NVFP4 weights at 2-63 tokens, or 2-255 with table255 (SUROGATE_SERVE_NVFP4_SM120_RULE)"
 commits = ["9fca5acc"]
-switch = "SUROGATE_SERVE_NVFP4_SM120_RULE=table (default rows: upstream's rule, unchanged; unset or any other value is rows; read once per process). On an SM 12.0 card (GB10 keeps gb10_tile) with SUROGATE_SERVE_NVFP4_CUTLASS unset, a W4A4 GEMM of 2-63 tokens takes the table's tile: a measured row (fork/tools/nvfp4_sm120_table.py, on 170 SMs only) or the derivation (128sk where CUTLASS's stream-K heuristic splits the 128-row tiles of a weight of >= 4096 rows that fill less than 85% of their waves, else 128swap; narrower weights keep cuBLASLt); 1 token and >= 64 tokens keep the rows rule. SUROGATE_SERVE_NVFP4_CUTLASS=<tile>|off|rows overrides the table. Results differ from rows (other tile, other accumulation order; stream-K tiles split K). With the table on, nvfp4_cublaslt_prewarm also allocates the capture thread's 64 MiB stream-K workspace"
+switch = "SUROGATE_SERVE_NVFP4_SM120_RULE=table|table255 (default rows: upstream's rule, unchanged; unset, empty and rows are the rows rule and never query the device; any other value is refused with std::invalid_argument from nvfp4_cublaslt_prewarm or the first NVFP4 GEMM; read once per process). table255 answers 2-255 tokens with the same derivation (ctas counts ceil(tokens / token tile) token tiles from 129 tokens), >= 256 tokens keep the rows rule; table keeps 2-63. On an SM 12.0 card (GB10 keeps gb10_tile) with SUROGATE_SERVE_NVFP4_CUTLASS unset, a W4A4 GEMM of 2-63 tokens takes the table's tile: a measured row (fork/tools/nvfp4_sm120_table.py, on 170 SMs only) or the derivation (128sk where CUTLASS's stream-K heuristic splits the 128-row tiles of a weight of >= 4096 rows that fill less than 85% of their waves, else 128swap; narrower weights keep cuBLASLt); 1 token and >= 64 tokens keep the rows rule. SUROGATE_SERVE_NVFP4_CUTLASS=<tile>|off|rows overrides the table. Results differ from rows (other tile, other accumulation order; stream-K tiles split K). With the table on, nvfp4_cublaslt_prewarm also allocates the capture thread's 64 MiB stream-K workspace"
 # Roadmap serve R4. nvfp4_cutlass_tile_for (nvfp4_cublaslt.cpp) keeps upstream's order: an explicit
 # SUROGATE_SERVE_NVFP4_CUTLASS tile, `rows` and `off` first, then GB10's rule, then the fork's table
 # (surogate_fork/nvfp4_sm120_tile_rule_device.h: switch, compute capability and SM count read once), then the rows
@@ -2570,6 +2570,12 @@ switch = "SUROGATE_SERVE_NVFP4_SM120_RULE=table (default rows: upstream's rule, 
 # its own launch<true, ...> instantiations) on a random BF16 residual drawn on the output's scale (plus or minus the
 # store reference's largest |W x|, so a dropped, doubled or misplaced C errs by about the output's size). Compiled here: nvfp4_cublaslt.cpp (g++ 13) and w4fp4_cutlass_gemm.cu
 # (nvcc 13.5, sm_120a); speed GPU-unverified.
+# Extended (package P02, the 8B at 64-255 decode lanes): table255 widens the band to 2-255 for the upstream rows
+# rule's 256 tile on 32-192 CTAs; ctas() counts token tiles; the tool fills 2-63 and 64-255 rows separately; the
+# device glue refuses unknown values (host probe nvfp4_sm120_tile_rule_device_check.cpp against a CUDA stand-in);
+# the GPU width test covers 2..128 and nine widths of 129..255 and runs the table's tile twice bit for bit. The only
+# upstream change is the comment in nvfp4_cutlass_tile_for. Compiled here: nvfp4_cublaslt.cpp and the width test
+# (g++ 13, the real compile commands); speed and determinism GPU-unverified.
 files = [
     "csrc/src/serve/ops/linear/nvfp4/nvfp4_cublaslt.cpp",
     "csrc/src/serve/ops/linear/w8a8/w4fp4_cutlass_gemm.h",
@@ -2580,6 +2586,8 @@ fork_files = [
     "fork/native/include/surogate_fork/nvfp4_sm120_tile_rule_device.h",
     "fork/native/include/surogate_fork/nvfp4_sm120_tile_rows.inc",
     "fork/native/tests/host/nvfp4_sm120_tile_rule_check.cpp",
+    "fork/native/tests/host/nvfp4_sm120_tile_rule_device_check.cpp",
+    "fork/native/tests/host/nvfp4_sm120_cuda_stub/cuda_runtime.h",
     "fork/tools/nvfp4_sm120_table.py",
     "fork/patches/tests/native/test_nvfp4_sm120_table.py",
     "fork/patches/tests/native/nvfp4_table_fixtures/route_bench.txt",
@@ -2588,6 +2596,7 @@ fork_files = [
 tests = [
     "fork/patches/tests/native/test_nvfp4_sm120_table.py",
     "fork/native/tests/host/nvfp4_sm120_tile_rule_check.cpp",
+    "fork/native/tests/host/nvfp4_sm120_tile_rule_device_check.cpp",
     "fork/native/tests/test-fork-nvfp4-sm120-widths.cpp",
 ]
 conflict_history = []
