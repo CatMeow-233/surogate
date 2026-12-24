@@ -22,6 +22,8 @@
 #include "tensorrt_llm/kernels/cutlass_kernels/include/common.h"
 #include "tensorrt_llm/kernels/cutlass_kernels/include/moe_kernels.h"
 
+#include "surogate_fork/trtllm_moe_chain.h" // fork ledger T146
+
 namespace sinfer::ops::detail::trtllm_moe {
 namespace {
 
@@ -322,7 +324,8 @@ void launch(const Geometry& geometry, const __nv_bfloat16* x, std::int32_t token
             const std::int32_t* ids, const float* final_scales,
             const Nvfp4RoutedExperts& experts, char* runner_workspace,
             std::size_t runner_workspace_bytes, __nv_bfloat16* output,
-            std::int32_t* permutation_map, cudaStream_t stream) {
+            std::int32_t* permutation_map, cudaStream_t stream,
+            bool enable_pdl = false /* fork ledger T146 */) {
     // The runner slices this buffer against the *tactic* it is about to run, not against the
     // dimensions alone: `configureWsPtrs` asks `getWorkspaceDeviceBufferSizes` for a layout that
     // depends on the selected GEMM configs' epilogue fusion. The reservation was made when the
@@ -352,7 +355,7 @@ void launch(const Geometry& geometry, const __nv_bfloat16* x, std::int32_t token
         geometry.experts_per_token, runner_workspace, output, permutation_map,
         tkc::MOEParallelismConfig{}, /*enable_alltoall*/ false, /*use_lora*/ false, lora_params,
         /*use_deepseek_fp8_block_scale*/ false, /*use_mxfp8_act_scaling*/ false,
-        /*min_latency_mode*/ false, min_latency_params, /*enable_pdl*/ false, stream);
+        /*min_latency_mode*/ false, min_latency_params, enable_pdl, stream);
 }
 
 __global__ void widen_kernel(const __nv_bfloat16* __restrict__ source, float* __restrict__ target,
@@ -677,8 +680,14 @@ void run(const Geometry& geometry, const __nv_bfloat16* x, std::int32_t tokens,
     auto* output          = reinterpret_cast<__nv_bfloat16*>(base + layout.output_offset);
     auto* permutation_map = reinterpret_cast<std::int32_t*>(base + layout.map_offset);
     state(geometry).runner.setTactic(gemm1->second, gemm2->second);
+    // fork ledger T146: SUROGATE_FORK_SERVE_TRTLLM_MOE_CHAIN (surogate_fork/trtllm_moe_chain.h).
+    namespace chain = surogate_fork::trtllm_moe_chain;
+    const chain::Mode fork_chain = chain::mode();
+    const chain::FoldOffer fold(fork_chain.fold && !fused_finalize() ? routed_sum : nullptr);
     launch(geometry, x, tokens, ids, final_scales, experts, base + layout.runner_offset,
-           layout.runner_bytes, output, permutation_map, stream);
+           layout.runner_bytes, output, permutation_map, stream, fork_chain.pdl);
+    chain::count_round(fork_chain.pdl, fold.taken());
+    if (fold.taken()) { return; }
     widen(output, routed_sum, static_cast<std::int64_t>(tokens) * geometry.hidden, stream);
 }
 

@@ -193,6 +193,13 @@ function(_surogate_fork_attach_serve)
         # calls under SUROGATE_FORK_SERVE_GDN_FUSED_STRIPS=2 (an undefined reference at link without it).
         target_sources(sinfer_ops PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/serve/gdn_fused_strips.cu")
     endif()
+    # T146: the fused-MoE chain's switch, fold hand-off and counters. trtllm_moe.cu and the vendored
+    # cutlass_fused_moe_kernels.cuh (through surogate_fork/trtllm_moe_fold.cuh) include fork headers
+    # and call it; only the real (sm_12x) library has them, the stub build has neither.
+    if(TARGET sinfer_trtllm_moe AND SINFER_TRTLLM_MOE_REAL)
+        target_include_directories(sinfer_trtllm_moe PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/include")
+        target_sources(sinfer_trtllm_moe PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/serve/trtllm_moe_chain.cu")
+    endif()
     # sinfer_engine compiles the serve files that include fork headers: registry.cpp, the family
     # runtime headers the variant TUs instantiate and decoder_state.cpp (T66-T68; program.h also
     # includes T43's header-only constraint_stage.h), and residual_policy.h and
@@ -465,6 +472,39 @@ function(_surogate_fork_attach_serve)
                 "$<FILTER:$<TARGET_OBJECTS:sinfer_ops>,INCLUDE,/nvfp4_gdn_snapshot_decode\\.cu\\.o$>"
                 "$<FILTER:$<TARGET_OBJECTS:sinfer_ops>,INCLUDE,/nvfp4_linear_add_decode\\.cu\\.o$>"
                 "$<FILTER:$<TARGET_OBJECTS:sinfer_ops>,INCLUDE,/nvfp4_linear_swiglu_decode\\.cu\\.o$>")
+        endif()
+    endif()
+    # T146's GPU case: the vendored fused MoE through trtllm_moe::prepare/run (a 35B-A3B layer's routed half,
+    # two layers on one workspace, rounds of 32, 7, 128, 2 tokens), the switch at 0..3 in child processes,
+    # eager and from replayed graphs, bit for bit, with the dependent and folded rounds counted.
+    if(TARGET sinfer_ops AND SINFER_TRTLLM_MOE_REAL AND COMMAND sinfer_add_op_test)
+        sinfer_add_op_test(sinfer_fork_trtllm_moe_chain_test
+            SOURCES "${SUROGATE_FORK_NATIVE_DIR}/tests/test-fork-trtllm-moe-chain.cpp"
+            LIBRARIES sinfer_ops)
+        set_target_properties(sinfer_fork_trtllm_moe_chain_test PROPERTIES EXCLUDE_FROM_ALL ON)
+        target_include_directories(sinfer_fork_trtllm_moe_chain_test PRIVATE "${SUROGATE_FORK_NATIVE_DIR}/include")
+        set_tests_properties(sinfer_fork_trtllm_moe_chain_test PROPERTIES TIMEOUT 1800)
+        if(TARGET serve-tests)
+            add_dependencies(serve-tests sinfer_fork_trtllm_moe_chain_test)
+        endif()
+    endif()
+    # T146's machine-code check, no GPU needed: fork/tools/trtllm_moe_chain_sass_check.py on the vendored
+    # runner's objects (the chain's kernels and the 11 grouped-GEMM TUs): R1/R2 with the two exceptions
+    # surogate_fork/trtllm_moe_chain.h argues, the prefix rule for the GEMMs, the fold's 4 instantiations
+    # and 88 GEMM kernels per FP4 architecture.
+    if(TARGET sinfer_trtllm_moe AND SINFER_TRTLLM_MOE_REAL)
+        find_program(SUROGATE_FORK_PYTHON3 NAMES python3)
+        find_program(SUROGATE_FORK_CUOBJDUMP NAMES cuobjdump HINTS "${CUDAToolkit_BIN_DIR}")
+        if(SUROGATE_FORK_PYTHON3 AND SUROGATE_FORK_CUOBJDUMP)
+            list(LENGTH SUROGATE_SERVE_FP4_ARCHS _t146_archs)
+            math(EXPR _t146_folded "4 * ${_t146_archs}")
+            math(EXPR _t146_gemm "88 * ${_t146_archs}")
+            add_test(NAME sinfer_fork_trtllm_moe_chain_sass_test COMMAND "${SUROGATE_FORK_PYTHON3}" -I
+                "${SUROGATE_FORK_NATIVE_DIR}/../tools/trtllm_moe_chain_sass_check.py"
+                --expect "folded=${_t146_folded}" --expect "gemm=${_t146_gemm}"
+                --cuobjdump "${SUROGATE_FORK_CUOBJDUMP}"
+                "$<FILTER:$<TARGET_OBJECTS:sinfer_trtllm_moe>,INCLUDE,/cutlass_fused_moe_instantiation\\.cu\\.o$>"
+                "$<FILTER:$<TARGET_OBJECTS:sinfer_trtllm_moe>,INCLUDE,/cutlass_kernel_file_gemm_grouped_sm120_.*\\.o$>")
         endif()
     endif()
     # T98's GPU check (serve tests only): tests/test-fork-nvfp4-sm120-widths.cpp runs every CUTLASS tile against

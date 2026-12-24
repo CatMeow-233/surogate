@@ -168,6 +168,10 @@ local = true
 kind = "artifact"
 desc = "Qwen3.5-4B NVFP4 的 .sinfer（hidden 2560：单 token 的每条 NVFP4 路线都是解码 GEMV）"
 local = true
+[input.q36-35b-nvfp4]
+kind = "artifact"
+desc = "Qwen3.6-35B-A3B NVFP4 的 .sinfer（40 层，hidden 2048，256 个专家 top-8：从 2 个 token 起路由专家走内置的 TensorRT-LLM 融合 MoE）"
+local = true
 [input.q35-small-nvfp4]
 kind = "artifact"
 desc = "Qwen3.5-2B 或 0.8B 的 NVFP4 .sinfer（4096 行以下的形状）"
@@ -3334,6 +3338,31 @@ pass = "输出 IDENTICAL，ms/token 不变慢（只剩 gate|up 到 down 的 GEMV
 refute_text = "变慢：预取或等待中的 block 有代价，T145 只能与 T89 一起用，或不用。"
 priority = 5
 est_s = 200
+
+[[experiment]]
+id = "T146-l{l}-v{v}"
+topic = "T146"
+title = "TensorRT-LLM 融合 MoE：{v} = 1 依赖启动，2 finalize 直接写 FP32 路由和（去掉 widen），3 两者；35B-A3B，{l} lane"
+source = "fork/docs/performance.md#tensorrt-llm-融合-moe-的依赖启动与-widen-折叠ledger-t146"
+workload = "serve-board"
+model = "q36-35b-nvfp4"
+class = "identical"
+matrix = { l = [32, 128], v = [1, 2, 3] }
+id_format = "T146-l{l}-v{v}"
+vars = { lanes = "{l}", users = "{l}", greedy_conc = "32" }
+checks = [{ name = "ctest-t146", cmd = ["{tool.ctest}", "--test-dir", "{root}/csrc/build-serve", "-R", "^sinfer_fork_trtllm_moe_chain(_sass)?_test$", "--output-on-failure"], expect = '100% tests passed', reject = 'No tests were found|\*\*\*Skipped|The following tests did not run' }]
+b = { env = { SUROGATE_FORK_SERVE_TRTLLM_MOE_CHAIN = "{v}" } }
+b_expect = ['\[fork T146\] fused MoE chain \(SUROGATE_FORK_SERVE_TRTLLM_MOE_CHAIN={v}\): dependent launch (on|off); finalize (stores the FP32 routed sum|stores BF16)']
+b_reject = ['programmatic dependent launch is unavailable']
+primary = "decode_tok_s"
+reads = ["decode_tok_s", "latency_p50_ms", "peak_mib", "sm_mhz"]
+expect = [{ metric = "decode_tok_s", verdict = "better" }]
+refute = [{ metric = "decode_tok_s", verdict = "worse" }, { metric = "peak_mib", verdict = "worse" }]
+pass = "ctest 两项通过（GPU 测试：开关 0–3 的 routed_sum 逐位相同、计数对；SASS 检查：折叠的 4 个实例、每个 FP4 架构 88 个 GEMM，0 failures）；贪心输出完全相同；生成 tok/s 在噪声之外上升（估计，未测量：每层 6 个内部边界 × 40 层 × 0.5–1 us，加上 40 个 widen 节点 × 2–3 us 与它的流量；v = 3 时 32 lane 约 0.19–0.33 ms/轮，约 +1.3–2.6%，128 lane 约 +0.6–1.2%，接近噪声；v = 1、2 各占一部分）。日志那一行写明 v 对应的两部分：v = 1、3 为 dependent launch on，v = 2、3 为 finalize stores the FP32 routed sum。"
+refute_text = "输出有任何不同（缺陷，停用并报告；先看是 v = 1 还是 v = 2 那一行不同）；tok/s 变慢（等待中的 block 占住 SM，或链内本来没有间隙可藏）；显存峰值变大（不应该：没有新分配，BF16 暂存块仍保留）。"
+reads_text = "nsys --cuda-graph-trace=node 的节点间隙（performance.md 第 3 步）：expandInputRows → … → finalizeMoeRouting 之间的间隙应缩小或为负，v = 2、3 时 trace 里不应再有 widen_kernel，人工看。"
+priority = 3
+est_s = 420
 
 # 训练的三项（T92、T93、T94） ------------------------------------------------------------------------
 [[experiment]]

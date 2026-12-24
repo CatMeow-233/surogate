@@ -56,6 +56,7 @@
 #include "tensorrt_llm/kernels/cutlass_kernels/cutlass_type_conversion.h"
 #include "tensorrt_llm/kernels/preQuantScaleKernel.h"
 #include "tensorrt_llm/kernels/quantization.cuh"
+#include "surogate_fork/trtllm_moe_fold.cuh"  // fork ledger T146
 
 #ifndef CUDART_VERSION
 #error CUDART_VERSION Undefined!
@@ -3384,6 +3385,22 @@ void CutlassMoeFCRunner<T, WeightType, OutputType, InputType, BackBoneType, IsMX
       tma_ws_input.fusion == TmaWarpSpecializedGroupedGemmInput::EpilogueFusion::FINALIZE;
   bool has_different_output_type_tma_ws = !using_fused_finalize && using_tma_ws_gemm2;
 
+  // fork ledger T146: the wrapper's FP32 routed sum, offered for this call (trtllm_moe_chain.h).
+  if constexpr (std::is_same_v<OutputType, __nv_bfloat16>) {
+    if (has_different_output_type_tma_ws) {
+      if (float* const folded = surogate_fork::trtllm_moe_chain::take_fold_target()) {
+        using Folded = surogate_fork::trtllm_moe_chain::Bf16Widened;
+        finalizeMoeRoutingKernelLauncher<Folded, UnfusedGemmOutputType>(
+            static_cast<UnfusedGemmOutputType const*>(gemm_output), reinterpret_cast<Folded*>(folded),
+            fc2_expert_biases, unpermuted_final_scales, unpermuted_row_to_permuted_row,
+            permuted_row_to_unpermuted_row, token_selected_experts, expert_first_token_offset,
+            num_rows, hidden_size, unpadded_hidden_size, k, num_experts_per_node,
+            parallelism_config, enable_alltoall, enable_pdl, stream);
+        sync_check_cuda_error(stream);
+        return;
+      }
+    }
+  }
   if (has_different_output_type_ampere || has_different_output_type_tma_ws) {
     finalizeMoeRoutingKernelLauncher<OutputType, UnfusedGemmOutputType>(
         static_cast<UnfusedGemmOutputType const*>(gemm_output), final_output, fc2_expert_biases,

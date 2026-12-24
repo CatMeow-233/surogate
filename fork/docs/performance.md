@@ -58,6 +58,7 @@
 | [MTP 服务：长上下文的图预留与空闲引擎的 prompt 打包](#mtp-服务长上下文的图预留与空闲引擎的-prompt-打包ledger-t85t86以及没有实现的按会话草稿数) | T85、T86 |
 | [GGUF 解码链的依赖启动](#gguf-解码链的依赖启动ledger-t89) | T89 |
 | [NVFP4 单 token GEMV 的依赖启动](#nvfp4-单-token-gemv-的依赖启动ledger-t145) | T145 |
+| [TensorRT-LLM 融合 MoE 的依赖启动与 widen 折叠](#tensorrt-llm-融合-moe-的依赖启动与-widen-折叠ledger-t146) | T146 |
 | [解码注意力用满所有 SM](#解码注意力用满所有-smt95t96) | T95、T96 |
 | [训练 NVFP4 GEMM 的按形状 stream-K](#训练-nvfp4-gemm-的按形状-stream-kledger-t97) | T97 |
 | [常驻的量化冻结 base](#常驻的量化冻结-baset113t114) | T113、T114 |
@@ -2201,6 +2202,93 @@ nsys stats -r cuda_gpu_trace t145_$p.nsys-rep > trace_t145_$p.csv
 
 - 证实：第 0 步通过，第 1 步 ok，第 2 步两次 IDENTICAL，模式 1 或 2 的 ms/token 在 3 次运行的离散之外比 0 低，第 3 步 norm → GEMV 的间隙缩小或为负。模式 2 不慢于模式 1 时预取（包括后面 block 多余的请求）没有净代价，快于模式 1 时预取有用；两种模式都在所有模型上不变慢时，才考虑默认打开。
 - 否定：第 0 步失败（这个编译器把内存访问或退出放到了等待之前：不要打开开关，报告编译器版本与检查器输出）；任何一次比较不同（停用并报告，这是缺陷）；ms/token 没有下降或变慢（等待中的 block 占住了 SM，或模式 2 的预取拖慢了前一个 kernel 的尾部，或后面 block 多余的 L2 请求有代价）；第 3 步间隙没有变化（GEMV 的 block 在 norm 运行时没能驻留）。
+
+## TensorRT-LLM 融合 MoE 的依赖启动与 widen 折叠（ledger T146）
+
+开关 `SUROGATE_FORK_SERVE_TRTLLM_MOE_CHAIN`，默认关闭（未设置、空或 `0`），每个进程读一次：`1` 让 `trtllm_moe::run` 给内置的 TensorRT-LLM 融合 MoE 传 `enable_pdl = true`；`2` 让它的 finalize 直接把路由和写进 FP32 的 `routed_sum`，不再启动 widen kernel；`3` 两者都开。其他值在第一次服务轮（引擎预热或捕获第一个 graph 时，在服务请求之前）抛出 `std::invalid_argument`，报错里写出变量名。设了 `SUROGATE_SERVE_NO_PDL` 或设备低于 sm_90 时第 1 位关闭。设置后 stderr 打印一行 `[fork T146] fused MoE chain (...)`，写明两部分各自是否生效。按构造与关闭时逐位相同（下面的 SASS 检查），还没有在 GPU 上确认；不分配显存；速度没有测量，所以默认关闭。这是 P19 包（想法 S2i-4）。
+
+### 做了什么
+
+35B-A3B（Qwen3.6-35B-A3B NVFP4，40 层，hidden 2048，256 个专家，top-8，intermediate 512）从 2 个 token 起（`kSparseMoeTrtllmMinTokens`）由内置的 TensorRT-LLM CUTLASS 融合 MoE 计算路由专家，32 与 128 lane 的解码轮都走这里。上游以 `enable_pdl = false` 调用 `runMoe`，于是每层的七个 kernel 都是普通启动：`fusedBuildExpertMapsSortFirstToken`（一个 block 放不下时是三步的前序）、`expandInputRows`、`computeStridesTmaWarpSpecialized`、fc1 grouped GEMM、`doActivation`、fc2 grouped GEMM、`finalizeMoeRouting`；之后包装层再启动一个 `widen_kernel`，把 BF16 的结果转成 FP32 的 `routed_sum`。
+
+- 第 1 位（pdl）：`launch()` 多一个默认为 `false` 的参数 `enable_pdl`，直接传给 `runMoe`；只有 `run()` 传开关的值。tactic 计时（`prepare()` 与轮中补调的 `time_candidate`）照旧是普通启动，所以选出的 tactic 与磁盘缓存和开关无关。这份 kernel 是 FlashInfer 的副本，用 `CUTLASS_ENABLE_GDC_FOR_SM100=1` 编译（它的条件包括 sm_120），`enable_pdl` 已经接到每个 kernel 的启动（moe_kernels 的各个 launcher，CUTLASS GEMM 通过 `tma_ws_input.enable_pdl`）；FlashInfer 自己在 sm_90 以上默认打开。
+- 第 2 位（fold）：未融合的 finalize（默认；`SUROGATE_SERVE_MOE_TRTLLM_FUSED_FINALIZE=1` 时折叠不生效，widen 照旧）用同一个模板 `finalizeMoeRoutingKernelLauncher` 实例化，输出元素换成 `surogate_fork::trtllm_moe_chain::Bf16Widened`（`fork/native/include/surogate_fork/trtllm_moe_fold.cuh`），输出指针就是 `routed_sum`。它的转换先用上游 finalize 用的 `cutlass::NumericArrayConverter<__nv_bfloat16, float, 8>` 舍入到 BF16，再用 widen kernel 用的 `__bfloat162float` 展开，以 32 位存储。`run()` 用 `FoldOffer` 把 `routed_sum` 交给这一次 `runMoe`（线程局部，任何退出都撤回），vendored 的 `gemm2()` 只在 `OutputType == __nv_bfloat16` 且走未融合 TMA-WS finalize 的分支里取走它；没有被取走时 `run()` 照旧启动 widen。BF16 暂存块不再被写，但仍然保留，显存不变。
+
+上游文件的改动：`trtllm_moe.cu` 一行 include、`launch()` 的参数、`run()` 末尾的一段；`cutlass_fused_moe_kernels.cuh` 一行 include 与 `gemm2()` 里的一个分支，分支的 finalize 调用除输出外参数与上游那次逐个相同（`test_trtllm_moe_chain.py` 检查）。
+
+### 为什么输出不变
+
+- fold：同一个 kernel 模板，同样的加载、同样顺序的 FP32 求和、同一个 float → BF16 转换，然后是 widen kernel 的那一步展开；元素宽 32 位而 GEMM 输出是 BF16，所以 `FINALIZE_ELEM_PER_THREAD` 仍是 128 / 16 = 8，网格与循环不变（头文件里有 `static_assert`）。SASS：折叠的四个实例（finalize 与 NoFilling，两种 scale 模式）与上游对应实例的算术指令序列逐条相同（FADD/FFMA/F2F.BF16.F32 的顺序），加载、等待、触发相同，32 位存储是两倍。主机上对全部 2^32 个 FP32 位型比较折叠的转换器与上游的两步，逐位相同。
+- pdl：依赖启动只改调度，不改计算；需要的是每个 kernel 在等待（SASS `ACQBULK`）之前不访问全局内存、不能退出（T89 的 R1、R2）。`fork/tools/trtllm_moe_chain_sass_check.py` 对整个运行器检查：224 个严格的 kernel（前序、展开、finalize 及其折叠形式）通过 R1+R2；88 个 grouped GEMM（11 个 TU）因为有间接跳转（BRX）不能做 CFG 分析，改用前缀规则：第一条无谓词的 `ACQBULK` 之前没有内存指令、`EXIT`、`PREEXIT`、间接跳转，所有跳转都不越过它，所以每条路径先到等待。两个上游自己的例外，都在 `surogate_fork/trtllm_moe_chain.h` 里论证：
+  - `computeStridesTmaWarpSpecialized` 中专家号超出专家数的线程在等待之前退出；它们不访问内存，专家 0 的线程总会等待，所以 grid 仍然只在前驱完成之后完成。
+  - `doActivation` 在等待之前读 `expert_first_token_offset[num_experts]`（本轮展开后的行数，所有专家都在本卡时就是 tokens × top-k），由链的第一个 kernel 写。它的前驱 fc1 GEMM 的每个 CTA 都在自己的等待之后才触发或退出（上面的前缀规则），那次等待返回时 computeStrides 已完成；computeStrides 在自己的等待之后才完成，而那次等待在 expandInputRows 完成之后返回，expandInputRows 又在等第一个 kernel 完成之后。所以这次读在写完成之后。这是 TensorRT-LLM 自己的顺序，不是 fork 加的；硬件如果不这样保证，GPU 测试（每轮宽度都与上一轮不同）与卡上的贪心比较会发现。
+- 链前面的 kernel（共享专家的 gate|up 或路由的选择 kernel）是普通启动；链的第一个 kernel 在它退出时才被调度，并且在访问内存之前等待。链后面的 kernel（widen、共享专家的 down 或 combine）是普通启动，等整条链完成。
+
+### 能省多少（估计，未测量）
+
+- pdl：每层 6 个内部边界（加上链首在前驱退出时就被调度），40 层，每个 0.5–1 us，约 0.1–0.2 ms/轮。
+- fold：每层少一个 widen 节点（40 × 2–3 us = 0.08–0.12 ms），以及它的流量（128 lane 时 128 × 2048 × 6 B × 40 = 63 MB，约 0.04 ms；32 lane 时约 0.01 ms）。finalize 多写的 2 字节每元素（32 lane 时每层 128 KB）可以忽略。
+- 合计：32 lane 约 0.19–0.33 ms/轮，约 12.5–15 ms 一轮的 1.3–2.6%；128 lane 约 0.22–0.36 ms，约 30–35 ms 一轮的 0.6–1.2%，接近噪声。待 RTX 5090 实测。
+
+### 没有做的
+
+- 融合 finalize 的 epilogue（`SUROGATE_SERVE_MOE_TRTLLM_FUSED_FINALIZE=1`）不折叠：它用 `red.global.add` 按完成顺序累加进 BF16，本来就不逐位确定；这时 widen 照旧。
+- 链后面的 kernel 不改成依赖启动（它们是 sparse_moe prefill 族的上游 kernel）。
+- tactic 计时不打开 PDL：计时结果与开关无关，代价是打开后选出的 tactic 不一定是 PDL 下最快的。
+
+### 与其他开关的组合
+
+- `SUROGATE_SERVE_NO_PDL=1`：第 1 位一起关闭，第 2 位不受影响。
+- T89、T145：不同的 kernel，互不影响。
+- graph 捕获与重放：开关每个进程固定，捕获的节点与边类型每次相同；折叠时 graph 里少了 widen 节点。
+
+### 本机检查
+
+2026-12-24，4 vCPU 虚拟机，无 GPU，nvcc 13.5，GCC 13：
+
+- 编译：改过的 `cutlass_fused_moe_instantiation.cu`、`trtllm_moe.cu` 与 `fork/native/serve/trtllm_moe_chain.cu` 用 `sinfer_trtllm_moe` 的真实编译命令（多一个 fork include 目录）为 sm_120a 编译通过；GPU 测试 `test-fork-trtllm-moe-chain.cpp` 与新的归档、`libsinfer_core.a` 链接通过，在没有 GPU 的机器上返回 77（跳过），没有在 GPU 上运行。
+- 开关关闭时上游的机器码：`cutlass_fused_moe_instantiation.cu` 的 427 个上游 kernel 与 `trtllm_moe.cu` 的 3 个 kernel 的 sm_120a SASS 与合并基点逐条相同（`trtllm_moe.cu` 只有按路径生成的匿名命名空间名字不同）；新增的只有折叠的 4 个 finalize 实例。主机上每轮多一次读开关、一次线程局部的交接。
+- 检查器：上面的 224 + 1 + 190 + 88 个 kernel 全部通过；植入的违规（doActivation 多一个等待前的加载、只读形式的加载，GEMM 前缀里的加载或越过等待的跳转，computeStrides 等待前的加载，严格 kernel 等待前的退出）都被发现。
+- pytest：`test_trtllm_moe_chain.py`（主机检查、全部 FP32 位型的转换器比较、源码 pin、检查器的植入违规、找到 nvcc 与 CUTLASS 时的 SASS 比较与检查器）。
+
+### RTX 5090 上的测量
+
+```bash
+make serve-test-build
+# 0. 机器码（不需要 GPU）：应以 "folded 4, ... gemm 88 ...; 0 failures" 结束（每个 FP4 架构一份）。
+cd csrc/build-serve && ctest -R '^sinfer_fork_trtllm_moe_chain_sass_test$' --output-on-failure && cd -
+# 1. 正确性：应打印 ok。子进程在开关 0、1、2、3 下各跑 35B-A3B 一层的路由部分（两层共用工作区，32、7、128、2
+#    token 的轮背靠背、不同步），先即时执行，再捕获 graph 重放 4 次、每次比较；父进程要求全部 routed_sum 与 0
+#    逐位相同，第 1 位置位时每次 run() 都带 enable_pdl，第 2 位置位时每次都折叠，否则都为 0。
+cd csrc/build-serve && ctest -R '^sinfer_fork_trtllm_moe_chain_test$' --output-on-failure && cd -
+
+# 2. 端到端：同一张卡、同一构建，开关取 0 与 3（再分别取 1、2 看两部分各自的贡献）各至少 3 次；32 与 128 lane。
+#    记录 GPU 序号、PCIe 宽度、功率上限与采样到的 SM 时钟。
+nvidia-smi --query-gpu=index,pci.bus_id,power.limit,clocks.sm --format=csv
+for v in 0 1 2 3; do
+  SUROGATE_FORK_SERVE_TRTLLM_MOE_CHAIN=$v surogate serve <qwen3_6_35b_a3b_nvfp4.sinfer> --port 8000 \
+    --served-model-name bench --no-prefix-reuse --max-num-seqs 32 --max-model-len 4096 2> serve_t146_$v.log &
+  # 等待服务就绪后：
+  python -m surogate.serve.tools.bench.serve_http_bench --url http://127.0.0.1:8000 --model bench --label t146_$v \
+    --concurrency 32 --prompt-tokens 512 --output-tokens 128 --warmup 15 --seconds 60 > bench_t146_$v.json
+  python -I fork/patches/bench/serve_greedy_diff.py run --url http://127.0.0.1:8000 --model bench \
+    --out greedy_t146_$v.jsonl --concurrency 32
+  kill %1; wait
+done
+python -I fork/patches/bench/serve_greedy_diff.py diff greedy_t146_0.jsonl greedy_t146_3.jsonl   # 应完全相同
+grep -h '\[fork T146\]' serve_t146_3.log                             # 一行，"dependent launch on; finalize stores the FP32 routed sum"
+
+# 3. 节点间隙：解码中段录 10 秒，看每层 expandInputRows → … → finalizeMoeRouting 之间的间隙（应缩小或为负），
+#    以及 widen_kernel 是否从 trace 里消失（开关 2、3）。
+SUROGATE_FORK_SERVE_TRTLLM_MOE_CHAIN=$v nsys profile --cuda-graph-trace=node --delay 30 --duration 10 -o t146_$v \
+  surogate serve ...   # 同上，另开 client
+nsys stats -r cuda_gpu_trace t146_$v.nsys-rep > trace_t146_$v.csv
+```
+
+判定：
+
+- 证实：第 0 步通过，第 1 步 ok，第 2 步贪心输出完全相同，开关 3 的生成 tok/s 在 3 次运行的离散之外高于 0（32 lane 预计 +1.3–2.6%，128 lane 约 +0.6–1.2%），第 3 步链内间隙缩小、widen 消失。开关 1、2 都不变慢且没有其他代价时，可以考虑默认打开第 2 位（它逐位相同，省一个节点）。
+- 否定：第 0 步失败（这个编译器把内存访问或退出放到了等待之前：不要打开第 1 位，报告编译器版本与检查器输出）；第 1 步或第 2 步有任何不同（停用并报告，这是缺陷，先分别试 1 与 2 找出是哪一部分）；tok/s 没有上升或下降（等待中的 block 占住了 SM，或者这些 kernel 的尾部本来就没有间隙）；显存峰值变大（不应该：没有新分配）。
 
 ## 开关值的检查（ledger T34–T37、T70、T92、T117、T122）
 
