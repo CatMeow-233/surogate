@@ -1038,11 +1038,12 @@ __global__ void kd_cross_entropy_backward_kernel(floatX* dlogits,
             continue;
         }
         float qk = kd.q[kd_base + k];
+        // T71: a zero-mass placeholder can alias a real id 0. Even subtracting zero races its store.
+        if (!(qk > 0.0f)) continue;
         float capped = kd_capped[k];
         int64_t out_idx = static_cast<int64_t>(idx) * P + id;
         if constexpr (kTail) {  // fork ledger T71
             if (tail_r != 0.0f) {
-                if (!(qk > 0.0f)) continue;  // not kept (a -inf placeholder): its id is a tail id
                 dlogits[out_idx] = (floatX)surogate_fork::kd_tail::kept_dlogit(
                     capped, lse, lse_tau, kd.inv_tau, id == ix, qk, tail_c, kd.ce_w, kd.kd_scale, dloss_val,
                     inv_softcap, softcap > 0.0f);
@@ -1140,11 +1141,12 @@ __global__ void kd_chunked_cross_entropy_backward_kernel(floatX* dlogits,
             continue;
         }
         float qk = kd.q[kd_base + k];
+        // T71: a zero-mass placeholder can alias a real id 0. Even subtracting zero races its store.
+        if (!(qk > 0.0f)) continue;
         float capped = kd_capped[k];
         int64_t out_idx = static_cast<int64_t>(row_idx) * P + id;
         if constexpr (kTail) {  // fork ledger T71
             if (tail_r != 0.0f) {
-                if (!(qk > 0.0f)) continue;  // not kept (a -inf placeholder): its id is a tail id
                 dlogits[out_idx] = (floatX)surogate_fork::kd_tail::kept_dlogit(
                     capped, lse, lse_tau, kd.inv_tau, id == ix, qk, tail_c, kd.ce_w, kd.kd_scale, dloss_val,
                     inv_softcap, softcap > 0.0f);

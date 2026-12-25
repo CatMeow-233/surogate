@@ -17,8 +17,7 @@ the header. It then checks:
 - the gradient's KD part sums to zero over the vocabulary in tail rows;
 - rows whose teacher tail vanishes, rows where K covers the vocabulary and masked rows are bit-identical to the
   zero policy (upstream's arithmetic), so is the whole batch when every row is such a row;
-- the zero-policy instantiation (kTail = false) is upstream's kernel on this probe: its output matches the oracle of
-  the renormalized loss (the SASS of the default instantiations is unchanged, see the ledger entry);
+- the zero-policy instantiation (kTail = false) matches the oracle of the renormalized loss;
 - a vanishing student tail (P_T < min_mass) follows the tangent of the tail term at min_mass: the same oracle, a
   gradient that still sums to zero, stays bounded and raises the tail, and no jump at min_mass;
 - teacher ids outside the student vocabulary count as tail mass, and capture's placeholders for them (id 0 with
@@ -97,6 +96,7 @@ PRELUDE = r"""
 #include <barrier>
 #include <memory>
 #include <thread>
+#include <type_traits>
 
 // ---- CUDA host stubs ----------------------------------------------------------------------------------------------
 // By default one thread per block: block reductions are the identity, the other lanes of a shuffle hold zero.
@@ -161,7 +161,14 @@ static inline float warpReduceSum(float value) { return value; }
 
 struct nv_bfloat16 {  // round to nearest even, as __float2bfloat16 (the probe has no NaN)
     std::uint16_t bits;
+    unsigned stores = 0;
     nv_bfloat16() = default;
+    nv_bfloat16(const nv_bfloat16&) = default;
+    nv_bfloat16& operator=(const nv_bfloat16& value) {
+        bits = value.bits;
+        ++stores;
+        return *this;
+    }
     nv_bfloat16(float value) {
         std::uint32_t u;
         std::memcpy(&u, &value, 4);
@@ -261,6 +268,19 @@ static int run(int rows, int V, int K, bool tail, bool chunked, int prep_threads
         } else {
             kd_cross_entropy_backward_kernel<floatX>(logits.data(), logits.data(), lse.data(), dloss.data(),
                 targets.data(), rows, V, P, softcap, kd);
+        }
+    }
+    // Serial execution hides the race: subtracting zero gives the right number but issues a competing store.
+    if constexpr (std::is_same_v<floatX, nv_bfloat16>) {
+        std::vector<unsigned> expected(logits.size(), 1);  // dense pass, including masked rows
+        for (size_t k = 0; k < q.size(); ++k)
+            if (q[k] > 0) ++expected[(k / K) * P + ids[k]];
+        for (size_t i = 0; i < logits.size(); ++i) {
+            if (logits[i].stores != expected[i]) {
+                std::fprintf(stderr, "row %zu id %zu: %u stores, expected %u\n", i / P, i % P,
+                             logits[i].stores, expected[i]);
+                return 7;
+            }
         }
     }
     std::vector<float> d(logits.begin(), logits.end());
@@ -651,6 +671,27 @@ def test_capture_placeholders_are_neither_kept_nor_student_mass(probe, tmp_path,
         assert abs(ratio[r] - qt / pt) <= 1e-5 * qt / pt, (r, ratio[r], qt / pt)
     assert_close(d, want, 2e-5)
     assert abs(kl - kl_want) <= 1e-4 * max(1.0, abs(kl_want)), (kl, kl_want)
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+@pytest.mark.parametrize("tail", [False, True])
+@pytest.mark.parametrize("bf16", [False, True])
+def test_zero_policy_placeholder_does_not_write_id_zero(probe, tmp_path, chunked, tail, bf16):
+    V, K = (151936 if chunked else 32000), 64
+    logits = np.zeros((2, V), np.float32)
+    logits[:, 0] = 9  # visible background gradient when id 0 occurs only as padding
+    ids = np.tile(np.arange(K, dtype=np.int32), (2, 1))
+    ids[1, 0] = 63
+    ids[:, -1] = 0
+    lp = np.full((2, K), -12, np.float16)
+    lp[:, 0], lp[:, -1] = -0.0005, -np.inf  # residual mass < 1e-3, even after fp16 rounding
+    args = logits, ids, lp, np.full(2, K, np.int32), np.ones(2, np.float32)
+    d, ratio, q, kl = run_probe(probe, tmp_path, *args, tail=tail, chunked=chunked, bf16=bf16)
+    assert np.all(ratio == 0) and np.all(q[:, -1] == 0) and np.all(q[:, 0] > 0.99)
+    want, kl_want = oracle(*args, tail=tail)
+    assert d[0, 0] < 0 < d[1, 0]
+    assert_close(d, want, 4e-3 if bf16 else 2e-5)
+    assert abs(kl - kl_want) <= 1e-4 * max(1.0, abs(kl_want))
 
 
 @pytest.mark.parametrize("K", [96, 300])

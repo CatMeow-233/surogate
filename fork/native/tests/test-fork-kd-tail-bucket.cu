@@ -9,7 +9,7 @@
 //     within 1e-4 of the float64 bucket KL; for a student tail P_T below 1e-3 the tail term follows its tangent
 //     (surogate_fork/kd_tail_bucket.h), compared within 2e-3 because P_T carries the FP32 logsumexp's error;
 //   - rows without a resolvable tail (K covering the vocabulary, a teacher tail below 1e-3) and masked rows: bitwise
-//     equal dlogits to the zero-policy launch (tail_ratio null, upstream's kernels), and the same KD loss within 1e-6
+//     equal dlogits to the zero-policy launch (tail_ratio null), and the same KD loss within 1e-6
 //     relative (the row blocks add it with atomicAdd in completion order, so its last bit is not reproducible);
 //   - capture's placeholders for teacher-only tokens (id 0, lp = -inf, also next to a real kept id 0) are neither
 //     kept nor student mass: the same float64 gradient as without them.
@@ -279,16 +279,23 @@ void make_student_confident(Batch& b, double mass) {
     }
 }
 
-void require_reference(const Batch& b, const Result& got, double rtol = 2e-5, double loss_rtol = 1e-4) {
+void require_reference(const Batch& b, const Result& got, double rtol = 2e-5, double loss_rtol = 1e-4,
+                       bool expect_tail = true) {
     double kl = 0;
     std::vector<double> grad;
     for (int r = 0; r < b.rows; ++r) {
         kl += reference_row(b, r, grad);
-        REQUIRE(got.ratio[r] > 0.0f);
+        if (expect_tail) {
+            REQUIRE(got.ratio[r] > 0.0f);
+        } else {
+            REQUIRE(got.ratio[r] == 0.0f);
+        }
         double scale = 0, err = 0;
         for (int i = 0; i < b.V; ++i) {
             scale = std::max(scale, std::fabs(grad[i]));
-            err = std::max(err, std::fabs(grad[i] - double(got.d[static_cast<size_t>(r) * b.V + i])));
+            const double diff = std::fabs(grad[i] - double(got.d[static_cast<size_t>(r) * b.V + i]));
+            if (!std::isfinite(diff)) FAIL("non-finite gradient error at row " << r << " id " << i);
+            err = std::max(err, diff);
         }
         INFO("V " << b.V << " row " << r << " max error " << err << " scale " << scale);
         REQUIRE(err <= rtol * scale);
@@ -313,6 +320,34 @@ TEST_CASE("KD tail bucket: capture's -inf placeholders are not kept", "[kd-tail-
         Batch b = make_batch(4, V, 64, 1.5f, static_cast<uint32_t>(V) + 1);
         add_capture_placeholders(b, 3);
         require_reference(b, run(b, true));
+    }
+}
+
+TEST_CASE("KD zero policy: a cross-warp placeholder cannot overwrite id 0", "[kd-tail-bucket][cuda]") {
+    if (!have_gpu()) SKIP("no CUDA device");
+    constexpr int rows = 64, K = 64;
+    for (const int V : {32000, 151936}) {
+        Batch b{rows, V, K};
+        b.logits.assign(rows * V, 0.0f);
+        b.lse.assign(rows, static_cast<float>(std::log(V - 1 + std::exp(9.0))));
+        b.dloss.assign(rows, 1.0f);
+        b.targets.assign(rows, K);
+        b.ids.resize(rows * K);
+        b.lp.assign(rows * K, -12.0f);
+        for (int r = 0; r < rows; ++r) {
+            b.logits[r * V] = 9.0f;  // visible dense gradient even when id 0 is only padding
+            const int base = r * K;
+            std::iota(b.ids.begin() + base, b.ids.begin() + base + K, 0);
+            if (r % 2) b.ids[base] = 63;  // control: no real id 0
+            b.lp[base] = __half2float(__float2half(-0.0005f));  // Q_T < min_mass after FP16 rounding
+            b.ids[base + 63] = 0;
+            b.lp[base + 63] = -INFINITY;
+        }
+        for (bool tail : {false, true}) {
+            CAPTURE(V, tail);
+            // Both instantiations used to race, so compare each to the oracle, not to each other.
+            require_reference(b, run(b, tail), 2e-5, 1e-4, /*expect_tail=*/false);
+        }
     }
 }
 

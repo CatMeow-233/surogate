@@ -1628,7 +1628,7 @@ ledger T70，开关 `SUROGATE_FORK_ADAMW8_SR_MASTER=1`，默认关闭（每个�
 
 ## 蒸馏损失的尾桶 KL
 
-ledger T71，开关 `SUROGATE_FORK_KD_TAIL_BUCKET=1`，默认关闭（每个进程读一次）；`SUROGATE_FORK_KD_TAIL_MIN_MASS` 默认 1e-3。关闭时运行上游的 KD kernel 实例，sm_120a 的 SASS 逐条指令相同。
+ledger T71，开关 `SUROGATE_FORK_KD_TAIL_BUCKET=1`，默认关闭（每个进程读一次）；`SUROGATE_FORK_KD_TAIL_MIN_MASS` 默认 1e-3。关闭时使用重新归一化的 KD 损失。无论开关状态如何，融合与分块反向 kernel 都只对 `qk > 0` 的条目写入稀疏梯度修正。
 
 **定义。** 上游把 teacher 存下的 top-K logprob 在 K 个条目上重新归一化（“zero” 策略，[docs/guides/distillation.md](../../docs/guides/distillation.md)）。存下的是全词表 log-softmax（`surogate/distill/capture.py` 的 `topk(logits) - logsumexp(logits)`；vLLM 的 `prompt_logprobs` 也是），所以 teacher 落在 top-K 之外的质量 `Q_T = 1 - Σ exp(lp)` 是已知的，sidecar 格式不用改。开关打开时，`Q_T >= min_mass` 的行最小化
 
@@ -1640,7 +1640,9 @@ ledger T71，开关 `SUROGATE_FORK_KD_TAIL_BUCKET=1`，默认关闭（每个进�
 
 **实现。** `fork/native/src/kd_tail_bucket.cu` 在每个 LM-head 分块的 KD 反向之前每行跑一个 block：用 double 求和，写 `r` 与 `c`，把尾项加进 `kd_loss_accum`，尾桶行的 q 改写为 `exp(lp)`。`KdBackwardArgs::tail_ratio`（`kernels.h`）为空时走上游；两个 KD 反向 kernel 的 `kTail` 实例把稠密 KD 项乘以 `c - r`（`P_T >= min_mass` 时 `c = 1`），并整体改写尾桶行保留 id 的梯度（含 CE 部分，因为那里 `p (c - r)` 可能远离 `c p - q`，而稠密值已经按 floatX 舍入过）。
 
-**本机证据（没有 GPU）。** `cuobjdump -sass` 对比改动前后的 `fused_classifier.cu`：上游的 37 个 kernel 指令相同；4 个 `kTail` 实例 36–40 个寄存器、无溢出。主机探针 `fork/patches/tests/native/test_kd_tail_bucket.py`（`fork/dev test patches`）把这些 kernel 按源码原样编译成主机 C++：梯度与 KD loss 和 float64 的 torch autograd 一致（FP32 logits 2e-5，BF16 4e-3，融合与分块两种 kernel，有无 softcap）；尾桶行的 KD 梯度求和为 0；student 尾部从 `2e-3` 到 `1e-12`（跨过 `min_mass`）的行与切线形式的 oracle 一致（2e-3，`P_T` 带着 FP32 logsumexp 约 1e-6 的误差）；无尾部的行逐位等于 zero 策略；capture 的 `-inf` 占位条目（含与真 id 0 并存）与 oracle 一致；行 pass 以 256 线程的 block 运行（OS 线程模拟 `__syncthreads` 与 warp shuffle，K = 96 与 300）时与单线程和 oracle 一致；200 个随机分布上尾桶 KL 不超过全词表 KL，尾部成比例时相等。
+**占位条目与梯度写入。** `r = 0` 时，如果第 0 项是真实 id 0，第 63 项是 `(0, -inf)`，两个 warp 可能同时读写同一位置。占位项即使只减去零，也可能把较早读到的稠密梯度写回，覆盖真实修正，而 KL 仍然正确。主机 BF16 探针对每个位置计数，要求一次稠密写入，只有真实保留项再写一次。GPU 用例分别对比两个开关状态下的梯度和 float64 参考值，包括只有占位项时 id 0 的背景梯度。
+
+**本机证据（没有 GPU）。** 主机探针 `fork/patches/tests/native/test_kd_tail_bucket.py`（`fork/dev test patches`）把这些 kernel 按源码原样编译成主机 C++：梯度与 KD loss 和 float64 的 torch autograd 一致（FP32 logits 2e-5，BF16 4e-3，融合与分块两种 kernel，有无 softcap）；尾桶行的 KD 梯度求和为 0；student 尾部从 `2e-3` 到 `1e-12`（跨过 `min_mass`）的行与切线形式的 oracle 一致（2e-3，`P_T` 带着 FP32 logsumexp 约 1e-6 的误差）；无尾部的行逐位等于 zero 策略；capture 的 `-inf` 占位条目（含与真 id 0 并存）与 oracle 一致；行 pass 以 256 线程的 block 运行（OS 线程模拟 `__syncthreads` 与 warp shuffle，K = 96 与 300）时与单线程和 oracle 一致；200 个随机分布上尾桶 KL 不超过全词表 KL，尾部成比例时相等。
 
 **5090 检查（未验证）。**
 
