@@ -12,8 +12,8 @@ logits plus logit_bias: it never reads the penalties or the token counts, so of 
 compared here; serve_sampled_diff.py covers the counts.
 
 A model whose template thinks by default (Qwen) spends these short replies on reasoning, which the server returns as
-`reasoning_content`, apart from `content`. Both are written and `diff` compares both, request by request; it exits 1
-when any differs, and also when neither run generated any text, since nothing was compared then. Standard library only.
+`reasoning_content`, apart from `content`. Each request must generate reasoning or an answer. `diff` checks both
+along with the variant, token count and finish reason. Incomplete or differing replies exit 1. Standard library only.
 """
 
 from __future__ import annotations
@@ -23,6 +23,11 @@ import json
 import sys
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+# The documented python -I invocation omits the script directory.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _serve_compare import compare, write_results  # noqa: E402
 
 PROMPTS = [
     "List the first twelve prime numbers and explain why 1 is not prime.",
@@ -77,38 +82,11 @@ def run(args) -> int:
     jobs = list(requests_for(args.repeat))
     with ThreadPoolExecutor(args.concurrency) as pool:
         results = list(pool.map(lambda job: post(args.url, args.model, args.max_tokens, *job), jobs))
-    with open(args.out, "w", encoding="utf-8") as out:
-        for row in results:
-            out.write(json.dumps(row, sort_keys=True) + "\n")
-    print(f"{len(results)} requests written to {args.out}")
-    if not any(generated(row) for row in results):
-        print("no request returned any text: there is nothing to compare")
-        return 1
-    return 0
-
-
-def generated(row: dict) -> str:
-    """Everything the request generated: the reasoning, then the answer."""
-    return (row.get("reasoning") or "") + (row.get("text") or "")
+    return 0 if write_results(args.out, results) else 1
 
 
 def diff(args) -> int:
-    def load(path):
-        with open(path, encoding="utf-8") as f:
-            return {row["key"]: row for row in map(json.loads, f)}
-
-    a, b = load(args.a), load(args.b)
-    if a.keys() != b.keys():
-        print("the two runs hold different requests")
-        return 1
-    if not any(generated(row) for row in [*a.values(), *b.values()]):
-        print("neither run holds any generated text: nothing was compared")
-        return 1
-    changed = [k for k in sorted(a) if any((a[k].get(f) or "") != (b[k].get(f) or "") for f in ("reasoning", "text"))]
-    for k in changed[:20]:
-        print(f"differs: {k} {a[k]['variant']}")
-    print(f"{len(a)} requests, {len(changed)} differ")
-    return 1 if changed else 0
+    return compare(args.a, args.b)
 
 
 def main() -> int:

@@ -26,8 +26,8 @@ The set covers the routes:
     token counts, one column a request, which T67 pools. `--penalties-only` sends just the rows with a penalty.
 
 Every variant states top_k, top_p and min_p explicitly, so generation_config.json defaults do not change the route.
-`diff` compares two runs request by request (reasoning, text, and the log-probabilities as written) and exits 1 when
-anything differs, or when neither run generated any text. Standard library only.
+Each request must generate reasoning or an answer. `diff` checks both along with the variant, seed, token count,
+finish reason and log-probabilities. Incomplete or differing replies exit 1. Standard library only.
 """
 
 from __future__ import annotations
@@ -37,6 +37,11 @@ import json
 import sys
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+# The documented python -I invocation omits the script directory.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _serve_compare import compare, write_results  # noqa: E402
 
 PROMPTS = [
     "Write a short story about a lighthouse keeper who finds a message in a bottle.",
@@ -102,41 +107,11 @@ def run(args) -> int:
     jobs = list(requests_for(args.repeat, args.penalties_only))
     with ThreadPoolExecutor(args.concurrency) as pool:
         results = list(pool.map(lambda job: post(args.url, args.model, args.max_tokens, *job), jobs))
-    with open(args.out, "w", encoding="utf-8") as out:
-        for row in results:
-            out.write(json.dumps(row, sort_keys=True) + "\n")
-    print(f"{len(results)} requests written to {args.out}")
-    if not any(generated(row) for row in results):
-        print("no request returned any text: there is nothing to compare")
-        return 1
-    return 0
-
-
-def generated(row: dict) -> str:
-    """Everything the request generated: the reasoning, then the answer."""
-    return (row.get("reasoning") or "") + (row.get("text") or "")
+    return 0 if write_results(args.out, results) else 1
 
 
 def diff(args) -> int:
-    def load(path):
-        with open(path, encoding="utf-8") as f:
-            return {row["key"]: row for row in map(json.loads, f)}
-
-    a, b = load(args.a), load(args.b)
-    if a.keys() != b.keys():
-        print("the two runs hold different requests")
-        return 1
-    if not any(generated(row) for row in [*a.values(), *b.values()]):
-        print("neither run holds any generated text: nothing was compared")
-        return 1
-    changed = [k for k in sorted(a) if any((a[k].get(f) or "") != (b[k].get(f) or "") for f in ("reasoning", "text"))]
-    logprobs = [k for k in sorted(a) if k not in changed and a[k].get("logprobs") != b[k].get("logprobs")]
-    for k in changed[:20]:
-        print(f"text differs: {k} {a[k]['variant']}")
-    for k in logprobs[:20]:
-        print(f"log-probabilities differ: {k} {a[k]['variant']}")
-    print(f"{len(a)} requests, {len(changed)} texts differ, {len(logprobs)} log-probability lists differ")
-    return 1 if changed or logprobs else 0
+    return compare(args.a, args.b, sampled=True)
 
 
 def main() -> int:

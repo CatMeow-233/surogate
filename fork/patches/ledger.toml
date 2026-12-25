@@ -1491,6 +1491,7 @@ fork_files = [
     "fork/native/cmake/fork_native.cmake",   # _surogate_fork_attach_serve: fork include directory on sinfer_engine (shared with T3, T5, T10, T14–T17, T20, T21, T24, T34, T37, T42, T43, T46, T58, T62, T63, T67, T68, T70, T71, T82, T86, T89, T95–T97, T102, T107, T109, T110, T112, T113, T115, T117, T121–T123, T127–T129)
     "fork/native/include/surogate_fork/serve_derived_projection.h",
     "fork/patches/tests/native/test_serve_derived_projection.py",
+    "fork/patches/bench/_serve_compare.py",
     "fork/patches/bench/serve_greedy_diff.py",   # greedy outputs with and without the switch (5090 check)
 ]
 tests = ["fork/patches/tests/native/test_serve_derived_projection.py"]
@@ -1533,6 +1534,7 @@ fork_files = [
     "fork/native/cmake/fork_native.cmake",
     "fork/native/include/surogate_fork/sampling_row_pool.h",
     "fork/patches/tests/native/test_sampling_row_pool.py",
+    "fork/patches/bench/_serve_compare.py",
     "fork/patches/bench/serve_greedy_diff.py",   # greedy outputs with and without the switch: the bias column (5090 check)
     "fork/patches/bench/serve_sampled_diff.py",  # sampled outputs with penalties: the counts column (5090 check, shared with T127)
     "fork/patches/tests/native/test_serve_bench_clients.py",
@@ -1589,6 +1591,7 @@ fork_files = [
     "fork/native/cmake/fork_native.cmake",
     "fork/native/include/surogate_fork/elastic_checkpoints.h",
     "fork/patches/tests/native/test_elastic_checkpoints.py",
+    "fork/patches/bench/_serve_compare.py",
     "fork/patches/bench/serve_greedy_diff.py",   # greedy outputs with and without the switch (5090 check)
 ]
 tests = ["fork/patches/tests/native/test_elastic_checkpoints.py"]
@@ -2137,6 +2140,7 @@ fork_files = [
     "fork/native/include/surogate_fork/lookup_draft.h",
     "fork/native/bench/lookup-draft/lookup_replay.cpp",
     "fork/native/bench/lookup-draft/replay.py",
+    "fork/patches/bench/_serve_compare.py",
     "fork/patches/bench/serve_lookup_draft.py",   # copy-heavy chat requests and the greedy diff (5090 check)
     "fork/patches/tests/native/test_lookup_draft.py",
     "fork/patches/tests/native/test_serve_bench_clients.py",  # shared with T67
@@ -3803,6 +3807,7 @@ fork_files = [
     "fork/native/tests/test-fork-sampler-bounded.cu",
     "fork/native/cmake/fork_native.cmake",   # _surogate_fork_attach_serve: the GPU test and three ctest entries (shared with T128, T129 and the topics listed at T16)
     "fork/patches/tests/native/test_sampler_bounded.py",
+    "fork/patches/bench/_serve_compare.py",
     "fork/patches/bench/serve_sampled_diff.py",
 ]
 tests = ["fork/patches/tests/native/test_sampler_bounded.py"]
@@ -3841,6 +3846,7 @@ fork_files = [
     "fork/native/tests/test-fork-sampler-bounded.cu",
     "fork/native/cmake/fork_native.cmake",   # the GPU test is T127's target (shared with T127, T129 and the topics listed at T16)
     "fork/patches/tests/native/test_sampler_split_row.py",
+    "fork/patches/bench/_serve_compare.py",
     "fork/patches/bench/serve_sampled_diff.py",
 ]
 tests = ["fork/patches/tests/native/test_sampler_split_row.py"]

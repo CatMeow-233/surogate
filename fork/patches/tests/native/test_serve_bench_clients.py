@@ -117,6 +117,57 @@ def test_empty_runs_do_not_count_as_identical(tmp_path, name):
     assert r.returncode == 1 and "nothing was compared" in r.stdout
 
 
+@pytest.mark.parametrize("name", [*DIFFS, "serve_lookup_draft.py"])
+def test_one_empty_reply_invalidates_capture_and_self_diff(tmp_path, name):
+    args = ("--per-kind", 2) if name == "serve_lookup_draft.py" else ("--repeat", 1)
+    replies = iter([[]])
+    r, out, _ = capture(
+        name, tmp_path, "a", nothing, lambda b: next(replies, ["ok", "!"]), *args, "--concurrency", 1
+    )
+    rows = [json.loads(line) for line in out.read_text().splitlines()]
+    assert len(rows) > 1 and sum(not row["text"] for row in rows) == 1
+    assert r.returncode == 1 and rows[0]["key"] in r.stdout, r.stdout + r.stderr
+    checker = DIFFS[0] if name == "serve_lookup_draft.py" else name
+    diff = tool(checker, "diff", out, out)
+    assert diff.returncode == 1 and rows[0]["key"] in diff.stdout, diff.stdout + diff.stderr
+
+
+def write_rows(path, *rows):
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize("name", DIFFS)
+@pytest.mark.parametrize("field,value", [("tokens", 3), ("finish", "length")])
+def test_diff_checks_each_completion_even_when_text_matches(tmp_path, name, field, value):
+    first = dict(key="rewrite:0", variant={}, text="ok", tokens=2, finish="stop")
+    second = dict(first, key="rewrite:1")
+    a = write_rows(tmp_path / "a", first, second)
+    b = write_rows(tmp_path / "b", dict(second, ttft_s=0.12, decode_tok_s=30), first)
+    assert tool(name, "diff", a, b).returncode == 0  # order and lookup timing can change
+    write_rows(b, first, dict(second, **{field: value}))
+    r = tool(name, "diff", a, b)
+    assert r.returncode == 1 and second["key"] in r.stdout and field in r.stdout, r.stdout + r.stderr
+
+
+@pytest.mark.parametrize("name", DIFFS)
+@pytest.mark.parametrize("bad", [{"text": " \t"}, {"tokens": None}, {"tokens": 0}, {"finish": ""}, {"key": "a"}])
+def test_diff_rejects_identical_invalid_rows(tmp_path, name, bad):
+    first = dict(key="a", text="ok", tokens=1, finish="stop")
+    second = dict(first, key="b")
+    path = write_rows(tmp_path / "a", first, {**second, **bad})
+    r = tool(name, "diff", path, path)
+    assert r.returncode == 1 and "nothing was compared" in r.stdout, r.stdout + r.stderr
+
+
+def test_sampled_diff_still_checks_logprobs(tmp_path):
+    row = dict(key="sample", variant={}, text="ok", tokens=1, finish="stop", logprobs=[-0.1])
+    a = write_rows(tmp_path / "a", row)
+    b = write_rows(tmp_path / "b", dict(row, logprobs=[-0.2]))
+    r = tool("serve_sampled_diff.py", "diff", a, b)
+    assert r.returncode == 1 and "log-probabilities differ" in r.stdout
+
+
 def test_penalties_only_sends_sampled_rows_that_read_the_counts(tmp_path):
     """T67 pools the token counts; a greedy row never reads them (sampling.cuh), a sampled row with a penalty does."""
     r, _, seen = capture("serve_sampled_diff.py", tmp_path, "a", nothing, words("x"), "--repeat", 1, "--penalties-only")

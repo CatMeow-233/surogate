@@ -8,11 +8,11 @@ in a source file with the whole file as the answer (rewrite), copying one sectio
 and a control with nothing to copy (prose). It streams each reply at --temperature (default 0), one at a time by
 default, and writes one JSON line per request: the reasoning and the text, the completion tokens, the time to the
 first piece of either and the decode rate after it. The summary prints the decode rate per kind. The lines have the
-fields serve_greedy_diff.py's `diff` compares (key, variant, reasoning, text).
+fields serve_greedy_diff.py's `diff` compares (key, variant, reasoning, text, tokens, finish).
 
 Start the server with --no-thinking. A model that thinks first spends much of --max-tokens on reasoning, which copies
 little: the rates are then correct for the whole reply but say little about copying, and the summary says so. It also
-counts the replies cut off at --max-tokens. `run` exits 1 when a kind has no reply it could time. Standard library only.
+counts the replies cut off at --max-tokens. `run` exits 1 for an incomplete reply or an untimed kind. Standard library only.
 """
 
 from __future__ import annotations
@@ -26,6 +26,10 @@ import urllib.request
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+# The documented python -I invocation omits the script directory.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _serve_compare import write_results  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[3]
 
@@ -122,7 +126,7 @@ def post(url: str, model: str, max_tokens: int, temperature: float, key: str, pr
                 finish = choice.get("finish_reason") or finish
     ttft = (first - started) if first is not None else None
     rate = None
-    if tokens and first is not None and last > first:
+    if type(tokens) is int and tokens > 1 and first is not None and last > first:
         rate = (tokens - 1) / (last - first)
     return {
         "key": key,
@@ -140,9 +144,8 @@ def run(args) -> int:
     jobs = list(all_requests(args.per_kind))
     with ThreadPoolExecutor(args.concurrency) as pool:
         results = list(pool.map(lambda job: post(args.url, args.model, args.max_tokens, args.temperature, *job), jobs))
-    with open(args.out, "w", encoding="utf-8") as out:
-        for row in results:
-            out.write(json.dumps(row, sort_keys=True) + "\n")
+    if not write_results(args.out, results):
+        return 1
     by_kind: dict[str, list[dict]] = {}
     for row in results:
         by_kind.setdefault(row["key"].split(":", 1)[0], []).append(row)
@@ -155,7 +158,6 @@ def run(args) -> int:
         print(f"{kind}: {len(rows)} requests, {tokens} decode tokens, {rate:.1f} tok/s after the first token")
         if not timed:
             untimed.append(kind)
-    print(f"{len(results)} requests written to {args.out}")
     thinking = sum(1 for r in results if r["reasoning"])
     if thinking:
         print(f"{thinking} replies hold reasoning: start the server with --no-thinking to time the copying itself")
