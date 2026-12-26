@@ -30,13 +30,18 @@ imports them.
 from __future__ import annotations
 
 import os
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 
-from surogate.core.config.sft_config import SFTConfig
+if TYPE_CHECKING:
+    from surogate.core.config.sft_config import SFTConfig
+    from surogate.utils.dict import DictDefault
+
 from surogate.distill.packed import teacher_logits, verify_isolation
 from surogate.distill.sidecar import (
     SidecarWriter,
@@ -44,7 +49,6 @@ from surogate.distill.sidecar import (
     sidecar_path_for,
     validate_sidecar,
 )
-from surogate.utils.dict import DictDefault
 from surogate.utils.logger import get_logger
 
 logger = get_logger()
@@ -326,7 +330,14 @@ def _row_from_entry(
     the student vocab (padded teacher lm_head rows) are masked to logprob -inf
     so the native q-renormalization drops their mass.
     """
-    ranked = sorted(((float(v["logprob"]), int(tid)) for tid, v in entry.items()), reverse=True)
+    try:
+        ranked = sorted(((float(v["logprob"]), int(tid)) for tid, v in entry.items()), reverse=True)
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError) as exc:
+        raise RuntimeError(f"Malformed prompt_logprobs from {api_base}") from exc
+    if len({tid for _, tid in ranked}) != len(ranked) or any(
+        tid < 0 or tid >= 2**31 or np.isnan(lp) or lp > 0 for lp, tid in ranked
+    ):
+        raise RuntimeError(f"Invalid token id or logprob in prompt_logprobs from {api_base}")
     if len(ranked) < top_k:
         raise RuntimeError(
             f"The server at {api_base} returned only {len(ranked)} prompt_logprobs candidates for a "
@@ -368,66 +379,60 @@ def capture_shard_api(
         )
 
     api_base = str(client.base_url)
-    first_response_checked = False
 
     def fetch(span: tuple[int, int]):
         a, b = span
         prompt = np.asarray(tokens[a : min(b + 1, n_tokens)]).tolist()
         return _post_prompt_logprobs(client, teacher_model, prompt, top_k, retry_backoff=retry_backoff)
 
-    tmp_path = sidecar_path + ".tmp"
-    # Header vocab_size: the teacher config is not available in API mode; the
-    # shared-tokenizer requirement makes the shard's vocab the same vocab.
-    with SidecarWriter(
-        tmp_path,
-        n_tokens=n_tokens,
-        k=top_k,
-        vocab_size=shard_header.vocab_size,
-        tokenize_hash=tokenize_hash,
-    ) as writer:
-        with ThreadPoolExecutor(max_workers=concurrency) as pool:
-            windows_per_flush = max(1, concurrency)
-            for w0 in tqdm(
-                range(0, n_windows, windows_per_flush),
-                desc=f"Capturing {os.path.basename(shard_path)} (API)",
-                unit="chunk",
-            ):
-                start = w0 * sequence_len
-                end = min(w0 + windows_per_flush, n_windows) * sequence_len
-                spans = [
-                    span
-                    for w in range(w0, min(w0 + windows_per_flush, n_windows))
-                    for span in _doc_spans(position_ids, w * sequence_len, (w + 1) * sequence_len)
-                ]
-                buf_ids = np.zeros((end - start, top_k), dtype=np.uint32)
-                buf_logprobs = np.zeros((end - start, top_k), dtype=np.float16)
-                for (a, b), prompt_logprobs in zip(spans, pool.map(fetch, spans)):
-                    if not first_response_checked:
-                        entries = [e for e in (prompt_logprobs or []) if e]
-                        if not entries:
+    # Capture in a unique sibling so concurrent failures cannot publish partial files.
+    with tempfile.TemporaryDirectory(dir=Path(sidecar_path).parent) as staging:
+        tmp_path = str(Path(staging) / "capture.kd")
+        # Header vocab_size: the teacher config is not available in API mode; the
+        # shared-tokenizer requirement makes the shard's vocab the same vocab.
+        with SidecarWriter(
+            tmp_path,
+            n_tokens=n_tokens,
+            k=top_k,
+            vocab_size=shard_header.vocab_size,
+            tokenize_hash=tokenize_hash,
+        ) as writer:
+            with ThreadPoolExecutor(max_workers=concurrency) as pool:
+                windows_per_flush = max(1, concurrency)
+                for w0 in tqdm(
+                    range(0, n_windows, windows_per_flush),
+                    desc=f"Capturing {os.path.basename(shard_path)} (API)",
+                    unit="chunk",
+                ):
+                    start = w0 * sequence_len
+                    end = min(w0 + windows_per_flush, n_windows) * sequence_len
+                    spans = [
+                        span
+                        for w in range(w0, min(w0 + windows_per_flush, n_windows))
+                        for span in _doc_spans(position_ids, w * sequence_len, (w + 1) * sequence_len)
+                    ]
+                    buf_ids = np.zeros((end - start, top_k), dtype=np.uint32)
+                    buf_logprobs = np.zeros((end - start, top_k), dtype=np.float16)
+                    for (a, b), prompt_logprobs in zip(spans, pool.map(fetch, spans)):
+                        expected = min(b + 1, n_tokens) - a
+                        if not isinstance(prompt_logprobs, list) or not prompt_logprobs:
                             raise RuntimeError(_api_guidance(api_base, top_k))
-                        if len(entries[0]) < top_k:
+                        if len(prompt_logprobs) != expected or prompt_logprobs[0] is not None:
                             raise RuntimeError(
-                                f"The server at {api_base} returned only {len(entries[0])} "
-                                f"prompt_logprobs candidates but distillation.top_k={top_k}; restart "
-                                f"the vLLM server with --max-logprobs >= {top_k}."
+                                f"Misaligned prompt_logprobs for [{a}, {b}): expected {expected} positions "
+                                f"starting with null, got {len(prompt_logprobs)}"
                             )
-                        first_response_checked = True
-                    if not prompt_logprobs:
-                        raise RuntimeError(_api_guidance(api_base, top_k))
-                    # Entry i (i >= 1) predicts prompt position i -> sidecar row
-                    # a + i - 1. The one-token lookahead (prompt runs to b) makes
-                    # the doc's last row b-1 predict tokens[b]; when b == n_tokens
-                    # there is no lookahead and the final row stays zero-filled.
-                    for i, entry in enumerate(prompt_logprobs):
-                        if i == 0 or not entry:
-                            continue
-                        row = a + i - 1
-                        buf_ids[row - start], buf_logprobs[row - start] = _row_from_entry(
-                            entry, top_k, api_base, student_vocab=shard_header.vocab_size
-                        )
-                writer.write_rows(buf_ids, buf_logprobs)
-    os.replace(tmp_path, sidecar_path)
+                        # Only the first entry is null. The last shard token has no
+                        # lookahead and therefore no corresponding prediction.
+                        for i, entry in enumerate(prompt_logprobs[1:], start=1):
+                            if not isinstance(entry, dict) or not entry:
+                                raise RuntimeError(f"Missing prompt_logprobs for teacher row {a + i - 1}")
+                            row = a + i - 1
+                            buf_ids[row - start], buf_logprobs[row - start] = _row_from_entry(
+                                entry, top_k, api_base, student_vocab=shard_header.vocab_size
+                            )
+                    writer.write_rows(buf_ids, buf_logprobs)
+        os.replace(tmp_path, sidecar_path)
     tail = n_tokens - n_windows * sequence_len
     logger.info(
         f"Wrote {sidecar_path}: {n_windows * sequence_len} rows captured via API, "
@@ -467,7 +472,8 @@ def run_capture(
     for shard in shard_paths:
         sidecar = sidecar_path_for(shard, kd_dir)
         try:
-            validate_sidecar(sidecar, shard, expect_k=dist.top_k, expect_hash=tokenize_hash)
+            validate_sidecar(sidecar, shard, expect_k=dist.top_k, expect_hash=tokenize_hash,
+                             sequence_len=config.sequence_len)
             logger.info(f"Skipping {shard}: valid sidecar exists at {sidecar}.")
             continue
         except ValueError as e:

@@ -21,7 +21,7 @@ BENCH = REPO / "fork/patches/bench"
 
 
 @contextmanager
-def server(reasoning, answer, pause=0.0):
+def server(reasoning, answer, pause=0.0, *, done=True, logprobs=True):
     """Chat completions: `reasoning(body)` and `answer(body)` give the pieces, one token each."""
     seen = []
 
@@ -38,6 +38,8 @@ def server(reasoning, answer, pause=0.0):
                 if thoughts:
                     message["reasoning_content"] = "".join(thoughts)
                 choice = {"message": message, "finish_reason": "length"}
+                if logprobs and body.get("logprobs"):
+                    choice["logprobs"] = {"content": [{"logprob": -0.5} for _ in thoughts + words]}
                 self.wfile.write(json.dumps({"choices": [choice], "usage": usage}).encode())
                 return
             for name, pieces in (("reasoning_content", thoughts), ("content", words)):
@@ -46,7 +48,8 @@ def server(reasoning, answer, pause=0.0):
                     time.sleep(pause)
             self.event({"choices": [{"delta": {}, "finish_reason": "stop"}]})
             self.event({"choices": [], "usage": usage})
-            self.wfile.write(b"data: [DONE]\n\n")
+            if done:
+                self.wfile.write(b"data: [DONE]\n\n")
 
         def event(self, payload):
             self.wfile.write(f"data: {json.dumps(payload)}\n\n".encode())
@@ -151,7 +154,7 @@ def test_diff_checks_each_completion_even_when_text_matches(tmp_path, name, fiel
 
 
 @pytest.mark.parametrize("name", DIFFS)
-@pytest.mark.parametrize("bad", [{"text": " \t"}, {"tokens": None}, {"tokens": 0}, {"finish": ""}, {"key": "a"}])
+@pytest.mark.parametrize("bad", [{"text": " \t"}, {"tokens": None}, {"tokens": 0}, {"finish": ""}, {"finish": "error"}, {"key": "a"}])
 def test_diff_rejects_identical_invalid_rows(tmp_path, name, bad):
     first = dict(key="a", text="ok", tokens=1, finish="stop")
     second = dict(first, key="b")
@@ -210,3 +213,39 @@ def test_the_card_and_the_document_time_copying_without_thinking():
     assert "surogate serve <model> --no-thinking --spec mtp --draft-tokens $d" in doc
     sampled = [e for e in catalog["experiment"] if e["topic"] == "T67" and e["workload"] == "serve-sampled"]
     assert sampled and all("--batch-invariant" in e["args"] for e in sampled)
+
+
+@pytest.mark.parametrize("values", [None, [], [None, None], [False, -0.1], [-0.1], [-0.1, float("nan")]])
+def test_invalid_requested_logprobs_fail_self_diff(tmp_path, values):
+    row = dict(key="a", variant={"logprobs": True}, text="ok", tokens=2, finish="stop", logprobs=values)
+    path = write_rows(tmp_path / "sample", row)
+    result = tool("serve_sampled_diff.py", "diff", path, path)
+    assert result.returncode == 1 and "logprob" in result.stdout
+
+
+def test_missing_requested_logprobs_fail_capture(tmp_path):
+    with server(nothing, words("ok"), logprobs=False) as (url, seen):
+        result = tool("serve_sampled_diff.py", "run", "--url", url, "--model", "m", "--repeat", 1,
+                      "--out", tmp_path / "out")
+    assert any(body.get("logprobs") for body in seen)
+    assert result.returncode == 1 and "logprob" in result.stdout
+
+
+def test_lookup_incomplete_stream_fails(tmp_path):
+    with server(nothing, words("x", "y"), done=False) as (url, _):
+        result = tool("serve_lookup_draft.py", "run", "--url", url, "--model", "m", "--per-kind", 1,
+                      "--out", tmp_path / "out")
+    assert result.returncode == 1 and "[DONE]" in result.stderr
+
+
+def test_lookup_only_sends_tracked_files_and_compares_prompt_digest(tmp_path):
+    tracked = set(subprocess.check_output(["git", "ls-files", "fork"], cwd=REPO, text=True).splitlines())
+    r, out, _ = capture("serve_lookup_draft.py", tmp_path, "lookup", nothing, words("x", "y"), "--per-kind", 8)
+    assert r.returncode == 0, r.stderr
+    rows = [json.loads(line) for line in out.read_text().splitlines()]
+    files = [row["key"].split(":", 1)[1] for row in rows if not row["key"].startswith("prose:")]
+    assert files and all(path in tracked for path in files)
+    assert len(rows[0]["prompt_sha256"]) == 64
+    rows[0]["prompt_sha256"] = "0" * 64
+    other = write_rows(tmp_path / "b", *rows)
+    assert tool(DIFFS[0], "diff", out, other).returncode == 1

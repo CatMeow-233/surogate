@@ -3,28 +3,31 @@
     python3 -I fork/patches/bench/serve_lookup_draft.py run --url http://127.0.0.1:8080 --model NAME --out A.jsonl
     python3 -I fork/patches/bench/serve_greedy_diff.py diff A.jsonl B.jsonl
 
-`run` builds its requests from files of this checkout (so two runs at one revision send the same text): a rename
+`run` builds its requests from Git-tracked files of this checkout: a rename
 in a source file with the whole file as the answer (rewrite), copying one section of a document verbatim (extract),
 and a control with nothing to copy (prose). It streams each reply at --temperature (default 0), one at a time by
 default, and writes one JSON line per request: the reasoning and the text, the completion tokens, the time to the
 first piece of either and the decode rate after it. The summary prints the decode rate per kind. The lines have the
-fields serve_greedy_diff.py's `diff` compares (key, variant, reasoning, text, tokens, finish).
+fields serve_greedy_diff.py's `diff` compares (key, prompt_sha256, variant, reasoning, text, tokens, finish).
 
 Start the server with --no-thinking. A model that thinks first spends much of --max-tokens on reasoning, which copies
 little: the rates are then correct for the whole reply but say little about copying, and the summary says so. It also
-counts the replies cut off at --max-tokens. `run` exits 1 for an incomplete reply or an untimed kind. Standard library only.
+counts the replies cut off at --max-tokens. `run` exits 1 for an incomplete reply or an untimed kind. Requires Git and the Python standard library.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
+import subprocess
 import sys
 import time
 import urllib.request
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from itertools import islice
 from pathlib import Path
 
 # The documented python -I invocation omits the script directory.
@@ -43,13 +46,18 @@ PROSE = [
 ]
 
 
-def sources(limit: int):
-    files = [p for p in sorted(REPO.glob("fork/**/*.py")) if 3000 <= p.stat().st_size <= 9000]
-    return files[:limit]
+def sources(suffix: str, low: int, high: int):
+    # Never send untracked files (virtual environments, build outputs, local notes).
+    tracked = subprocess.check_output(["git", "ls-files", "-z", "--", f"fork/*{suffix}"], cwd=REPO)
+    for name in tracked.decode("utf-8").split("\0"):
+        if name:
+            path = REPO / name
+            if path.is_file() and path.resolve() == path and low <= path.stat().st_size <= high:
+                yield path
 
 
-def rewrite_requests(limit: int):
-    for p in sources(limit):
+def rewrite_requests():
+    for p in sources(".py", 3000, 9000):
         text = p.read_text(encoding="utf-8")
         names = Counter(re.findall(r"\b[a-z][a-z0-9]*_[a-z0-9_]+\b", text))
         name = next((n for n, c in names.most_common() if c >= 3), None)
@@ -62,9 +70,8 @@ def rewrite_requests(limit: int):
         yield f"rewrite:{p.relative_to(REPO)}", ask
 
 
-def extract_requests(limit: int):
-    docs = [p for p in sorted(REPO.glob("fork/**/*.md")) if 4000 <= p.stat().st_size <= 16000][:limit]
-    for p in docs:
+def extract_requests():
+    for p in sources(".md", 4000, 16000):
         text = p.read_text(encoding="utf-8")
         heads = [h for h in re.findall(r"^#{2,3} .+$", text, flags=re.M)]
         if not heads:
@@ -78,8 +85,8 @@ def extract_requests(limit: int):
 
 
 def all_requests(per_kind: int):
-    yield from rewrite_requests(per_kind)
-    yield from extract_requests(per_kind)
+    yield from islice(rewrite_requests(), per_kind)
+    yield from islice(extract_requests(), per_kind)
     for i, prompt in enumerate(PROSE[:per_kind]):
         yield f"prose:{i}", prompt
 
@@ -112,24 +119,35 @@ def post(url: str, model: str, max_tokens: int, temperature: float, key: str, pr
             if data == "[DONE]":
                 break
             chunk = json.loads(data)
-            if chunk.get("usage"):
+            if chunk.get("error") is not None:
+                raise ValueError(f"{key} received a stream error")
+            choices = chunk.get("choices", [])
+            if chunk.get("usage") is not None:
+                if choices or finish is None or tokens is not None:
+                    raise ValueError(f"{key} received out-of-order usage")
                 tokens = chunk["usage"].get("completion_tokens")
-            for choice in chunk.get("choices", []):
-                delta = choice.get("delta") or {}
-                piece, thought = delta.get("content"), delta.get("reasoning_content") or delta.get("reasoning")
-                if piece or thought:  # usage counts the tokens of both, so the clock runs over both
-                    now = time.perf_counter()
-                    first = first if first is not None else now
-                    last = now
-                    parts.append(piece or "")
-                    thoughts.append(thought or "")
-                finish = choice.get("finish_reason") or finish
+                continue
+            if finish is not None or len(choices) != 1:
+                raise ValueError(f"{key} received an unexpected stream event")
+            choice = choices[0]
+            delta = choice.get("delta") or {}
+            piece, thought = delta.get("content"), delta.get("reasoning_content") or delta.get("reasoning")
+            if piece or thought:  # usage counts the tokens of both, so the clock runs over both
+                now = time.perf_counter()
+                first = first if first is not None else now
+                last = now
+                parts.append(piece or "")
+                thoughts.append(thought or "")
+            finish = choice.get("finish_reason")
+        else:
+            raise ValueError(f"{key} stream ended before [DONE]")
     ttft = (first - started) if first is not None else None
     rate = None
     if type(tokens) is int and tokens > 1 and first is not None and last > first:
         rate = (tokens - 1) / (last - first)
     return {
         "key": key,
+        "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
         "variant": {"temperature": temperature},
         "text": "".join(parts),
         "reasoning": "".join(thoughts),
@@ -142,8 +160,15 @@ def post(url: str, model: str, max_tokens: int, temperature: float, key: str, pr
 
 def run(args) -> int:
     jobs = list(all_requests(args.per_kind))
-    with ThreadPoolExecutor(args.concurrency) as pool:
-        results = list(pool.map(lambda job: post(args.url, args.model, args.max_tokens, args.temperature, *job), jobs))
+    if {key.split(":", 1)[0] for key, _ in jobs} != {"rewrite", "extract", "prose"}:
+        print("missing lookup workload: expected rewrite, extract and prose", file=sys.stderr)
+        return 1
+    try:
+        with ThreadPoolExecutor(args.concurrency) as pool:
+            results = list(pool.map(lambda job: post(args.url, args.model, args.max_tokens, args.temperature, *job), jobs))
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        return 1
     if not write_results(args.out, results):
         return 1
     by_kind: dict[str, list[dict]] = {}

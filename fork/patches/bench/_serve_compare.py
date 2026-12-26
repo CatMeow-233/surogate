@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 
 
 def _index(rows) -> dict[str, dict]:
@@ -25,8 +26,16 @@ def _index(rows) -> dict[str, dict]:
             raise ValueError(f"{key} has no generated text or reasoning")
         if type(row.get("tokens")) is not int or row["tokens"] <= 0:
             raise ValueError(f"{key} has invalid tokens {row.get('tokens')!r}")
-        if not isinstance(row.get("finish"), str) or not row["finish"].strip():
+        if row.get("finish") not in ("stop", "length"):
             raise ValueError(f"{key} has invalid finish {row.get('finish')!r}")
+        variant = row.get("variant", {})
+        if not isinstance(variant, dict):
+            raise ValueError(f"{key} has invalid variant")
+        values = row.get("logprobs")
+        if variant.get("logprobs") or values is not None:
+            if (not isinstance(values, list) or len(values) != row["tokens"]
+                    or any(type(x) not in (float, int) or not math.isfinite(x) for x in values)):
+                raise ValueError(f"{key} needs one finite logprob per completion token")
         indexed[key] = row
     if not indexed:
         raise ValueError("no requests")
@@ -66,7 +75,7 @@ def compare(path_a, path_b, *, sampled: bool = False) -> int:
         return 1
 
     # Lookup timing varies between runs. Only compare request settings and generated output.
-    fields = ("variant", "reasoning", "text", "tokens", "finish")
+    fields = ("prompt_sha256", "variant", "reasoning", "text", "tokens", "finish")
     if sampled:
         fields += ("seed", "logprobs")
     changed = 0

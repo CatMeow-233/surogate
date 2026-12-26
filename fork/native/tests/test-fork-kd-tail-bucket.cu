@@ -351,6 +351,30 @@ TEST_CASE("KD zero policy: a cross-warp placeholder cannot overwrite id 0", "[kd
     }
 }
 
+TEST_CASE("KD rows without teacher mass retain only CE", "[kd-tail-bucket][cuda]") {
+    if (!have_gpu()) SKIP("no CUDA device");
+    for (const int V : {32000, 151936}) {
+        constexpr int K = 64;
+        Batch b{2, V, K};
+        b.logits.assign(2 * V, 0.0f);
+        b.lse.assign(2, static_cast<float>(std::log(V)));
+        b.dloss.assign(2, 1.0f);
+        b.targets.assign(2, 3);
+        b.ids.assign(2 * K, 0);
+        b.lp.assign(2 * K, -INFINITY);
+        // Row 1 must keep its dense KD gradient in every chunk.
+        b.ids.back() = V - 1;
+        b.lp.back() = 0.0f;
+        const Result normal = run(b, false);
+        require_reference(b, normal, 2e-5, 1e-4, /*expect_tail=*/false);
+        const Result bucket = run(b, true);
+        REQUIRE(bucket.ratio[0] == 1.0f);
+        REQUIRE(bucket.ratio[1] == 0.0f);
+        REQUIRE(bucket.d == normal.d);
+        REQUIRE(bucket.kd_loss == normal.kd_loss);
+    }
+}
+
 TEST_CASE("KD tail bucket: a vanishing student tail follows the tangent", "[kd-tail-bucket][cuda]") {
     if (!have_gpu()) SKIP("no CUDA device");
     for (const int V : {32000, 151936}) {

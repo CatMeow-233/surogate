@@ -745,6 +745,7 @@ class SurogateTrainerWrapper:
                 shard,
                 expect_k=self.config.distillation.top_k,
                 expect_hash=expected_hash,
+                sequence_len=None if self.config.distillation.candidate_only else self.config.sequence_len,
             )
             # The native DataLoader always opens `<shard>.kd`; bridge kd_dir
             # captures with a symlink so both layers read the validated file.

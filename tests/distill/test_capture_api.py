@@ -234,9 +234,15 @@ def test_retry_gives_up_after_three_attempts(tmp_path):
 
 
 def test_api_key_from_env_var(tmp_path, monkeypatch):
-    from surogate.core.config.sft_config import DistillationConfig
+    from importlib.util import find_spec
+    from types import SimpleNamespace
 
-    dist = DistillationConfig(teacher_model="t", teacher_api_base=API_BASE, teacher_api_key_var="MY_TEACHER_KEY")
+    if find_spec("surogate._surogate") is None:
+        # API capture also runs on a CPU host without the compiled training extension.
+        dist = SimpleNamespace(teacher_api_base=API_BASE, teacher_api_timeout=1200, teacher_api_key_var="MY_TEACHER_KEY")
+    else:
+        from surogate.core.config.sft_config import DistillationConfig
+        dist = DistillationConfig(teacher_model="t", teacher_api_base=API_BASE, teacher_api_key_var="MY_TEACHER_KEY")
     monkeypatch.delenv("MY_TEACHER_KEY", raising=False)
     with _make_api_client(dist) as client:
         assert client.headers["authorization"] == "Bearer EMPTY"

@@ -249,6 +249,7 @@ def validate_sidecar(
     token_shard_path: str,
     expect_k: int | None = None,
     expect_hash: str | None = None,
+    sequence_len: int | None = None,
 ) -> SidecarHeader:
     """Validate a sidecar against its token shard; raises ValueError with an actionable message."""
     if not os.path.exists(path):
@@ -291,4 +292,27 @@ def validate_sidecar(
             f"implies {header.file_size}. The capture likely did not finish — re-run "
             "`surogate distill-capture`."
         )
+    if sequence_len is not None:
+        # T71. Check only consumable teacher rows, excluding the unwritten
+        # partial window and the final shard token without a next-token target.
+        # Candidate-only files have a different contract and omit sequence_len.
+        if sequence_len <= 0:
+            raise ValueError("sequence_len must be positive")
+        end = min(header.n_tokens - 1, header.n_tokens // sequence_len * sequence_len)
+        _, ids, lp = read_sidecar(path)
+        block = max(1, (1 << 20) // header.k)
+        for start in range(0, end, block):
+            stop = min(start + block, end)
+            scores = lp[start:stop]
+            bad = (np.isnan(scores) | (scores > 0)).any(axis=1)
+            # A repeated id with finite logp produces competing sparse stores.
+            # Multiple (0, -inf) placeholders alongside a real id 0 are legal.
+            absent = np.uint32(0xFFFFFFFF)
+            active = np.where(np.isneginf(scores), absent, ids[start:stop])
+            bad |= ((active >= header.vocab_size) & ~np.isneginf(scores)).any(axis=1)
+            active.sort(axis=1)
+            bad |= ((active[:, 1:] == active[:, :-1]) & (active[:, 1:] != absent)).any(axis=1)
+            if bad.any():
+                row = start + int(np.flatnonzero(bad)[0])
+                raise ValueError(f"Invalid or duplicate teacher entry in {path}, row {row}. Re-run distill-capture.")
     return header

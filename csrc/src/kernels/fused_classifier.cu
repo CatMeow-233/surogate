@@ -1007,19 +1007,23 @@ __global__ void kd_cross_entropy_backward_kernel(floatX* dlogits,
 
     // Preserve the capped logit at each teacher id before the dense pass
     // overwrites the (aliased) logits buffer with gradients.
+    // T71: all-invalid teacher rows have q=0 everywhere. Vote over the
+    // whole row, including ids owned by other chunks, at the preload barrier.
+    bool has_mass = false;
     for (int k = threadIdx.x; k < kd.K; k += blockDim.x) {
         int id = kd.ids[kd_base + k];
+        has_mass |= kd.q[kd_base + k] > 0.0f;
         if (id >= 0 && id < V) {
             kd_capped[k] = maybe_softcap_value((float)logits_vec[id], softcap);
         }
     }
-    __syncthreads();
+    const bool use_kd = __syncthreads_or(has_mass);
 
     for (int i = threadIdx.x; i < V; i += blockDim.x) {
         float raw = (float)logits_vec[i];
         float capped = maybe_softcap_value(raw, softcap);
         float prob = expf(capped - lse);
-        float prob_tau = expf(capped * kd.inv_tau - lse_tau);
+        float prob_tau = use_kd ? expf(capped * kd.inv_tau - lse_tau) : 0.0f;
         if constexpr (kTail) prob_tau *= tail_keep;  // fork ledger T71
         float indicator = (i == ix) ? 1.0f : 0.0f;
         float dlogit = (kd.ce_w * (prob - indicator) + kd.kd_scale * prob_tau) * dloss_val;
@@ -1110,19 +1114,23 @@ __global__ void kd_chunked_cross_entropy_backward_kernel(floatX* dlogits,
 
     // Each (row, chunk) block owns [start, end) exclusively, so preloading
     // only the in-range teacher ids is race-free against other chunks.
+    // T71: all-invalid teacher rows have q=0 everywhere. Vote over the
+    // whole row, including ids owned by other chunks, at the preload barrier.
+    bool has_mass = false;
     for (int k = threadIdx.x; k < kd.K; k += blockDim.x) {
         int id = kd.ids[kd_base + k];
+        has_mass |= kd.q[kd_base + k] > 0.0f;
         if (id >= start && id < end) {
             kd_capped[k] = maybe_softcap_value((float)logits_vec[id], softcap);
         }
     }
-    __syncthreads();
+    const bool use_kd = __syncthreads_or(has_mass);
 
     for (int i = start + threadIdx.x; i < end; i += blockDim.x) {
         float raw = (float)logits_vec[i];
         float capped = maybe_softcap_value(raw, softcap);
         float prob = expf(capped - lse);
-        float prob_tau = expf(capped * kd.inv_tau - lse_tau);
+        float prob_tau = use_kd ? expf(capped * kd.inv_tau - lse_tau) : 0.0f;
         if constexpr (kTail) prob_tau *= tail_keep;  // fork ledger T71
         float indicator = (i == ix) ? 1.0f : 0.0f;
         float dlogit = (kd.ce_w * (prob - indicator) + kd.kd_scale * prob_tau) * dloss_val;

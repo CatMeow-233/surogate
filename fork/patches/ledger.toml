@@ -2033,7 +2033,13 @@ switch = "SUROGATE_FORK_KD_TAIL_BUCKET=1 (default off, read once per process; of
 # (also next to a real kept id 0) are neither kept nor student mass (entries with expf(lp) = 0 are skipped by the row
 # pass and both backward scatter loops); the row pass run as a 256-thread block (OS threads with a real barrier and warp
 # shuffles, K = 96 and 300) equals the one-thread run and the oracle. Benefit unmeasured (no A/B on a card).
+# Empty teacher rows contribute CE only. Validate API position completeness before atomic publication
+# and reject duplicate finite-mass ids before training or reusing a teacher file.
 files = [
+    "surogate/distill/capture.py",
+    "tests/distill/test_capture_api.py",
+    "surogate/distill/sidecar.py",
+    "surogate/train/trainer.py",
     "csrc/src/kernels/kernels.h",                  # KdBackwardArgs::tail_ratio
     "csrc/src/kernels/fused_classifier.cu",        # kTail instantiations and their launch (shared with T23, T120)
     "csrc/src/runtime/ops/fused_lm_head_loss.cpp", # the row pass before the KD backward
@@ -2044,9 +2050,11 @@ fork_files = [
     "fork/native/src/kd_tail_bucket.cu",
     "fork/native/tests/test-fork-kd-tail-bucket.cu",
     "fork/patches/tests/native/test_kd_tail_bucket.py",
+    "fork/patches/tests/native/test_kd_capture_integrity.py",
 ]
 tests = [
     "fork/patches/tests/native/test_kd_tail_bucket.py",
+    "fork/patches/tests/native/test_kd_capture_integrity.py",
     "fork/native/tests/test-fork-kd-tail-bucket.cu",
 ]
 conflict_history = [

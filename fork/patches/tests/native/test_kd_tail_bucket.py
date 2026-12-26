@@ -117,6 +117,8 @@ struct ProbeWarp {
 };
 static std::unique_ptr<std::barrier<>> probe_block_sync;
 static std::vector<ProbeWarp> probe_warps;
+// The probe runs backward with one thread. Only prepare_rows uses multiple threads.
+static inline int __syncthreads_or(int predicate) { return predicate; }
 static inline void __syncthreads() {
     if (probe_block_sync) probe_block_sync->arrive_and_wait();
 }
@@ -792,3 +794,31 @@ def test_the_documented_switches_are_the_built_ones():
             assert name in (REPO / doc).read_text(), (name, doc)
     assert "return 1e-3f;" in src and MIN_MASS == 1e-3
     assert "LOWER BOUND" in FORK_H.read_text()
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+@pytest.mark.parametrize("tail", [False, True])
+@pytest.mark.parametrize("ce_w", [0.0, 0.4])
+def test_empty_teacher_has_only_ce_gradient(probe, tmp_path, chunked, tail, ce_w):
+    V, K = (151936 if chunked else 32000), 64
+    logits = np.zeros((3, V), np.float32)
+    logits[:, 3] = 12
+    ids = np.zeros((3, K), np.int32)
+    lp = np.full((3, K), -np.inf, np.float16)
+    ids[1, :] = V  # out of range even with finite logprobs
+    lp[1, :] = -6
+    ids[2, -1], lp[2, -1] = V - 1, 0  # sole valid entry in another warp and vocabulary chunk
+    targets = np.array([1, 2, 3])
+    d, _, q, kl = run_probe(probe, tmp_path, logits, ids, lp, targets, np.ones(3),
+                            tail=tail, chunked=chunked, ce_w=ce_w, kd_w=1)
+    probs = np.exp(logits.astype(np.float64))
+    probs /= probs.sum(1, keepdims=True)
+    want = ce_w * probs
+    want[np.arange(3), targets] -= ce_w
+    want[2] += probs[2]
+    want[2, -1] -= 1
+    assert not q[:2].any()
+    np.testing.assert_allclose(d, want, atol=2e-6, rtol=2e-5)
+    if not ce_w:
+        assert not d[:2].any()
+    assert abs(kl + np.log(probs[2, -1])) < 2e-5

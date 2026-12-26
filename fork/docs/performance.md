@@ -1194,7 +1194,7 @@ SUROGATE_SERVE_CONVERSATION_CHECKPOINTS=1 SUROGATE_FORK_SERVE_SAMPLING_ROW_POOL=
 SUROGATE_FORK_SERVE_SAMPLING_ROW_POOL=1 SUROGATE_SAMPLING_TEST_ARTIFACT=<artifact> .venv/bin/python -m pytest -q tests/serve/test_sampling_constraints.py
 # 贪心对照同上（serve_greedy_diff.py 的请求里有 bias、penalty 与两者都有的变体，并发 32）：不设开关与 K=32 比较，
 # 应逐字相同；再跑一次 K=2，列满时排队，输出可能因批的组成不同而在低位不同，记录差异的条数。
-# 贪心和采样都按请求核对推理内容、正文、tokens 与 finish。采样还核对 seed 与 logprobs。
+# 贪心和采样都按请求核对推理内容、正文、tokens 与 finish。采样还核对 seed 与 logprobs。请求 logprobs 时，每个生成 token 都必须有一个有限值。
 # 任一请求的推理和正文同时为空、缺少有效的 tokens 或 finish，采集和 diff 都返回 1。JSONL 会保留以便定位。
 # 贪心的行取原始 logit 加 bias 的最大值，从不读 penalty 与计数列，所以这一组只核对 bias 列。
 # 计数列要用带 penalty 的随机采样核对：两侧都加 --batch-invariant（输出与同批的请求无关），不设开关与 K=4 比较：
@@ -1881,7 +1881,8 @@ for lk in 0 1; do for d in 1 2 3; do
     --out lk${lk}_d${d}.jsonl
   kill %1; wait
 done; done
-# 2. 每个草稿数分别核对推理内容、正文、tokens 与 finish。计时字段不参与比较。
+# 2. 查找草稿只从 Git 跟踪的文件取样，流必须收到 [DONE]。每个草稿数分别核对请求摘要、
+# 推理内容、正文、tokens 与 finish。计时字段不参与比较。请重新采集两侧数据。
 for d in 1 2 3; do python3 -I fork/patches/bench/serve_greedy_diff.py diff lk0_d$d.jsonl lk1_d$d.jsonl || exit 1; done
 # 3. 温度 > 0 只看速度与分布是否合理：同样两次运行加 --temperature 0.7。
 ```
