@@ -217,6 +217,36 @@ def test_in_backward_rejects_real_tied_weights_and_distinct_shared_storage(tmp_p
         _check_in_backward_aliases(module)
 
 
+def test_qwen3_deferred_embedding_matches_regular_updates_and_resume(tmp_path):
+    config = tiny_config(tmp_path, "regular", max_steps=3)
+    config.model_config.update(model_type="qwen3", head_dim=8, tie_word_embeddings=True)
+    regular = checkpoint(run_training(config))
+    hooked = replace(
+        config, output_dir=str(tmp_path / "hooked"), optimizer_in_backward=True, defer_tied_embeddings=True
+    )
+    partial = run_training(replace(hooked, max_steps=1))
+    result = run_training(hooked, resume_from=partial["checkpoint"])
+    resumed = checkpoint(result)
+    assert result["gradients_cleared"]
+    weights = resumed["model_state"]
+    assert weights["model.embed_tokens.weight"].data_ptr() == weights["lm_head.weight"].data_ptr()
+    for key in ("model_state", "optimizer_state", "data_state"):
+        assert_state_equal(regular[key], resumed[key])
+
+
+def test_deferred_embedding_does_not_allow_other_aliases(tmp_path):
+    config = tiny_config(tmp_path)
+    values = dict(config.model_config, tie_word_embeddings=True)
+    model = AutoModelForCausalLM.from_config(AutoConfig.for_model(values.pop("model_type"), **values))
+    model.other_alias = model.model.norm.weight
+    with pytest.raises(ValueError, match="trainable aliases"):
+        _check_in_backward_aliases(model, defer_tied_embeddings=True)
+    del model.other_alias
+    model.other_storage = torch.nn.Parameter(model.get_input_embeddings().weight[:1])
+    with pytest.raises(ValueError, match="shared parameter storage"):
+        _check_in_backward_aliases(model, defer_tied_embeddings=True)
+
+
 def test_resume_rejects_changed_math_data_and_foreign_checkpoint(tmp_path):
     config = tiny_config(tmp_path)
     result = run_training(config)

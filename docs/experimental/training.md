@@ -124,7 +124,17 @@ The initial implementation requires:
 - `optimizer: rank_scaled` and `gradient_accumulation_steps: 1`;
 - `max_grad_norm: 0`, without a global clipping pass;
 - no gradient checkpointing, compilation, or LISA;
-- no trainable tied/shared-storage parameters.
+- no trainable aliases by default; distinct trainable parameters sharing
+  storage are always rejected.
+
+The `5090-oib.yaml` example opts into `defer_tied_embeddings: true` because
+[Qwen3-4B](https://huggingface.co/Qwen/Qwen3-4B/blob/main/config.json) ties its
+input embedding and output head. When these are the **same Parameter**, it
+receives no update hook. Its joint gradient lives until backward finishes, then
+the optimizer updates that weight once. Other parameters still release gradients
+early. Budget for the retained gradient (about 742 MiB for 151936 × 2560 BF16
+elements). Untied models have nothing to defer. This option is part of the resume
+contract; leaving it off preserves earlier checkpoint fingerprints.
 
 FP16 GradScaler is not implemented. Use FP32 or BF16. These constraints protect
 the ordering of updates; accepting convergence risk does not make repeated or

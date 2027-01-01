@@ -185,13 +185,24 @@ def _build_model(config: TrainConfig, device: torch.device, dtype: torch.dtype, 
     return model, architecture
 
 
-def _check_in_backward_aliases(model: torch.nn.Module) -> None:
+def _check_in_backward_aliases(
+    model: torch.nn.Module, *, defer_tied_embeddings: bool = False
+) -> torch.nn.Parameter | None:
+    """Return the one shared leaf that must wait for the entire backward pass."""
+    deferred = None
+    if defer_tied_embeddings:
+        embedding = getattr(model.get_input_embeddings(), "weight", None)
+        head = getattr(model.get_output_embeddings(), "weight", None)
+        if isinstance(embedding, torch.nn.Parameter) and embedding is head and embedding.requires_grad:
+            deferred = embedding
     seen_parameters: dict[int, str] = {}
     seen_storages: dict[int, str] = {}
     for name, parameter in model.named_parameters(remove_duplicate=False):
         if not parameter.requires_grad:
             continue
         if id(parameter) in seen_parameters:
+            if parameter is deferred:
+                continue
             raise ValueError(
                 f"optimizer_in_backward does not support trainable aliases: {seen_parameters[id(parameter)]}, {name}"
             )
@@ -203,6 +214,7 @@ def _check_in_backward_aliases(model: torch.nn.Module) -> None:
                     f"optimizer_in_backward does not support shared parameter storage: {seen_storages[storage]}, {name}"
                 )
             seen_storages[storage] = name
+    return deferred
 
 
 def _prepare_output(output: Path, resumed: dict[str, Any] | None) -> Path:
@@ -269,8 +281,9 @@ def run_training(config: TrainConfig, *, resume_from: str | None = None) -> dict
         {"name": name, "shape": list(parameter.shape), "dtype": str(parameter.dtype), "numel": parameter.numel()}
         for name, parameter in named_parameters
     ]
+    deferred = None
     if config.optimizer_in_backward:
-        _check_in_backward_aliases(model)
+        deferred = _check_in_backward_aliases(model, defer_tied_embeddings=config.defer_tied_embeddings)
     if config.optimizer == "rank_scaled":
         optimizer = RankScaledAdamW(
             parameters,
@@ -344,7 +357,11 @@ def run_training(config: TrainConfig, *, resume_from: str | None = None) -> dict
             optimizer.step_parameter(parameter)
             parameter.grad = None
 
-        hooks = [parameter.register_post_accumulate_grad_hook(update_parameter) for parameter in parameters]
+        hooks = [
+            parameter.register_post_accumulate_grad_hook(update_parameter)
+            for parameter in parameters
+            if parameter is not deferred
+        ]
     if resumed is not None:
         _restore_rng(resumed["rng_state"], device)
         # The live model/optimizer now own their restored state. Do not retain a
@@ -431,6 +448,10 @@ def run_training(config: TrainConfig, *, resume_from: str | None = None) -> dict
                             torch.nn.utils.clip_grad_norm_(parameters, config.max_grad_norm, error_if_nonfinite=True)
                         )
                     optimizer.step()
+                elif deferred is not None:
+                    # Input lookup and output projection contribute to the same
+                    # gradient. Update it once, after both paths have completed.
+                    optimizer.step_parameter(deferred)
                 optimizer.zero_grad(set_to_none=True)
                 if device.type == "cuda":
                     torch.cuda.synchronize(device)
