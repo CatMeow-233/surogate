@@ -124,7 +124,17 @@ The initial implementation requires:
 - `optimizer: rank_scaled` and `gradient_accumulation_steps: 1`;
 - `max_grad_norm: 0`, without a global clipping pass;
 - no gradient checkpointing, compilation, or LISA;
-- no trainable tied/shared-storage parameters.
+- no trainable aliases by default; distinct trainable parameters sharing
+  storage are always rejected.
+
+The `5090-oib.yaml` example opts into `defer_tied_embeddings: true` because
+[Qwen3-4B](https://huggingface.co/Qwen/Qwen3-4B/blob/main/config.json) ties its
+input embedding and output head. When these are the **same Parameter**, it
+receives no update hook. Its joint gradient lives until backward finishes, then
+the optimizer updates that weight once. Other parameters still release gradients
+early. Budget for the retained gradient (about 742 MiB for 151936 × 2560 BF16
+elements). Untied models have nothing to defer. This option is part of the resume
+contract; leaving it off preserves earlier checkpoint fingerprints.
 
 FP16 GradScaler is not implemented. Use FP32 or BF16. These constraints protect
 the ordering of updates; accepting convergence risk does not make repeated or
@@ -159,6 +169,58 @@ NVIDIA's [Transformer Engine training primer](https://github.com/NVIDIA/Transfor
 is relevant to later FP8/NVFP4 experiments, but those require matching backward
 kernels and numerical recipes. This module does not simulate an FP4 cast and
 call it hardware-accelerated FP4 training.
+
+### Skip masked output projections
+
+The three 5090 presets enable `selective_logits: true` for Qwen3; this also
+works with Llama. Use this checkout for the new options, not the older `0.1.0a3`
+wheel. For another model family, or to resume a pre-option checkpoint, leave
+`selective_logits` at its default `false`. The option is part of the resume
+contract because a different projection shape can change floating-point rounding.
+
+For masked sequences, the trainer passes the union of required prediction
+positions to Transformers' tensor `logits_to_keep` **before** the language
+model head. Position `t-1` predicts label `t`. All prompt tokens still contribute
+to attention, and per-example `-100` masks still apply to the selected columns.
+If every prediction column is needed, the dense path avoids a gather.
+
+For one 2048-token record with 512 supervised targets and Qwen3-4B's 151936
+vocabulary entries, the BF16 head output alone is 593.5 MiB dense vs 148.375 MiB
+selected. This shape calculation excludes decoder activations, gradients and
+FP32 CE intermediates; it is not a measured peak or speedup. Batch size, mask
+overlap and the extra indexing work determine whether selection helps.
+
+### Measure on the target card
+
+From this checkout, use Python 3.12+ with a CUDA-enabled PyTorch ≥2.11 build
+supporting the RTX 5090 (SM120), Transformers ≥5.5, PEFT, NumPy and PyYAML.
+The preset loads Qwen3-4B, downloading the weights if not cached. Set `model`
+to a local directory for offline runs. First check the actual device, then
+compare the same workload in separate processes:
+
+```bash
+python -c 'import torch; print(torch.cuda.get_device_name(), torch.cuda.get_device_capability(), torch.cuda.mem_get_info())'
+cfg=examples/experimental/5090-lora.yaml
+python -m surogate.experimental.train.benchmark "$cfg" --synthetic --dense
+python -m surogate.experimental.train.benchmark "$cfg" --synthetic
+python -m surogate.experimental.train.benchmark "$cfg" --synthetic --batch-size 2
+```
+
+This runs real optimization without saving weights or touching the configured
+output directory. `--synthetic` replaces the dataset with a repeatable batch
+of full-length sequences (IDs 0–31, last quarter supervised); use it for sizing,
+not quality. Remove it to benchmark your token JSONL. The default `--warmup 2`
+steps are excluded from throughput (`sum(valid_tokens) / sum(step_seconds)` over
+`--steps 8`), but included in peak allocation and reservation. Timing excludes
+model loading, dataset indexing, checkpointing and export.
+
+Only increase `--batch-size` if there is memory headroom. It must divide the
+nominal sequences per update; accumulation adjusts inversely (e.g. 1×8 → 2×4).
+OIB still requires accumulation 1. Compare matching data fingerprints and
+supervised counts: partial batches at epoch boundaries can change the workload.
+Choose based on repeated throughput **and** memory headroom on representative
+data. To train, put the chosen `batch_size` and `gradient_accumulation_steps`
+in the YAML, set `train_jsonl`, then run `python -m surogate.experimental.train "$cfg"`.
 
 ## Data contract
 
@@ -213,8 +275,11 @@ numerical/model configuration changes and different dataset contents are rejecte
 Use a new output directory if its recorded metrics extend beyond the requested
 checkpoint. The runner does not overwrite an existing unrelated training run.
 
-`metrics.jsonl` reports supervised tokens, current trainable parameters, selected
-layers, optimizer-state bytes by device, and peak allocated CUDA bytes. Its
+`metrics.jsonl` reports supervised tokens, rows actually projected vs padded
+input positions (`projected_rows` / `dense_rows`), current trainable parameters,
+selected layers, optimizer-state bytes by device, and the step's peak allocated
+and allocator-reserved CUDA bytes (`peak_cuda_bytes`, `peak_cuda_reserved_bytes`).
+Reserved memory includes cached blocks; neither figure is total board usage. Its
 `step_seconds` includes data acquisition, forward/backward and update, but excludes
 checkpoint and final export IO; measure complete run wall time separately.
 

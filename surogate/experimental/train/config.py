@@ -55,6 +55,8 @@ class TrainConfig:
     save_every: int = 50
     shuffle: bool = True
     warmup_steps: int = 0
+    defer_tied_embeddings: bool = False
+    selective_logits: bool = False
 
     def __post_init__(self) -> None:
         self.validate()
@@ -136,6 +138,8 @@ class TrainConfig:
             "trust_remote_code",
             "gradient_checkpointing",
             "optimizer_in_backward",
+            "defer_tied_embeddings",
+            "selective_logits",
             "compile_model",
             "shuffle",
             "stochastic_rounding",
@@ -148,6 +152,8 @@ class TrainConfig:
             raise ValueError("CPU-offloaded LISA states require rank_scaled for lazy state migration")
         if self.compile_model and self.lisa_layers:
             raise ValueError("compile_model cannot be combined with changing LISA parameter masks")
+        if self.defer_tied_embeddings and not self.optimizer_in_backward:
+            raise ValueError("defer_tied_embeddings requires optimizer_in_backward")
         if self.optimizer_in_backward:
             if self.optimizer != "rank_scaled":
                 raise ValueError("optimizer_in_backward currently requires rank_scaled")
@@ -162,6 +168,10 @@ class TrainConfig:
     def resume_contract(self) -> dict[str, Any]:
         """Numerical/model contract; dataset contents are fingerprinted separately."""
         ignored = {"max_steps", "output_dir", "save_every", "train_jsonl"}
+        # Preserve fingerprints of checkpoints predating these opt-in modes.
+        for name in ("defer_tied_embeddings", "selective_logits"):
+            if not getattr(self, name):
+                ignored.add(name)
         return {key: value for key, value in self.to_dict().items() if key not in ignored}
 
 

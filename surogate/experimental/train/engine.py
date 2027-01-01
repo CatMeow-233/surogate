@@ -14,7 +14,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import torch
-import torch.nn.functional as F
 
 if TYPE_CHECKING:
     from surogate.experimental.train.config import TrainConfig
@@ -185,13 +184,24 @@ def _build_model(config: TrainConfig, device: torch.device, dtype: torch.dtype, 
     return model, architecture
 
 
-def _check_in_backward_aliases(model: torch.nn.Module) -> None:
+def _check_in_backward_aliases(
+    model: torch.nn.Module, *, defer_tied_embeddings: bool = False
+) -> torch.nn.Parameter | None:
+    """Return the one shared leaf that must wait for the entire backward pass."""
+    deferred = None
+    if defer_tied_embeddings:
+        embedding = getattr(model.get_input_embeddings(), "weight", None)
+        head = getattr(model.get_output_embeddings(), "weight", None)
+        if isinstance(embedding, torch.nn.Parameter) and embedding is head and embedding.requires_grad:
+            deferred = embedding
     seen_parameters: dict[int, str] = {}
     seen_storages: dict[int, str] = {}
     for name, parameter in model.named_parameters(remove_duplicate=False):
         if not parameter.requires_grad:
             continue
         if id(parameter) in seen_parameters:
+            if parameter is deferred:
+                continue
             raise ValueError(
                 f"optimizer_in_backward does not support trainable aliases: {seen_parameters[id(parameter)]}, {name}"
             )
@@ -203,6 +213,7 @@ def _check_in_backward_aliases(model: torch.nn.Module) -> None:
                     f"optimizer_in_backward does not support shared parameter storage: {seen_storages[storage]}, {name}"
                 )
             seen_storages[storage] = name
+    return deferred
 
 
 def _prepare_output(output: Path, resumed: dict[str, Any] | None) -> Path:
@@ -226,13 +237,18 @@ def _prepare_output(output: Path, resumed: dict[str, Any] | None) -> Path:
     return metrics
 
 
-def run_training(config: TrainConfig, *, resume_from: str | None = None) -> dict[str, Any]:
-    """Train a separate experimental model and save a completed-step resume artifact."""
+def run_training(
+    config: TrainConfig, *, resume_from: str | None = None, benchmark_only: bool = False
+) -> dict[str, Any]:
+    """Train and checkpoint, or run disposable benchmark steps with metrics only."""
     from surogate.experimental.train.data import BatchStream, JSONLDataset
     from surogate.experimental.train.layers import LayerSampler
+    from surogate.experimental.train.objective import causal_loss_sum
     from surogate.experimental.train.optim import RankScaledAdamW
 
     config.validate()
+    if benchmark_only and resume_from is not None:
+        raise ValueError("benchmark runs must start from the configured model, not a checkpoint")
     _check_single_process()
     if not Path(config.train_jsonl).is_file():
         raise ValueError(f"train_jsonl must name an existing local file: {config.train_jsonl}")
@@ -260,6 +276,8 @@ def run_training(config: TrainConfig, *, resume_from: str | None = None) -> dict
     metrics_path = _prepare_output(output, resumed)
     _seed_rng(config.seed, device)
     model, architecture = _build_model(config, device, dtype, resumed["model_config"] if resumed else None)
+    if config.selective_logits and model.config.model_type not in {"llama", "qwen3"}:
+        raise ValueError("selective_logits requires a Llama or Qwen3 model with tensor logits_to_keep support")
     named_parameters = [(name, parameter) for name, parameter in model.named_parameters() if parameter.requires_grad]
     if not named_parameters:
         raise ValueError("the model has no trainable parameters")
@@ -269,8 +287,9 @@ def run_training(config: TrainConfig, *, resume_from: str | None = None) -> dict
         {"name": name, "shape": list(parameter.shape), "dtype": str(parameter.dtype), "numel": parameter.numel()}
         for name, parameter in named_parameters
     ]
+    deferred = None
     if config.optimizer_in_backward:
-        _check_in_backward_aliases(model)
+        deferred = _check_in_backward_aliases(model, defer_tied_embeddings=config.defer_tied_embeddings)
     if config.optimizer == "rank_scaled":
         optimizer = RankScaledAdamW(
             parameters,
@@ -328,6 +347,8 @@ def run_training(config: TrainConfig, *, resume_from: str | None = None) -> dict
         "config_fingerprint": contract,
         "data_fingerprint": dataset.fingerprint,
         "runtime": runtime,
+        "torch_version": str(torch.__version__),
+        "cuda_device": torch.cuda.get_device_name(device) if device.type == "cuda" else None,
         "base_model": config.model,
         "base_revision": config.model_revision or getattr(model.config, "_commit_hash", None),
         "remote_code_dependency": config.trust_remote_code,
@@ -344,7 +365,11 @@ def run_training(config: TrainConfig, *, resume_from: str | None = None) -> dict
             optimizer.step_parameter(parameter)
             parameter.grad = None
 
-        hooks = [parameter.register_post_accumulate_grad_hook(update_parameter) for parameter in parameters]
+        hooks = [
+            parameter.register_post_accumulate_grad_hook(update_parameter)
+            for parameter in parameters
+            if parameter is not deferred
+        ]
     if resumed is not None:
         _restore_rng(resumed["rng_state"], device)
         # The live model/optimizer now own their restored state. Do not retain a
@@ -395,30 +420,20 @@ def run_training(config: TrainConfig, *, resume_from: str | None = None) -> dict
                 if valid_tokens == 0:
                     raise ValueError("the accumulation window has no supervised causal target tokens")
                 summed_loss = torch.zeros((), dtype=torch.float32, device=device)
+                projected_rows = 0
                 for batch in microbatches:
-                    batch = {name: tensor.to(device) for name, tensor in batch.items()}
                     context = (
                         torch.autocast("cuda", dtype=dtype)
                         if device.type == "cuda" and dtype == torch.bfloat16
                         else nullcontext()
                     )
                     with context:
-                        outputs = forward_model(
-                            input_ids=batch["input_ids"], attention_mask=batch["attention_mask"], use_cache=False
-                        )
-                        logits = outputs.logits[:, :-1, :].float()
-                        loss_sum = F.cross_entropy(
-                            logits.reshape(-1, logits.shape[-1]),
-                            batch["labels"][:, 1:].reshape(-1),
-                            ignore_index=-100,
-                            reduction="sum",
+                        loss_sum, rows = causal_loss_sum(
+                            forward_model, batch, device, selective_logits=config.selective_logits
                         )
                         loss = loss_sum / valid_tokens
+                    projected_rows += rows
                     summed_loss += loss_sum.detach()
-                    # CE retains the tensors needed for its gradient. Release
-                    # model logits and their FP32 cast before backward allocates
-                    # gradients, rather than keeping these large outputs alive.
-                    del outputs, logits
                     loss.backward()
                     del loss_sum, loss, batch
                 mean_loss = float((summed_loss / valid_tokens).item())
@@ -431,6 +446,10 @@ def run_training(config: TrainConfig, *, resume_from: str | None = None) -> dict
                             torch.nn.utils.clip_grad_norm_(parameters, config.max_grad_norm, error_if_nonfinite=True)
                         )
                     optimizer.step()
+                elif deferred is not None:
+                    # Input lookup and output projection contribute to the same
+                    # gradient. Update it once, after both paths have completed.
+                    optimizer.step_parameter(deferred)
                 optimizer.zero_grad(set_to_none=True)
                 if device.type == "cuda":
                     torch.cuda.synchronize(device)
@@ -440,6 +459,8 @@ def run_training(config: TrainConfig, *, resume_from: str | None = None) -> dict
                     "step": step,
                     "loss": mean_loss,
                     "valid_tokens": valid_tokens,
+                    "projected_rows": projected_rows,
+                    "dense_rows": sum(batch["input_ids"].numel() for batch in microbatches),
                     "step_seconds": elapsed,
                     "valid_tokens_per_second": valid_tokens / elapsed,
                     "learning_rate": lr,
@@ -449,18 +470,21 @@ def run_training(config: TrainConfig, *, resume_from: str | None = None) -> dict
                     ),
                     "selected_layers": list(selector.selected_layers) if selector is not None else [],
                     "peak_cuda_bytes": torch.cuda.max_memory_allocated(device) if device.type == "cuda" else 0,
+                    "peak_cuda_reserved_bytes": torch.cuda.max_memory_reserved(device) if device.type == "cuda" else 0,
                     **_optimizer_state_bytes(optimizer),
                 }
                 metrics_file.write(json.dumps(last_metrics, allow_nan=False) + "\n")
                 metrics_file.flush()
-                if config.save_every and step % config.save_every == 0:
+                if not benchmark_only and config.save_every and step % config.save_every == 0:
                     checkpoint = save_checkpoint()
                     last_saved_step = step
-            if last_saved_step != step:
+            if not benchmark_only and last_saved_step != step:
                 checkpoint = save_checkpoint()
     finally:
         for hook in hooks:
             hook.remove()
+    if benchmark_only:
+        return {"metrics_path": str(metrics_path), "manifest": str(output / "manifest.json")}
     final = output / "final"
     model.save_pretrained(final, safe_serialization=True)
     export_kind = "peft_adapter" if config.lora_rank else "huggingface_model"
