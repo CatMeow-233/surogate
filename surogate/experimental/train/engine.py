@@ -14,7 +14,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import torch
-import torch.nn.functional as F
 
 if TYPE_CHECKING:
     from surogate.experimental.train.config import TrainConfig
@@ -242,6 +241,7 @@ def run_training(config: TrainConfig, *, resume_from: str | None = None) -> dict
     """Train a separate experimental model and save a completed-step resume artifact."""
     from surogate.experimental.train.data import BatchStream, JSONLDataset
     from surogate.experimental.train.layers import LayerSampler
+    from surogate.experimental.train.objective import causal_loss_sum
     from surogate.experimental.train.optim import RankScaledAdamW
 
     config.validate()
@@ -272,6 +272,8 @@ def run_training(config: TrainConfig, *, resume_from: str | None = None) -> dict
     metrics_path = _prepare_output(output, resumed)
     _seed_rng(config.seed, device)
     model, architecture = _build_model(config, device, dtype, resumed["model_config"] if resumed else None)
+    if config.selective_logits and model.config.model_type not in {"llama", "qwen3"}:
+        raise ValueError("selective_logits requires a Llama or Qwen3 model with tensor logits_to_keep support")
     named_parameters = [(name, parameter) for name, parameter in model.named_parameters() if parameter.requires_grad]
     if not named_parameters:
         raise ValueError("the model has no trainable parameters")
@@ -341,6 +343,8 @@ def run_training(config: TrainConfig, *, resume_from: str | None = None) -> dict
         "config_fingerprint": contract,
         "data_fingerprint": dataset.fingerprint,
         "runtime": runtime,
+        "torch_version": str(torch.__version__),
+        "cuda_device": torch.cuda.get_device_name(device) if device.type == "cuda" else None,
         "base_model": config.model,
         "base_revision": config.model_revision or getattr(model.config, "_commit_hash", None),
         "remote_code_dependency": config.trust_remote_code,
@@ -412,30 +416,20 @@ def run_training(config: TrainConfig, *, resume_from: str | None = None) -> dict
                 if valid_tokens == 0:
                     raise ValueError("the accumulation window has no supervised causal target tokens")
                 summed_loss = torch.zeros((), dtype=torch.float32, device=device)
+                projected_rows = 0
                 for batch in microbatches:
-                    batch = {name: tensor.to(device) for name, tensor in batch.items()}
                     context = (
                         torch.autocast("cuda", dtype=dtype)
                         if device.type == "cuda" and dtype == torch.bfloat16
                         else nullcontext()
                     )
                     with context:
-                        outputs = forward_model(
-                            input_ids=batch["input_ids"], attention_mask=batch["attention_mask"], use_cache=False
-                        )
-                        logits = outputs.logits[:, :-1, :].float()
-                        loss_sum = F.cross_entropy(
-                            logits.reshape(-1, logits.shape[-1]),
-                            batch["labels"][:, 1:].reshape(-1),
-                            ignore_index=-100,
-                            reduction="sum",
+                        loss_sum, rows = causal_loss_sum(
+                            forward_model, batch, device, selective_logits=config.selective_logits
                         )
                         loss = loss_sum / valid_tokens
+                    projected_rows += rows
                     summed_loss += loss_sum.detach()
-                    # CE retains the tensors needed for its gradient. Release
-                    # model logits and their FP32 cast before backward allocates
-                    # gradients, rather than keeping these large outputs alive.
-                    del outputs, logits
                     loss.backward()
                     del loss_sum, loss, batch
                 mean_loss = float((summed_loss / valid_tokens).item())
@@ -461,6 +455,8 @@ def run_training(config: TrainConfig, *, resume_from: str | None = None) -> dict
                     "step": step,
                     "loss": mean_loss,
                     "valid_tokens": valid_tokens,
+                    "projected_rows": projected_rows,
+                    "dense_rows": sum(batch["input_ids"].numel() for batch in microbatches),
                     "step_seconds": elapsed,
                     "valid_tokens_per_second": valid_tokens / elapsed,
                     "learning_rate": lr,
@@ -470,6 +466,7 @@ def run_training(config: TrainConfig, *, resume_from: str | None = None) -> dict
                     ),
                     "selected_layers": list(selector.selected_layers) if selector is not None else [],
                     "peak_cuda_bytes": torch.cuda.max_memory_allocated(device) if device.type == "cuda" else 0,
+                    "peak_cuda_reserved_bytes": torch.cuda.max_memory_reserved(device) if device.type == "cuda" else 0,
                     **_optimizer_state_bytes(optimizer),
                 }
                 metrics_file.write(json.dumps(last_metrics, allow_nan=False) + "\n")

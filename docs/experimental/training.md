@@ -170,6 +170,26 @@ is relevant to later FP8/NVFP4 experiments, but those require matching backward
 kernels and numerical recipes. This module does not simulate an FP4 cast and
 call it hardware-accelerated FP4 training.
 
+### Skip masked output projections
+
+The three 5090 presets enable `selective_logits: true` for Qwen3; this also
+works with Llama. Use this checkout for the new options, not the older `0.1.0a3`
+wheel. For another model family, or to resume a pre-option checkpoint, leave
+`selective_logits` at its default `false`. The option is part of the resume
+contract because a different projection shape can change floating-point rounding.
+
+For masked sequences, the trainer passes the union of required prediction
+positions to Transformers' tensor `logits_to_keep` **before** the language
+model head. Position `t-1` predicts label `t`. All prompt tokens still contribute
+to attention, and per-example `-100` masks still apply to the selected columns.
+If every prediction column is needed, the dense path avoids a gather.
+
+For one 2048-token record with 512 supervised targets and Qwen3-4B's 151936
+vocabulary entries, the BF16 head output alone is 593.5 MiB dense vs 148.375 MiB
+selected. This shape calculation excludes decoder activations, gradients and
+FP32 CE intermediates; it is not a measured peak or speedup. Batch size, mask
+overlap and the extra indexing work determine whether selection helps.
+
 ## Data contract
 
 Use local JSONL, one independent sequence per row. Valid forms include:
@@ -223,8 +243,11 @@ numerical/model configuration changes and different dataset contents are rejecte
 Use a new output directory if its recorded metrics extend beyond the requested
 checkpoint. The runner does not overwrite an existing unrelated training run.
 
-`metrics.jsonl` reports supervised tokens, current trainable parameters, selected
-layers, optimizer-state bytes by device, and peak allocated CUDA bytes. Its
+`metrics.jsonl` reports supervised tokens, rows actually projected vs padded
+input positions (`projected_rows` / `dense_rows`), current trainable parameters,
+selected layers, optimizer-state bytes by device, and the step's peak allocated
+and allocator-reserved CUDA bytes (`peak_cuda_bytes`, `peak_cuda_reserved_bytes`).
+Reserved memory includes cached blocks; neither figure is total board usage. Its
 `step_seconds` includes data acquisition, forward/backward and update, but excludes
 checkpoint and final export IO; measure complete run wall time separately.
 

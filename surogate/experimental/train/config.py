@@ -56,6 +56,7 @@ class TrainConfig:
     shuffle: bool = True
     warmup_steps: int = 0
     defer_tied_embeddings: bool = False
+    selective_logits: bool = False
 
     def __post_init__(self) -> None:
         self.validate()
@@ -138,6 +139,7 @@ class TrainConfig:
             "gradient_checkpointing",
             "optimizer_in_backward",
             "defer_tied_embeddings",
+            "selective_logits",
             "compile_model",
             "shuffle",
             "stochastic_rounding",
@@ -166,9 +168,10 @@ class TrainConfig:
     def resume_contract(self) -> dict[str, Any]:
         """Numerical/model contract; dataset contents are fingerprinted separately."""
         ignored = {"max_steps", "output_dir", "save_every", "train_jsonl"}
-        # Preserve the fingerprint of checkpoints predating this opt-in mode.
-        if not self.defer_tied_embeddings:
-            ignored.add("defer_tied_embeddings")
+        # Preserve fingerprints of checkpoints predating these opt-in modes.
+        for name in ("defer_tied_embeddings", "selective_logits"):
+            if not getattr(self, name):
+                ignored.add(name)
         return {key: value for key, value in self.to_dict().items() if key not in ignored}
 
 

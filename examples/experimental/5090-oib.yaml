@@ -6,6 +6,7 @@ train_jsonl: ./train.tokens.jsonl
 output_dir: ../../outputs/experimental-5090-oib
 device: cuda
 dtype: bfloat16
+selective_logits: true
 max_sequence_length: 1024
 batch_size: 1
 gradient_accumulation_steps: 1

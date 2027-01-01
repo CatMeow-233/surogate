@@ -13,7 +13,8 @@ import pytest
 import torch
 from transformers import AutoConfig, AutoModelForCausalLM
 
-from surogate.experimental.train.config import TrainConfig
+from surogate.experimental.train.config import TrainConfig, load_config
+from surogate.experimental.train.data import collate_batch
 from surogate.experimental.train.engine import (
     CHECKPOINT_KIND,
     _atomic_save,
@@ -23,6 +24,7 @@ from surogate.experimental.train.engine import (
     _seed_rng,
     run_training,
 )
+from surogate.experimental.train.objective import causal_loss_sum
 
 
 @pytest.fixture(autouse=True, scope="module")
@@ -136,6 +138,63 @@ def test_ga_uses_valid_token_sum_instead_of_microbatch_mean_of_means(tmp_path):
     batch = checkpoint(batch_result)["model_state"]
     for name in micro:
         torch.testing.assert_close(micro[name], batch[name], rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("model_type", ["qwen3", "llama"])
+def test_selective_logits_projects_only_union_of_required_columns(tmp_path, model_type):
+    values = dict(tiny_config(tmp_path).model_config, model_type=model_type, head_dim=8, tie_word_embeddings=True)
+    model = AutoModelForCausalLM.from_config(AutoConfig.for_model(values.pop("model_type"), **values))
+    batch = collate_batch(
+        [
+            {"input_ids": [1, 2, 3, 4, 5, 6], "labels": [2, -100, 7, -100, -100, 6]},
+            {"input_ids": [1, 8, 9, 10], "labels": [-100, -100, -100, 11]},
+        ],
+        pad_token_id=0,
+    )
+    shapes = []
+    model.get_output_embeddings().register_forward_pre_hook(
+        lambda module, args: shapes.append(tuple(args[0].shape[:2]))
+    )
+    reference = model(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"], use_cache=False)
+    expected = torch.nn.functional.cross_entropy(
+        reference.logits[:, :-1].reshape(-1, 32), batch["labels"][:, 1:].reshape(-1), reduction="sum"
+    )
+    expected.backward()
+    gradients = [p.grad.clone() for p in model.parameters()]
+    model.zero_grad(set_to_none=True)
+    loss, rows = causal_loss_sum(model, batch, torch.device("cpu"), selective_logits=True)
+    loss.backward()
+    assert rows == 6 and shapes == [(2, 6), (2, 3)]
+    torch.testing.assert_close(loss, expected)
+    for actual, baseline in zip(model.parameters(), gradients, strict=True):
+        torch.testing.assert_close(actual.grad, baseline, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("mode", ["lisa", "lora", "oib"])
+def test_5090_presets_train_tiny_tied_qwen3_and_report_projection_rows(tmp_path, mode):
+    path = Path(__file__).resolve().parents[2] / "examples" / "experimental" / f"5090-{mode}.yaml"
+    preset = load_config(path)
+    tiny = tiny_config(tmp_path)
+    config = replace(
+        preset,
+        model=None,
+        model_config=dict(tiny.model_config, model_type="qwen3", head_dim=8, tie_word_embeddings=True),
+        device="cpu",
+        dtype="float32",
+        train_jsonl=tiny.train_jsonl,
+        output_dir=tiny.output_dir,
+        max_steps=1,
+        shuffle=False,
+    )
+    result = run_training(config)
+    metrics = result["last_metrics"]
+    assert metrics["dense_rows"] == 5 * config.gradient_accumulation_steps
+    # With full supervision the second record uses the dense fallback.
+    assert metrics["projected_rows"] == (2 if mode == "oib" else 2 * (2 + 5 + 3) + 2 + 5)
+    assert metrics["peak_cuda_reserved_bytes"] == 0
+    assert json.loads(Path(result["manifest"]).read_text())["cuda_device"] is None
+    with pytest.raises(ValueError, match="configuration"):
+        run_training(replace(config, selective_logits=False), resume_from=result["checkpoint"])
 
 
 def test_resume_restores_projection_layers_data_and_rng_exactly(tmp_path):

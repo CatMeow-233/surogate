@@ -5,6 +5,7 @@ train_jsonl: ./train.tokens.jsonl
 output_dir: ../../outputs/experimental-5090-lisa
 device: cuda
 dtype: bfloat16
+selective_logits: true
 attention_implementation: sdpa
 max_sequence_length: 2048
 batch_size: 1

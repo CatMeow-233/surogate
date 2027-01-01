@@ -55,6 +55,7 @@ def test_paths_and_lists_round_trip_relative_to_configuration(tmp_path):
         {"lora_dropout": 1},
         {"betas": [0.9, 1.0]},
         {"gradient_checkpointing": "false"},
+        {"selective_logits": 1},
         {"lisa_layers": 2, "lora_rank": 8},
         {"lisa_layers": 2, "compile_model": True},
         {"lisa_layers": 2, "lisa_state_policy": "cpu", "optimizer": "adamw"},
@@ -78,9 +79,10 @@ def test_independent_modes_and_resume_contract():
     backward = TrainConfig(**_values(optimizer_in_backward=True, gradient_checkpointing=False))
     assert ordinary.optimizer == "adamw" and lisa.lisa_layers == 2 and backward.optimizer_in_backward
     assert "defer_tied_embeddings" not in backward.resume_contract()
-    assert TrainConfig(**{**backward.to_dict(), "defer_tied_embeddings": True}).resume_contract()[
-        "defer_tied_embeddings"
-    ]
+    deferred = TrainConfig(**{**backward.to_dict(), "defer_tied_embeddings": True})
+    assert deferred.resume_contract()["defer_tied_embeddings"]
+    assert "selective_logits" not in ordinary.resume_contract()
+    assert TrainConfig(**_values(selective_logits=True)).resume_contract()["selective_logits"]
     resumed = TrainConfig(**{**lisa.to_dict(), "max_steps": 500, "save_every": 0, "output_dir": "new"})
     assert resumed.resume_contract() == lisa.resume_contract()
 
