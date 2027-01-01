@@ -190,6 +190,38 @@ selected. This shape calculation excludes decoder activations, gradients and
 FP32 CE intermediates; it is not a measured peak or speedup. Batch size, mask
 overlap and the extra indexing work determine whether selection helps.
 
+### Measure on the target card
+
+From this checkout, use Python 3.12+ with a CUDA-enabled PyTorch ≥2.11 build
+supporting the RTX 5090 (SM120), Transformers ≥5.5, PEFT, NumPy and PyYAML.
+The preset loads Qwen3-4B, downloading the weights if not cached. Set `model`
+to a local directory for offline runs. First check the actual device, then
+compare the same workload in separate processes:
+
+```bash
+python -c 'import torch; print(torch.cuda.get_device_name(), torch.cuda.get_device_capability(), torch.cuda.mem_get_info())'
+cfg=examples/experimental/5090-lora.yaml
+python -m surogate.experimental.train.benchmark "$cfg" --synthetic --dense
+python -m surogate.experimental.train.benchmark "$cfg" --synthetic
+python -m surogate.experimental.train.benchmark "$cfg" --synthetic --batch-size 2
+```
+
+This runs real optimization without saving weights or touching the configured
+output directory. `--synthetic` replaces the dataset with a repeatable batch
+of full-length sequences (IDs 0–31, last quarter supervised); use it for sizing,
+not quality. Remove it to benchmark your token JSONL. The default `--warmup 2`
+steps are excluded from throughput (`sum(valid_tokens) / sum(step_seconds)` over
+`--steps 8`), but included in peak allocation and reservation. Timing excludes
+model loading, dataset indexing, checkpointing and export.
+
+Only increase `--batch-size` if there is memory headroom. It must divide the
+nominal sequences per update; accumulation adjusts inversely (e.g. 1×8 → 2×4).
+OIB still requires accumulation 1. Compare matching data fingerprints and
+supervised counts: partial batches at epoch boundaries can change the workload.
+Choose based on repeated throughput **and** memory headroom on representative
+data. To train, put the chosen `batch_size` and `gradient_accumulation_steps`
+in the YAML, set `train_jsonl`, then run `python -m surogate.experimental.train "$cfg"`.
+
 ## Data contract
 
 Use local JSONL, one independent sequence per row. Valid forms include:

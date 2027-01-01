@@ -237,14 +237,18 @@ def _prepare_output(output: Path, resumed: dict[str, Any] | None) -> Path:
     return metrics
 
 
-def run_training(config: TrainConfig, *, resume_from: str | None = None) -> dict[str, Any]:
-    """Train a separate experimental model and save a completed-step resume artifact."""
+def run_training(
+    config: TrainConfig, *, resume_from: str | None = None, benchmark_only: bool = False
+) -> dict[str, Any]:
+    """Train and checkpoint, or run disposable benchmark steps with metrics only."""
     from surogate.experimental.train.data import BatchStream, JSONLDataset
     from surogate.experimental.train.layers import LayerSampler
     from surogate.experimental.train.objective import causal_loss_sum
     from surogate.experimental.train.optim import RankScaledAdamW
 
     config.validate()
+    if benchmark_only and resume_from is not None:
+        raise ValueError("benchmark runs must start from the configured model, not a checkpoint")
     _check_single_process()
     if not Path(config.train_jsonl).is_file():
         raise ValueError(f"train_jsonl must name an existing local file: {config.train_jsonl}")
@@ -471,14 +475,16 @@ def run_training(config: TrainConfig, *, resume_from: str | None = None) -> dict
                 }
                 metrics_file.write(json.dumps(last_metrics, allow_nan=False) + "\n")
                 metrics_file.flush()
-                if config.save_every and step % config.save_every == 0:
+                if not benchmark_only and config.save_every and step % config.save_every == 0:
                     checkpoint = save_checkpoint()
                     last_saved_step = step
-            if last_saved_step != step:
+            if not benchmark_only and last_saved_step != step:
                 checkpoint = save_checkpoint()
     finally:
         for hook in hooks:
             hook.remove()
+    if benchmark_only:
+        return {"metrics_path": str(metrics_path), "manifest": str(output / "manifest.json")}
     final = output / "final"
     model.save_pretrained(final, safe_serialization=True)
     export_kind = "peft_adapter" if config.lora_rank else "huggingface_model"
